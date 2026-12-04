@@ -33,6 +33,14 @@ const backend = Bun.serve({
     };
     if (request.method === "OPTIONS") return new Response(null, { headers });
     try {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith("/languages")) {
+        const provider = url.searchParams.get("provider");
+        const languages = provider === "openai" ? ["es"] :
+          provider === "deepgram" ? (url.searchParams.get("model") === "nova-3" ? ["fr", "multi"] : ["de"]) : [];
+
+        return Response.json({ languages }, { headers });
+      }
       if (request.method === "GET") return Response.json(await store.view(), { headers });
       const input = await request.json();
       requests.push(input);
@@ -85,7 +93,12 @@ try {
   };
   const save = page.getByRole("button", { name: "Save", exact: true });
   const key = page.getByLabel("Transcription API key");
-  const language = page.getByLabel("Transcription language");
+  const language = page.getByLabel("Transcription language", { exact: true });
+  const enterLanguage = async (target: typeof page, code: string) => {
+    await target.getByLabel("Transcription language", { exact: true }).click();
+    await target.getByRole("option", { name: "Enter a language code" }).click();
+    await target.getByLabel("Transcription language code").fill(code);
+  };
   const deleteKey = page.getByRole("button", { name: "Delete key", exact: true });
   const credentials = page.locator(".transcription-settings");
   await open();
@@ -99,7 +112,7 @@ try {
   await page.screenshot({ path: join(output, "full-form.png"), fullPage: true });
   await key.fill("temporary-replacement");
   await key.fill("");
-  await language.fill("fr");
+  await enterLanguage(page, "fr");
   await save.click();
   await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
   assert(
@@ -191,16 +204,30 @@ try {
     assert(await key.isVisible(), `${theme}/${width}: key remains visible after deletion`);
     assert(await language.isVisible(), `${theme}/${width}: language remains visible after deletion`);
     await key.fill("synthetic-key-B8x2");
-    await language.fill("de");
+    await enterLanguage(page, "de");
     await save.click();
     await page.getByPlaceholder("••••B8x2").waitFor();
     await page.reload();
     await page.getByPlaceholder("••••B8x2").waitFor();
     assert(
-      (await store.credentials()).apiKey === "synthetic-key-B8x2" && await language.inputValue() === "de",
+      (await store.credentials()).apiKey === "synthetic-key-B8x2" && (await language.textContent())?.includes("German"),
       `${theme}/${width}: replacement and language persist after reload`
     );
   }
+  await page.getByLabel("Transcription provider").click();
+  await page.getByRole("option", { name: "Deepgram", exact: true }).click();
+  await language.click();
+  await page.getByRole("option", { name: "French", exact: true }).click();
+  assert((await language.textContent())?.includes("French"), "Deepgram catalog language can be selected");
+  await page.getByLabel("Transcription model", { exact: true }).fill("nova-2");
+  await language.click();
+  await page.getByRole("option", { name: "German", exact: true }).click();
+  assert((await language.textContent())?.includes("German"), "Changing the model refreshes the language options");
+  await page.getByLabel("Transcription provider").click();
+  await page.getByRole("option", { name: "OpenAI", exact: true }).click();
+  await language.click();
+  await page.getByRole("option", { name: "Spanish", exact: true }).click();
+  assert((await language.textContent())?.includes("Spanish"), "Switching to OpenAI refreshes the language options");
   assert(errors.length === 0, `No browser errors: ${errors.join("; ")}`);
   if (process.argv.includes("--record")) {
     await store.save({
@@ -244,7 +271,7 @@ try {
     await demoKey.fill("temporary-key");
     await pause(600);
     await demoKey.fill("");
-    await demo.getByLabel("Transcription language").fill("fr");
+    await enterLanguage(demo, "fr");
     await demoSave.click();
     await demo.getByRole("status").filter({ hasText: "Saved." }).waitFor();
     await demo.getByRole("status").scrollIntoViewIfNeeded();

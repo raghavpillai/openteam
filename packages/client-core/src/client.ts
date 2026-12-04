@@ -188,6 +188,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     systemActivity: (signal?: AbortSignal) =>
       transport.request<SystemActivityView>("/api/v0/system/activity", { signal }),
     rootSettings: () => transport.request<RootSettingsView>("/api/v0/settings"),
+    transcriptionLanguages: (provider: TranscriptionSettingsInput["provider"], model: string, signal?: AbortSignal) =>
+      transport.request<{ languages: string[] }>(
+        `/api/v0/server-settings/transcription/languages?provider=${encodeURIComponent(provider)}&model=${encodeURIComponent(model)}`,
+        { signal }
+      ),
     transcriptionSettings: () =>
       transport.request<TranscriptionSettingsView>("/api/v0/server-settings/transcription"),
     updateTranscriptionSettings: (input: TranscriptionSettingsInput) =>

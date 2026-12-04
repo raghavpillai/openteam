@@ -26,7 +26,7 @@ interface Window {
       setComputerActive(active: boolean): void;
       onComputerAction(callback: (action: "copy" | "cut" | "paste") => void): () => void;
     };
-    onMenuAction?: (listener: (action: "about" | "updates" | "settings") => void) => () => void;
+    onMenuAction?: (listener: (action: "about" | "updates" | "settings" | "force-logout") => void) => () => void;
     visibility?: {
       subscribe: (callback: (visible: boolean) => void) => () => void;
       subscribeActivity?: (callback: (active: boolean) => void) => () => void;

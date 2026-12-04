@@ -809,7 +809,7 @@ export default function App() {
       window.openteam?.onMenuAction?.((action) => {
         if (action === "about") openAbout();
         else if (action === "updates") openSettingsTarget("update-status");
-        else openSettings();
+        else if (action === "settings") openSettings();
       }),
     [openAbout, openSettings, openSettingsTarget]
   );

@@ -601,8 +601,8 @@ ipcMain.handle("openteam:auth-token:clear", async (event) => {
   pluginOAuth.closeAll();
   providerSignIn.cancel();
   enrollmentServerUrl = null;
-  await machineEnrollment?.stop();
-  return store.clear();
+  const [result] = await Promise.all([store.clear(), machineEnrollment?.stop()]);
+  return result;
 });
 
 const requireAuthSender = (event: Electron.IpcMainInvokeEvent) => {

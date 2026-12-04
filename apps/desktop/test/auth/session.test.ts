@@ -270,7 +270,7 @@ describe("desktop authenticated session", () => {
     await auth.clearAuthCredentialsForServerChange();
   });
 
-  test("late session verification cannot reauthorize ScreenBot after credential invalidation", async () => {
+  test("force logout clears the local session while server verification is pending", async () => {
     await auth.signIn("owner", "synthetic");
     let resolve!: (response: Response) => void;
     let entered!: () => void;
@@ -282,7 +282,12 @@ describe("desktop authenticated session", () => {
     }) as typeof fetch;
     try {
       const refresh = auth.refreshAuthSession(); await started;
-      auth.clearAuthToken();
+      const callsBeforeLogout = nativeCalls.length;
+      auth.forceLogOut();
+      expect(auth.getAuthSnapshot().status).toBe("signed-out");
+      expect(auth.getAuthToken()).toBeNull();
+      expect(secureToken).toBeNull();
+      expect(nativeCalls.slice(callsBeforeLogout).some(({ method }) => method === "signOut")).toBe(false);
       resolve(Response.json({ session: { id: "old-session" }, user }));
       await refresh;
       expect(auth.getScreenBotAccountScope()).toBeNull();

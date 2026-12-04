@@ -147,7 +147,7 @@ contextBridge.exposeInMainWorld("openteam", {
   },
   onMenuAction: (callback: (action: ApplicationMenuAction) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, action: unknown) => {
-      if (action === "about" || action === "updates" || action === "settings") callback(action);
+      if (action === "about" || action === "updates" || action === "settings" || action === "force-logout") callback(action);
     };
     ipcRenderer.on("openteam:app-menu", listener);
     return () => ipcRenderer.removeListener("openteam:app-menu", listener);

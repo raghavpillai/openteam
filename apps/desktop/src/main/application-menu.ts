@@ -1,6 +1,6 @@
 import type { BaseWindow, BrowserWindow, MenuItemConstructorOptions } from "electron";
 
-export type ApplicationMenuAction = "about" | "updates" | "settings" | "screenbot";
+export type ApplicationMenuAction = "about" | "updates" | "settings" | "force-logout" | "screenbot";
 export type ClipboardMenuAction = "copy" | "cut" | "paste";
 
 export function applicationMenuTemplate(
@@ -21,6 +21,7 @@ export function applicationMenuTemplate(
       accelerator: settingsAccelerator,
       click: () => onAction("settings"),
     },
+    { label: "Force Log Out", click: () => onAction("force-logout") },
   ];
   // The global shortcut (or both-key chord) fires the screenbot; the menu shows it and handles clicks.
   const screenBotItem: MenuItemConstructorOptions = {

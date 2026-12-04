@@ -22,6 +22,11 @@ const initial = {
 await store.save({ ...initial, apiKey: "synthetic-key-A7z9" });
 const requests: Array<Record<string, unknown>> = [];
 let failSave = false;
+let slowCatalogRequested = false;
+let releaseSlowCatalog: (() => void) | undefined;
+const slowCatalog = new Promise<void>((resolve) => {
+  releaseSlowCatalog = resolve;
+});
 const backend = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -36,9 +41,23 @@ const backend = Bun.serve({
       const url = new URL(request.url);
       if (url.pathname.endsWith("/languages")) {
         const provider = url.searchParams.get("provider");
-        const languages = provider === "openai" ? ["es"] :
-          provider === "deepgram" ? (url.searchParams.get("model") === "nova-3" ? ["fr", "multi"] : ["de"]) : [];
-
+        const model = url.searchParams.get("model");
+        if (model === "catalog-error") return new Response(null, { status: 503, headers });
+        if (model === "catalog-slow") {
+          slowCatalogRequested = true;
+          await slowCatalog;
+          return Response.json({ languages: ["ja"] }, { headers });
+        }
+        const languages =
+          provider === "openai"
+            ? ["es"]
+            : provider === "deepgram"
+              ? model === "nova-3"
+                ? ["fr", "multi"]
+                : ["de", "es-419"]
+              : model === "catalog-custom"
+                ? ["it"]
+                : [];
         return Response.json({ languages }, { headers });
       }
       if (request.method === "GET") return Response.json(await store.view(), { headers });
@@ -192,7 +211,11 @@ try {
   await page.emulateMedia({ colorScheme: "dark" });
   await page.evaluate(() => (document.documentElement.dataset.theme = "dark"));
   await credentials.screenshot({ path: join(output, "after-dark.png") });
-  for (const [theme, width] of [["light", 760], ["dark", 760], ["light", 375]] as const) {
+  for (const [theme, width] of [
+    ["light", 760],
+    ["dark", 760],
+    ["light", 375],
+  ] as const) {
     await store.save({ ...initial, apiKey: "synthetic-key-A7z9" });
     await page.setViewportSize({ width, height: 800 });
     await page.emulateMedia({ colorScheme: theme });
@@ -202,7 +225,10 @@ try {
     await save.click();
     await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
     assert(await key.isVisible(), `${theme}/${width}: key remains visible after deletion`);
-    assert(await language.isVisible(), `${theme}/${width}: language remains visible after deletion`);
+    assert(
+      await language.isVisible(),
+      `${theme}/${width}: language remains visible after deletion`
+    );
     await key.fill("synthetic-key-B8x2");
     await enterLanguage(page, "de");
     await save.click();
@@ -210,7 +236,8 @@ try {
     await page.reload();
     await page.getByPlaceholder("••••B8x2").waitFor();
     assert(
-      (await store.credentials()).apiKey === "synthetic-key-B8x2" && (await language.textContent())?.includes("German"),
+      (await store.credentials()).apiKey === "synthetic-key-B8x2" &&
+        (await language.textContent())?.includes("German"),
       `${theme}/${width}: replacement and language persist after reload`
     );
   }
@@ -218,16 +245,81 @@ try {
   await page.getByRole("option", { name: "Deepgram", exact: true }).click();
   await language.click();
   await page.getByRole("option", { name: "French", exact: true }).click();
-  assert((await language.textContent())?.includes("French"), "Deepgram catalog language can be selected");
+  assert(
+    (await language.textContent())?.includes("French"),
+    "Deepgram catalog language can be selected"
+  );
   await page.getByLabel("Transcription model", { exact: true }).fill("nova-2");
   await language.click();
   await page.getByRole("option", { name: "German", exact: true }).click();
-  assert((await language.textContent())?.includes("German"), "Changing the model refreshes the language options");
+  assert(
+    (await language.textContent())?.includes("German"),
+    "Changing the model refreshes the language options"
+  );
   await page.getByLabel("Transcription provider").click();
   await page.getByRole("option", { name: "OpenAI", exact: true }).click();
   await language.click();
   await page.getByRole("option", { name: "Spanish", exact: true }).click();
-  assert((await language.textContent())?.includes("Spanish"), "Switching to OpenAI refreshes the language options");
+  assert(
+    (await language.textContent())?.includes("Spanish"),
+    "Switching to OpenAI refreshes the language options"
+  );
+  const modelField = page.getByLabel("Transcription model", { exact: true });
+  await Promise.all([
+    page.waitForRequest((request) => request.url().includes("model=catalog-slow")),
+    modelField.fill("catalog-slow"),
+  ]);
+  await modelField.fill("gpt-transcribe");
+  await page.waitForResponse((response) => response.url().includes("model=gpt-transcribe"));
+  assert(slowCatalogRequested, "The previous catalog request was in flight when the model changed");
+  releaseSlowCatalog?.();
+  await language.click();
+  await page.getByRole("option", { name: "Spanish", exact: true }).waitFor();
+  assert(
+    (await page.getByRole("option", { name: "Japanese", exact: true }).count()) === 0,
+    "The previous model's catalog does not replace the current menu"
+  );
+  await page.keyboard.press("Escape");
+
+  await modelField.fill("catalog-error");
+  await page.waitForResponse(
+    (response) => response.url().includes("model=catalog-error") && response.status() === 503
+  );
+  await enterLanguage(page, "es-419");
+  await key.fill("synthetic-key-C9w3");
+  await save.click();
+  await page.getByPlaceholder("••••C9w3").waitFor();
+  assert(
+    (await store.view()).language === "es-419",
+    "Manual regional codes save when language discovery fails"
+  );
+  await page.reload();
+  await page.getByPlaceholder("••••C9w3").waitFor();
+  await language.press("Enter");
+  const automatic = page.getByRole("option", { name: "Automatic", exact: true });
+  await automatic.waitFor();
+  await page.keyboard.press("Home");
+  await page.locator('[role="option"]:focus').filter({ hasText: /^Automatic$/ }).waitFor();
+  await page.keyboard.press("Enter");
+  assert((await language.textContent())?.includes("Automatic"), "Keyboard selects Automatic");
+  await save.click();
+  await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
+  assert(
+    (await store.view()).language === "",
+    "Automatic can be selected by keyboard and clears the saved hint"
+  );
+
+  await store.save({ ...initial, model: "catalog-custom", apiKey: "synthetic-key-A7z9" });
+  await open();
+  await language.click();
+  await page.getByRole("option", { name: "Italian", exact: true }).click();
+  await save.click();
+  await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
+  await open();
+  assert(
+    (await store.view()).language === "it" && (await language.textContent())?.includes("Italian"),
+    "A saved compatible endpoint's discovered language persists after reopening"
+  );
   assert(errors.length === 0, `No browser errors: ${errors.join("; ")}`);
   if (process.argv.includes("--record")) {
     await store.save({
@@ -333,6 +425,7 @@ try {
   await writeFile(join(output, "results.json"), JSON.stringify({ checks }, null, 2));
   console.log(JSON.stringify({ checks, output }, null, 2));
 } finally {
+  releaseSlowCatalog?.();
   await browser?.close();
   await vite.close();
   backend.stop(true);

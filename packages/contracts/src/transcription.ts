@@ -33,6 +33,17 @@ export const MAX_VOICE_NOTE_MS = 300_000;
 export const MAX_VOICE_NOTE_BYTES = 25 * 1024 * 1024;
 export const MIN_VOICE_NOTE_MS = 500;
 
+/** Accept primary language codes with an optional script and region, plus Deepgram's mode selector. */
+export function isTranscriptionLanguageCode(
+  code: string,
+  provider: TranscriptionSettings["provider"]
+): boolean {
+  return (
+    (provider === "deepgram" && code === "multi") ||
+    /^[a-z]{2,3}(?:-[A-Za-z]{4})?(?:-(?:[A-Za-z]{2}|[0-9]{3}))?$/.test(code)
+  );
+}
+
 export const defaultTranscriptionSettings = (): TranscriptionSettings => ({
   enabled: false,
   provider: "openai-compatible",

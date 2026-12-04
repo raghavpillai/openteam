@@ -9,6 +9,7 @@ import "../../src/renderer/styles.css";
 
 const fixture = (window as any).transcriptionFixture as { baseUrl: string };
 const client = createOpenTeamClient({ baseUrl: fixture.baseUrl });
+api.transcriptionLanguages = client.transcriptionLanguages;
 api.transcriptionSettings = client.transcriptionSettings;
 api.updateTranscriptionSettings = client.updateTranscriptionSettings;
 api.checkTranscription = client.checkTranscription;

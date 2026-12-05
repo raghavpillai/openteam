@@ -15,8 +15,11 @@ struct LaunchContentView: View {
     store.phase == .signedOut || (store.phase == .ready && store.onboarding == .showing)
   }
   private enum Screen: Equatable { case none, signIn, onboarding, home }
+  private var showsContent: Bool {
+    !showingLaunch || dismissing || (store.phase == .ready && !wizard)
+  }
   private var screen: Screen {
-    guard !showingLaunch || dismissing else { return .none }
+    guard showsContent else { return .none }
     switch store.phase {
     case .starting: return .none
     case .signedOut: return .signIn
@@ -27,9 +30,9 @@ struct LaunchContentView: View {
   var body: some View {
     ZStack {
       Group {
-        // Do not expose the underlying NavigationStack to accessibility while
-        // the launch screen is waiting. Insert it as the launch fade begins.
-        if !showingLaunch || dismissing {
+        // Lay out the inbox and its native toolbar behind the opaque launch cover.
+        // The wizard keeps its existing handoff with the shared backdrop.
+        if showsContent {
           // Screens leave under a dissolving snapshot (ScreenHandoff): navigation
           // stacks can't run SwiftUI removal transitions.
           if wizard { WizardBackdropView() }
@@ -67,8 +70,8 @@ struct LaunchContentView: View {
           .opacity(launchOpacity).zIndex(1)
       }
     }
-    .statusBarHidden(showingLaunch)
-    .persistentSystemOverlays(showingLaunch ? .hidden : .automatic)
+    .statusBarHidden(showingLaunch && screen != .home)
+    .persistentSystemOverlays(showingLaunch && screen != .home ? .hidden : .automatic)
     .background(
       NativeErrorPresenter(
         message: Binding(get: { showingLaunch ? nil : store.error }, set: { store.error = $0 }))

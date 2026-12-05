@@ -478,10 +478,9 @@ struct ChatView: View {
   @ViewBuilder var header: some View {
     if leadingChatTitle {
       HStack(spacing: 8) {
-        Group {
-          if !conversationListVisible { leadingButton }
-          else { Color.clear.accessibilityHidden(true) }
-        }.frame(width: 44, height: 44)
+        if !conversationListVisible {
+          leadingButton.frame(width: 44, height: 44)
+        }
         titleButton.frame(maxWidth: .infinity)
         moreMenu.frame(width: 44, height: 44)
       }.padding(.horizontal, 14).padding(.trailing, topBarTrailingInset)

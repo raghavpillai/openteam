@@ -102,9 +102,17 @@ final class AuthFlowUITests: XCTestCase {
   func testWelcomeValidationAndNoAuthenticationServer() async throws {
     let app = try await launch()
     capture("welcome", app)
+    let welcomeDetail = app.staticTexts["wizard-detail"]
+    XCTAssertTrue(welcomeDetail.exists)
+    XCTAssertLessThanOrEqual(welcomeDetail.frame.maxY, app.buttons["get-started"].frame.minY)
     app.buttons["get-started"].tap()
     waitForArrival(app.textFields["server-field"])
     capture("server", app)
+    let warning = app.staticTexts.containing(
+      NSPredicate(format: "label BEGINSWITH %@", "HTTP is not encrypted.")
+    ).firstMatch
+    XCTAssertTrue(warning.exists)
+    XCTAssertLessThanOrEqual(warning.frame.maxY, app.buttons["connect-button"].frame.minY)
     replace(app.textFields["server-field"], "not a URL")
     app.buttons["connect-button"].tap()
     assertError("such as 192.168.1.20:8787", app)

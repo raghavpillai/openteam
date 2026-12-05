@@ -55,7 +55,8 @@ struct WizardHeaderSlot: Equatable {
   var bars: CGFloat
   /// Accessibility text sizes leave out the art.
   var compact: Bool
-  var height: CGFloat { bars + (compact ? 12 : WizardArt.headerHeight + 4) }
+  var artHeight = WizardArt.headerHeight
+  var height: CGFloat { bars + (compact ? 12 : artHeight + 4) }
 }
 
 /// The first run's shared art state. Sign-in and setup publish their scene; the page
@@ -118,7 +119,7 @@ struct WizardBackdropView: View {
               UnevenRoundedRectangle(
                 bottomLeadingRadius: 34, bottomTrailingRadius: 34, style: .continuous))
           if !slot.compact {
-            art(width: proxy.size.width, top: top, bars: slot.bars)
+            art(width: proxy.size.width, slot: slot)
               .environment(\.wizardArtActive, active && top > -220)
           }
         }
@@ -129,8 +130,9 @@ struct WizardBackdropView: View {
     .accessibilityElement(children: .contain)
   }
 
-  private func art(width: CGFloat, top: CGFloat, bars: CGFloat) -> some View {
-    let fit = min(1, width / 360)
+  private func art(width: CGFloat, slot: WizardHeaderSlot) -> some View {
+    let top = slot.minY
+    let fit = min(1, width / 360, slot.artHeight / WizardArt.headerHeight)
     let lift = max(0, -top)
     let pull = max(0, top)
     // The art drifts at half the page's speed, so the page slides over it; it shrinks
@@ -140,9 +142,9 @@ struct WizardBackdropView: View {
     let fade = reduceMotion ? 1 : 1 - min(lift / 240, 1) * 0.9
     return WizardSceneArt(scene: model.scene)
       .scaleEffect(fit * zoom)
-      .frame(width: width, height: WizardArt.headerHeight)
+      .frame(width: width, height: slot.artHeight)
       .opacity(fade)
-      .offset(y: top + bars + 4 + drift)
+      .offset(y: top + slot.bars + 4 + drift)
   }
 }
 

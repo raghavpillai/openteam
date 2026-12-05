@@ -87,10 +87,12 @@ struct HomeView: View {
       let chrome: SideChrome? = portrait ? nil : reservesRightColumn
         ? SideChrome(rightColumnHoldingAllControls: sizeClass == .compact) : systemChrome
       let rightColumnWidth = reservesRightColumn ? SideChrome.rightColumnWidth : 0
+      let hasSideInset = abs(geometry.safeAreaInsets.trailing - geometry.safeAreaInsets.leading)
+        > BarRegions.barExtent
       Group {
         if split {
           splitLayout(width: geometry.size.width - rightColumnWidth, fold: HomeLayout.fold(in: geometry))
-        } else { stackLayout }
+        } else { stackLayout(hasSideInset: hasSideInset) }
       }
       .onChange(of: split, initial: true) { _, value in
         splitAvailable = value
@@ -123,8 +125,10 @@ struct HomeView: View {
     .background { NativePalette.sidebar.ignoresSafeArea() }
     .overlay {
       // Beside the list, in the bar's free middle, where a title would cover the first row.
-      if toolbarOnSide, store.syncingState, store.navigation.isEmpty, barRegions.sideEdge != nil {
-        Color.clear.overlay(alignment: barRegions.sideEdge == .leading ? .leading : .trailing) {
+      if !splitAvailable, store.syncingState, store.navigation.isEmpty,
+        let sideEdge = barRegions.sideEdge
+      {
+        Color.clear.overlay(alignment: sideEdge == .leading ? .leading : .trailing) {
           ProgressView().controlSize(.regular).tint(NativePalette.muted)
             .frame(width: BarRegions.barExtent, height: BarRegions.barExtent)
             .padding(.horizontal, max(0, barRegions.sideCenter - BarRegions.barExtent / 2))
@@ -234,12 +238,12 @@ struct HomeView: View {
   }
   /// Compact width (a folded iPhone Duo or any iPhone in portrait) pushes chats
   /// over the list.
-  private var stackLayout: some View {
+  private func stackLayout(hasSideInset: Bool) -> some View {
     @Bindable var store = store
     return NavigationStack(path: $store.navigation) {
       conversationList()
         .inboxNavigationChrome(showsBottomBar: true)
-        .toolbar { inboxToolbar }
+        .toolbar { inboxToolbar(hasSideInset: hasSideInset) }
         .navigationDestination(for: String.self) { id in
           if id == zoomChannel {
             conversation(id).navigationTransition(.zoom(sourceID: id, in: zoom))
@@ -441,7 +445,6 @@ struct HomeView: View {
             .padding(.bottom, isSidebar ? 94 : 30)
           }.background(isSidebar ? SidebarFooterFade.canvas : NativePalette.background)
             .scrollIndicators(.hidden)
-            .ignoresSafeArea(.container, edges: !isSidebar && toolbarOnSide ? .top : [])
             .contentMargins(.top, 0, for: .scrollContent)
             .accessibilityIdentifier("inbox-scroll")
             .onScrollPhaseChange { _, phase in
@@ -641,7 +644,7 @@ struct HomeView: View {
       ]).disabled(store.syncingState)
   }
 
-  @ToolbarContentBuilder private var inboxToolbar: some ToolbarContent {
+  @ToolbarContentBuilder private func inboxToolbar(hasSideInset: Bool) -> some ToolbarContent {
     if toolbarOnSide {
       creationToolbarItem
       if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
@@ -651,9 +654,8 @@ struct HomeView: View {
       if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
       creationToolbarItem
     }
-    // Beside the list a title would cover the first conversation; there the New button,
-    // which waits for the sync anyway, shows the progress.
-    if store.syncingState, !toolbarOnSide {
+    // Duo can briefly report a horizontal toolbar while its vertical bar is arriving.
+    if store.syncingState, !hasSideInset, !toolbarOnSide, !barRegions.hasHinge {
       ToolbarItem(id: InboxChrome.title, placement: .principal) {
         HStack(spacing: 8) {
           ProgressView().controlSize(.regular).tint(NativePalette.muted)

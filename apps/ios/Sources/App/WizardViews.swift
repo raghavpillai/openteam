@@ -99,6 +99,7 @@ struct WizardPage<Content: View, Actions: View>: View {
 
   /// The status and navigation bars' height, so the mesh can run under them.
   @State private var topInset: CGFloat = 100
+  @State private var viewportHeight: CGFloat = 0
   /// How far the page is scrolled. It comes from the scroll view itself, not the
   /// page's position on screen, which UIKit moves around during a push. Held outside
   /// SwiftUI state: scrolling only moves the backdrop and never re-renders the page,
@@ -111,7 +112,12 @@ struct WizardPage<Content: View, Actions: View>: View {
   private final class ScrollOffset { var value: CGFloat = 0 }
 
   private var slot: WizardHeaderSlot {
-    WizardHeaderSlot(minY: -scroll.value, bars: topInset, compact: typeSize.isAccessibilitySize)
+    // Leave room for the form and its actions on short displays, including Duo's cover.
+    let artHeight = viewportHeight > 0
+      ? min(WizardArt.headerHeight, max(100, viewportHeight - 510)) : WizardArt.headerHeight
+    return WizardHeaderSlot(
+      minY: -scroll.value, bars: topInset, compact: typeSize.isAccessibilitySize,
+      artHeight: artHeight)
   }
   private var spring: Animation? {
     guard settled else { return nil }
@@ -152,7 +158,7 @@ struct WizardPage<Content: View, Actions: View>: View {
       .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) {
         _ in reveal(focusAnchor, proxy)
       }
-      .floatingBar(edge: .bottom) {
+      .safeAreaInset(edge: .bottom, spacing: 0) {
         VStack(spacing: 4) { actions() }
           .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 6)
           .frame(maxWidth: 600).frame(maxWidth: .infinity)
@@ -165,6 +171,7 @@ struct WizardPage<Content: View, Actions: View>: View {
         Color.clear
           .onAppear { if proxy.safeAreaInsets.top > 0 { topInset = proxy.safeAreaInsets.top } }
           .onChange(of: proxy.safeAreaInsets.top) { _, value in if value > 0 { topInset = value } }
+          .onChange(of: proxy.size.height, initial: true) { _, height in viewportHeight = height }
       }
       .ignoresSafeArea()
     }
@@ -176,6 +183,7 @@ struct WizardPage<Content: View, Actions: View>: View {
     }
     .onChange(of: active, initial: true) { _, active in if active { place() } }
     .onChange(of: topInset) { _, _ in if active { place() } }
+    .onChange(of: viewportHeight) { _, _ in if active { place() } }
     .onChange(of: typeSize) { _, _ in if active { place() } }
     .navigationBarTitleDisplayMode(.inline)
     .toolbarBackground(.hidden, for: .navigationBar)

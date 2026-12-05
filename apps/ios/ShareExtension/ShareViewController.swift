@@ -64,7 +64,7 @@ struct SharedFile: Identifiable {
 }
 
 @MainActor final class ShareModel: ObservableObject {
-  enum Phase { case loading, ready, signedOut, failed(String) }
+  enum Phase { case loading, ready, signedOut, secureConnectionRequired, failed(String) }
   /// Matches Draft.maxAttachments and the share extension's activation limits.
   static let maximumFiles = 20
 
@@ -141,8 +141,10 @@ struct SharedFile: Identifiable {
       }
     } catch let failure as APIError where failure.unauthorized {
       phase = .signedOut
+    } catch let failure as URLError where failure.code == .appTransportSecurityRequiresSecureConnection {
+      phase = .secureConnectionRequired
     } catch {
-      phase = .failed(error.localizedDescription)
+      phase = .failed(UserFacingError.message(error))
     }
   }
 
@@ -361,7 +363,7 @@ struct ShareView: View {
           // Nothing can be sent while signed out or before the Bot list loads successfully.
           switch model.phase {
           case .loading, .ready: composer
-          case .signedOut, .failed: EmptyView()
+          case .signedOut, .secureConnectionRequired, .failed: EmptyView()
           }
         }
     }
@@ -378,6 +380,11 @@ struct ShareView: View {
       ContentUnavailableView(
         "Connect OpenTeam First", systemImage: "person.crop.circle.badge.exclamationmark",
         description: Text("Open OpenTeam, connect to your server, then share again."))
+    case .secureConnectionRequired:
+      ContentUnavailableView(
+        "Secure Connection Required", systemImage: "lock.shield",
+        description: Text(
+          "iOS blocked the connection to your server. If your server has an HTTPS address, connect to it in OpenTeam, then share again."))
     case .failed(let message):
       ContentUnavailableView {
         Label("Couldn’t Load Your Bots", systemImage: "wifi.exclamationmark")

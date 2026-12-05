@@ -21,6 +21,7 @@ for value in [release['bundleIdentifier'], release['bundleIdentifier'] + '.notif
 assert f'MARKETING_VERSION = "{release["version"]}"' in project
 assert f'CURRENT_PROJECT_VERSION = "{release["buildNumber"]}"' in project
 assert info['NSAppTransportSecurity'] == {'NSAllowsArbitraryLoads': True}, 'Preserve user-selected HTTP support'
+assert share.get('NSAppTransportSecurity') == info['NSAppTransportSecurity'], 'The share extension must also support the selected HTTP server'
 assert 'remote-notification' in info['UIBackgroundModes']
 assert entitlements['aps-environment'] == '$(APNS_ENVIRONMENT)'
 assert entitlements['keychain-access-groups'] == ['$(AppIdentifierPrefix)$(PRODUCT_BUNDLE_IDENTIFIER)']

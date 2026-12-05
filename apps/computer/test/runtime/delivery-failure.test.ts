@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { ComputerRuntime, MAX_REPLY_NUDGES, REPLY_NUDGE_PROMPT } from "../../src/runtime";
-import { routeEvent } from "../../src/runtime/events";
+import { ComputerRuntime, FINAL_REPLY_REMINDER, MAX_REPLY_NUDGES, REPLY_NUDGE_PROMPT } from "../../src/runtime";
+import { markDelivered, routeEvent } from "../../src/runtime/events";
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 const call = (id: string, name: string, args: unknown = {}) => ({ role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] });
@@ -101,4 +101,35 @@ test("a provider failure still fails the turn", async () => {
   const completion = events.find((event) => event.type === "turn.completed");
   expect(completion.status).toBe("failed");
   expect(completion.error.message).toContain("Provider unavailable");
+});
+
+test("an acknowledgement followed by a private final report gets one delivery reminder", async () => {
+  const final = { role: "assistant", content: [{ type: "text", text: "Implemented durations.py. All 15 tests passed." }] };
+  const { runtime, active, events, prompts } = fixture({ sent: 1, messages: [...ack, final] });
+  await runtime.execute(active, "fixture", []);
+  expect(prompts).toEqual(["turn", FINAL_REPLY_REMINDER]);
+  expect(events.find(event => event.type === "turn.completed")?.status).toBe("completed");
+});
+
+test("a closing send suppresses the private final report reminder", async () => {
+  const final = { role: "assistant", content: [{ type: "text", text: "All 15 tests passed." }] };
+  const { runtime, active, prompts } = fixture({ sent: 1, endTurn: true, messages: [...ack, final] });
+  await runtime.execute(active, "fixture", []);
+  expect(prompts).toEqual(["turn"]);
+});
+
+test("the final reply reminder can deliver the outstanding result and close the turn", async () => {
+  const final = { role: "assistant", content: [{ type: "text", text: "All 15 tests passed." }] };
+  const { runtime, active, prompts } = fixture({
+    sent: 1,
+    messages: [...ack, final],
+    onPrompt: (prompt, active) => {
+      if (prompt !== FINAL_REPLY_REMINDER) return;
+      markDelivered(active, true);
+      active.endTurnRequested = true;
+    },
+  });
+  await runtime.execute(active, "fixture", []);
+  expect(prompts).toEqual(["turn", FINAL_REPLY_REMINDER]);
+  expect(active.sentMessageCount).toBe(2);
 });

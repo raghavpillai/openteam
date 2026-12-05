@@ -187,6 +187,7 @@
         "effect": "3.22.1",
         "pg": "8.23.0",
         "pg-boss": "12.28.0",
+        "sharp": "0.35.4",
       },
       "devDependencies": {
         "@types/node": "22.19.19",

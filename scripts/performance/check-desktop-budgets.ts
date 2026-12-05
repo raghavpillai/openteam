@@ -434,6 +434,8 @@ const lazyBudgets: Record<string, number> = {
   // Settings cleanup.
   // Saved-key replacement and explicit deletion (#197): 41,955.
   settingsTranscription: 44_500,
+  // The attachment composer send animation loads when a preview opens.
+  attachmentComposerFlight: 5_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).
   settingsProviders: 32_000,
   // Shares lucide's triangle-alert chunk with Providers. The signed-out

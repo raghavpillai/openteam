@@ -22,7 +22,7 @@ import {
   HOSTED_TRANSCRIPTION_MODELS,
 } from "../../../lib/transcription-providers";
 import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
-import { ProviderMark } from "../setup/provider-marks";
+import { DeepgramMark, OpenAIMark } from "../setup/transcription-provider-marks";
 import {
   SectionLabel,
   SettingsGroup,
@@ -318,12 +318,12 @@ export function TranscriptionSettingsPanel() {
                   <SettingsSelectContent>
                     <SelectItem value="openai">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="openai" /> OpenAI
+                        <OpenAIMark size={14} /> OpenAI
                       </span>
                     </SelectItem>
                     <SelectItem value="deepgram">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="deepgram" /> Deepgram
+                        <DeepgramMark size={14} /> Deepgram
                       </span>
                     </SelectItem>
                     <SelectItem value="openai-compatible">

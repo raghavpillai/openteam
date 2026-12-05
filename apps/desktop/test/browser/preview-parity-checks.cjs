@@ -513,6 +513,49 @@ module.exports = async function checks({ port, url, out, fixtureDirectory, recor
       results.push({ theme: "dark", file: "Preview send", sends: 3 });
       console.log("PASS", current);
     }
+    if (!record) {
+      current = "preview send without the animation chunk";
+      const flightPattern = "**/attachment-composer-flight-*.js";
+      let blockedFlight = false;
+      await p.route(flightPattern, (route) => {
+        blockedFlight = true;
+        return route.abort();
+      });
+      try {
+        await p.goto(`${url}?theme=dark&files&bot=Finance%20Guy`);
+        await p.getByRole("button", {
+          name: "Open bank-transactions-reconciled-v2-2026-11-10.csv",
+          exact: true,
+        }).click();
+        const bubble = p.getByRole("button", { name: "Message Finance Guy", exact: true });
+        const editor = p.getByRole("textbox", { name: "Message", exact: true });
+        await bubble.focus();
+        await p.keyboard.press("Enter");
+        await editor.fill("Send without effects");
+        await p.keyboard.press("Enter");
+        await p.locator("[data-preview-composer][data-delivered]").waitFor();
+        assert(blockedFlight, "the animation request was blocked");
+        assert(
+          (await p.locator("[data-preview-composer] [contenteditable]").innerText()) === "",
+          "the sent draft cleared"
+        );
+        assert(
+          (await p.locator(".attachment-composer-sent").count()) === 0,
+          "the missing animation leaves no flight behind"
+        );
+        await bubble.focus();
+        await p.keyboard.press("Enter");
+        await p.waitForFunction(
+          () => document.activeElement?.getAttribute("aria-label") === "Message"
+        );
+        await p.keyboard.press("Escape");
+        await p.locator("[data-attachment-stage]").waitFor({ state: "hidden" });
+        results.push({ theme: "dark", file: "Preview send without animation", sends: 1 });
+        console.log("PASS", current);
+      } finally {
+        await p.unroute(flightPattern);
+      }
+    }
     current = "custom bot photo";
     await p.goto(`${url}?theme=light&files&bot=Photo%20Bot&botPhoto`);
     await p.getByRole("textbox", { name: "Message", exact: true }).waitFor();

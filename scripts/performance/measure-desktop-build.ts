@@ -488,6 +488,7 @@ const readLazyClosures = async () => {
       settingsComputer: ["src/renderer/components/openteam/settings/computer.tsx"],
       settingsModel: ["src/renderer/components/openteam/settings/model.tsx"],
       settingsServer: ["src/renderer/components/openteam/settings/server.tsx"],
+      attachmentComposerFlight: ["src/renderer/components/openteam/attachment-composer-flight.tsx"],
       settingsTranscription: ["src/renderer/components/openteam/settings/transcription.tsx"],
       settingsProviders: ["src/renderer/components/openteam/settings/providers.tsx"],
       settingsUpdates: ["src/renderer/components/openteam/settings/updates.tsx"],

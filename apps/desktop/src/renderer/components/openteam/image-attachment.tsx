@@ -1,6 +1,7 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { Download, ImageOff, X } from "lucide-react";
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { getAuthCredentialGeneration, subscribeAuthSnapshot } from "../../client/auth";
 import { API_BASE } from "../../client/http";
 import { useAuthenticatedResource } from "../../hooks/use-authenticated-resource";
 import { useResourceActive } from "../../hooks/resource-activity";
@@ -8,10 +9,12 @@ import { cn } from "../../lib/cn";
 import { LoadingOrb } from "../ui/loading-orb";
 import { AttachmentStage } from "./attachment-stage";
 import { imageRowWidth, planImageRow } from "./attachment-visuals";
+import { protectedResourceUrl } from "../../lib/resource-url";
 
 export interface DisplayImage {
   url: string;
   fileName?: string;
+  mimeType?: string;
   alt?: string;
   width?: number;
   height?: number;
@@ -47,15 +50,85 @@ const useSettledImageSource = (source: string | null) => {
   return !source || source === shown || !shown || shown.startsWith("blob:") ? source : shown;
 };
 
+const previewMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
+type PreviewSize = { width: number; height: number };
+
+const getPixelRatio = () => window.devicePixelRatio || 1;
+const subscribePixelRatio = (onChange: () => void) => {
+  let query = window.matchMedia(`(resolution: ${getPixelRatio()}dppx)`);
+  const update = () => {
+    query.removeEventListener("change", update);
+    query = window.matchMedia(`(resolution: ${getPixelRatio()}dppx)`);
+    query.addEventListener("change", update);
+    onChange();
+  };
+  query.addEventListener("change", update);
+  return () => query.removeEventListener("change", update);
+};
+
+function imagePreviewUrl(
+  source: string,
+  mimeType: string | undefined,
+  size: PreviewSize | undefined,
+  pixelRatio: number,
+  fit: "contain" | "cover"
+) {
+  if (!size || !mimeType || !previewMimeTypes.has(mimeType)) return null;
+  const protectedUrl = protectedResourceUrl(source, API_BASE);
+  if (!protectedUrl) return null;
+  const url = new URL(protectedUrl);
+  const asset = /^\/api\/(?:v0\/)?assets\/([a-f0-9]{64})$/.exec(url.pathname);
+  if (!asset) return null;
+
+  // Round up to reuse nearby sizes while always covering the device pixels.
+  const width = Math.ceil((size.width * pixelRatio) / 32) * 32;
+  const height = Math.ceil((size.height * pixelRatio) / 32) * 32;
+  if (width < 1 || height < 1 || width > 2048 || height > 2048) return null;
+  url.pathname = `/api/v0/assets/${asset[1]}/preview`;
+  url.search = new URLSearchParams({
+    width: String(width),
+    height: String(height),
+    fit,
+  }).toString();
+  url.hash = "";
+  return url.toString();
+}
+
+function useImagePreview(
+  source: string,
+  mimeType: string | undefined,
+  size: PreviewSize | undefined,
+  fit: "contain" | "cover",
+  enabled: boolean,
+  onError?: () => void
+) {
+  const pixelRatio = useSyncExternalStore(subscribePixelRatio, getPixelRatio);
+  const generation = useSyncExternalStore(subscribeAuthSnapshot, getAuthCredentialGeneration);
+  const preview = imagePreviewUrl(source, mimeType, size, pixelRatio, fit);
+  const [failedPreview, setFailedPreview] = useState<{ url: string; generation: number }>();
+  const usePreview =
+    preview !== null && (failedPreview?.url !== preview || failedPreview.generation !== generation);
+  return useAuthenticatedResource(usePreview ? preview : source, {
+    enabled,
+    retainPreviousFor: source,
+    onError: () => {
+      if (usePreview) setFailedPreview({ url: preview, generation });
+      else onError?.();
+    },
+  });
+}
+
 export function ImageAttachment({
   image,
   onOpen,
   onRemove,
+  previewSize,
   variant = "composer",
 }: {
   image: DisplayImage;
   onOpen?: () => void;
   onRemove?: () => void;
+  previewSize?: PreviewSize;
   variant?: "composer" | "message" | "message-grid" | "tile";
 }) {
   const [open, setOpen] = useState(false);
@@ -65,11 +138,6 @@ export function ImageAttachment({
     ? new URL(image.url, API_BASE).toString()
     : image.url;
   const [failedImage, setFailedImage] = useState<string | null>(null);
-  const fetchedSource = useAuthenticatedResource(rawSource, {
-    enabled: resourcesActive,
-    onError: () => setFailedImage(rawSource),
-  });
-  const source = useSettledImageSource(fetchedSource);
   // Reserve the frame from attachment metadata before fetching/decoding bytes.
   // Images without dimensions keep the fallback frame even after load, so
   // revisiting a chat or remounting a virtual row cannot change its height.
@@ -83,6 +151,18 @@ export function ImageAttachment({
   const width = hasDimensions ? image.width! : 320;
   const height = hasDimensions ? image.height! : 180;
   const messageWidth = Math.min(width, 320, (width / height) * 300);
+  const size = variant === "message"
+    ? { width: messageWidth, height: messageWidth * height / width }
+    : variant === "composer" ? { width: 56, height: 56 } : previewSize;
+  const fetchedSource = useImagePreview(
+    rawSource,
+    image.mimeType,
+    size,
+    variant === "message" ? "contain" : "cover",
+    resourcesActive,
+    () => setFailedImage(rawSource)
+  );
+  const source = useSettledImageSource(fetchedSource);
   const messageStyle =
     variant === "message"
       ? {
@@ -207,7 +287,13 @@ function MediaThumbnail({
   }, []);
   const resourcesActive = useResourceActive();
   const raw = image.url.startsWith("/api/") ? new URL(image.url, API_BASE).toString() : image.url;
-  const source = useAuthenticatedResource(raw, { enabled: resourcesActive && (visible || active) });
+  const source = useImagePreview(
+    raw,
+    image.mimeType,
+    { width: 48, height: 48 },
+    "cover",
+    resourcesActive && (visible || active)
+  );
   return (
     <ButtonPrimitive
       ref={thumbnail}
@@ -274,7 +360,12 @@ export function MessageImageGallery({ images }: { images: DisplayImage[] }) {
               key={key}
               style={{ width, height: plan.height }}
             >
-              <ImageAttachment image={image} onOpen={() => setActiveIndex(index)} variant="tile" />
+              <ImageAttachment
+                image={image}
+                onOpen={() => setActiveIndex(index)}
+                previewSize={{ width, height: plan.height }}
+                variant="tile"
+              />
               {folded ? (
                 <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 text-[22px] font-semibold text-white/[0.96]">
                   +{plan.foldedCount}

@@ -3,6 +3,7 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const version = "20260909-fcd14fe6";
 const script = new URL("../plaid/skills/plaid-setup/scripts/ensure-cli.sh", import.meta.url)
   .pathname;
 
@@ -60,6 +61,42 @@ test("Plaid CLI installer rejects a corrupted archive without installing it", as
     expect(result.stderr).toContain("checksum mismatch");
     expect(result.stdout).toBe("");
     expect(await Bun.file(join(target, "plaid")).exists()).toBe(false);
+  });
+});
+
+test("Plaid CLI wrapper runs the requested command when the pinned CLI announces an update", async () => {
+  await fixture(async (_root, target) => {
+    await mkdir(target);
+    await executable(
+      join(target, "plaid"),
+      `if [[ "$1" == "--version" ]]; then
+  printf '%s\\n' '${version}' 'latest: 20261118-b9905e97'
+else
+  printf '%s\\n' "$@"
+fi`
+    );
+    const wrapper = new URL("../plaid/skills/plaid-setup/scripts/plaid.sh", import.meta.url)
+      .pathname;
+    const result = Bun.spawnSync(["bash", wrapper, "transactions", "list"], {
+      env: { ...process.env, OPENTEAM_PLAID_CLI_DIR: target },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe("transactions\nlist\n");
+  });
+});
+
+test.each([
+  ["a different version with the pin in the update notice", `printf '%s\\n' '20260908-aaaaaaaa' 'latest: ${version}'`],
+  ["unexpected extra output", `printf '%s\\n' '${version}' 'unexpected output'`],
+  ["a failed version probe", `echo '${version}'; exit 1`],
+])("Plaid CLI check rejects %s", async (_description, body) => {
+  await fixture(async (_root, target) => {
+    await mkdir(target);
+    await executable(join(target, "plaid"), body);
+    const result = await execute(target, "--check");
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Unexpected CLI version");
   });
 });
 

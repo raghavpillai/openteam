@@ -82,6 +82,8 @@ import type { ActiveTurn, RuntimeImage, TurnStatus } from "./runtime/types";
 import { ScreenBroker } from "./screen-broker";
 
 export const REPLY_NUDGE_PROMPT = SEND_TO_USER_REPLY_NUDGE_PROMPT;
+export const FINAL_REPLY_REMINDER =
+  "<system_reminder>Private assistant text does not reach the user. If your last response contains a result or follow-up the user is still waiting for, deliver it now with SendToUser. If everything they need was already delivered, finish quietly.</system_reminder>";
 
 /** Reply nudges a turn that delivered nothing gets before it settles anyway. */
 export const MAX_REPLY_NUDGES = 3;
@@ -876,12 +878,16 @@ export class ComputerRuntime {
           item: { type: "agentMessage", id: graphicalReport.id, text: graphicalReport.text, status: "completed" },
         });
       }
-      // Nudge a turn that sent nothing, up to three times. As in the reference, a turn that
-      // acknowledged the user and then only dispatched work or saved a memory gets no closing
-      // nudge: the worker's result arrives in a later turn.
+      // A foreground answer can still owe delivery after a progress send. A quiet
+      // finish after dispatching work or saving memory needs no extra prompt.
       const settledNormally = () => !active.endTurnRequested && !active.pluginAbortController?.signal.aborted &&
         !["aborted", "error"].includes(active.lastStopReason ?? "");
       if (isDeliveryOwed(active.requestSource)) {
+        const final = session.messages.findLast(message => message.role === "assistant");
+        if (active.sentMessageCount > 0 && settledNormally() && active.lastStopReason === "stop" &&
+            !graphicalReport && final && textFromContent(final.content).trim()) {
+          await session.prompt(FINAL_REPLY_REMINDER, { source: "rpc", expandPromptTemplates: false });
+        }
         for (let attempt = 0; attempt < MAX_REPLY_NUDGES && active.sentMessageCount === 0 && settledNormally(); attempt++) {
           await session.prompt(REPLY_NUDGE_PROMPT, {
             source: "rpc",

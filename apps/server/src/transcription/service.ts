@@ -2,11 +2,16 @@ import { isTranscriptionModel } from "@openteam/contracts/model-kind";
 import { ApiError } from "@openteam/contracts";
 import {
   MAX_VOICE_NOTE_BYTES,
+  isTranscriptionLanguageCode,
   type TranscriptionCheck,
   type TranscriptionResult,
   type TranscriptionSettings,
 } from "@openteam/contracts/transcription";
 import type { TranscriptionStore } from "./store";
+
+// https://developers.openai.com/api/docs/guides/speech-to-text#supported-languages
+const OPENAI_LANGUAGE_HINTS =
+  "af ar hy az be bs bg ca zh hr cs da nl en et fi fr gl de el he hi hu is id it ja kn kk ko lv lt mk ml ms mr mi ne no fa pl pt ro ru sr sk sl es sw sv tl ta th tr uk ur vi cy";
 
 const AUDIO_FORMATS: Record<string, string> = {
   "audio/webm": "webm",
@@ -45,6 +50,14 @@ function providerModels(
       return provider === "deepgram" ? { ...value, id, task: "transcription" } : value;
     })
     .filter((model) => provider !== "deepgram" || model.batch === true);
+}
+
+function matchesDeepgramModel(entry: Record<string, unknown>, model: string): boolean {
+  return (
+    entry.id === model ||
+    entry.uuid === model ||
+    (entry.architecture === model && (entry.name === "general" || entry.id === `${model}-general`))
+  );
 }
 
 async function boundedBytes(
@@ -121,6 +134,69 @@ export class TranscriptionService {
     readonly store: TranscriptionStore,
     private readonly fetchImpl: typeof fetch = fetch
   ) {}
+
+  async languages(provider: string, model: string): Promise<{ languages: string[] }> {
+    if (provider === "deepgram") return this.deepgramLanguages(model);
+    if (provider === "openai") {
+      // OpenAI /models does not publish language metadata. Offer documented language hints
+      // for file transcription and retain manual entry for codes outside this list.
+      const languages = /^(?:whisper-1|gpt-(?:4o(?:-mini)?-)?transcribe)(?:-|$)/.test(model)
+        ? OPENAI_LANGUAGE_HINTS.split(" ")
+        : [];
+      if (/^gpt-transcribe(?:-|$)/.test(model))
+        languages.push("cmn", "yue", "zh-cn", "zh-hk", "zh-tw");
+      return { languages };
+    }
+
+    const saved = await this.store.view();
+    if (provider !== "openai-compatible" || saved.provider !== provider || !saved.baseUrl)
+      return { languages: [] };
+    const settings = await this.store.discoveryCredentials(saved);
+    const response = await this.fetchImpl(`${settings.baseUrl}/models`, {
+      headers: providerHeaders(settings),
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return { languages: [] };
+    }
+    const body = JSON.parse(new TextDecoder().decode(await boundedBytes(response, 1024 * 1024)));
+    const languages = new Set<string>();
+    for (const entry of providerModels(body, provider)) {
+      if (entry.id !== model || !Array.isArray(entry.languages)) continue;
+      for (const code of entry.languages) {
+        if (typeof code === "string" && isTranscriptionLanguageCode(code, provider))
+          languages.add(code);
+      }
+    }
+    return { languages: [...languages].sort() };
+  }
+
+  private async deepgramLanguages(model: string): Promise<{ languages: string[] }> {
+    const response = await this.fetchImpl("https://api.deepgram.com/v1/models", {
+      redirect: "error",
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new ApiError(502, "model_discovery_failed", "Could not load Deepgram languages.");
+    }
+    const body = JSON.parse(new TextDecoder().decode(await boundedBytes(response, 1024 * 1024)));
+    const languages = new Set<string>();
+    for (const entry of providerModels(body, "deepgram")) {
+      if (!matchesDeepgramModel(entry, model)) continue;
+      if (!Array.isArray(entry.languages)) continue;
+      for (const code of entry.languages) {
+        if (typeof code === "string" && isTranscriptionLanguageCode(code, "deepgram"))
+          languages.add(code);
+      }
+    }
+    // The catalog lists individual languages even for models that accept the multi selector.
+    if (languages.size && /^(?:nova-3(?:-general|-medical)?|nova-2(?:-general)?)$/.test(model))
+      languages.add("multi");
+    return { languages: [...languages].sort() };
+  }
 
   async models(input: unknown): Promise<{ models: string[] }> {
     const settings = await this.store.discoveryCredentials(input);
@@ -229,10 +305,7 @@ export class TranscriptionService {
           (m) =>
             m.id === settings.model ||
             (settings.provider === "deepgram" &&
-              (m.name === settings.model ||
-                m.uuid === settings.model ||
-                // Bare model families select their general model in Deepgram's API.
-                (m.name === "general" && m.architecture === settings.model)))
+              (m.name === settings.model || matchesDeepgramModel(m, settings.model)))
         )
       )
         return {

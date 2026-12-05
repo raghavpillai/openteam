@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import type { AgentDataStore, AssetStore } from "@openteam/messaging";
+import { assetImagePreview } from "./asset-image-preview";
 import { corsHeaders } from "./http";
 
 const assetFileName = (value: string | null): string => {
@@ -30,11 +31,12 @@ const browserContentType = (mimeType: string): string =>
     : mimeType;
 
 export const assetResponse = async (
-  assets: AssetStore,
+  assets: Pick<AssetStore, "metadata" | "contentPath">,
   agentData: Pick<AgentDataStore, "agentAttachmentPath">,
   request: Request,
   url: URL,
-  assetId: string
+  assetId: string,
+  preview = false
 ) => {
   let agentPath: string | null = null;
   const metadata = await assets.metadata(assetId).catch(async () => {
@@ -74,7 +76,23 @@ export const assetResponse = async (
       createdAt: new Date(file.lastModified).toISOString(),
     };
   });
-  const file = Bun.file(agentPath ?? assets.contentPath(assetId));
+  const path = agentPath ?? assets.contentPath(assetId);
+  if (preview) {
+    const bytes = await assetImagePreview(path, metadata.mimeType, metadata.byteSize, url.searchParams, request.signal);
+    if (!bytes) return new Response(null, { status: 404, headers: { ...corsHeaders, "cache-control": "no-store" } });
+    return new Response(new Uint8Array(bytes), {
+      headers: {
+        ...corsHeaders,
+        "cache-control": "private, max-age=31536000, immutable",
+        "content-length": String(bytes.length),
+        "content-type": "image/webp",
+        "cross-origin-resource-policy": "same-origin",
+        vary: "Authorization, Cookie",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  }
+  const file = Bun.file(path);
   const range = request.headers.get("range");
   let start = 0;
   let end = metadata.byteSize - 1;

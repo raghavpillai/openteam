@@ -1,6 +1,7 @@
 import { ApiError } from "@openteam/contracts";
 import {
   defaultTranscriptionSettings,
+  isTranscriptionLanguageCode,
   type TranscriptionSettings,
   type TranscriptionSettingsInput,
   type TranscriptionSettingsView,
@@ -41,8 +42,7 @@ function parseTranscriptionSettings(input: unknown): TranscriptionSettingsInput 
   const language = string("language", 20);
   if (
     language &&
-    !(value.provider === "deepgram" && language === "multi") &&
-    !/^[a-z]{2,3}(?:-[A-Za-z]{2,4})?$/.test(language)
+    !isTranscriptionLanguageCode(language, value.provider as TranscriptionSettings["provider"])
   )
     throw invalid(
       "Use a language code such as en, multi for Deepgram multilingual audio, or leave language blank for automatic detection."

@@ -145,6 +145,59 @@ describe("voice-note provider requests", () => {
 });
 
 describe("Deepgram transcription", () => {
+  test("discovers only languages for the selected batch model without credentials", async () => {
+    const service = new TranscriptionService(
+      await store(),
+      fakeFetch((url, init) => {
+        expect(url).toBe("https://api.deepgram.com/v1/models");
+        expect(new Headers(init.headers).has("authorization")).toBe(false);
+        return Response.json({
+          stt: [
+            {
+              name: "general",
+              architecture: "nova-3",
+              canonical_name: "nova-3-general",
+              batch: true,
+              languages: ["en", "fr"],
+            },
+            {
+              name: "general",
+              architecture: "nova-3",
+              canonical_name: "nova-3-general",
+              batch: true,
+              languages: ["es-419", "fr", "ml", "invalid-code"],
+            },
+            { name: "medical", canonical_name: "nova-3-medical", batch: true, languages: ["es"] },
+            {
+              name: "general",
+              architecture: "nova-3",
+              canonical_name: "nova-3-general",
+              batch: false,
+              languages: ["ja"],
+            },
+            {
+              name: "2-general",
+              canonical_name: "nova-2-general",
+              architecture: "nova-2",
+              batch: true,
+              languages: ["en", "es-419"],
+            },
+          ],
+        });
+      })
+    );
+    expect(await service.languages("deepgram", "nova-3")).toEqual({
+      languages: ["en", "es-419", "fr", "ml", "multi"],
+    });
+    expect(await service.languages("deepgram", "nova-3-medical")).toEqual({
+      languages: ["es", "multi"],
+    });
+    expect(await service.languages("deepgram", "nova-2")).toEqual({
+      languages: ["en", "es-419", "multi"],
+    });
+    expect(await service.languages("deepgram", "unknown")).toEqual({ languages: [] });
+  });
+
   const deepgram = { ...settings, provider: "deepgram" as const, baseUrl: "https://api.deepgram.com/v1", model: "nova-3", language: "", apiKey: "synthetic-deepgram-key" };
   const { apiKey: _key, ...keyless } = deepgram;
   const catalog = { stt: [
@@ -162,7 +215,7 @@ describe("Deepgram transcription", () => {
     await expect(config.discoveryCredentials(keyless)).rejects.toThrow("Deepgram API key");
     expect(await config.save({ ...deepgram, baseUrl: "https://different.test/v1" })).toMatchObject({ baseUrl: deepgram.baseUrl });
     const recording = new Uint8Array(128).fill(42);
-    for (const language of ["", "fr"]) {
+    for (const language of ["", "fr", "es-419"]) {
       await config.save({ ...keyless, language });
       const service = new TranscriptionService(config, fakeFetch(async (url, init) => {
         const endpoint = new URL(url);
@@ -208,5 +261,41 @@ describe("Deepgram transcription", () => {
     const check = await service.check();
     expect(check.level).toBe("fail");
     expect(check.detail).not.toContain(deepgram.apiKey);
+  });
+});
+
+describe("provider language options", () => {
+  test("uses OpenAI model presets without calling its API", async () => {
+    const service = new TranscriptionService(
+      await store(),
+      fakeFetch(() => {
+        throw new Error("Unexpected provider request");
+      })
+    );
+    expect((await service.languages("openai", "gpt-transcribe")).languages).toContain("yue");
+    expect((await service.languages("openai", "whisper-1")).languages).not.toContain("yue");
+    expect(await service.languages("openai", "unknown")).toEqual({ languages: [] });
+  });
+
+  test("reads optional language metadata from the saved compatible endpoint", async () => {
+    const config = await store();
+    await config.save({ ...settings, apiKey: "synthetic-key" });
+    const service = new TranscriptionService(
+      config,
+      fakeFetch((url, init) => {
+        expect(url).toBe("http://audio.test:8000/v1/models");
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer synthetic-key");
+        return Response.json({
+          data: [
+            { id: "parakeet", languages: ["fr", "fr", "en", "invalid-code"] },
+            { id: "another" },
+          ],
+        });
+      })
+    );
+    expect(await service.languages("openai-compatible", "parakeet")).toEqual({
+      languages: ["en", "fr"],
+    });
+    expect(await service.languages("openai-compatible", "another")).toEqual({ languages: [] });
   });
 });

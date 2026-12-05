@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { refreshAuthSession } from "../../client/auth";
+import { forceLogOut, refreshAuthSession } from "../../client/auth";
 import { useAuthSession } from "../../hooks/use-auth-session";
 import { LoadingOrb } from "../ui/loading-orb";
 import { FirstRunShell, isFirstRun } from "./first-run-shell";
@@ -31,7 +31,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
   const [signingIn, setSigningIn] = useState(false);
 
   useEffect(() => {
+    const unsubscribe = window.openteam?.onMenuAction?.((action) => {
+      if (action === "force-logout") forceLogOut();
+    });
     void refreshAuthSession();
+    return unsubscribe;
   }, []);
 
   useEffect(() => {

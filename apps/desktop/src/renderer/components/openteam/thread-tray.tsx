@@ -72,6 +72,7 @@ const ThreadMessage = ({
       .filter((attachment) => attachment.kind === "image")
       .map((attachment) => ({
         url: api.assetUrl(attachment),
+        mimeType: attachment.mimeType,
         alt: attachment.alt ?? attachment.fileName,
         width: attachment.width,
         height: attachment.height,

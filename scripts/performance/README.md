@@ -68,9 +68,25 @@ failed Instruments connections as completed traces.
 
 ## Build and release gates
 
+The macOS photo-preview memory fixture runs the production-built chat renderer
+and server image handler against synthetic JPEGs in isolated Electron profiles.
+Run it from the repository root with the Bun version in `package.json`.
+
+```sh
+bun apps/desktop/scripts/investigate-issue-239.ts
+ISSUE_239_SMOKE=1 ISSUE_239_DPR=3 ISSUE_239_SINGLE_IMAGE=1 bun apps/desktop/scripts/investigate-issue-239.ts
+```
+
+It compares original-only loading with sized previews through chat and gallery
+cycles, with real blob-expiry waits in the full run. The DPR 1 fixture permits
+1 MiB of retained preview blob bytes for the three visible photos after idle.
+The smoke run checks that the preview covers the display pixels and that the
+viewer still loads the original. Raw app-process footprint, RSS, heap, and
+response-body measurements are written to `output/issue-239/`.
+
 `bun desktop:performance` performs a clean renderer/main/preload/utility build, reads the generated Vite manifest, and enforces startup, CSS, complete-renderer, and lazy-feature closure budgets.
 
-`bun desktop:performance:release` additionally removes electron-builder's generated `release` tree, rebuilds and packages the app, and requires current ASAR/ZIP/DMG artifacts. The gate compares every `dist` and `dist-electron` file byte-for-byte with `app.asar`, so a missing, mixed-generation, or stale package cannot pass.
+`bun desktop:performance:release` additionally removes electron-builder's generated `release` tree, rebuilds and packages the app, and requires current ASAR/ZIP/DMG artifacts. The gate compares every `dist` and `dist-electron` file with `app.asar`, so a missing, mixed-generation, or stale package cannot pass. On macOS, the exact first-party `screenbot-keys` and unpacked `location.node` helpers must have valid signatures in every architecture and unchanged code; only signing metadata is normalized. Other native addons, and a packed location addon, remain prohibited.
 
 Safety properties:
 

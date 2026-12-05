@@ -147,7 +147,7 @@ contextBridge.exposeInMainWorld("openteam", {
   },
   onMenuAction: (callback: (action: ApplicationMenuAction) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, action: unknown) => {
-      if (action === "about" || action === "updates" || action === "settings") callback(action);
+      if (action === "about" || action === "updates" || action === "settings" || action === "force-logout") callback(action);
     };
     ipcRenderer.on("openteam:app-menu", listener);
     return () => ipcRenderer.removeListener("openteam:app-menu", listener);
@@ -257,7 +257,7 @@ contextBridge.exposeInMainWorld("openteam", {
   updates: {
     status: () => ipcRenderer.invoke("openteam:updates:status"),
     check: () => ipcRenderer.invoke("openteam:updates:check"),
-    openDownload: () => ipcRenderer.invoke("openteam:updates:open-download"),
+    openDownload: (expectedVersion?: string) => ipcRenderer.invoke("openteam:updates:open-download", expectedVersion),
     installClient: () => ipcRenderer.invoke("openteam:updates:install-client"),
     onClientProgress: (listener: (status: unknown) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, status: unknown) => listener(status);
@@ -267,6 +267,9 @@ contextBridge.exposeInMainWorld("openteam", {
 
   },
   location: {
+    ...(process.platform === "darwin" ? {
+      readPosition: () => ipcRenderer.invoke("openteam:location:read-position"),
+    } : {}),
     openSettings: () => ipcRenderer.invoke("openteam:location:open-settings"),
   },
   microphone: {

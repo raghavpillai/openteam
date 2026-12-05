@@ -1,11 +1,11 @@
 {
   "name": "@openteam/server",
-  "version": "0.0.19",
+  "version": "0.0.20",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "bun ../../packages/plugins/scripts/generate.ts && bun build src/main.ts --outdir dist --target bun --external pg-native",
+    "build": "bun ../../packages/plugins/scripts/generate.ts && bun build src/main.ts --outdir dist --target bun --external pg-native --external sharp",
     "dev": "bun ../../packages/plugins/scripts/generate.ts && bun --watch src/main.ts",
     "start": "bun dist/main.js",
     "typecheck": "bun ../../packages/plugins/scripts/generate.ts && tsc -p tsconfig.json",
@@ -21,7 +21,8 @@
     "better-auth": "1.7.2",
     "effect": "3.22.1",
     "pg": "8.23.0",
-    "pg-boss": "12.28.0"
+    "pg-boss": "12.28.0",
+    "sharp": "0.35.4"
   },
   "devDependencies": {
     "@types/pg": "8.15.5",

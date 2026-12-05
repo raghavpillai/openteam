@@ -7,6 +7,7 @@
 //   notifications  notification taps through the real preload and notification manager
 //   downloads      native attachment downloads through the real main process and file:// renderer
 //   onboarding     the first-run wizard in Chrome via Playwright, against strict setup endpoints
+//   transcription  saved keys and provider-aware language choices in Chrome
 // Usage: bun scripts/test-fixtures.ts [suite ...]   (default: every suite, one at a time)
 import { strict as assert } from "node:assert";
 import { createHash } from "node:crypto";
@@ -304,7 +305,10 @@ async function onboarding() {
   }
 }
 
-const suites = { chat, updates, notifications, downloads, onboarding };
+const suites = {
+  chat, updates, notifications, downloads, onboarding,
+  transcription: () => import("./test-transcription-settings"),
+};
 const selected = process.argv.slice(2);
 for (const name of selected) if (!(name in suites)) throw new Error(`Unknown suite ${name}; use ${Object.keys(suites).join(", ")}`);
 for (const name of selected.length ? selected : Object.keys(suites)) {

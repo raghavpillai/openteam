@@ -26,7 +26,7 @@ interface Window {
       setComputerActive(active: boolean): void;
       onComputerAction(callback: (action: "copy" | "cut" | "paste") => void): () => void;
     };
-    onMenuAction?: (listener: (action: "about" | "updates" | "settings") => void) => () => void;
+    onMenuAction?: (listener: (action: "about" | "updates" | "settings" | "force-logout") => void) => () => void;
     visibility?: {
       subscribe: (callback: (visible: boolean) => void) => () => void;
       subscribeActivity?: (callback: (active: boolean) => void) => () => void;
@@ -127,12 +127,13 @@ interface Window {
     updates: {
       status: () => Promise<OpenTeamUpdateStatus>;
       check: () => Promise<OpenTeamUpdateStatus>;
-      openDownload: () => Promise<void>;
+      openDownload: (expectedVersion?: string) => Promise<void>;
       installClient: () => Promise<void>;
       onClientProgress: (listener: (status: OpenTeamUpdateStatus) => void) => () => void;
 
     };
     location?: {
+      readPosition?: () => Promise<import("./lib/location-types").NativeLocationResult>;
       openSettings: () => Promise<void>;
     };
     microphone: {

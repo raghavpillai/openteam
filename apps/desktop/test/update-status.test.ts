@@ -3,12 +3,22 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  assertDesktopUpdateTarget,
   classifyDesktopUpdateError,
   hasDesktopUpdateFeed,
   parseDesktopReleaseManifest,
 } from "../src/main/update-status";
 
 describe("desktop update diagnostics", () => {
+  test("pins coordinated downloads to the reviewed release across a feed refresh", () => {
+    expect(() => assertDesktopUpdateTarget("0.0.19", "0.0.19")).not.toThrow();
+    expect(() => assertDesktopUpdateTarget("0.0.19", "v0.0.19")).not.toThrow();
+    expect(() => assertDesktopUpdateTarget("0.1.0", "0.0.19")).toThrow("release changed");
+    expect(() => assertDesktopUpdateTarget(null, "0.0.19")).toThrow("release changed");
+    expect(() => assertDesktopUpdateTarget("0.0.19", {})).toThrow("release changed");
+    expect(() => assertDesktopUpdateTarget("0.0.19", "bogus")).toThrow("release changed");
+    expect(() => assertDesktopUpdateTarget("0.0.19", undefined)).not.toThrow();
+  });
   test("only builds with an update feed can update themselves", async () => {
     const resources = await mkdtemp(join(tmpdir(), "openteam-update-feed-"));
     try {
@@ -61,8 +71,8 @@ describe("desktop update diagnostics", () => {
     const error = Object.assign(
       new Error(
         'Cannot parse releases feed: Error: Unable to find latest version on GitHub: HttpError: 504 "method: GET url: https://github.com/raghavpillai/openteam/releases/latest\\nData:\\n<html>504 Gateway Time-out</html>" Headers: {"set-cookie":["session=private"]}\n' +
-          '    at GitHubProvider.getLatestTagName (file:///Applications/OpenTeam.app/main.js:1:1)\n' +
-          'XML:\n<feed><entry><content>The binaries come with Sigstore signatures and SHA256SUMS checksums.</content></entry></feed>'
+          "    at GitHubProvider.getLatestTagName (file:///Applications/OpenTeam.app/main.js:1:1)\n" +
+          "XML:\n<feed><entry><content>The binaries come with Sigstore signatures and SHA256SUMS checksums.</content></entry></feed>"
       ),
       { code: "ERR_UPDATER_INVALID_RELEASE_FEED" }
     );

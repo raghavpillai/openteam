@@ -202,3 +202,28 @@ databaseTest("a dispatched review cannot learn once its run is cancelled, loses 
   })();
   expect(outcomes).toEqual(["cancelled", "inbox-ineligible", "deleted"].map(fault => ({ fault, calls: 0, facts: 0 })));
 }, 60_000);
+
+databaseTest("memory recovery backs off during an inference outage and resumes after it expires", fixture(async ({ db, worker, addBot, addRun, calls, setInference }) => {
+  const bot = await addBot();
+  const runId = await addRun(bot, 999);
+  setInference(async () => { throw new Error("Injected model outage"); });
+
+  await scanAndSettle(worker);
+  const failedCalls = calls.length;
+  expect(failedCalls).toBeGreaterThan(0);
+  const pending = async () => (await db.run.findUniqueOrThrow({ where: { id: runId } })).memoryReviewPending;
+  expect(await pending()).toBe(true);
+  for (let scan = 0; scan < 5; scan++) await scanAndSettle(worker);
+  expect(calls).toHaveLength(failedCalls);
+
+  setInference(async () => {});
+  const { agentData } = worker as unknown as {
+    agentData: { memoryReviewBackoff: Map<string, { retryAt: number }> };
+  };
+  const backoff = agentData.memoryReviewBackoff.get(bot.id);
+  expect(backoff).toBeDefined();
+  backoff!.retryAt = Date.now() - 1;
+  await scanAndSettle(worker);
+  expect(await pending()).toBe(false);
+  expect(agentData.memoryReviewBackoff.has(bot.id)).toBe(false);
+}), 60_000);

@@ -4,6 +4,7 @@ import { Button } from "../../ui/button";
 import { SettingsSelectContent } from "./select-content";
 import {
   defaultTranscriptionSettings,
+  isTranscriptionLanguageCode,
   type TranscriptionSettings,
   type TranscriptionSettingsView,
 } from "@openteam/contracts/transcription";
@@ -21,7 +22,7 @@ import {
   HOSTED_TRANSCRIPTION_MODELS,
 } from "../../../lib/transcription-providers";
 import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
-import { ProviderMark } from "../setup/provider-marks";
+import { DeepgramMark, OpenAIMark } from "../setup/transcription-provider-marks";
 import {
   SectionLabel,
   SettingsGroup,
@@ -37,6 +38,16 @@ import {
   settingsSelect,
 } from "./ui";
 import "./transcription.css";
+
+const languageNames = new Intl.DisplayNames(undefined, { type: "language" });
+const languageLabel = (code: string) => {
+  if (code === "multi") return "Multilingual";
+  try {
+    return languageNames.of(code) ?? code;
+  } catch {
+    return code;
+  }
+};
 
 const inputClass = `${settingsInput} transcription-input`;
 
@@ -99,6 +110,40 @@ function TranscriptionSettingsPanel() {
   const [busy, setBusy] = useState<"load" | "save" | "check" | null>("load");
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
+  const [customLanguage, setCustomLanguage] = useState(false);
+  const [languageCatalog, setLanguageCatalog] = useState<{ key: string; codes: string[] }>();
+  const { provider, baseUrl } = draft;
+  const model = draft.model.trim();
+  const canDiscover =
+    Boolean(model) &&
+    (provider !== "openai-compatible" ||
+      Boolean(baseUrl && saved?.provider === provider && saved.baseUrl === baseUrl));
+  const catalogKey = JSON.stringify([provider, baseUrl, model]);
+  useEffect(() => {
+    if (!canDiscover) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api
+        .transcriptionLanguages(provider, model, controller.signal)
+        .then(({ languages }) => {
+          if (!controller.signal.aborted) setLanguageCatalog({ key: catalogKey, codes: languages });
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setLanguageCatalog({ key: catalogKey, codes: [] });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [canDiscover, catalogKey, provider, model, saved]);
+  const languageOptions = [
+    ...new Set([
+      ...(canDiscover && languageCatalog?.key === catalogKey ? languageCatalog.codes : []),
+      ...(draft.language && !customLanguage ? [draft.language] : []),
+    ]),
+  ].sort((a, b) => languageLabel(a).localeCompare(languageLabel(b)));
+
   const loadVersion = useRef(0);
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
@@ -252,9 +297,13 @@ function TranscriptionSettingsPanel() {
                     setDraft((current) => ({
                       ...current,
                       provider,
+                      language: isTranscriptionLanguageCode(current.language, provider)
+                        ? current.language
+                        : "",
                       baseUrl: HOSTED_TRANSCRIPTION_ENDPOINTS[provider] ?? "",
                       model: HOSTED_TRANSCRIPTION_MODELS[provider] ?? "",
                     }));
+                    setCustomLanguage(false);
                     setApiKey("");
                     setRemoveKey(false);
                     setMessage("");
@@ -269,12 +318,12 @@ function TranscriptionSettingsPanel() {
                   <SettingsSelectContent>
                     <SelectItem value="openai">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="openai" /> OpenAI
+                        <OpenAIMark size={14} /> OpenAI
                       </span>
                     </SelectItem>
                     <SelectItem value="deepgram">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="deepgram" /> Deepgram
+                        <DeepgramMark size={14} /> Deepgram
                       </span>
                     </SelectItem>
                     <SelectItem value="openai-compatible">
@@ -381,16 +430,41 @@ function TranscriptionSettingsPanel() {
             <SettingsRow
               title="Language"
               stackControl
-              description="Leave blank to detect automatically, or use a code such as en."
+              description="Choose Automatic to detect the language from the recording."
               control={
-                <Input
-                  className={inputClass}
-                  aria-label="Transcription language"
-                  spellCheck={false}
-                  value={draft.language}
-                  placeholder="Automatic"
-                  onChange={(e) => change("language", e.target.value)}
-                />
+                <div className="transcription-input flex flex-col gap-2">
+                  <Select
+                    value={customLanguage ? "custom" : draft.language || "automatic"}
+                    onValueChange={(value) => {
+                      setCustomLanguage(value === "custom");
+                      if (value !== "custom")
+                        change("language", value === "automatic" ? "" : value);
+                    }}
+                  >
+                    <SelectTrigger aria-label="Transcription language" className={settingsSelect}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SettingsSelectContent>
+                      <SelectItem value="automatic">Automatic</SelectItem>
+                      {languageOptions.map((code) => (
+                        <SelectItem key={code} value={code}>
+                          {languageLabel(code)}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value="custom">Enter a language code</SelectItem>
+                    </SettingsSelectContent>
+                  </Select>
+                  {customLanguage && (
+                    <Input
+                      className={settingsInput}
+                      aria-label="Transcription language code"
+                      spellCheck={false}
+                      value={draft.language}
+                      placeholder="e.g. en"
+                      onChange={(e) => change("language", e.target.value)}
+                    />
+                  )}
+                </div>
               }
             />
           </SettingsGroup>

@@ -145,6 +145,8 @@ export const clearAuthToken = (expectedToken?: string | null): void => {
   credentialGeneration += 1;
   invalidateScreenBotAccount();
   token = null;
+  desktopMachineId = undefined;
+  refreshRequest = null;
   cacheUser(null);
   void authBridge()
     ?.clearToken()
@@ -157,6 +159,11 @@ export const clearAuthToken = (expectedToken?: string | null): void => {
     user: null,
   });
   window.dispatchEvent(new Event(AUTH_REQUIRED_EVENT));
+};
+
+export const forceLogOut = (): void => {
+  serverSignOut = null;
+  clearAuthToken();
 };
 
 const rememberServerSignOut = () => {
@@ -180,7 +187,7 @@ export const refreshAuthSession = (): Promise<OpenTeamAuthSnapshot> => {
   if (refreshRequest) return refreshRequest;
   const generation = credentialGeneration;
   authStore.publish({ ...authStore.getSnapshot(), status: "checking", error: null });
-  refreshRequest = (async () => {
+  const request = (async () => {
     const assessment = await assessOpenTeamAuthSession({
       client: authClient(),
       loadToken: loadAuthToken,
@@ -191,6 +198,7 @@ export const refreshAuthSession = (): Promise<OpenTeamAuthSnapshot> => {
       // A saved sign-in the server no longer accepts, as opposed to auth being turned off.
       if (assessment.status === "signed-out") rememberServerSignOut();
       await removeAuthCredentials();
+      if (generation + 1 !== credentialGeneration) return authStore.getSnapshot();
     }
     if (assessment.user) cacheUser(assessment.user);
     if (assessment.status === "authenticated") void authBridge()?.connectMachine?.(API_BASE).then(result => { desktopMachineId = result.machineId; }).catch(() => undefined);
@@ -216,13 +224,16 @@ export const refreshAuthSession = (): Promise<OpenTeamAuthSnapshot> => {
       })
     )
     .finally(() => {
-      refreshRequest = null;
+      if (refreshRequest === request) refreshRequest = null;
     });
-  return refreshRequest;
+  refreshRequest = request;
+  return request;
 };
 
 export const signIn = async (username: string, password: string): Promise<OpenTeamAuthSnapshot> => {
+  const generation = credentialGeneration;
   const result = await requestSignIn(API_BASE, username, password);
+  if (generation !== credentialGeneration) throw new Error("Sign-in was cancelled. Please try again.");
   await persistAuthToken(result.token);
   cacheUser(result.user);
   const session = await refreshAuthSession();
@@ -269,7 +280,9 @@ export const signInToServer = async (
   username: string,
   password: string
 ): Promise<void> => {
+  const generation = credentialGeneration;
   const result = await requestSignIn(normalizeBaseUrl(serverUrl), username, password);
+  if (generation !== credentialGeneration) throw new Error("Sign-in was cancelled. Please try again.");
   await persistAuthToken(result.token);
   cacheUser(result.user);
 };

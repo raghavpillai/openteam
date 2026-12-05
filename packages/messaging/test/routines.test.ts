@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { scheduledRoutineWakeContent } from "../src/routines";
 import { triggerIdentity } from "../src/automation-trigger";
 import {
   nextRoutineRun,
@@ -11,6 +12,25 @@ import {
 afterEach(() => setSystemTime());
 
 describe("routine schedules", () => {
+  test("a run that starts long after its slot gives the real time and the slot it missed", () => {
+    const late = scheduledRoutineWakeContent({
+      name: "Morning brief", folder: "morning-brief", schedule: "0 9 * * *",
+      scheduledFor: new Date("2026-11-15T17:00:00.000Z"),
+      firedAt: new Date("2026-11-16T00:25:00.000Z"),
+      timeZone: "America/Los_Angeles", prompt: "Send the brief.",
+    });
+    expect(late).toMatch(/fired 11\/15\/2026, 4:25:00\sPM PST\. It was due 11\/15\/2026, 9:00:00\sAM PST\.\n/);
+    // A run on time, or a few seconds behind, keeps the ordinary first line.
+    const onTime = scheduledRoutineWakeContent({
+      name: "Morning brief", folder: "morning-brief", schedule: "0 9 * * *",
+      scheduledFor: new Date("2026-11-15T17:00:00.000Z"),
+      firedAt: new Date("2026-11-15T17:00:02.000Z"),
+      timeZone: "America/Los_Angeles", prompt: "Send the brief.",
+    });
+    expect(onTime).not.toContain("It was due");
+    expect(onTime).toContain("fired 11/15/2026, 9:00:02");
+  });
+
   test("explicit UTC and Tokyo schedules keep their zones on a New York installation", () => {
     const now = new Date("2026-09-24T13:00:00Z");
     const utc = normalizeRoutineSchedule("CRON_TZ=UTC 0 9 * * *", "America/New_York");

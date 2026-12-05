@@ -80,7 +80,7 @@ module.exports = async (fixture) => {
   await js(`document.querySelector('a[href="openteam://app/v1/settings?id=server-update"]').click()`);
   await assert(`fixture.links.at(-1)==='openteam://app/v1/settings?id=server-update' && fixture.updates.length===0`, "the compatibility notice links to server updates without starting one");
   await js(`fixture.desktop({latestVersion:'0.0.12',status:'available'})`);
-  await expect((v) => v.state === "ready" && v.text.includes("Update to 0.0.11"), "a newer desktop feed must not update the server ahead of this desktop");
+  await expect((v) => v.state === "ready" && v.text.includes("Update to 0.0.12"), "the published release can update the server independently of the desktop");
   await js(`fixture.desktop({latestVersion:null,status:'error',message:'Release feed unavailable'})`);
   await expect((v) => v.state === "ready", "a failed desktop update feed must not hide the server update");
   await js(`fixture.desktop({latestVersion:null,status:'up-to-date',message:null})`);

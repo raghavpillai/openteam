@@ -31,6 +31,27 @@ final class AuthFlowUITests: XCTestCase {
     passwordField.typeText(password + "\n")
   }
 
+  func testServerSetupFitsWelcomeAndHTTPWarningAbovePrimaryActions() async throws {
+    try await fixture.post("/__qa/reset")
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--show-login", "--server", base]
+    app.launch()
+
+    let getStarted = app.buttons["get-started"]
+    waitForArrival(getStarted)
+    let welcomeDetail = app.staticTexts["wizard-detail"]
+    XCTAssertTrue(welcomeDetail.exists)
+    XCTAssertLessThanOrEqual(welcomeDetail.frame.maxY, getStarted.frame.minY)
+    getStarted.tap()
+
+    waitForArrival(app.textFields["server-field"])
+    let warning = app.staticTexts.containing(
+      NSPredicate(format: "label BEGINSWITH %@", "HTTP is not encrypted.")
+    ).firstMatch
+    XCTAssertTrue(warning.exists)
+    XCTAssertLessThanOrEqual(warning.frame.maxY, app.buttons["connect-button"].frame.minY)
+  }
+
   func testSavedSessionDoesNotReturnAfterReauthenticationAndRelaunch() async throws {
     continueAfterFailure = false
     try await fixture.post("/__qa/reset")

@@ -1,4 +1,4 @@
-import { emojiPickerRuntimeEntries, type EmojiRuntimeSource } from "./scripts/emoji-runtime-data";
+import { packEmojiRuntimeEntries, type EmojiRuntimeSource } from "./scripts/emoji-runtime-data";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -25,7 +25,7 @@ const emojiPickerRuntimeData = (): Plugin => ({
   enforce: "pre",
   transform(source, id) {
     if (!/[\\/]emojibase-data[\\/]en[\\/]compact\.json(?:\?|$)/.test(id)) return;
-    const entries = emojiPickerRuntimeEntries(JSON.parse(source) as EmojiRuntimeSource[]);
+    const entries = packEmojiRuntimeEntries(JSON.parse(source) as EmojiRuntimeSource[]);
     return JSON.stringify(entries);
   },
 });

@@ -29,7 +29,7 @@ END
 $guard$;
 
 INSERT INTO "Bot" (
-  "id", "name", "title", "description", "instructions", "icon", "color", "namedBy",
+  "id", "name", "title", "description", "icon", "color", "namedBy",
   "notificationsEnabled", "hiddenFromSidebar", "defaultDirectory", "status",
   "onboardingStatus", "onboardingCompletedAt", "createdAt", "updatedAt"
 )
@@ -38,7 +38,6 @@ SELECT
   'Audit Bot ' || lpad(bot_number::text, 4, '0'),
   'Performance fixture',
   'Synthetic bot created only inside the isolated performance-audit database.',
-  '',
   CASE bot_number % 4 WHEN 0 THEN '●' WHEN 1 THEN '◆' WHEN 2 THEN '■' ELSE '▲' END,
   CASE bot_number % 6
     WHEN 0 THEN '#4f7cff' WHEN 1 THEN '#f97316' WHEN 2 THEN '#22c55e'
@@ -307,7 +306,7 @@ BEGIN;
 -- switch preserves the historical desktop scale points while making the
 -- expensive mobile edge cases exactly reproducible.
 INSERT INTO "Bot" (
-  "id", "name", "title", "description", "instructions", "icon", "color", "namedBy",
+  "id", "name", "title", "description", "icon", "color", "namedBy",
   "notificationsEnabled", "hiddenFromSidebar", "defaultDirectory", "status",
   "onboardingStatus", "onboardingCompletedAt", "createdAt", "updatedAt"
 )
@@ -316,7 +315,6 @@ VALUES (
   'iOS Stress Fixture',
   'Native iOS scale and truncation fixture',
   'Synthetic bot created only inside the isolated performance-audit database.',
-  '',
   'S',
   '#4f7cff',
   'user',
@@ -333,7 +331,6 @@ ON CONFLICT ("id") DO UPDATE SET
   "name" = EXCLUDED."name",
   "title" = EXCLUDED."title",
   "description" = EXCLUDED."description",
-  "instructions" = EXCLUDED."instructions",
   "icon" = EXCLUDED."icon",
   "color" = EXCLUDED."color",
   "namedBy" = EXCLUDED."namedBy",
@@ -715,7 +712,7 @@ ON CONFLICT ("id") DO UPDATE SET
 -- Dedicated hidden children avoid converting any existing audit bot into a
 -- subagent identity, which would otherwise remove it from the visible fixture.
 INSERT INTO "Bot" (
-  "id", "name", "title", "description", "instructions", "icon", "color", "namedBy",
+  "id", "name", "title", "description", "icon", "color", "namedBy",
   "notificationsEnabled", "hiddenFromSidebar", "defaultDirectory", "status",
   "onboardingStatus", "onboardingCompletedAt", "createdAt", "updatedAt"
 )
@@ -724,7 +721,6 @@ SELECT
   'iOS Activity Child ' || lpad(subagent_number::text, 3, '0'),
   'Synthetic completed subagent',
   'Hidden child used only by the isolated iOS activity fixture.',
-  '',
   'S',
   '#64748b',
   'system',
@@ -741,7 +737,6 @@ ON CONFLICT ("id") DO UPDATE SET
   "name" = EXCLUDED."name",
   "title" = EXCLUDED."title",
   "description" = EXCLUDED."description",
-  "instructions" = EXCLUDED."instructions",
   "icon" = EXCLUDED."icon",
   "color" = EXCLUDED."color",
   "namedBy" = EXCLUDED."namedBy",
@@ -757,7 +752,7 @@ ON CONFLICT ("id") DO UPDATE SET
 INSERT INTO "Subagent" (
   "id", "parentBotId", "childBotId", "parentRunId", "parentChannelId", "currentRunId",
   "launchCallId", "description", "prompt", "subagentType", "model", "fileAttachments",
-  "runInBackground", "status", "result", "error", "outputPath", "startedAt", "completedAt",
+  "status", "result", "error", "outputPath", "startedAt", "completedAt",
   "stoppedAt", "createdAt", "updatedAt"
 )
 SELECT
@@ -773,7 +768,6 @@ SELECT
   'executor',
   null,
   '[]'::jsonb,
-  true,
   'completed',
   'Synthetic fixture completed.',
   null,
@@ -796,7 +790,6 @@ ON CONFLICT ("id") DO UPDATE SET
   "subagentType" = EXCLUDED."subagentType",
   "model" = EXCLUDED."model",
   "fileAttachments" = EXCLUDED."fileAttachments",
-  "runInBackground" = EXCLUDED."runInBackground",
   "status" = EXCLUDED."status",
   "result" = EXCLUDED."result",
   "error" = EXCLUDED."error",
@@ -809,7 +802,7 @@ ON CONFLICT ("id") DO UPDATE SET
 
 INSERT INTO "SubagentAttempt" (
   "id", "subagentId", "parentRunId", "parentChannelId", "parentToolCallId", "childRunId",
-  "description", "prompt", "fileAttachments", "runInBackground", "status", "result", "error",
+  "description", "prompt", "fileAttachments", "status", "result", "error",
   "startedAt", "completedAt", "stoppedAt", "createdAt", "updatedAt"
 )
 SELECT
@@ -822,7 +815,6 @@ SELECT
   'iOS completed task ' || lpad(subagent_number::text, 3, '0'),
   'Exercise the bounded native subagent activity projection.',
   '[]'::jsonb,
-  true,
   'completed',
   'Synthetic fixture completed.',
   null,
@@ -841,7 +833,6 @@ ON CONFLICT ("id") DO UPDATE SET
   "description" = EXCLUDED."description",
   "prompt" = EXCLUDED."prompt",
   "fileAttachments" = EXCLUDED."fileAttachments",
-  "runInBackground" = EXCLUDED."runInBackground",
   "status" = EXCLUDED."status",
   "result" = EXCLUDED."result",
   "error" = EXCLUDED."error",

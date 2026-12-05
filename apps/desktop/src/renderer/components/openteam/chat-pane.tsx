@@ -340,6 +340,7 @@ const messageImages = (message: ChannelMessageView) =>
     .filter((attachment) => attachment.kind === "image")
     .map((attachment) => ({
       url: api.assetUrl(attachment),
+      mimeType: attachment.mimeType,
       fileName: attachment.fileName,
       alt: attachment.alt ?? attachment.fileName,
       width: attachment.width,

@@ -316,9 +316,10 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
       // Knowing a content hash does not grant access to a private conversation.
       if (request.method === "GET" && path === "/api/presentation-image")
         return presentationImageResponse(request, authenticatedSessionId, authMode);
-      const assetMatch = path.match(/^\/api\/assets\/([a-f0-9]{64})$/i);
-      if (["GET", "HEAD"].includes(request.method) && assetMatch?.[1]) {
-        return assetResponse(app.assets, app.agentData, request, url, assetMatch[1]);
+      const assetMatch = path.match(/^\/api\/assets\/([a-f0-9]{64})(\/preview)?$/i);
+      const isPreview = Boolean(assetMatch?.[2]);
+      if (assetMatch?.[1] && (request.method === "GET" || (request.method === "HEAD" && !isPreview))) {
+        return assetResponse(app.assets, app.agentData, request, url, assetMatch[1], isPreview);
       }
       const context: RouteContext = { app, request, url, path, authMode, authenticatedSessionId };
       if (path === "/api/server-settings/browser-network") {

@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.2@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895 AS workspace
 
 WORKDIR /app
 
@@ -22,6 +22,7 @@ COPY packages/plugins/package.json packages/plugins/package.json
 COPY patches ./patches
 COPY vendor/sheetjs/xlsx-0.20.3.tgz vendor/sheetjs/xlsx-0.20.3.tgz
 
+FROM workspace AS build
 RUN bun install --frozen-lockfile --production --filter @openteam/server --filter @openteam/worker --filter @openteam/db
 COPY apps/server ./apps/server
 COPY apps/worker ./apps/worker
@@ -73,9 +74,19 @@ ENV CHECKPOINT_DISABLE=1
 USER 1000:1000
 CMD ["bun", "--filter", "@openteam/db", "db:deploy"]
 
+# Ship the native preview codec for the runtime architecture alongside the server bundle.
+FROM workspace AS image-preview-deps
+ARG TARGETARCH
+RUN cpu="$TARGETARCH"; if [ "$cpu" = amd64 ]; then cpu=x64; fi; \
+    bun install --frozen-lockfile --production --filter @openteam/server --cpu="$cpu" --os=linux --libc=glibc \
+    && sharp_dir="$(realpath apps/server/node_modules/sharp)" \
+    && mkdir -p /preview/node_modules \
+    && cp -LR "$(dirname "$sharp_dir")/." /preview/node_modules/
+
 FROM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52d95a519631e2fc61 AS server
 WORKDIR /app
 COPY --from=build /app/apps/server/dist/main.js ./main.js
+COPY --from=image-preview-deps /preview/node_modules ./node_modules
 ENV NODE_ENV=production
 ENV HOME=/tmp
 ENV XDG_CACHE_HOME=/tmp/.cache

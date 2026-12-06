@@ -210,4 +210,3 @@ test("overlapping saves publish the latest snapshot after an in-flight older sav
   const loaded = await reload();
   expect(loaded.origins.get(origin)?.localStorage).toEqual([["value", "new"]]);
 });
-

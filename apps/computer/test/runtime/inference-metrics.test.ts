@@ -50,4 +50,3 @@ test("periodic stream diagnostics count progress without retaining content and s
     expect(logs.join('\n')).not.toContain('PRIVATE_');
   } finally {handlers.get('session_shutdown')?.();info.mockRestore();timer.mockRestore();clear.mockRestore();}
 });
-

@@ -36,4 +36,3 @@ test("a search check passes with results and fails with the provider's reason", 
   const missing = await checkWebProvider({ tool: "search", provider: "bing-serpapi", apiKey: null });
   expect(missing).toMatchObject({ ok: false, message: expect.stringContaining("Bing is selected but its API key is missing") });
 });
-

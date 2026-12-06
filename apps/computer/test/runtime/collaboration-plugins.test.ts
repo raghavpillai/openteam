@@ -50,4 +50,3 @@ for (const [key, skillCount, commands] of [
     expect(definition.files?.["skills/block-kit/references/common-patterns.md"]).toBeTruthy();
   });
 }
-

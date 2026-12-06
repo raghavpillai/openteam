@@ -88,4 +88,3 @@ test("calls cut off by a stop read as interrupted instead of aborted or unanswer
   ]);
   expect((output[4] as any).isError).toBe(true);
 });
-

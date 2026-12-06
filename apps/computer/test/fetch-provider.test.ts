@@ -170,4 +170,3 @@ test("a long page is cut inline at 100,000 characters with the reference marker,
   expect(result.details).not.toHaveProperty("outputPath");
   expect(result.details.characters).toBe("Start\n".length + 125_000 + "[redacted]\nEnd".length);
 });
-

@@ -99,4 +99,3 @@ test("a program still running is not reported, but one whose pid was reused is",
   await processEntry(200, { comm: "bash", ppid: 1, startTime: "999999" });
   expect((await notice.claim("bot-a"))?.content).toContain("`nohup python3 -m http.server &` (python3)");
 });
-

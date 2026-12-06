@@ -84,4 +84,3 @@ test("a typed message leaves a run whose input has not reached the model running
   internals.activeByRun.set("stopped", stopped);
   expect(await runtime.cancel("stopped")).toBe(true);
 });
-

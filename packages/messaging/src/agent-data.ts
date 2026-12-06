@@ -3782,4 +3782,3 @@ export class AgentDataStore {
     return difference === "" || (difference !== ".." && !difference.startsWith(`..${sep}`));
   }
 }
-

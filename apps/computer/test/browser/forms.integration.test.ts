@@ -56,4 +56,3 @@ realBrowserTest("form values fill a cross-origin card frame and refuse an insecu
   await expect(session.fillForm(binding, form.fields[3]!, "999")).rejects.toMatchObject({ kind: "frame_origin_refused" });
   expect(await foreign.locator("#cvc").inputValue()).toBe("");
 }, ["--no-sandbox", "--site-per-process", "--host-resolver-rules=MAP pay.example 127.0.0.1"]), 90_000);
-

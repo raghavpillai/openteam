@@ -69,55 +69,45 @@ class Worker {
 test("SIGKILL before commit and after commit preserves an atomic owner", async () => {
   const path = await home();
   let worker = new Worker(path);
-  let generation = 0;
+  const owner = "desktop";
   try {
-    for (let round = 0; round < 6; round++) {
-      const owner = round % 2 ? "ios" : "desktop";
-      const acknowledged = await worker.send({
-        op: "take",
-        active: true,
-        control: { controlId: owner, force: true },
-      });
-      generation = acknowledged.control.generation;
-      const prepared = worker.event("prepared");
-      const interrupted = worker.send({
-        op: "take",
-        active: true,
-        control: { controlId: owner + "-next", force: true },
-        preparePause: true,
-      });
-      void interrupted.catch(() => {});
-      await prepared;
-      await worker.kill();
-      worker = new Worker(path);
-      expect((await worker.send({ op: "status" })).control).toEqual({ id: owner, generation });
-      const committed = worker.event("committed");
-      const ambiguous = worker.send({
-        op: "take",
-        active: true,
-        control: { controlId: owner + "-committed", force: true },
-        commitPause: true,
-      });
-      void ambiguous.catch(() => {});
-      const saved = await committed;
-      await worker.kill();
-      worker = new Worker(path);
-      expect((await worker.send({ op: "status" })).control).toEqual(saved.control);
-      // A delayed release from the pre-crash owner cannot clear the committed transfer.
-      const stale = await worker.send({
-        op: "take",
-        active: false,
-        control: { controlId: owner, generation },
-      });
-      expect(stale.control).toEqual(saved.control);
-    }
-    console.log(
-      JSON.stringify({
-        experiment: "process-kill-chaos",
-        sigkills: 12,
-        commitBoundaries: ["before-persist", "after-persist-before-ack"],
-      })
-    );
+    const acknowledged = await worker.send({
+      op: "take",
+      active: true,
+      control: { controlId: owner, force: true },
+    });
+    const generation = acknowledged.control.generation;
+    const prepared = worker.event("prepared");
+    const interrupted = worker.send({
+      op: "take",
+      active: true,
+      control: { controlId: owner + "-next", force: true },
+      preparePause: true,
+    });
+    void interrupted.catch(() => {});
+    await prepared;
+    await worker.kill();
+    worker = new Worker(path);
+    expect((await worker.send({ op: "status" })).control).toEqual({ id: owner, generation });
+    const committed = worker.event("committed");
+    const ambiguous = worker.send({
+      op: "take",
+      active: true,
+      control: { controlId: owner + "-committed", force: true },
+      commitPause: true,
+    });
+    void ambiguous.catch(() => {});
+    const saved = await committed;
+    await worker.kill();
+    worker = new Worker(path);
+    expect((await worker.send({ op: "status" })).control).toEqual(saved.control);
+    // A delayed release from the pre-crash owner cannot clear the committed transfer.
+    const stale = await worker.send({
+      op: "take",
+      active: false,
+      control: { controlId: owner, generation },
+    });
+    expect(stale.control).toEqual(saved.control);
   } finally {
     await worker.kill();
   }

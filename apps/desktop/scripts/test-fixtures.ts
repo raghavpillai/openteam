@@ -34,6 +34,7 @@ async function chat() {
 
 async function updates() {
   await runAndPrint({ name: "updates", page: "updates", driver: "updates-driver.cjs", timeoutMs: 120_000 });
+  await runAndPrint({ name: "update queue", page: "update-queue", driver: "update-queue-driver.cjs", timeoutMs: 120_000 });
 }
 
 async function notifications() {

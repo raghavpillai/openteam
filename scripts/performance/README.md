@@ -30,59 +30,7 @@ not device interaction latency. It accepts `OPENTEAM_PERF_CORE_MODULE` and
 order, and do not run these CPU-heavy loops during UI frame measurements. Bun's
 `--cpu-prof --cpu-prof-md` options retain attributable CPU samples.
 
-### Isolated iOS release probe
-
-`ios-frame-probe.m` is an opt-in **profiling library**, never part of the shipping
-app or its Pods. It records native main-run-loop CADisplayLink intervals, process
-CPU time, physical footprint, and the first React content notification when
-available. Build it with the installed simulator SDK:
-
-```sh
-sdk=$(xcrun --sdk iphonesimulator --show-sdk-path)
-xcrun clang -dynamiclib -fobjc-arc -O2 -isysroot "$sdk" \
-  -target arm64-apple-ios16.4-simulator \
-  -framework Foundation -framework UIKit -framework QuartzCore \
-  scripts/performance/ios-frame-probe.m -o /tmp/openteam-frame-probe.dylib
-codesign --force --sign - /tmp/openteam-frame-probe.dylib
-
-# Use a dedicated simulator, an Xcode-built Release app, and synthetic data.
-SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=/tmp/openteam-frame-probe.dylib \
-SIMCTL_CHILD_OPENTEAM_FRAME_PROBE_LABEL=baseline-scroll \
-SIMCTL_CHILD_OPENTEAM_FRAME_PROBE_SECONDS=60 \
-SIMCTL_CHILD_OPENTEAM_FRAME_PROBE_DELAY=2 \
-  xcrun simctl launch "$device" dev.openteam.mobile
-```
-
-The JSON is written to the isolated app's Documents directory. Obtain its path
-with `xcrun simctl get_app_container "$device" dev.openteam.mobile data`.
-Use the **same probe and release native binary** for both arms. Preserve Xcode's
-simulated entitlements and identifier; isolation comes from the dedicated
-simulator, not from editing a compiled identifier. Never disable system security
-to make a profiler attach.
-
-CADisplayLink cadence is not a GPU-presented-frame counter, physical-iPhone FPS,
-or a battery benchmark. The probe adds a small, identical display-link workload
-to both arms. Record CPU samples (`sample`) separately from frame runs. Exclude
-interrupted runs, verify that gestures actually moved content, and do not count
-failed Instruments connections as completed traces.
-
 ## Build and release gates
-
-The macOS photo-preview memory fixture runs the production-built chat renderer
-and server image handler against synthetic JPEGs in isolated Electron profiles.
-Run it from the repository root with the Bun version in `package.json`.
-
-```sh
-bun apps/desktop/scripts/investigate-issue-239.ts
-ISSUE_239_SMOKE=1 ISSUE_239_DPR=3 ISSUE_239_SINGLE_IMAGE=1 bun apps/desktop/scripts/investigate-issue-239.ts
-```
-
-It compares original-only loading with sized previews through chat and gallery
-cycles, with real blob-expiry waits in the full run. The DPR 1 fixture permits
-1 MiB of retained preview blob bytes for the three visible photos after idle.
-The smoke run checks that the preview covers the display pixels and that the
-viewer still loads the original. Raw app-process footprint, RSS, heap, and
-response-body measurements are written to `output/issue-239/`.
 
 `bun desktop:performance` performs a clean renderer/main/preload/utility build, reads the generated Vite manifest, and enforces startup, CSS, complete-renderer, and lazy-feature closure budgets.
 
@@ -100,10 +48,7 @@ Safety properties:
 ## Native iOS performance
 
 Run `bun run ios:performance` on macOS for the Release Swift history benchmarks.
-Use the Xcode `MessagePerformance` scheme in `apps/ios/OpenTeamNative.xcodeproj`
-for simulator scroll CPU/memory measurements, with the inert parity server running.
-See [the iOS guide](../../apps/ios/README.md). Core timings and simulator metrics
-are not physical-device frame-rate measurements.
+See [the iOS guide](../../apps/ios/README.md) for Debug-build scroll measurements on a simulator.
 
 ## Start and seed
 

@@ -1,13 +1,5 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import {
-  ArrowUpCircle,
-  ChevronLeft,
-  Monitor,
-  Radio,
-  Server,
-  SlidersHorizontal,
-} from "lucide-react";
 import { OPENTEAM_API_PROTOCOL_VERSION } from "@openteam/contracts/version-compatibility";
 import "../../src/renderer/styles.css";
 
@@ -15,19 +7,7 @@ import "../../src/renderer/styles.css";
 if (window.openteam) throw new Error("Update demo requires an isolated browser window");
 localStorage.setItem("openteam:server-url", "https://demo-server.example");
 const parameters = new URLSearchParams(location.search);
-if (parameters.has("stress")) {
-  // Accelerate observation only. The real queue, React events and native/API fakes are unchanged.
-  const timeout = window.setTimeout.bind(window);
-  const interval = window.setInterval.bind(window);
-  window.setTimeout = ((handler: TimerHandler, ms?: number, ...args: unknown[]) =>
-    timeout(handler, ms === 1_500 ? 10 : ms, ...args)) as typeof window.setTimeout;
-  window.setInterval = ((handler: TimerHandler, ms?: number, ...args: unknown[]) =>
-    interval(
-      handler,
-      ms === 1_500 || ms === 2_000 ? 10 : ms,
-      ...args
-    )) as typeof window.setInterval;
-}
+const desktopOnly = parameters.get("scenario") === "desktop";
 if (!parameters.has("resume")) {
   for (const key of Object.keys(localStorage))
     if (key.startsWith("openteam:update-queue:") || key.startsWith("openteam:server-update:"))
@@ -45,7 +25,7 @@ let desktop: OpenTeamUpdateStatus = {
   downloadUrl: "https://example.invalid/demo",
 };
 let server = {
-  currentVersion: parameters.get("scenario") === "desktop" ? "0.0.19" : "0.0.18",
+  currentVersion: desktopOnly ? "0.0.19" : "0.0.18",
   targetVersion: null as string | null,
   updaterAvailable: true,
   status: "ready",
@@ -54,17 +34,9 @@ let server = {
   jobId: null as string | null,
   safeToCloseDesktop: false,
 };
-if (parameters.get("scenario") === "server")
-  desktop = { ...desktop, latestVersion: "0.0.19", status: "up-to-date" };
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const demo = {
-  ready: false,
-  auto: !parameters.has("manual"),
-  duration: parameters.has("fast") ? 250 : 2_300,
   busy: false,
   offline: false,
-  failServer: false,
-  failDownload: false,
   hangDownload: false,
   clockOffset: 0,
   downloads: 0,
@@ -137,33 +109,6 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         jobId: "demo-job",
         safeToCloseDesktop: true,
       });
-      if (demo.auto)
-        void (async () => {
-          for (const [phase, message] of [
-            ["pulling", "Downloading the server release…"],
-            ["backing-up", "Backing up your database…"],
-            ["restarting", "Restarting server services…"],
-            ["verifying", "Checking server health…"],
-          ]) {
-            await pause(demo.duration);
-            demo.server({ phase, message });
-          }
-          await pause(demo.duration);
-          if (demo.failServer) {
-            demo.server({
-              status: "error",
-              message: "Server health check failed. The previous version was restored.",
-            });
-            return;
-          }
-          demo.events.push("server-verified");
-          demo.server({
-            currentVersion: targetVersion,
-            status: "updated",
-            phase: "complete",
-            message: "Server updated and healthy.",
-          });
-        })();
     }
     return Response.json(server);
   }
@@ -187,16 +132,10 @@ window.openteam = {
       demo.downloadTargets.push(expectedVersion ?? null);
       demo.downloads++;
       demo.events.push("desktop-download");
-      if (demo.failDownload) throw new Error("Desktop download interrupted");
       demo.emit({ status: "downloading", progress: 0, message: "Starting desktop download…" });
       if (demo.hangDownload) return new Promise<void>(() => {});
-      if (!demo.auto) return;
-      for (const progress of [24, 53, 81, 100]) {
-        await pause(demo.duration / 2);
-        demo.emit({ progress, message: `Downloading ${progress}%` });
-      }
-      demo.events.push("desktop-ready");
-      demo.emit({ status: "downloaded", message: "Desktop is ready. Restart when you’re ready." });
+      if (desktopOnly)
+        demo.emit({ status: "downloaded", progress: 100, message: "Desktop is ready. Restart when you’re ready." });
     },
     async installClient() {
       demo.installs++;
@@ -214,43 +153,10 @@ demo.signIn = async (account) => { await auth.signIn(account, "synthetic-test-pa
 demo.signOut = auth.signOut;
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <style>{`.update-demo-sidebar{display:none}.update-demo-main{max-width:960px;margin:auto;padding:40px 24px}@media(min-width:640px){.update-demo-sidebar{display:block;width:210px}.update-demo-main{margin-left:210px;padding:40px}}`}</style>
     <DesktopUpdateDialog />
-    <div className="min-h-screen bg-background text-foreground">
-      <aside className="update-demo-sidebar fixed inset-y-0 left-0 border-r bg-sidebar p-5">
-        <div className="mb-9 flex items-center gap-2 text-[14px] font-medium">
-          <ChevronLeft className="size-4" />
-          Settings
-        </div>
-        <nav className="space-y-1 text-[13px]">
-          {[
-            { label: "General", icon: SlidersHorizontal },
-            { label: "Computer", icon: Monitor },
-            { label: "Server", icon: Server },
-            { label: "Connections", icon: Radio },
-            { label: "Updates", icon: ArrowUpCircle },
-          ].map(({ label, icon: Icon }) => (
-            <div
-              key={label}
-              className={`flex items-center gap-2.5 rounded-lg px-3 py-2 ${label === "Updates" ? "bg-black/[0.07] font-medium dark:bg-white/10" : "text-muted-foreground"}`}
-            >
-              <Icon className="size-4" />
-              {label}
-            </div>
-          ))}
-        </nav>
-        <div className="absolute bottom-6 text-[11px] text-muted-foreground">
-          Interactive demo · simulated updates
-        </div>
-      </aside>
-      <main className="update-demo-main">
-        <h1 className="mb-2 text-[23px] font-semibold tracking-tight">Updates</h1>
-        <p className="mb-9 text-[13px] text-muted-foreground">
-          Keep your desktop and connected server up to date.
-        </p>
-        <UpdatesSettings />
-      </main>
-    </div>
+    <main className="mx-auto max-w-5xl p-6">
+      <UpdatesSettings />
+    </main>
   </StrictMode>
 );
-demo.ready = true;
+window.fixture = { ready: true };

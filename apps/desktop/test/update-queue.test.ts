@@ -199,6 +199,24 @@ describe("server-first update queue", () => {
     expect(f.calls.some((call) => call.startsWith("server-start"))).toBe(false);
     expect(f.calls).not.toContain("desktop-download");
   });
+  test("retry observes a server update whose acceptance response was lost", async () => {
+    const f = fixture();
+    const start = f.deps.startServer;
+    f.deps.startServer = async (version) => {
+      await start(version);
+      throw new Error("Connection dropped after the host accepted the update");
+    };
+
+    const queue = new UpdateQueue(f.deps);
+    await queue.start("0.0.19");
+    expect(queue.snapshot()).toMatchObject({ status: "error", serverRequested: false });
+    expect(f.calls).not.toContain("desktop-download");
+
+    await new UpdateQueue(f.deps, f.saved()).retry();
+    expect(f.saved()).toMatchObject({ status: "complete", serverRequested: true });
+    expect(f.calls.filter((call) => call.startsWith("server-start"))).toEqual(["server-start:0.0.19"]);
+    expect(f.calls.filter((call) => call === "desktop-download")).toHaveLength(1);
+  });
   test("verifies server before downloading desktop; never installs or restarts automatically", async () => {
     const f = fixture();
     const queue = new UpdateQueue(f.deps);

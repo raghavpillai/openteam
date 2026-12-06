@@ -7,7 +7,7 @@ import { PrismaClient } from "./generated/prisma/client";
  * exceeds that without anything being wrong, and the transaction that settles a turn
  * which already ran fails, losing its result. These bounds still end a wedged transaction.
  */
-export const TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
+const TRANSACTION_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
 
 export const createPrismaClient = (databaseUrl = process.env.DATABASE_URL): PrismaClient => {
   if (!databaseUrl) {

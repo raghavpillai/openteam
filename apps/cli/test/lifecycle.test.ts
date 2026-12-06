@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { updateBusyMessage } from "@openteam/contracts/server-updates";
@@ -98,6 +99,19 @@ class StackDocker extends FakeDocker {
 }
 
 const s = scratch();
+
+async function withUpdateDiskSpace<T>(paths: InstallationPaths, run: () => Promise<T>): Promise<T> {
+  const filesystem = fs.statfsSync(paths.directory);
+  const disk = spyOn(fs, "statfsSync").mockReturnValue({
+    ...filesystem,
+    bavail: Math.ceil(8 * 1024 ** 3 / filesystem.bsize),
+  });
+  try {
+    return await run();
+  } finally {
+    disk.mockRestore();
+  }
+}
 
 const versionOf = (paths: InstallationPaths) =>
   parseEnvironment(readFileSync(paths.environment, "utf8")).get("OPENTEAM_VERSION");
@@ -236,12 +250,9 @@ describe("installed lifecycle", () => {
   test("updates the full Compose release and emits every desktop progress phase", async () => {
     const { paths } = fixture();
     const runner = new StackDocker();
+    const args = parseArguments(["update", "--version", "1.3.0", "--json-progress", ...releaseArguments()]);
     const { lines } = await quietly(() =>
-      updateCommand(
-        paths,
-        parseArguments(["update", "--version", "1.3.0", "--json-progress", ...releaseArguments()]),
-        runner
-      )
+      withUpdateDiskSpace(paths, () => updateCommand(paths, args, runner))
     );
     expect(readManifest(paths)?.version).toBe("1.3.0");
     expect(versionOf(paths)).toBe("1.3.0");
@@ -302,14 +313,11 @@ describe("installed lifecycle", () => {
         "SELECT 1;\n"
       );
     const runner = new StackDocker(true);
+    const args = parseArguments(["update", "--version", "1.3.0", ...releaseArguments()]);
     await quietly(async () => {
-      await expect(
-        updateCommand(
-          paths,
-          parseArguments(["update", "--version", "1.3.0", ...releaseArguments()]),
-          runner
-        )
-      ).rejects.toThrow("previous Compose configuration was restored and restarted");
+      await expect(withUpdateDiskSpace(paths, () => updateCommand(paths, args, runner))).rejects.toThrow(
+        "previous Compose configuration was restored and restarted"
+      );
     });
     expect(runner.index("dropdb")).toBeGreaterThan(-1);
     const restoreIndex = runner.calls.findIndex((call) => Boolean(call.options?.inputFile));

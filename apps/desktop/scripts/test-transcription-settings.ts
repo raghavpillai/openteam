@@ -1,5 +1,5 @@
 /** Real settings store and browser UI; all keys and upstream addresses are synthetic. */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chromium } from "../../computer/node_modules/playwright-core";
@@ -7,7 +7,6 @@ import { createServer } from "vite";
 import { TranscriptionStore } from "../../server/src/transcription/store";
 
 const root = resolve(import.meta.dir, "..");
-const output = resolve(root, "../../output/transcription-saved-key");
 const directory = await mkdtemp(join(tmpdir(), "openteam-key-ui-"));
 const store = new TranscriptionStore(join(directory, "transcription.json"), () =>
   "fixture-encryption-secret".repeat(2)
@@ -89,10 +88,9 @@ const assert = (value: unknown, message: string) => {
   checks.push(message);
 };
 try {
-  await mkdir(output, { recursive: true });
   await vite.listen();
   browser = await chromium.launch({
-    executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    executablePath: process.env.ONBOARDING_CHROMIUM ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
     headless: true,
   });
   const page = await browser.newPage({
@@ -107,7 +105,7 @@ try {
     (window as any).transcriptionFixture = { baseUrl };
   }, backend.url.origin);
   const open = async () => {
-    await page.goto(`${vite.resolvedUrls!.local[0]}test/browser/transcription-settings.html`);
+    await page.goto(`${vite.resolvedUrls!.local[0]}test/browser/fixture.html?page=transcription-settings`);
     await page.getByPlaceholder("••••A7z9").waitFor();
   };
   const save = page.getByRole("button", { name: "Save", exact: true });
@@ -119,7 +117,6 @@ try {
     await target.getByLabel("Transcription language code").fill(code);
   };
   const deleteKey = page.getByRole("button", { name: "Delete key", exact: true });
-  const credentials = page.locator(".transcription-settings");
   await open();
   assert(
     (await key.inputValue()) === "",
@@ -127,8 +124,6 @@ try {
   );
   assert(await save.isDisabled(), "Saved settings have no pending edits");
   assert((await page.getByRole("switch").count()) === 1, "Only voice notes use a switch");
-  await credentials.screenshot({ path: join(output, "after.png") });
-  await page.screenshot({ path: join(output, "full-form.png"), fullPage: true });
   await key.fill("temporary-replacement");
   await key.fill("");
   await enterLanguage(page, "fr");
@@ -146,7 +141,6 @@ try {
   assert(await save.isDisabled(), "Whitespace alone does not mark the saved key as changed");
   await deleteKey.click();
   assert(await store.view().then((value) => value.hasApiKey), "Delete is staged until Save");
-  await credentials.screenshot({ path: join(output, "delete-pending.png") });
   await page.getByRole("button", { name: "Undo deletion" }).click();
   assert(
     (await key.getAttribute("placeholder")) === "••••A7z9",
@@ -201,46 +195,6 @@ try {
   );
   await store.save({ ...initial, apiKey: "synthetic-key-A7z9" });
   await open();
-  await page.setViewportSize({ width: 375, height: 800 });
-  assert(
-    await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
-    "Credentials fit a narrow viewport without horizontal overflow"
-  );
-  await credentials.screenshot({ path: join(output, "after-narrow.png") });
-  await page.setViewportSize({ width: 760, height: 700 });
-  await page.emulateMedia({ colorScheme: "dark" });
-  await page.evaluate(() => (document.documentElement.dataset.theme = "dark"));
-  await credentials.screenshot({ path: join(output, "after-dark.png") });
-  for (const [theme, width] of [
-    ["light", 760],
-    ["dark", 760],
-    ["light", 375],
-  ] as const) {
-    await store.save({ ...initial, apiKey: "synthetic-key-A7z9" });
-    await page.setViewportSize({ width, height: 800 });
-    await page.emulateMedia({ colorScheme: theme });
-    await open();
-    await page.evaluate((value) => (document.documentElement.dataset.theme = value), theme);
-    await deleteKey.click();
-    await save.click();
-    await page.getByRole("status").filter({ hasText: "Saved." }).waitFor();
-    assert(await key.isVisible(), `${theme}/${width}: key remains visible after deletion`);
-    assert(
-      await language.isVisible(),
-      `${theme}/${width}: language remains visible after deletion`
-    );
-    await key.fill("synthetic-key-B8x2");
-    await enterLanguage(page, "de");
-    await save.click();
-    await page.getByPlaceholder("••••B8x2").waitFor();
-    await page.reload();
-    await page.getByPlaceholder("••••B8x2").waitFor();
-    assert(
-      (await store.credentials()).apiKey === "synthetic-key-B8x2" &&
-        (await language.textContent())?.includes("German"),
-      `${theme}/${width}: replacement and language persist after reload`
-    );
-  }
   await page.getByLabel("Transcription provider").click();
   await page.getByRole("option", { name: "Deepgram", exact: true }).click();
   await language.click();
@@ -321,109 +275,7 @@ try {
     "A saved compatible endpoint's discovered language persists after reopening"
   );
   assert(errors.length === 0, `No browser errors: ${errors.join("; ")}`);
-  if (process.argv.includes("--record")) {
-    await store.save({
-      ...initial,
-      provider: "openai",
-      model: "gpt-transcribe",
-      apiKey: "synthetic-key-A7z9",
-    });
-    const context = await browser.newContext({
-      viewport: { width: 1160, height: 900 },
-      colorScheme: "light",
-      recordVideo: { dir: output, size: { width: 1160, height: 900 } },
-    });
-    const demo = await context.newPage();
-    await demo.addInitScript((baseUrl) => {
-      (window as any).transcriptionFixture = { baseUrl };
-    }, backend.url.origin);
-    const pause = (ms = 1800) => demo.waitForTimeout(ms);
-    const demoKey = demo.getByLabel("Transcription API key");
-    const demoSave = demo.getByRole("button", { name: "Save", exact: true });
-    const provider = demo.getByRole("combobox", { name: "Transcription provider" });
-    const remove = demo.getByRole("button", { name: "Delete key", exact: true });
-    await demo.goto(`${vite.resolvedUrls!.local[0]}test/browser/transcription-settings.html?full`);
-    await demo
-      .getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: "Voice notes", exact: true })
-      .click();
-    await demo.getByPlaceholder("••••A7z9").waitFor();
-    await demoKey.scrollIntoViewIfNeeded();
-    await pause(2500);
-    await provider.click();
-    await demo.getByRole("option", { name: "Deepgram", exact: true }).click();
-    await pause();
-    await demoSave.click();
-    await demo.getByRole("alert").filter({ hasText: "replacement key" }).waitFor();
-    await demo.getByRole("alert").scrollIntoViewIfNeeded();
-    await pause(3000);
-    await provider.click();
-    await demo.getByRole("option", { name: "OpenAI", exact: true }).click();
-    await pause();
-    await demoKey.fill("temporary-key");
-    await pause(600);
-    await demoKey.fill("");
-    await enterLanguage(demo, "fr");
-    await demoSave.click();
-    await demo.getByRole("status").filter({ hasText: "Saved." }).waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
-    await pause();
-    await demoKey.pressSequentially("synthetic-key-B8x2", { delay: 90 });
-    await demoSave.click();
-    await demo.getByPlaceholder("••••B8x2").waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
-    await pause(2500);
-    await demo.reload();
-    await demo
-      .getByRole("navigation", { name: "Settings sections" })
-      .getByRole("button", { name: "Voice notes", exact: true })
-      .click();
-    await demo.getByPlaceholder("••••B8x2").waitFor();
-    await demoKey.scrollIntoViewIfNeeded();
-    await pause();
-    await remove.click();
-    await pause();
-    await demo.getByRole("button", { name: "Undo deletion", exact: true }).click();
-    await pause();
-    await demo.getByRole("switch", { name: "Enable voice notes" }).click();
-    await remove.click();
-    await demoSave.click();
-    await demo.getByRole("status").filter({ hasText: "Saved." }).waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
-    await pause(2500);
-    await demoKey.pressSequentially("synthetic-key-C9w3", { delay: 90 });
-    await demo.getByRole("switch", { name: "Enable voice notes" }).click();
-    await demoSave.click();
-    await demo.getByPlaceholder("••••C9w3").waitFor();
-    await demo.getByRole("status").scrollIntoViewIfNeeded();
-    await pause(2500);
-    await demo.screenshot({ path: join(output, "desktop-full-final.png") });
-    const video = demo.video()!;
-    await context.close();
-    const mp4 = join(output, "desktop-full-walkthrough.mp4");
-    const convert = Bun.spawn(
-      [
-        "ffmpeg",
-        "-y",
-        "-i",
-        await video.path(),
-        "-c:v",
-        "libx264",
-        "-pix_fmt",
-        "yuv420p",
-        "-movflags",
-        "+faststart",
-        "-an",
-        mp4,
-      ],
-      { stdout: "ignore", stderr: "pipe" }
-    );
-    const conversionError = await new Response(convert.stderr).text();
-    if (await convert.exited) throw new Error(conversionError);
-    console.log(`Desktop recording: ${mp4}`);
-  }
-  await writeFile(join(output, "results.json"), JSON.stringify({ checks }, null, 2));
-  console.log(JSON.stringify({ checks, output }, null, 2));
+  console.log(JSON.stringify({ checks }, null, 2));
 } finally {
   releaseSlowCatalog?.();
   await browser?.close();

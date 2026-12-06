@@ -6,6 +6,7 @@ import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { replaceTaskProgressContext } from "@openteam/contracts/task-progress";
 import { BotCompactionArchiveStore, BotCompactionCoordinator, type BotMessage, sha256 } from "../../src/bot-compaction";
 import type { BotArchiveCommitInput } from "../../src/compaction/types";
+import { FINAL_REPLY_REMINDER } from "../../src/runtime";
 import { compactionExtension, compactionObservation, inferCompaction } from "../../src/runtime/compaction";
 import { prepareCompactionHistory, recoverStagedPiCompaction } from "../../src/runtime/compaction-history";
 import type { ActiveTurn } from "../../src/runtime/types";
@@ -142,7 +143,8 @@ test.each([false, true])("a summary started before progress advances is adopted 
     runtime.activeByRun.set(active.runId, active);
     await runtime.execute(active, "Inspect the request within the existing scope.", []);
     expect(inspections).toBe(3);
-    expect(requests).toHaveLength(4);
+    expect(requests).toHaveLength(rootTask ? 5 : 4);
+    if (rootTask) expect(JSON.stringify(requests[4].messages)).toContain(FINAL_REPLY_REMINDER);
     for (let i = 1; i < 3; i++) expect(requests[i].messages.slice(0, requests[i - 1].messages.length)).toEqual(requests[i - 1].messages);
     expect(JSON.stringify(requests[2])).toContain("Verified receipt revision 2");
     expect(signals).toHaveLength(1);

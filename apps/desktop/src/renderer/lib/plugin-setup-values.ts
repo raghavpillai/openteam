@@ -1,9 +1,9 @@
-import type { PluginSetupFieldView } from "@openteam/contracts";
+import type { PluginCatalogSetupFieldView } from "@openteam/contracts";
 import { validateValues } from "@openteam/plugin-sdk/configuration";
 
 /** Convert form input to declared types and include defaults in the saved values. */
 export function pluginSetupValues(
-  fields: readonly PluginSetupFieldView[],
+  fields: readonly PluginCatalogSetupFieldView[],
   inputs: Record<string, string>
 ) {
   return validateValues(

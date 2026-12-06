@@ -11,7 +11,7 @@ import { AttachmentStage } from "./attachment-stage";
 import { imageRowWidth, planImageRow } from "./attachment-visuals";
 import { protectedResourceUrl } from "../../lib/resource-url";
 
-export interface DisplayImage {
+interface DisplayImage {
   url: string;
   fileName?: string;
   mimeType?: string;

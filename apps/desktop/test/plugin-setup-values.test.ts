@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import type { PluginSetupFieldView } from "@openteam/contracts";
+import type { PluginCatalogSetupFieldView } from "@openteam/contracts";
 import { substituteConfiguration } from "@openteam/plugin-sdk/configuration";
 import { pluginSetupValues } from "../src/renderer/lib/plugin-setup-values";
 
-const fields: PluginSetupFieldView[] = [
+const fields: PluginCatalogSetupFieldView[] = [
   {
     key: "READ_ONLY",
     label: "Read-only access",
@@ -61,7 +61,7 @@ test("invalid typed setup values fail before Connect", () => {
 });
 
 test("required fields still validate and secret whitespace is preserved", () => {
-  const secret: PluginSetupFieldView[] = [
+  const secret: PluginCatalogSetupFieldView[] = [
     { key: "token", label: "Token", required: true, secret: true },
   ];
   expect(() => pluginSetupValues(secret, {})).toThrow("Token is required");

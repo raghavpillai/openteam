@@ -1,4 +1,4 @@
-import type { PluginSetupFieldView } from "@openteam/contracts";
+import type { PluginCatalogSetupFieldView } from "@openteam/contracts";
 import { cn } from "../../../lib/cn";
 
 export function PluginSetupFields({
@@ -6,7 +6,7 @@ export function PluginSetupFields({
   values,
   onChange,
 }: {
-  fields: readonly PluginSetupFieldView[];
+  fields: readonly PluginCatalogSetupFieldView[];
   values: Record<string, string>;
   onChange: (key: string, value: string) => void;
 }) {

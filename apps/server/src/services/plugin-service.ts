@@ -60,7 +60,10 @@ import { parseAuthMode } from "../auth-mode";
 // connection whose process was missing after a restart.
 const STOPPED_RUNTIME_MESSAGE = "Local runtime unavailable: MCP process is not connected. Reconnect to try again.";
 const COMPUTER_UNREACHABLE_MESSAGE = "Local runtime unavailable: The computer is not reachable. This reconnects when it is back.";
+/** A bot that misses a tool may list a remote account again after this long. */
 const REMOTE_TOOL_REFRESH_INTERVAL_MS = 60_000;
+/** The background check lists each ready remote account at most this often. */
+const REMOTE_TOOL_BACKGROUND_INTERVAL_MS = 5 * 60_000;
 const REMOTE_TOOL_REFRESH_TIMEOUT_MS = 10_000;
 
 const runAuthentication = async <A>(effect: Effect.Effect<A, Error>): Promise<A> => {
@@ -157,6 +160,7 @@ export class PluginService {
     if (computerFetch) {
       this.healthTimer = setInterval(() => {
         void this.refreshLocalConnections();
+        void this.refreshRemoteToolsInBackground();
       }, 15_000);
       this.healthTimer.unref();
     }
@@ -1541,11 +1545,12 @@ export class PluginService {
 
   /**
    * Remote MCP servers can change their tools without announcing it (a setting or an
-   * upgrade on their side). A bot that misses a tool asks for a fresh catalog, so list
-   * ready remote accounts again first. Each account is listed at most once a minute.
+   * upgrade on their side). The health check lists ready remote accounts every few
+   * minutes, and a bot that misses a tool asks for a fresh catalog, which lists them
+   * again if their last check is over a minute old.
    */
-  refreshRemoteTools = async (): Promise<void> => {
-    const checkedBefore = new Date(Date.now() - REMOTE_TOOL_REFRESH_INTERVAL_MS);
+  refreshRemoteTools = async (maxAgeMs = REMOTE_TOOL_REFRESH_INTERVAL_MS): Promise<void> => {
+    const checkedBefore = new Date(Date.now() - maxAgeMs);
     const connections = await this.prisma.pluginConnection.findMany({
       where: {
         transport: "http",
@@ -1579,6 +1584,19 @@ export class PluginService {
       }
     }));
   };
+
+  private remoteRefreshRunning = false;
+  private async refreshRemoteToolsInBackground(): Promise<void> {
+    if (this.remoteRefreshRunning) return;
+    this.remoteRefreshRunning = true;
+    try {
+      await this.refreshRemoteTools(REMOTE_TOOL_BACKGROUND_INTERVAL_MS);
+    } catch {
+      /* A transient database outage is retried on the next health check. */
+    } finally {
+      this.remoteRefreshRunning = false;
+    }
+  }
 
   private async refreshLocalConnections(): Promise<void> {
     if (this.healthCheckRunning) return;

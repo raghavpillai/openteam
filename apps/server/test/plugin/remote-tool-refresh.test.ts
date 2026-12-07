@@ -59,6 +59,15 @@ test("a catalog refresh lists ready remote accounts again, at most once a minute
     expect(authChecks).toEqual([remote]);
     expect(connection.toolSnapshot).toHaveLength(2);
     expect(claims).toHaveLength(3);
+
+    // The background check waits five minutes between listings; a missed tool waits one.
+    remote = [tool("t3_thread_read"), tool("t3_environment_links")];
+    connection = { ...connection, lastCheckedAt: new Date(Date.now() - 120_000) };
+    await (service as unknown as { refreshRemoteToolsInBackground(): Promise<void> }).refreshRemoteToolsInBackground();
+    expect(listed).toHaveLength(3);
+    connection = { ...connection, lastCheckedAt: new Date(Date.now() - 301_000) };
+    await (service as unknown as { refreshRemoteToolsInBackground(): Promise<void> }).refreshRemoteToolsInBackground();
+    expect(listed).toHaveLength(4);
   } finally {
     await service.close();
   }

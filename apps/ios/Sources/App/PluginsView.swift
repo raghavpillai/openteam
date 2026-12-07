@@ -337,7 +337,7 @@ struct PluginDetailView: View {
   }
   var body: some View {
     NativeForm {
-      if !isInstalled { FormStatus(operation: operation) }
+      if !isInstalled { FormStatus(operation: operation, progress: false) }
       Section {
         Text(plugin["description"].string)
         LabeledContent("Publisher", value: plugin["publisher"].string)
@@ -382,8 +382,10 @@ struct PluginDetailView: View {
           }
         }
         Section {
-          FormStatus(operation: operation)
-          Button("Uninstall plugin", role: .destructive) { Task { await uninstall() } }.disabled(operation.busy)
+          FormStatus(operation: operation, progress: false)
+          Button(role: .destructive) { Task { await uninstall() } } label: {
+            ProgressButtonLabel(title: "Uninstall plugin", busyTitle: "Uninstalling…", busy: operation.busy)
+          }.busyLocked(operation.busy)
         }
       } else {
         if !plugin["setupFields"].array.isEmpty {
@@ -396,7 +398,9 @@ struct PluginDetailView: View {
             }
           }
         }
-        Button("Install plugin") { Task { await install() } }.disabled(operation.busy)
+        Button { Task { await install() } } label: {
+          ProgressButtonLabel(title: "Install plugin", busyTitle: "Installing…", busy: operation.busy)
+        }.busyLocked(operation.busy)
       }
     }.scrollDismissesKeyboard(.interactively).navigationTitle(plugin["name"].string)
       .navigationBarTitleDisplayMode(.inline)

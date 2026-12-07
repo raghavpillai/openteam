@@ -29,7 +29,16 @@ export function ButtonLoadingIndicator({ size = 20 }: { size?: number }) {
     canvas.width = canvas.height = 1;
     const context = canvas.getContext("2d", { willReadFrequently: true });
     if (!context) return;
+    const control = element.closest("button, [role=menuitem]");
+    let disposed = false;
     const update = () => {
+      if (disposed) return;
+      // Width motion fades the control's ink in; read the settled color, not a mid-fade one.
+      const motion = control?.getAnimations().filter((animation) => animation.playState === "running");
+      if (motion?.length) {
+        void Promise.allSettled(motion.map((animation) => animation.finished)).then(update);
+        return;
+      }
       context.clearRect(0, 0, 1, 1);
       context.fillStyle = getComputedStyle(element).color;
       context.fillRect(0, 0, 1, 1);
@@ -42,7 +51,6 @@ export function ButtonLoadingIndicator({ size = 20 }: { size?: number }) {
       attributes: true,
       attributeFilter: ["data-theme", "class"],
     });
-    const control = element.closest("button, [role=menuitem]");
     if (control) {
       observer.observe(control, {
         attributes: true,
@@ -53,6 +61,7 @@ export function ButtonLoadingIndicator({ size = 20 }: { size?: number }) {
       control.addEventListener("transitionend", update);
     }
     return () => {
+      disposed = true;
       observer.disconnect();
       control?.removeEventListener("transitionend", update);
     };

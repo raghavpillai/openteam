@@ -54,9 +54,16 @@ import { cn } from "../../lib/cn";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
 import { showsGroupLabel } from "../../lib/group-chat-presentation";
 import {
+  clampSidebarWidth,
   COMPACT_SIDEBAR_WIDTH,
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  maxSidebarWidth,
   MIN_EXPANDED_SIDEBAR_WIDTH,
   moveSnappedSidebar,
+  normalizeSidebarWidth,
+  readSidebarWidth,
+  SIDEBAR_WIDTH_KEY,
   type SnappedSidebarResizeState,
 } from "../../lib/panel-resize";
 import {
@@ -2224,25 +2231,7 @@ function CompactSidebarContent({
   );
 }
 
-const SIDEBAR_WIDTH_KEY = "openteam:sidebar-width";
 const COMPACT_SIDEBAR_CONTENT_WIDTH = 130;
-const DEFAULT_SIDEBAR_WIDTH = 280;
-const MAX_SIDEBAR_WIDTH = 400;
-const maxSidebarWidth = () =>
-  Math.max(
-    DEFAULT_SIDEBAR_WIDTH,
-    Math.min(MAX_SIDEBAR_WIDTH, Math.round(window.innerWidth * 0.45))
-  );
-const clampSidebarWidth = (width: number) =>
-  Math.min(maxSidebarWidth(), Math.max(COMPACT_SIDEBAR_WIDTH, width));
-const normalizeSidebarWidth = (width: number) =>
-  width < MIN_EXPANDED_SIDEBAR_WIDTH ? COMPACT_SIDEBAR_WIDTH : clampSidebarWidth(width);
-const readSidebarWidth = () => {
-  const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
-  return normalizeSidebarWidth(
-    Number.isFinite(stored) && stored > 0 ? stored : DEFAULT_SIDEBAR_WIDTH
-  );
-};
 
 export const Sidebar = memo(function Sidebar({
   channels,

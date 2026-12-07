@@ -200,10 +200,13 @@ export const ConversationContent = ({
   overlayScrollbars = false,
   initialContentPending = false,
   warmLayout = false,
+  placeholder,
   ...props
 }: ComponentProps<typeof StickToBottom.Content> & {
   overlayScrollbars?: boolean;
   initialContentPending?: boolean;
+  /** Shown instead of the spinner until the first layout is ready. */
+  placeholder?: ReactNode;
   /** Rows were already measured here, so the first paint can show them. */
   warmLayout?: boolean;
 }) => {
@@ -221,11 +224,11 @@ export const ConversationContent = ({
     "",
     requiredStableFrames
   );
-  const loading = !layoutReady && (
+  const loading = !layoutReady && (placeholder ?? (
     <div className="pointer-events-none absolute inset-0 grid place-items-center" role="status" aria-label="Loading messages">
       <LoadingOrb aria-hidden />
     </div>
-  );
+  ));
   const layoutProps = {
     "aria-busy": !layoutReady,
     "aria-hidden": !layoutReady,

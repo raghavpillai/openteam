@@ -28,7 +28,7 @@ DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
 import { LoadingOrb } from "../ui/loading-orb";
 import { PluginPageStack } from "./plugins/plugin-page-stack";
-import { InstalledPluginsSummary,InstalledPluginsView,MarketplaceView } from "./plugins/marketplace-browse";
+import { InstalledPluginsSummary, InstalledPluginsSummarySkeleton, InstalledPluginsView, MarketplaceView } from "./plugins/marketplace-browse";
 import { openAutomaticPluginSignIn } from "./plugins/plugin-authorization";
 
 
@@ -407,7 +407,11 @@ export function PluginDialog({
             <div className="flex w-full items-center justify-between pr-8">
               <h1 tabIndex={-1} className="text-[16px] font-semibold">Marketplace</h1>
               <div className="flex items-center gap-3">
-                {data && <InstalledPluginsSummary data={data} onShowInstalled={() => setPage("installed")} />}
+                {data ? (
+                  <InstalledPluginsSummary data={data} onShowInstalled={() => setPage("installed")} />
+                ) : error ? null : (
+                  <InstalledPluginsSummarySkeleton />
+                )}
                 <DropdownMenu onOpenChange={isOpen => { if (isOpen) void loadPluginWorkspace().then(module => module.preloadPluginManagement()).catch(() => undefined); }}>
                   <DropdownMenuTrigger asChild>
                     <ButtonPrimitive type="button" className={secondaryButton} aria-label="Manage plugins">
@@ -452,7 +456,7 @@ export function PluginDialog({
             </ButtonPrimitive>
           </div>
         ) : null}
-        {data && page === "marketplace" && (
+        {page === "marketplace" && (data || !error) && (
           <MarketplaceView
             query={browseQuery}
             category={browseCategory}
@@ -478,7 +482,7 @@ export function PluginDialog({
             </div>
           }
         >
-          {!data && error ? null : !data ? (
+          {!data && (error || page === "marketplace") ? null : !data ? (
             <div
               role="status"
               aria-label="Loading plugins"

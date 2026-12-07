@@ -25,6 +25,8 @@ import { DesktopHeader } from "./components/openteam/desktop-header";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import { Sidebar } from "./components/openteam/sidebar";
 import { FirstRunShell } from "./components/openteam/first-run-shell";
+import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
+import { captureWorkspaceShape } from "./lib/workspace-shape-capture";
 import {
   clearLandingRow,
   LANDING_HOLD_MS,
@@ -1114,6 +1116,22 @@ export default function App() {
     document.addEventListener("keydown", closeOnEscape);
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [a2aExchange, closeA2AChat]);
+  // Remember the layout on screen for the next launch's skeleton: as the window hides or closes,
+  // and shortly after the conversation or roster settles.
+  const shapeReady = Boolean(snapshot) && !showSetup && !pendingBot && !landing && !a2aExchange;
+  useEffect(() => {
+    if (!shapeReady) return;
+    const capture = () => captureWorkspaceShape(selectedId ?? null);
+    const onHide = () => { if (document.visibilityState === "hidden") capture(); };
+    const settled = window.setTimeout(capture, 1500);
+    window.addEventListener("pagehide", capture);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.clearTimeout(settled);
+      window.removeEventListener("pagehide", capture);
+      document.removeEventListener("visibilitychange", onHide);
+    };
+  }, [shapeReady, selectedId, visibleChannels, sidebarLayout]);
   const directPerspectiveBotId =
     selected?.kind === "agent_dm"
       ? (a2aPerspectiveBotId.current ??
@@ -1252,15 +1270,7 @@ export default function App() {
     if (!onboardingFinished) {
       return <FirstRunShell onRetry={() => void refresh()} problem={problem} serverCheck />;
     }
-    return (
-      <main className="grid h-screen place-items-center bg-background text-foreground">
-        <div className="text-center">
-          <LoadingOrb aria-hidden className="mx-auto" size={28} />
-          <p className="mt-3 text-sm">Connecting to OpenTeam…</p>
-          {problem && <p className="mt-2 max-w-sm text-xs text-destructive">{problem}</p>}
-        </div>
-      </main>
-    );
+    return <WorkspaceSkeleton onRetry={() => void refresh()} problem={problem} />;
   }
 
   if (showSetup) {

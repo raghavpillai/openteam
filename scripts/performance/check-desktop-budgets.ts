@@ -146,7 +146,10 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // activity states for every avatar on screen; gaze and pokes stay lazy): 1,389,111.
 // v0.0.20: the persistent update queue shared with workspace update status measures
 // 1,399,867 B. The Updates and plugin detail panels remain dynamic entries.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_401_000);
+// The startup skeleton (the workspace's remembered layout drawn while the session, bundle and
+// snapshot load, then held in the transcript until it lays out): 1,409,698 B versus the same
+// main build's 1,399,740 B. Measuring the layout stays out of the entry bundle.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_411_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -396,7 +399,8 @@ const lazyBudgets: Record<string, number> = {
   // 69,096 with the web search stage's shared tint and five-step progress.
   signIn: 69_500,
   // 40,608 with Messages (#165); 62,814 with the shared Select (#187).
-  pluginSettings: 64_000,
+  // The loading Marketplace draws its remembered layout: 66,920 B versus 63,668 B on main.
+  pluginSettings: 67_000,
   pluginSettingsDetail: 30_000,
   pluginManagement: 38_000,
   skillImport: 100_000,

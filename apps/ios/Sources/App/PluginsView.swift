@@ -17,6 +17,10 @@ struct PluginListView: View {
   ]
   @State private var failure: String?
   @State private var loading = true
+  /// The catalog as it last loaded here, drawn redacted until this load arrives.
+  @State private var remembered: PluginCatalogShape?
+  private var showsSkeleton: Bool { loading && settings == .null && failure == nil }
+  private var rememberedShape: PluginCatalogShape? { remembered ?? PluginCatalogShape.read(server: store.server) }
   private func key(_ plugin: JSON) -> String {
     plugin["pluginKey"].string.isEmpty ? plugin["key"].string : plugin["pluginKey"].string
   }
@@ -55,12 +59,6 @@ struct PluginListView: View {
       catalogContent
     }.nativeCanvas().scrollDismissesKeyboard(.interactively)
       .floatingBar(edge: .top) { searchBar }
-      .overlay {
-        if loading && settings == .null {
-          LoadingOrb(label: "Loading plugins…")
-            .accessibilityIdentifier("plugins-loading")
-        }
-      }
       .navigationTitle("Plugins").navigationBarTitleDisplayMode(.inline)
       .navigationBarBackButtonHidden()
       .navigationDestination(item: $selected) { plugin in
@@ -99,7 +97,9 @@ struct PluginListView: View {
               if let first = settings["installs"].array.first {
                 PluginCatalogMark(plugin: first, fallback: settings["catalog"].array.first { key($0) == key(first) }, size: 20)
               }
-              Text("\(settings["installs"].array.count) installed").font(.system(size: 17))
+              Text("\(showsSkeleton ? rememberedShape?.installed ?? 0 : settings["installs"].array.count) installed")
+                .font(.system(size: 17))
+                .redacted(reason: showsSkeleton ? .placeholder : [])
             }
           }.accessibilityIdentifier("installed-plugins")
         }
@@ -118,6 +118,7 @@ struct PluginListView: View {
   }
   private var catalogContent: some View {
       LazyVStack(alignment: .leading, spacing: 0) {
+        if showsSkeleton { catalogSkeleton }
         if let failure {
           VStack(alignment: .leading, spacing: 10) {
             InlineFailure(message: failure)
@@ -127,14 +128,7 @@ struct PluginListView: View {
         ForEach(groups.indices, id: \.self) { index in
           let group = groups[index]
           if !group.plugins.isEmpty {
-            HStack {
-              Text(group.name).font(.system(size: 13)).foregroundStyle(NativePalette.faint)
-              Spacer()
-              if !installedOnly, query.isEmpty, category == "All" {
-                Button("View all") { category = group.name }
-                  .font(.system(size: 13)).foregroundStyle(NativePalette.muted)
-              }
-            }.padding(.horizontal, 4).padding(.top, 24).padding(.bottom, 8)
+            groupHeading(group.name, viewAll: !installedOnly && query.isEmpty && category == "All")
             ForEach(group.plugins, id: \.self) { plugin in
               pluginButton(plugin)
             }
@@ -152,6 +146,35 @@ struct PluginListView: View {
             .foregroundStyle(NativePalette.link).padding(.vertical, 24)
         }
       }.padding(.horizontal, 20).padding(.bottom, 20)
+  }
+  /// The sections and rows the catalog showed last time, in the real row layout, redacted.
+  @ViewBuilder private var catalogSkeleton: some View {
+    let shape = rememberedShape ?? .placeholder
+    ForEach(shape.groups.indices, id: \.self) { index in
+      let group = shape.groups[index]
+      VStack(alignment: .leading, spacing: 0) {
+        groupHeading(group.name, viewAll: true)
+        ForEach(group.rows.indices, id: \.self) { row in
+          let item = group.rows[row]
+          pluginRow(.object(["name": .string(item.name), "description": .string(item.description)]),
+            label: item.action, placeholder: true)
+        }
+      }
+    }
+    .redacted(reason: .placeholder).skeletonPulse()
+    .allowsHitTesting(false)
+    .accessibilityElement().accessibilityLabel("Loading plugins…")
+    .accessibilityIdentifier("plugins-loading")
+  }
+  private func groupHeading(_ name: String, viewAll: Bool) -> some View {
+    HStack {
+      Text(name).font(.system(size: 13)).foregroundStyle(NativePalette.faint)
+      Spacer()
+      if viewAll {
+        Button("View all") { category = name }
+          .font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+      }
+    }.padding(.horizontal, 4).padding(.top, 24).padding(.bottom, 8)
   }
   private func pluginButton(_ plugin: JSON) -> some View {
     Button { selected = installed(plugin) ?? plugin } label: { pluginRow(plugin) }
@@ -209,15 +232,21 @@ struct PluginListView: View {
     }) { return "Authorize" }
     return "Added"
   }
-  private func pluginRow(_ plugin: JSON) -> some View {
+  private func pluginRow(_ plugin: JSON, label: String? = nil, placeholder: Bool = false) -> some View {
     HStack(spacing: 16) {
-      PluginCatalogMark(plugin: plugin, fallback: nil, size: 40)
+      if placeholder {
+        // A plain tile: a remembered name must not bring back its brand artwork.
+        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(NativePalette.selection)
+          .frame(width: 40, height: 40)
+      } else {
+        PluginCatalogMark(plugin: plugin, fallback: nil, size: 40)
+      }
       VStack(alignment: .leading, spacing: 3) {
         Text(plugin["name"].string).font(.system(size: 17)).foregroundStyle(NativePalette.text)
         Text(plugin["description"].string).font(.system(size: 14))
           .foregroundStyle(NativePalette.muted).lineLimit(2)
       }.frame(maxWidth: .infinity, alignment: .leading)
-      let label = actionLabel(plugin)
+      let label = label ?? actionLabel(plugin)
       Text(label).font(.system(size: 14, weight: label == "Authorize" ? .medium : .regular))
         .foregroundStyle(label == "Authorize" ? Color.white : NativePalette.text)
         .padding(.horizontal, 13).frame(height: 32)
@@ -227,9 +256,30 @@ struct PluginListView: View {
   }
   func load() async {
     loading = true
-    do { settings = try await store.request("/api/v0/plugins"); failure = nil }
+    do {
+      settings = try await store.request("/api/v0/plugins"); failure = nil
+      rememberShape()
+    }
     catch { failure = UserFacingError.message(error) }
     loading = false
+  }
+  /// Remembers the plain browse view (every section, no search or filter) for the next opening.
+  private func rememberShape() {
+    guard !installedOnly, query.isEmpty, category == "All" else { return }
+    var budget = 40
+    let shape = PluginCatalogShape(
+      groups: groups.filter { !$0.plugins.isEmpty }.compactMap { group in
+        guard budget > 0 else { return nil }
+        let rows = group.plugins.prefix(budget).map { plugin in
+          PluginCatalogShape.Row(name: plugin["name"].string, description: plugin["description"].string,
+            action: actionLabel(plugin))
+        }
+        budget -= rows.count
+        return PluginCatalogShape.Group(name: group.name, rows: Array(rows))
+      },
+      installed: settings["installs"].array.count)
+    shape.save(server: store.server)
+    remembered = shape
   }
 }
 

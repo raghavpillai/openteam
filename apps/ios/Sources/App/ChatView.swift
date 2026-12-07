@@ -40,6 +40,9 @@ struct ChatView: View {
   @State private var didPositionHistory = false
   @State private var historyAvailable = false
   @State private var savedTranscriptAtOpen = false
+  /// Decided as the chat opens: without a saved transcript it shows skeleton bubbles while the
+  /// first page loads; a saved one keeps the brief spinner while its rows settle.
+  @State private var transcriptMissingAtOpen: Bool?
   @State private var awaitingNewerPage = false
   @State private var requestedInitialHistory = false
   private var hasLater: Bool { store.historyWindows[channel.id]?.hasLater == true }
@@ -109,10 +112,17 @@ struct ChatView: View {
         .overlay(alignment: .bottomTrailing) { latestButton }
       }
       if !didPositionHistory && !showsLoadError {
-        LoadingOrb(label: "Loading messages")
-          .accessibilityIdentifier("chat-loading").frame(maxWidth: .infinity, maxHeight: .infinity)
-          .offset(y: -20)
+        if transcriptMissingAtOpen == true {
+          ChatSkeletonBubbles().accessibilityIdentifier("chat-loading")
+        } else if transcriptMissingAtOpen == false {
+          LoadingOrb(label: "Loading messages")
+            .accessibilityIdentifier("chat-loading").frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(y: -20)
+        }
       }
+    }
+    .onAppear {
+      if transcriptMissingAtOpen == nil { transcriptMissingAtOpen = !store.hasCachedHistory(channel.id) }
     }
     .modifier(SystemConversationContext(channel: channel))
     .task(id: readTarget) {

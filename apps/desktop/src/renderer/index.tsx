@@ -4,6 +4,7 @@ import { Toaster } from "sonner";
 import { AuthGate } from "./components/openteam/auth-gate";
 import { DesktopUpdateDialog } from "./components/openteam/desktop-update-dialog";
 import { FirstRunShell, isFirstRun } from "./components/openteam/first-run-shell";
+import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
 import { installPerformanceMonitoring } from "./lib/performance";
 import { initializeTheme } from "./lib/theme";
 import { installWindowVisibility } from "./lib/window-visibility";
@@ -34,7 +35,7 @@ function Workspace() {
   if (loaded && "error" in loaded) throw loaded.error;
   // A first run keeps setup's empty frame up while the workspace loads (first-run-shell.tsx).
   if (!loaded && isFirstRun()) return <FirstRunShell serverCheck />;
-  if (!loaded) return <div className="grid h-dvh place-items-center text-sm text-foreground-secondary" role="status">Loading workspace…</div>;
+  if (!loaded) return <WorkspaceSkeleton />;
   const App = loaded.component;
   return <App />;
 }

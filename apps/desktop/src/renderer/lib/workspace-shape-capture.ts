@@ -1,4 +1,4 @@
-import { type ShapeBox, WORKSPACE_SHAPE_KEY, type WorkspaceShape } from "./workspace-shape";
+import { readWorkspaceShape, type ShapeBox, WORKSPACE_SHAPE_KEY, type WorkspaceShape } from "./workspace-shape";
 
 // Measures the workspace on screen for the next launch's skeleton (workspace-shape.ts). Kept out
 // of the startup bundle, which only reads what this writes.
@@ -25,10 +25,11 @@ function box(rect: DOMRect, origin: DOMRect, radius: number): ShapeBox {
   return [round(rect.left - origin.left), round(rect.top - origin.top), round(rect.width), round(rect.height), radius];
 }
 
-export function captureWorkspaceShape(channelId: string | null): void {
+/** Saves the layout on screen; returns whether its transcript had laid out. */
+export function captureWorkspaceShape(channelId: string | null): boolean {
   const aside = document.querySelector<HTMLElement>("[data-sidebar]");
   const main = document.querySelector<HTMLElement>("[data-workspace-main]");
-  if (!aside || !main) return;
+  if (!aside || !main) return false;
   const origin = aside.getBoundingClientRect();
   const footer = aside.querySelector(".sidebar-account-footer")?.getBoundingClientRect().top ?? origin.bottom;
   const sidebar: WorkspaceShape["sidebar"] = { selected: [], avatars: [], lines: [] };
@@ -63,7 +64,12 @@ export function captureWorkspaceShape(channelId: string | null): void {
     .filter(({ rect }) => rect.width && rect.top >= pane.top + 61 && rect.bottom <= composerTop);
   const last = visible.at(-1)?.rect;
   const from: "top" | "bottom" = last && composerTop - last.bottom < 140 ? "bottom" : "top";
-  const bubbles = visible.map(({ element, rect }) => {
+  // A transcript still loading has no bubbles yet; keep the ones last seen in this chat.
+  const settled = Boolean(active.querySelector('[data-chat-layout-ready="true"]'));
+  const previous = readWorkspaceShape();
+  const bubbles = !settled
+    ? previous?.channelId === channelId ? previous.bubbles : []
+    : visible.map(({ element, rect }) => {
     const side = rect.left + rect.width / 2 > pane.left + pane.width / 2 ? ("right" as const) : ("left" as const);
     return {
       side,
@@ -74,7 +80,7 @@ export function captureWorkspaceShape(channelId: string | null): void {
       height: round(rect.height),
       radius: getComputedStyle(element).borderRadius,
     };
-  });
+    });
   const shape: WorkspaceShape = {
     v: 1,
     channelId,
@@ -87,4 +93,5 @@ export function captureWorkspaceShape(channelId: string | null): void {
   } catch {
     // A full or blocked store only costs the next launch its remembered layout.
   }
+  return settled;
 }

@@ -1123,7 +1123,15 @@ export default function App() {
     if (!shapeReady) return;
     const capture = () => captureWorkspaceShape(selectedId ?? null);
     const onHide = () => { if (document.visibilityState === "hidden") capture(); };
-    const settled = window.setTimeout(capture, 1500);
+    // Once the roster or chat settles, and again until its transcript has laid out.
+    let attempts = 0;
+    let settled = 0;
+    const settle = () => {
+      settled = window.setTimeout(() => {
+        if (!capture() && ++attempts < 10) settle();
+      }, 1500);
+    };
+    settle();
     window.addEventListener("pagehide", capture);
     document.addEventListener("visibilitychange", onHide);
     return () => {

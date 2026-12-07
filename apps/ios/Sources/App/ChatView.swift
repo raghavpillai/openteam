@@ -113,7 +113,7 @@ struct ChatView: View {
       }
       if !didPositionHistory && !showsLoadError {
         if transcriptMissingAtOpen == true {
-          ChatSkeletonBubbles().accessibilityIdentifier("chat-loading")
+          ChatSkeletonBubbles().accessibilityIdentifier("chat-skeleton")
         } else if transcriptMissingAtOpen == false {
           LoadingOrb(label: "Loading messages")
             .accessibilityIdentifier("chat-loading").frame(maxWidth: .infinity, maxHeight: .infinity)

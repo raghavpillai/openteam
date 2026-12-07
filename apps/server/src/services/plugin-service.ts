@@ -60,6 +60,8 @@ import { parseAuthMode } from "../auth-mode";
 // connection whose process was missing after a restart.
 const STOPPED_RUNTIME_MESSAGE = "Local runtime unavailable: MCP process is not connected. Reconnect to try again.";
 const COMPUTER_UNREACHABLE_MESSAGE = "Local runtime unavailable: The computer is not reachable. This reconnects when it is back.";
+const REMOTE_TOOL_REFRESH_INTERVAL_MS = 60_000;
+const REMOTE_TOOL_REFRESH_TIMEOUT_MS = 10_000;
 
 const runAuthentication = async <A>(effect: Effect.Effect<A, Error>): Promise<A> => {
   const result = await Effect.runPromise(Effect.either(effect));
@@ -1536,6 +1538,47 @@ export class PluginService {
         "Complete the connection setup fields first"
       );
   }
+
+  /**
+   * Remote MCP servers can change their tools without announcing it (a setting or an
+   * upgrade on their side). A bot that misses a tool asks for a fresh catalog, so list
+   * ready remote accounts again first. Each account is listed at most once a minute.
+   */
+  refreshRemoteTools = async (): Promise<void> => {
+    const checkedBefore = new Date(Date.now() - REMOTE_TOOL_REFRESH_INTERVAL_MS);
+    const connections = await this.prisma.pluginConnection.findMany({
+      where: {
+        transport: "http",
+        status: "ready",
+        installation: { status: "installed" },
+        OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: checkedBefore } }],
+      },
+      include: { installation: true },
+    });
+    await Promise.all(connections.map(async (connection) => {
+      if (!connection.endpoint || deviceLinkDefinition(connection)) return;
+      // Claim this account's check first, so concurrent refreshes list it once.
+      const claimed = await this.prisma.pluginConnection.updateMany({
+        where: { id: connection.id, runtimeGeneration: connection.runtimeGeneration, status: "ready",
+          OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: checkedBefore } }] },
+        // Keep updatedAt: account edits fence on it, and a check is not an edit.
+        data: { lastCheckedAt: new Date(), updatedAt: connection.updatedAt },
+      });
+      if (!claimed.count) return;
+      try {
+        const tools = await Promise.race([
+          this.http.discover(connection.id, this.httpOptions(connection)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Tool refresh timed out")), REMOTE_TOOL_REFRESH_TIMEOUT_MS).unref()),
+        ]);
+        if (canonicalJson(tools) !== canonicalJson(connection.toolSnapshot))
+          await this.markReady(connection, tools, "connection.tools_changed");
+      } catch (error) {
+        // A rejected sign-in marks the account as needing sign-in. Anything else keeps
+        // the last known tools: the next call reports its own failure.
+        await this.transport.recoverHttpAuthorization(connection, error).catch(() => {});
+      }
+    }));
+  };
 
   private async refreshLocalConnections(): Promise<void> {
     if (this.healthCheckRunning) return;

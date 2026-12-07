@@ -23,6 +23,7 @@ Search
 } from "lucide-react";
 import { Accordion } from "radix-ui";
 import { lazy,Suspense,useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
+import { uniquePluginTools } from "../../lib/plugin-tools";
 import { api } from "../../client/openteam-api";
 import { cn } from "../../lib/cn";
 import { pluginSetupValues } from "../../lib/plugin-setup-values";
@@ -909,6 +910,8 @@ export function PluginDetail({
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
   const install = installFor(data, plugin.key);
   const connections = install?.connections ?? [];
+  const pluginTools = uniquePluginTools(connections);
+  const accountsWithTools = connections.filter(connection => connection.tools.length > 0).length;
   const setupConnection =
     connections.find((c) => c.id === setupRequest?.accountId && c.status !== "ready") ??
     connections.find((c) => !dismissedSetupIds.includes(c.id) && c.status !== "ready" && !c.configured);
@@ -1093,12 +1096,12 @@ export function PluginDetail({
           ) : null}
         </section>
       ) : null}
-      {connections.some(connection => connection.tools.length > 0) ? (
-        <DetailBlock count={connections.reduce((count, connection) => count + connection.tools.length, 0)} label="Tools" summary={`${connections.reduce((count, connection) => count + connection.tools.length, 0)} tools available`}>
-          {connections.flatMap(connection => connection.tools.map(tool => <div key={`${connection.id}:${tool.name}`} className="border-t border-foreground/[0.06] px-3.5 py-3">
-            <div className="flex items-center justify-between gap-3 text-[13px]"><span className="break-all">{tool.name}</span>{connections.length > 1 && <span className="shrink-0 text-[12px] text-foreground-secondary">{connection.alias}</span>}</div>
+      {pluginTools.length ? (
+        <DetailBlock count={pluginTools.length} label="Tools" summary={`${pluginTools.length} tools available`}>
+          {pluginTools.map(tool => <div key={tool.name} className="border-t border-foreground/[0.06] px-3.5 py-3">
+            <div className="flex items-center justify-between gap-3 text-[13px]"><span className="break-all">{tool.name}</span>{tool.aliases.length < accountsWithTools && <span className="shrink-0 text-[12px] text-foreground-secondary">{tool.aliases.join(", ")}</span>}</div>
             <p className="mt-1 text-[12px] leading-5 text-foreground-secondary">{tool.description}</p>
-          </div>))}
+          </div>)}
         </DetailBlock>
       ) : null}
       {plugin.connections.length ? (

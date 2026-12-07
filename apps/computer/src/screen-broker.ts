@@ -1,7 +1,7 @@
 import { ComputerControlStore, type ComputerControl } from "./screen/control-store";
 import { removeDesktopMemory } from "./desktop-memory";
 import { type ChildProcess } from "node:child_process";
-import { createWriteStream, renameSync, statSync, type WriteStream } from "node:fs";
+import { closeSync, openSync, renameSync, statSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { managedBrowserNetworkArguments } from "./browser-network";
 import { randomBytes } from "node:crypto";
@@ -990,24 +990,28 @@ export class ScreenBroker {
 const PROCESS_LOG_BYTES = 5 * 1024 * 1024;
 
 /** Appends a process's output to `path`, keeping at most one rotated `path.1` of the same size. */
-function appendToRotatingLog(stream: Readable | null, path: string): void {
+export function appendToRotatingLog(stream: Readable | null, path: string): void {
   if (!stream) return;
-  let out: WriteStream | null = null;
+  // Synchronous writes keep rotation ordered; diagnostics output is small.
+  let fd: number | null = null;
   let size = 0;
   const open = () => {
     try { size = statSync(path).size; } catch { size = 0; }
-    out = createWriteStream(path, { flags: "a", mode: 0o600 });
-    out.on("error", () => {});
+    try { fd = openSync(path, "a", 0o600); } catch { fd = null; }
+  };
+  const close = () => {
+    if (fd !== null) try { closeSync(fd); } catch {}
+    fd = null;
   };
   stream.on("data", (chunk: Buffer) => {
-    if (!out) open();
-    if (size + chunk.length > PROCESS_LOG_BYTES) {
-      out?.end();
+    if (fd === null) open();
+    if (size > 0 && size + chunk.length > PROCESS_LOG_BYTES) {
+      close();
       try { renameSync(path, `${path}.1`); } catch {}
       open();
     }
-    out?.write(chunk);
-    size += chunk.length;
+    if (fd === null) return;
+    try { writeSync(fd, chunk); size += chunk.length; } catch {}
   });
-  stream.once("close", () => out?.end());
+  stream.once("close", close);
 }

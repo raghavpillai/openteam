@@ -27,6 +27,7 @@ Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure ap
 | [T3 Code](t3-code/README.md) | Remote MCP, OAuth and bundled skills | Start coding work in T3 worktrees, follow results, and continue existing threads |
 | [Slack (managed)](slack/README.md) | Remote MCP, your Slack app's OAuth | Search channels, read threads, send messages, and work with canvases |
 | [Slack (stealth)](slack-stealth/README.md) | Packaged MCP, browser session | Search, read channels and threads, send messages, and add reactions |
+| [X](x/README.md) | Remote MCP, your X app's OAuth | Search posts, read timelines and mentions, look up accounts, follow news and trends, and manage bookmarks and lists |
 
 ## Create and test through the app
 
@@ -62,7 +63,7 @@ A package may declare `connector/server.ts`. Catalog generation bundles it as `c
 
 Provider behavior tests live in that package's `connector/test/`; shared contract and installation tests live in `test/`. The Google reference snapshots in `_shared/reference/` pin public interfaces for deliberate compatibility review. Check behavior beyond tool names: field defaults, reply MIME, binary integrity, pagination, error handling, account routing and notifications. Calendar's local model includes its license, pinned revision and checksums in `models/`. Installed package exports contain bundled JavaScript dependencies. A connector that declares managed native prerequisites downloads their pinned, verified archives on first connection; see the managed-runtime contract in [development documentation](../../docs/development/plugins.md). Registry exports of source-fetched plugins resolve their pinned source at installation.
 
-The Google connectors return large results in lossless pages through `read_result`; see [what bots can do](../../docs/integrations/google.md#what-bots-can-do). GitHub, Granola, Linear, Notion, Ramp and Slack (managed) connect to their provider's official MCP service with your own authorization.
+The Google connectors return large results in lossless pages through `read_result`; see [what bots can do](../../docs/integrations/google.md#what-bots-can-do). GitHub, Granola, Linear, Notion, Ramp, Slack (managed) and X connect to their provider's official MCP service with your own authorization.
 
 For packaged browser OAuth, declare `oauth.authorizationServer` (`issuer`, `authorizationUrl`, `tokenUrl`), `oauth.registration: "manual"`, and `oauth.accessTokenEnv`. The server performs PKCE authorization and refresh, stores credentials in the user's database, and sends only the access token to the named environment variable. The computer needs no OAuth callback listener, client secret, or refresh token.
 

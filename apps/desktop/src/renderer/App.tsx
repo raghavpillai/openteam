@@ -163,6 +163,7 @@ export default function App() {
     detachedMessageIds,
     capabilities,
     error,
+    liveConnected,
     refresh,
     mutate,
     clearSearchContext,
@@ -1339,6 +1340,7 @@ export default function App() {
             onSelect={selectSidebarChannel}
             pendingBot={pendingBot}
             preferences={sidebarPreferences}
+            serverConnection={liveConnected ? "connected" : "reconnecting"}
             selectedId={
               pendingBot || landing
                 ? null

@@ -101,6 +101,7 @@ export function useOpenTeam() {
     useState<ReadonlySet<string>>(EMPTY_MESSAGE_IDS);
   const detachedMessageIdsRef = useRef<ReadonlySet<string>>(EMPTY_MESSAGE_IDS);
   const [error, setError] = useState<string | null>(null);
+  const [liveConnected, setLiveConnected] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [capabilities, setCapabilities] = useState<ClientCapabilities>(CLIENT_CAPABILITIES);
   const [historyRevision, setHistoryRevision] = useState(0);
@@ -1036,6 +1037,7 @@ export function useOpenTeam() {
       onHealthChange: (healthy) => {
         streamHealthy = healthy;
         setDesktopSendLiveTransportHealthy(healthy);
+        setLiveConnected(healthy);
         setError(healthy ? null : "Live updates are reconnecting");
       },
     });
@@ -1149,6 +1151,7 @@ export function useOpenTeam() {
     detachedMessageIds,
     capabilities,
     error,
+    liveConnected,
     refreshing,
     refresh,
     mutate,

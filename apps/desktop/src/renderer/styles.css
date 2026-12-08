@@ -1480,6 +1480,48 @@ textarea,
     transform 440ms var(--footer-spring);
 }
 
+/* The footer names the server; the dot is its live connection. */
+.sidebar-account-avatar { position: relative; }
+.sidebar-server-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 17px;
+}
+.sidebar-server-label > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.sidebar-server-detail {
+  color: var(--foreground-tertiary);
+  font-size: 12px;
+  line-height: 15px;
+}
+.sidebar-server-status {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #a3a3a3;
+  box-shadow: 0 0 0 2px var(--sidebar);
+  transition: background-color 240ms ease-out;
+}
+.sidebar-server-status[data-status="connected"] { background: #22c55e; }
+.sidebar-server-status[data-status="unreachable"] { background: #ef4444; }
+.sidebar-server-status[data-status="reconnecting"] {
+  background: #f59e0b;
+  animation: sidebar-server-reconnecting 1.6s ease-in-out infinite;
+}
+:root[data-theme="dark"] .sidebar-server-status { background: #737373; }
+:root[data-theme="dark"] .sidebar-server-status[data-status="connected"] { background: #4ade80; }
+:root[data-theme="dark"] .sidebar-server-status[data-status="reconnecting"] { background: #fbbf24; }
+:root[data-theme="dark"] .sidebar-server-status[data-status="unreachable"] { background: #f87171; }
+@keyframes sidebar-server-reconnecting {
+  50% { opacity: 0.45; }
+}
+
 .sidebar-connect-apps {
   position: absolute;
   z-index: 1;
@@ -1643,6 +1685,7 @@ textarea,
   .sidebar-connect-logo {
     transition: none;
   }
+  .sidebar-server-status { animation: none; transition: none; }
 }
 
 @keyframes sidebar-collapsible-open {

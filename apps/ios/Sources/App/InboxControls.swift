@@ -136,17 +136,53 @@ struct MarketplaceShortcut: View {
   }
 }
 
-/// The expanded sidebar uses the reference's smaller account disc; it has no outer glass button.
-struct SidebarAccountMark: View {
-  var name: String
-  private var initials: String {
-    String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased()
+/// The inbox shows the server in place of the account (an OpenTeam server has one account), with
+/// a dot for its connection. The expanded sidebar draws it without an outer glass button.
+struct ServerMark: View {
+  var connection: ServerConnection
+  var size: CGFloat = SidebarMetrics.accountSize
+  /// The expanded sidebar's disc sits on material; the toolbar and rail discs use a flat tint.
+  var material = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var dimmed = false
+  private var dotColor: Color {
+    switch connection {
+    case .connected: NativePalette.color("22C55E", "4ADE80")
+    case .reconnecting: NativePalette.color("F59E0B", "FBBF24")
+    case .connecting: NativePalette.color("A3A3A3", "737373")
+    }
   }
   var body: some View {
-    Text(initials.isEmpty ? "OT" : initials).font(.system(size: 13, weight: .semibold))
-      .foregroundStyle(NativePalette.muted).frame(width: SidebarMetrics.accountSize, height: SidebarMetrics.accountSize)
-      .background(NativePalette.color("E5E5E8", "2D2C31").opacity(0.75), in: Circle())
-      .background(.ultraThinMaterial, in: Circle())
+    let dot = (size * 0.3).rounded()
+    Image(systemName: "server.rack")
+      .font(.system(size: size * 0.42, weight: .regular))
+      .foregroundStyle(NativePalette.muted)
+      .frame(width: size, height: size)
+      .background {
+        if material {
+          Circle().fill(NativePalette.color("E5E5E8", "2D2C31").opacity(0.75))
+            .background(.ultraThinMaterial, in: Circle())
+        } else {
+          Circle().fill(NativePalette.muted.opacity(0.13))
+        }
+      }
+      .overlay(alignment: .bottomTrailing) {
+        Circle().fill(dotColor).frame(width: dot, height: dot)
+          .opacity(dimmed ? 0.45 : 1)
+          .padding(1.5).background(Circle().fill(NativePalette.background))
+          .offset(x: 2, y: 2)
+          .accessibilityIdentifier("server-connection-dot")
+      }
+      .animation(.easeOut(duration: 0.24), value: connection)
+      .task(id: connection) {
+        dimmed = false
+        // Reconnecting breathes like the desktop dot; other states hold still.
+        guard connection == .reconnecting, !reduceMotion else { return }
+        while !Task.isCancelled {
+          withAnimation(.easeInOut(duration: 0.8)) { dimmed.toggle() }
+          try? await Task.sleep(for: .milliseconds(800))
+        }
+      }
       .accessibilityHidden(true)
   }
 }

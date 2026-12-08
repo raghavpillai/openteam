@@ -65,6 +65,15 @@
         "main",
         "executor"
       ]
+    },
+    {
+      "name": "home-assistant-device-control",
+      "description": "Read before turning Home Assistant devices on or off or changing their settings, and before telling the user whether a command worked.",
+      "path": "skills/home-assistant-device-control",
+      "agents": [
+        "main",
+        "executor"
+      ]
     }
   ]
 }

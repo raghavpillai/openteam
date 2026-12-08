@@ -35,4 +35,4 @@ The server doesn't send notifications either, so Bots can't react on their own w
 
 ## Sources
 
-The `home-assistant-best-practices` skill and its references come unchanged from [homeassistant-ai/skills](https://github.com/homeassistant-ai/skills) under the MIT license in `LICENSE`. This is an OpenTeam integration and isn't affiliated with the Open Home Foundation.
+The `home-assistant-best-practices` skill and its references come unchanged from [homeassistant-ai/skills](https://github.com/homeassistant-ai/skills) under the MIT license in `LICENSE`. OpenTeam wrote the `home-assistant-device-control` skill, which has Bots wait for a device to report its new state before saying whether a command worked. This is an OpenTeam integration and isn't affiliated with the Open Home Foundation.

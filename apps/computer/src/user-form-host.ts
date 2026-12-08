@@ -95,12 +95,41 @@ export function formVaultKey(field: UserFormField, domain?: string): string | nu
 
 /** Only this host store sees submitted values. Encrypted state and its key are
  * private supervisor files, outside the agent UID's readable filesystem. */
+/** Longest one browser call may hold the form queue. A fill takes well under a second. */
+const QUEUED_BROWSER_CALL_MS = 20_000;
+
 export class UserFormHost {
   private chain: Promise<unknown> = Promise.resolve();
   constructor(
     private readonly directory: string,
-    private readonly browser: (botId: string) => Promise<FormBrowser>
+    private readonly browser: (botId: string) => Promise<FormBrowser>,
+    private readonly queuedBrowserCallMs = QUEUED_BROWSER_CALL_MS
   ) {}
+
+  /** The bot's browser for work done while holding the queue, which every bot's turn start and
+   * end waits on. A call that does not answer in time fails, and so does every call after it,
+   * so a page that has stopped answering cannot hold the queue. */
+  private async queuedBrowser(botId: string): Promise<FormBrowser> {
+    let stopped = false;
+    const limited = <T>(call: () => Promise<T>): Promise<T> => {
+      const unanswered = () => new Error("The browser did not answer in time");
+      if (stopped) return Promise.reject(unanswered());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      return Promise.race([
+        call(),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => { stopped = true; reject(unanswered()); }, this.queuedBrowserCallMs); }),
+      ]).finally(() => clearTimeout(timer));
+    };
+    const browser = await limited(() => this.browser(botId));
+    return {
+      prepare: (form) => limited(() => browser.prepare(form)),
+      rebind: browser.rebind && ((binding, form) => limited(() => browser.rebind!(binding, form))),
+      fill: (binding, field, value) => limited(() => browser.fill(binding, field, value)),
+      submit: (binding, field) => limited(() => browser.submit(binding, field)),
+      snapshot: (binding) => limited(() => browser.snapshot(binding)),
+      canSave: browser.canSave && ((binding, field) => limited(() => browser.canSave!(binding, field))),
+    };
+  }
 
   private async state<T>(
     action: (state: FormState, checkpoint: () => Promise<void>) => Promise<T>
@@ -287,7 +316,8 @@ export class UserFormHost {
       const values = validateUserFormValues(saved.form, rawValues);
       saved.processing = true;
       await checkpoint();
-      const receipt = await this.fill(formId, saved, values, false);
+      const browser = saved.binding ? await this.queuedBrowser(botId).catch(() => undefined) : undefined;
+      const receipt = await this.fill(formId, saved, values, false, browser);
       delete saved.processing;
       if (saveToVault)
         for (const field of saved.form.fields) {
@@ -296,11 +326,7 @@ export class UserFormHost {
           if (
             field.target &&
             (!saved.binding ||
-              !(await (
-                await this.browser(botId)
-              )
-                .canSave?.(saved.binding, field)
-                .catch(() => false)))
+              !(await browser?.canSave?.(saved.binding, field).catch(() => false)))
           )
             continue;
           if (key && typeof value === "string" && value.trim() && value.length <= 1024) {
@@ -379,8 +405,8 @@ export class UserFormHost {
       const original = saved.form;
       saved.form = { ...original, fields, submitAfterFill: false };
       // A remap explicitly binds new targets on the same consented host.
-      if (saved.binding) {
-        const browser = await this.browser(botId);
+      const browser = saved.binding ? await this.queuedBrowser(botId) : undefined;
+      if (saved.binding && browser) {
         if (browser.rebind) {
           try { saved.binding = await browser.rebind(saved.binding, saved.form); }
           catch {
@@ -391,7 +417,7 @@ export class UserFormHost {
           saved.binding = { ...saved.binding, documentId: undefined, fieldDocuments: undefined };
         } else delete saved.binding.url; // Legacy/mock adapters without document binding.
       }
-      const receipt = await this.fill(formId, saved, held, true);
+      const receipt = await this.fill(formId, saved, held, true, browser);
       saved.form = original;
       delete saved.remapProcessing;
       receipt.fields.push(...dropped.map((id) => ({ id, status: "dropped" as const })));
@@ -442,7 +468,8 @@ export class UserFormHost {
     formId: string,
     saved: SavedForm,
     values: UserFormValues,
-    remap: boolean
+    remap: boolean,
+    browser: FormBrowser | undefined
   ): Promise<UserFormReceipt> {
     const receipt: UserFormReceipt = {
       formId,
@@ -452,8 +479,6 @@ export class UserFormHost {
       submitAttempted: false,
       submitSucceeded: false,
     };
-    let browser: FormBrowser | undefined;
-    if (saved.binding) browser = await this.browser(saved.botId).catch(() => undefined);
     const held: UserFormValues = Object.create(null);
     for (const field of saved.form.fields) {
       const value = values[field.id];

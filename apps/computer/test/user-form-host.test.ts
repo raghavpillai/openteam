@@ -189,3 +189,19 @@ test("a form's page check does not hold up any bot's turn start or end", async (
   expect((await second).fields.map((field) => field.id)).toEqual(["email"]);
   await expect(f.host.prepare("other", "form", form)).rejects.toThrow("Form is unavailable");
 });
+
+test("a page that stops answering during a fill does not hold the queue every bot's turns wait on", async () => {
+  const f = await fixture();
+  const host = new UserFormHost(f.root, async () => f.browser, 100);
+  await host.prepare("bot", "form", form);
+  let fills = 0;
+  f.browser.fill = () => { fills++; return new Promise(() => {}); };
+  const soon = <T>(work: Promise<T>, ms: number) => Promise.race([work, Bun.sleep(ms).then(() => "pending" as const)]);
+  const receipt = await soon(host.submit("bot", "form", { email: "alice@example.com", password: "SECRET-TEST" }), 5_000);
+  if (receipt === "pending") throw new Error("the submit was still pending after 5 s");
+  // The first fill is given up on; nothing more is asked of a browser that has stopped answering.
+  expect(fills).toBe(1);
+  expect(receipt.fields.map((field) => field.status)).toEqual(["held", "held"]);
+  expect(receipt.fillFailureKinds).toEqual({ email: "fill_op_failed", password: "fill_op_failed" });
+  expect(await soon(host.beginTurn("other", "run").then(() => "done" as const), 2_000)).toBe("done");
+});

@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrowserUseSession } from "../../src/browser/use";
 import { recoverErrorPage } from "../../src/browser/reference-driver";
-import { realBrowserTest, text } from "./real-browser";
+import { UserFormHost } from "../../src/user-form-host";
+import { formAdapter, realBrowserTest, text } from "./real-browser";
 
 const FORM = {
   title: "Code", instruction: "Enter the code", domain: "127.0.0.1",
@@ -35,6 +36,8 @@ async function withDesktopBrowser(run: (s: {
   crashWork: () => Promise<void>;
   /** Leaves the background tab's page alive but stuck in a script, so it answers nothing. */
   hangBackground: () => Promise<void>;
+  /** The same for the tab the bot works in. */
+  hangWork: () => Promise<void>;
   /** Starts a download in the work tab from outside the browser tools, like a desktop click. */
   download: () => Promise<void>;
 }) => Promise<void>) {
@@ -81,14 +84,16 @@ async function withDesktopBrowser(run: (s: {
         }));
       } finally { socket.close(); }
     };
+    const hang = async (path: string) => {
+      await command(path, "Runtime.evaluate", { expression: "setTimeout(() => { for (;;) {} }, 100)" }, (message) => message.id === 2);
+      await Bun.sleep(500);
+    };
     await run({
       session, endpoint, work,
       crashBackground: () => command("/mail", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
       crashWork: () => command("/work", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
-      hangBackground: async () => {
-        await command("/mail", "Runtime.evaluate", { expression: "setTimeout(() => { for (;;) {} }, 100)" }, (message) => message.id === 2);
-        await Bun.sleep(500);
-      },
+      hangBackground: () => hang("/mail"),
+      hangWork: () => hang("/work"),
       download: async () => {
         await command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }, (message) => message.id === 2);
         for (let attempt = 0; attempt < 100 && !await Bun.file(join(downloads, "report.csv")).exists(); attempt++) await Bun.sleep(100);
@@ -154,5 +159,20 @@ realBrowserTest("a background tab that has stopped answering does not hold up th
     expect(text(await within(30_000, "browser_navigate after a download", session.execute("browser_navigate", { url: `${work}?again` })))).toContain("report.csv");
     const [binding] = await within(30_000, "finding the form's tab", session.formPages(FORM.domain));
     expect((await within(30_000, "checking the form's fields", session.prepareForm(binding!, FORM))).reachable).toEqual(["otp"]);
+  });
+}, 150_000);
+
+realBrowserTest("a form page that stops answering before the user submits does not hold up other bots", async () => {
+  await withDesktopBrowser(async ({ session, hangWork }) => {
+    const root = await mkdtemp(join(tmpdir(), "openteam-dead-tab-forms-"));
+    try {
+      const host = new UserFormHost(root, async () => formAdapter(session), 2_000);
+      await within(30_000, "showing the form", host.prepare("travel", "form", FORM));
+      await hangWork();
+      const receipt = await within(30_000, "submitting the form", host.submit("travel", "form", { otp: "123456" }));
+      expect(receipt.fields).toEqual([{ id: "otp", status: "held" }]);
+      await within(5_000, "another bot's turn start", host.beginTurn("chief", "run"));
+      await within(5_000, "another bot's turn end", host.endTurn("chief", "run"));
+    } finally { await rm(root, { recursive: true, force: true }).catch(() => {}); }
   });
 }, 150_000);

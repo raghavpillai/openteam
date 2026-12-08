@@ -211,15 +211,17 @@ export function PluginDialog({
   }, [open]);
 
   const mutate = useCallback(
-    async (key: string, action: () => Promise<unknown>) => {
+    async (key: string, action: () => Promise<unknown>, refreshCatalog = true) => {
       if (mutating.current) return false;
       mutating.current = true;
       setBusy(key);
       setError(null);
       try {
         await action();
-        await refresh();
-        window.dispatchEvent(new Event("openteam:plugins-changed"));
+        if (refreshCatalog) {
+          await refresh();
+          window.dispatchEvent(new Event("openteam:plugins-changed"));
+        }
         return true;
       } catch (cause) {
         await refresh().catch(() => undefined);
@@ -552,6 +554,12 @@ export function PluginDialog({
                 });
               }}
               onAuthenticate={authenticateConnection}
+              onCheckAccount={(connection) =>
+                void mutate(connection.id, async () => {
+                  const status = await api.checkPluginAccount(connection.id);
+                  setData(current => current ? mergePluginConnectionStatuses(current, { connections: [status] }) : current);
+                }, false)
+              }
               onCancelAuthentication={cancelAuthentication}
               onConfigureToken={(connection, token) =>
                 void mutate(connection.id, async () => {

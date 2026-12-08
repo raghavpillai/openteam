@@ -295,13 +295,14 @@ export class PluginTransport {
       runtimeGeneration?: number;
     },
     toolName: string,
-    args: unknown
+    args: unknown,
+    signal?: AbortSignal
   ): Promise<unknown> {
     try {
       const result =
         connection.transport === "stdio"
-          ? await this.callStdio(connection, toolName, args)
-          : await this.callHttp(connection, toolName, args);
+          ? await this.callStdio(connection, toolName, args, signal)
+          : await this.callHttp(connection, toolName, args, signal);
       return boundPluginResult(await this.redactValue(result, connection));
     } catch (error) {
       throw await this.redactError(error, connection);
@@ -359,6 +360,7 @@ export class PluginTransport {
         credentials: toJson({ ...credentials, oauth }),
         runtimeGeneration: { increment: 1 },
         status: "needs_auth",
+        accountIdentity: null,
         statusMessage: new OAuthReauthorizationRequiredError().message,
         lastCheckedAt: new Date(),
       } });
@@ -521,6 +523,7 @@ export class PluginTransport {
                 credentials: toJson({ ...credentials, oauth: failedOAuth }),
                 runtimeGeneration: { increment: 1 },
                 status: "needs_auth",
+                accountIdentity: null,
                 statusMessage: error.message,
                 lastCheckedAt: new Date(),
               },

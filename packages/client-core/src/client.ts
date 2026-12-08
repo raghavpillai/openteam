@@ -45,6 +45,7 @@ import type {
   InferenceTestResult,
   MessageDeliveryStatusView,
   PluginConnectionStatusesView,
+  PluginConnectionStatusView,
   PluginSettingsView,
   ReactToChannelMessageInput,
   ReactToChannelMessageView,
@@ -304,6 +305,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       transport.request<{ result: unknown }>(
         `/api/v0/plugin-connections/${encodeURIComponent(id)}/test`,
         { method: "POST", body: JSON.stringify(input) }
+      ),
+    checkPluginAccount: (id: string) =>
+      transport.request<PluginConnectionStatusView>(
+        `/api/v0/plugin-connections/${encodeURIComponent(id)}/check-account`,
+        { method: "POST" }
       ),
     pluginManagement: () => transport.request<PluginManagementView>("/api/v0/plugin-management"),
     pluginConfiguration: (id: string) =>

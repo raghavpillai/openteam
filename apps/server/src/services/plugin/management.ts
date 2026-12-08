@@ -572,6 +572,7 @@ export class PluginManagement {
                 endpoint: compatible ? account.endpoint : connector.endpoint,
                 configuration: toJson(configuration),
                 runtimeGeneration: { increment: 1 },
+                accountIdentity: null,
                 ...(!compatible
                   ? {
                       credentials: {},

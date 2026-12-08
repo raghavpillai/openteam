@@ -21,6 +21,7 @@ import { OAuthReauthorizationRequiredError } from "../plugins/packaged-oauth";
 import { OpenTeamMarketplaceSource } from "../plugins/openteam-marketplace";
 import { PluginManagement } from "./plugin/management";
 import { PluginConfiguration } from "./plugin/configuration";
+import { accountIdentityCheck, readAccountIdentity } from "./plugin/account-details";
 import {
   assertComputerMcpRuntime,
   fieldsForConnector,
@@ -471,6 +472,43 @@ export class PluginService {
       return { result };
     });
 
+  checkAccount = (connectionId: string) =>
+    serviceEffect(async () => {
+      const connection = await this.connectionOrThrow(connectionId);
+      if (connection.status !== "ready" || connection.installation.status !== "installed")
+        throw new ApiError(409, "plugin_connection_not_ready", "Connect this account before checking its identity.");
+
+      const { pluginKey, manifest } = connection.installation;
+      const check = accountIdentityCheck(pluginKey, connection, definitionFromManifest(manifest));
+      if (!check)
+        throw new ApiError(409, "plugin_account_check_unavailable", "This connection does not offer an account check.");
+
+      const args = check.args ?? {};
+      if (check.inputSchema) validateJsonSchema(check.inputSchema, args);
+      const result = await this.transport.testConnection(connection, check.name, args, AbortSignal.timeout(8_000)).catch(() => {
+        throw new ApiError(502, "plugin_account_check_failed", "Could not check this account. Try again.");
+      });
+      const identity = readAccountIdentity(pluginKey, result);
+      if (!identity)
+        throw new ApiError(502, "plugin_account_check_failed", "The provider did not return an account identity.");
+
+      const saved = await this.prisma.pluginConnection.updateMany({
+        where: {
+          id: connectionId,
+          status: "ready",
+          connectedAt: connection.connectedAt,
+          runtimeGeneration: connection.runtimeGeneration,
+          installation: { status: "installed" },
+        },
+        data: { accountIdentity: identity },
+      });
+      if (!saved.count)
+        throw new ApiError(409, "plugin_connection_changed", "The connection changed. Check the current account again.");
+      const { connections: [status] } = await runAuthentication(this.pollConnectionStatuses([connectionId]));
+      if (!status) throw new ApiError(404, "connection_not_found", "Connection not found");
+      return status;
+    });
+
   configure = (connectionId: string, input: ConfigurePluginConnectionInput) =>
     this.configuration.save(connectionId, {
       values: {
@@ -582,6 +620,7 @@ export class PluginService {
         data: {
           credentials: toJson(next),
           runtimeGeneration: { increment: 1 },
+          accountIdentity: null,
           status: "needs_auth",
           statusMessage: desktop?.mode === "manual" ? "Approve access in your browser, then paste the complete callback URL into OpenTeam." : "Waiting for authorization in your browser.",
           lastCheckedAt: new Date(),
@@ -950,6 +989,7 @@ export class PluginService {
       data: {
         credentials: toJson({ ...clearDeviceLinkState(connection.credentials), deviceLink: stored }),
         status: "needs_auth",
+        accountIdentity: null,
         statusMessage: "Scan the code with your phone to link this account.",
         toolSnapshot: toJson(tools),
         lastCheckedAt: new Date(),
@@ -1078,6 +1118,7 @@ export class PluginService {
           credentials: toJson(credentials),
           status: "needs_auth",
           connectedAt: null,
+          accountIdentity: null,
           statusMessage: expired
             ? "The code expired. Connect again for a new code."
             : interrupted
@@ -1134,6 +1175,7 @@ export class PluginService {
           credentials: toJson(clearDeviceLinkState(current.credentials)),
           status: "disconnected",
             statusMessage: null,
+          accountIdentity: null,
             connectedAt: null,
             runtimeGeneration: { increment: 1 },
           },
@@ -1302,7 +1344,7 @@ export class PluginService {
       const credentials = { ...clearDeviceLinkState(current.credentials), stateRemovalPending: true };
       return tx.pluginConnection.update({ where: { id: connectionId }, data: {
         runtimeGeneration: { increment: 1 }, credentials: toJson(credentials),
-        status: "disconnected", connectedAt: null,
+        status: "disconnected", connectedAt: null, accountIdentity: null,
       } });
     });
     await this.stopRuntime(connectionId, connection.transport, removing.runtimeGeneration);

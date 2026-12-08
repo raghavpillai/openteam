@@ -61,6 +61,8 @@ export class PluginConnectors {
         }),
         status: "disconnected",
         statusMessage: null,
+        accountIdentity: null,
+        runtimeGeneration: { increment: 1 },
       },
     });
     await this.http.close(match.id);

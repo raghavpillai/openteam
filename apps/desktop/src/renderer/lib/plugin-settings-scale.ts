@@ -14,6 +14,7 @@ const mergeConnectionStatus = (
     revision: status.revision,
     status: status.status,
     statusMessage: status.statusMessage,
+    accountDetails: status.accountDetails ?? connection.accountDetails,
     deviceLink: status.deviceLink ?? null,
     authorizationUrl: status.authorizationUrl,
     authorizationExpiresAt: status.authorizationExpiresAt,

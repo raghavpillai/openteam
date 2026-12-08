@@ -775,7 +775,16 @@ export interface PluginDeviceLinkView {
   instructions: string;
 }
 
+export interface PluginAccountDetailsView {
+  method: string;
+  configuredTarget?: string;
+  verifiedIdentity?: string;
+  verifiedDestination?: string;
+  canCheck?: boolean;
+}
+
 export interface PluginConnectionView {
+  accountDetails?: PluginAccountDetailsView;
   deviceLink?: PluginDeviceLinkView | null;
   id: string;
   revision: string;
@@ -837,6 +846,7 @@ export interface PluginSettingsView {
 }
 
 export interface PluginConnectionStatusView {
+  accountDetails?: PluginAccountDetailsView;
   deviceLink?: PluginDeviceLinkView | null;
   oauthCallbackMode?: PluginConnectionView["oauthCallbackMode"];
   setupPhase?: PluginConnectionView["setupPhase"];

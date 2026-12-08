@@ -53,6 +53,7 @@ Some installed plugins include skills and runtime instructions. These load for a
 | [Google Docs](../../packages/plugins/google-docs/README.md) | 1: `google-docs` |
 | [Google Sheets](../../packages/plugins/google-sheets/README.md) | 1: `google-sheets` |
 | [Google Slides](../../packages/plugins/google-slides/README.md) | 1: `google-slides` |
+| [Home Assistant](../../packages/plugins/home-assistant/README.md) | 1: `home-assistant-best-practices` |
 | [T3 Code](../../packages/plugins/t3-code/README.md) | 3: `t3-code`, `t3-threads`, and `t3-setup` |
 | [X](../../packages/plugins/x/README.md) | 1: `x-api` |
 

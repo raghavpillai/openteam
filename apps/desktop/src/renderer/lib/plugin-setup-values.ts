@@ -27,3 +27,15 @@ export function pluginSetupValues(
     )
   );
 }
+
+/**
+ * Values for a token setup that also declares other fields, such as an MCP URL,
+ * so the token is saved together with them. Returns null for a token-only setup.
+ */
+export function tokenSetupValues(
+  fields: readonly PluginCatalogSetupFieldView[],
+  inputs: Record<string, string>
+) {
+  if (!fields.some((field) => field.key !== "token")) return null;
+  return pluginSetupValues(fields, { ...inputs, token: inputs.token?.trim() ?? "" });
+}

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import type { PluginCatalogSetupFieldView } from "@openteam/contracts";
 import { substituteConfiguration } from "@openteam/plugin-sdk/configuration";
-import { pluginSetupValues } from "../src/renderer/lib/plugin-setup-values";
+import { pluginSetupValues, tokenSetupValues } from "../src/renderer/lib/plugin-setup-values";
 
 const fields: PluginCatalogSetupFieldView[] = [
   {
@@ -66,4 +66,17 @@ test("required fields still validate and secret whitespace is preserved", () => 
   ];
   expect(() => pluginSetupValues(secret, {})).toThrow("Token is required");
   expect(pluginSetupValues(secret, { token: " secret " })).toEqual({ token: " secret " });
+});
+
+test("token setups with a URL field save the token together with the URL", () => {
+  const urlAndToken: PluginCatalogSetupFieldView[] = [
+    { key: "mcpUrl", label: "MCP URL", format: "mcp-url", required: true, secret: false },
+    { key: "token", label: "Access token", required: true, secret: true },
+  ];
+  expect(tokenSetupValues(urlAndToken, { mcpUrl: " https://home.example.com/api/mcp ", token: " abc \n" })).toEqual({
+    mcpUrl: "https://home.example.com/api/mcp",
+    token: "abc",
+  });
+  expect(() => tokenSetupValues(urlAndToken, { mcpUrl: "https://user:pass@home.example.com/api/mcp", token: "abc" })).toThrow();
+  expect(tokenSetupValues([urlAndToken[1]!], { token: "abc" })).toBeNull();
 });

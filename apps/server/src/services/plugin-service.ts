@@ -919,8 +919,9 @@ export class PluginService {
           lastCheckedAt: new Date(),
         },
       });
+      // 409, not 401: apps treat a 401 as their own session ending and sign out.
       throw new ApiError(
-        authFailure ? 401 : 503,
+        authFailure ? 409 : 503,
         authFailure ? "plugin_auth_failed" : "plugin_runtime_failed",
         message
       );

@@ -1,0 +1,4 @@
+{
+  "origin": "openteam",
+  "description": "OpenTeam package for Home Assistant's built-in Model Context Protocol Server integration. The home-assistant-best-practices skill and its references come unchanged from homeassistant-ai/skills commit 44adb82118b6d802cbc7e64aae15338821654276 under the MIT license in LICENSE."
+}

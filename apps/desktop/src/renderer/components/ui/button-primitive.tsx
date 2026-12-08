@@ -1,10 +1,10 @@
 import {
+  type ButtonHTMLAttributes,
   forwardRef,
+  type ReactNode,
   useLayoutEffect,
   useRef,
   useState,
-  type ButtonHTMLAttributes,
-  type ReactNode,
 } from "react";
 import { ControlMotion } from "./control-motion";
 import { LoadingOrb } from "./loading-orb";
@@ -34,7 +34,9 @@ export function ButtonLoadingIndicator({ size = 20 }: { size?: number }) {
     const update = () => {
       if (disposed) return;
       // Width motion fades the control's ink in; read the settled color, not a mid-fade one.
-      const motion = control?.getAnimations().filter((animation) => animation.playState === "running");
+      const motion = control
+        ?.getAnimations()
+        .filter((animation) => animation.playState === "running");
       if (motion?.length) {
         void Promise.allSettled(motion.map((animation) => animation.finished)).then(update);
         return;

@@ -34,7 +34,8 @@ function widthKeyframes(element: HTMLElement, from: number, to: number): Keyfram
       Number.parseFloat(style.paddingRight) +
       Number.parseFloat(style.borderLeftWidth) +
       Number.parseFloat(style.borderRightWidth);
-    if (Math.abs(content + chrome - to) < 1) first.justifyContent = last.justifyContent = "flex-start";
+    if (Math.abs(content + chrome - to) < 1)
+      first.justifyContent = last.justifyContent = "flex-start";
   }
   // The end keyframe omits `color`, so it resolves to the live underlying value rather
   // than a color captured before an inverted fill's disabled transition finishes.

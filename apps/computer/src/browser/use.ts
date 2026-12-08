@@ -14,6 +14,7 @@ import { homedir } from "node:os";
 import { BrowserDownloads } from "./downloads";
 import type { Browser, BrowserContext, CDPSession, Dialog, ElementHandle, Frame, Locator, Page } from "playwright-core";
 import { outOfProcessPlaywright } from "./playwright-driver";
+import { CdpConnection } from "./cdp-connection";
 import { normalizeFormDomain, formFieldIsSecret, type UserForm, type UserFormField } from "@openteam/contracts";
 import type { FormPageBinding } from "../user-form-host";
 import { onSite, webHost, type BoxHelpPage } from "../box-help-page";
@@ -127,6 +128,12 @@ export class BrowserUseSession {
   private readonly ownedPages = new Set<Page>();
   private readonly openers = new WeakMap<Page, Page>();
   private readonly targetIds = new Map<string, string>();
+  // Playwright never revives a crashed Page, even after Chrome reloads the same
+  // tab, so a crash makes this connection unusable: view ID -> Chrome target ID.
+  private readonly crashedViews = new Map<string, Promise<string | null>>();
+  // Chrome target ID -> when it was last reloaded after a crash.
+  private crashReloads = new Map<string, number>();
+  private recoveryNotice: string | null = null;
   private readonly cdpSessions = new WeakMap<Page, Promise<CDPSession>>();
   private nextViewId = 1;
   private currentViewId: string | null = null;
@@ -236,9 +243,9 @@ export class BrowserUseSession {
   // The runtime endpoint belongs to one bot desktop. Native Chrome and its
   // managed workers must see the same tabs; explicit false retains an isolated
   // lease for callers that intentionally share an endpoint with unrelated work.
-  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }): Promise<BrowserUseSession> {
+  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }, connectTimeoutMs?: number): Promise<BrowserUseSession> {
     const driver = await outOfProcessPlaywright();
-    const browser = await driver.playwright.chromium.connectOverCDP(endpoint);
+    const browser = await driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined);
     const context = browser.contexts()[0];
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
@@ -273,18 +280,52 @@ export class BrowserUseSession {
   }
 
   async reconnect(endpoint: string): Promise<BrowserUseSession> {
+    // A crashed tab blocks every new connection until it is reloaded, so revive
+    // crashed tabs over raw CDP first, then drop this connection's dead Page
+    // objects. Every tab is checked: a crash event can be missed, for example
+    // when the old connection dropped at the same time.
+    const crashReloads = new Map(this.crashReloads);
+    const known = (await Promise.all(this.crashedViews.values())).filter((id): id is string => !!id);
+    const notice = await reviveCrashedTabs(endpoint, known, crashReloads).catch(error =>
+      `A browser tab crashed and could not be reloaded (${error instanceof Error ? error.message : String(error)}).`);
+    if (this.crashedViews.size || notice) await Promise.race([this.browser.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000))]);
     // Retain exact IDs and selection. Desktop sessions also adopt new native
     // tabs from their same scoped endpoint; isolated leases never do so.
     // The failed action is not replayed. Element refs must be observed again.
-    const session = await BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages, this.downloadDirectory,
-      { targets: this.targetIds, selected: this.currentViewId, nextId: this.nextViewId });
+    // Right after a crash, Chrome can leave a new DevTools socket unanswered for
+    // a minute while a fresh one connects at once, so a stuck attempt gets one
+    // more try. Each keeps the usual 30 s: on a busy box a healthy connect can
+    // take 20 s or more, and cutting it short only starts it over.
+    let session: BrowserUseSession | undefined;
+    for (const [attempt, timeout] of RECONNECT_ATTEMPT_MS.entries()) {
+      try {
+        session = await BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages, this.downloadDirectory,
+          { targets: this.targetIds, selected: this.currentViewId, nextId: this.nextViewId }, timeout);
+        break;
+      } catch (error) {
+        if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
+      }
+    }
+    if (!session) throw new Error("Could not reconnect to the browser");
     session.registerPrivateValues([...this.privateValues]);
     session.configureObservationMode(this.observationMode);
+    session.crashReloads = crashReloads;
+    session.recoveryNotice = notice;
     return session;
   }
 
+  private markCrashed(page: Page): void {
+    const viewId = this.idFor(page);
+    if (this.crashedViews.has(viewId)) return;
+    const fallback = () => this.targetIds.get(viewId) ?? null;
+    this.crashedViews.set(viewId, Promise.race([
+      this.targetFor(page).catch(fallback),
+      new Promise<string | null>(resolve => setTimeout(() => resolve(fallback()), 3_000)),
+    ]));
+  }
+
   get connected(): boolean {
-    return this.browser.isConnected();
+    return this.browser.isConnected() && this.crashedViews.size === 0;
   }
 
   private readonly privateValues = new Set<string>();
@@ -511,7 +552,10 @@ export class BrowserUseSession {
 
   async execute(toolName: string, raw: unknown, signal?: AbortSignal): Promise<AgentToolResult<Record<string, unknown>>> {
     try {
-      const result = await this.executeWithDialogs(toolName, raw, signal);
+      const executed = await this.executeWithDialogs(toolName, raw, signal);
+      const notice = this.recoveryNotice;
+      this.recoveryNotice = null;
+      const result = notice ? { ...executed, content: [{ type: "text" as const, text: notice }, ...executed.content] } : executed;
       const redacted = !this.privateValues.size ? result : { ...result,
         content: result.content.map(part => part.type === "text" ? {...part, text: redactSecrets(part.text, [...this.privateValues])} : part),
         details: JSON.parse(redactSecrets(JSON.stringify(result.details ?? {}), [...this.privateValues])),
@@ -519,7 +563,13 @@ export class BrowserUseSession {
       // run_code has its own 256 KB JSON contract; do not replace it with a text-file preview.
       return toolName === "browser_run_code" ? redacted : await saveLargeBrowserOutput(redacted, this.artifactDirectory);
     } catch (error) {
-      throw new Error(redactSecrets(error instanceof Error ? error.message : String(error), [...this.privateValues]));
+      const message = error instanceof Error ? error.message : String(error);
+      if (/Target crashed|Page crashed/i.test(message)) {
+        const page = this.leasedPages().find(candidate => this.idFor(candidate) === this.currentViewId);
+        if (page) this.markCrashed(page);
+        throw new Error("The browser tab crashed (its page process exited). Your next browser call reloads it; take a new snapshot then, because element refs from before the crash no longer work.");
+      }
+      throw new Error(redactSecrets(message, [...this.privateValues]));
     }
   }
 
@@ -835,6 +885,7 @@ export class BrowserUseSession {
       record(message.type(), message.text() + source);
     });
     page.on("pageerror", error => record("error", error.stack || error.message));
+    page.on("crash", () => this.markCrashed(page));
     page.on("dialog", dialog => this.recordDialog(page, dialog));
     page.on("popup", (popup) => {
       this.openers.set(popup, page);
@@ -1590,3 +1641,75 @@ export class BrowserUseSession {
   }
 }
 export { BROWSER_USE_TOOLS } from "./tool-definitions";
+
+const CRASH_LOOP_MS = 5 * 60_000;
+
+const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
+
+/** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
+async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>): Promise<string | null> {
+  const http = endpoint.replace(/^ws(s?):/, "http$1:").replace(/\/devtools\/browser\/.*$/, "");
+  const version = await (await fetch(`${http}/json/version`, { signal: AbortSignal.timeout(2_000) })).json() as { webSocketDebuggerUrl?: string };
+  if (!version.webSocketDebuggerUrl) throw new Error("Chrome did not report a CDP endpoint");
+  // A DevTools socket opened right after a crash can go unanswered; a fresh one usually connects at once.
+  let cdp: CdpConnection | undefined;
+  for (let attempt = 1; !cdp; attempt++) {
+    try { cdp = await CdpConnection.connect(version.webSocketDebuggerUrl, 5_000); }
+    catch (error) { if (attempt >= 3) throw error; }
+  }
+  const reloaded: string[] = [], closed: string[] = [];
+  try {
+    const { targetInfos } = await cdp.call<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets");
+    const pages = targetInfos.filter(target => target.type === "page");
+    const crashed = (await Promise.all(pages.map(async target =>
+      known.includes(target.targetId) || await reportsCrashed(cdp!, target.targetId) ? target : null))).filter(target => target !== null);
+    for (const { targetId, url } of crashed) {
+      const targetInfo = { url };
+      const last = crashReloads.get(targetId);
+      if (last !== undefined && Date.now() - last < CRASH_LOOP_MS) {
+        await cdp.call("Target.closeTarget", { targetId });
+        crashReloads.delete(targetId);
+        closed.push(targetInfo.url);
+        continue;
+      }
+      const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+      await cdp.call("Page.reload", {}, sessionId);
+      // Like browser_navigate, wait (bounded) until the new document is parsed, so
+      // the next call attaches to a page rather than one still building its frames.
+      // The crashed renderer never answers Page.enable, so poll the new one instead.
+      for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
+        const state = await Promise.race([
+          cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
+            .then(reply => reply.result?.value, () => undefined),
+          new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
+        ]);
+        if (state === "interactive" || state === "complete") break;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+      crashReloads.set(targetId, Date.now());
+      reloaded.push(targetInfo.url);
+    }
+  } finally { cdp.close(); }
+  const parts: string[] = [];
+  if (reloaded.length) parts.push(`A browser tab crashed and was reloaded (${reloaded.join(", ")}). Take a new snapshot; element refs from before the crash no longer work.`);
+  if (closed.length) parts.push(`A browser tab crashed again within 5 minutes of being reloaded, so it was closed instead (${closed.join(", ")}). Reopening the same page may crash it again; try a lighter page or a different approach.`);
+  return parts.join(" ") || (known.length ? "A browser tab crashed and has since closed." : null);
+}
+
+/** A crashed tab answers Inspector.enable and then reports Inspector.targetCrashed, while page commands never answer. */
+async function reportsCrashed(cdp: CdpConnection, targetId: string): Promise<boolean> {
+  const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true }).catch(() => ({ sessionId: "" }));
+  if (!sessionId) return false;
+  let off = () => {};
+  const crashed = new Promise<boolean>(resolve => {
+    off = cdp.on("Inspector.targetCrashed", (_params, eventSession) => { if (eventSession === sessionId) resolve(true); });
+  });
+  try {
+    await cdp.call("Inspector.enable", {}, sessionId).catch(() => {});
+    return await Promise.race([crashed, new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1_000))]);
+  } finally {
+    off();
+    await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
+}

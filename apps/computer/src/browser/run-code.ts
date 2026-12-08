@@ -127,7 +127,8 @@ process.stdin.on('end', async () => {
  try {
   const {modulePath, endpoint, targets, selected, code, maxBytes, maxImages, imageBytes, pdfBytes, refEngine, workspace, downloads, refPages, chooser} = JSON.parse(input);
   const playwright = require(modulePath);
-  browser = await playwright.chromium.connectOverCDP(endpoint);
+  // A crashed tab blocks the connection; fail fast and clearly instead of using the whole script limit.
+  browser = await playwright.chromium.connectOverCDP(endpoint,{timeout:10000}).catch(error=>{throw new Error('Could not attach to the browser within 10 seconds; a tab may have crashed. Take a snapshot to recover it, then retry. ('+String(error&&error.message||error).split('\n')[0]+')');});
   const context = browser.contexts()[0];
   if (!context) throw new Error('Chromium did not provide a default browser context');
   await playwright.selectors.register('openteam-ref',{content:refEngine+'(false)'},{contentScript:false});

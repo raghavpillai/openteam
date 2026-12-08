@@ -184,6 +184,40 @@ dbTest("signed-in UI cancels its own attempt but not another user's", flow({ cal
   expect(await f.row(otherId)).toEqual(otherBefore);
 }), 20_000);
 
+dbTest("a refresh token rejected with invalid_request asks for sign-in again, and the agent gets the settings link", flow({}, async f => {
+  const callId = crypto.randomUUID();
+  const client = f.client(), connection = await f.install();
+  try {
+    expect((await fetch(await f.approve((await client.authenticatePlugin(connection.id)).authorizationUrl))).ok).toBe(true);
+    expect((await f.row(connection.id)).status).toBe("ready");
+    // X answers a revoked refresh token this way, not with invalid_grant.
+    await f.expireTokens(connection.id);
+    f.provider.expireTokens();
+    f.provider.setRefreshFailure({ error: "invalid_request", error_description: "Value passed for the token was invalid." });
+    await expect(client.restartPluginConnection(connection.id)).rejects.toThrow();
+    const revoked = await f.row(connection.id);
+    expect(revoked.status).toBe("needs_auth");
+    expect(oauth(revoked).tokens).toBeUndefined();
+    f.provider.setRefreshFailure(null);
+
+    // Server-callback sign-in starts at once; the agent hands the user the settings link, never the provider URL.
+    const request = { callId, botId: crypto.randomUUID(), runId: crypto.randomUUID(), action: "AuthenticateMcpServer", arguments: { connectionId: connection.id }, origin: "user" as const };
+    const result = await f.service.requestAction(request) as any;
+    const setupUrl = `openteam://app/v1/plugin/add?id=${encodeURIComponent(connection.pluginKey)}`;
+    expect(result.actionResult).toMatchObject({ connectionId: connection.id, status: "needs_auth", pluginId: connection.pluginKey, accountLabel: "default", setupUrl });
+    expect(result.actionResult.authorizationUrl).toBeUndefined();
+    const rendered = renderControlResult("AuthenticateMcpServer", result, request.arguments);
+    expect(rendered).toContain(setupUrl);
+    expect(rendered).not.toContain("/authorize");
+
+    // The user reopens that sign-in from account settings and finishes it.
+    const pending = (await client.pluginConnectionStatuses([connection.id])).connections[0]!;
+    expect((await fetch(await f.approve(pending.authorizationUrl!))).ok).toBe(true);
+    expect((await f.row(connection.id)).status).toBe("ready");
+    expect(await whoami(f, connection.id)).toContain("Account A");
+  } finally { await f.db.idempotencyRecord.deleteMany({ where: { scope: "plugin-action", key: callId } }); }
+}), 20_000);
+
 // ---- Recovery of a packaged connector's grant ----
 
 /** A packaged connector with one signed-in account, its own client registered per account. */

@@ -915,38 +915,40 @@ const BotThinkingSlot = memo(function BotThinkingSlot({
 const A2AActivityRow = memo(function A2AActivityRow({
   count,
   direction,
+  id,
   onOpen,
   peer,
   peerName,
 }: {
   count: number;
-  direction?: "incoming" | "outgoing";
+  direction: "incoming" | "outgoing";
+  id: string;
   onOpen?: (trigger: HTMLButtonElement) => void;
   peer?: BotView;
   peerName: string;
 }) {
   const name = peer?.name ?? peerName;
+  const label = direction === "incoming"
+    ? count === 1 ? "Message from" : `${count} messages from`
+    : count === 1 ? "Messaged" : `Sent ${count} messages to`;
   const peerContent = (
     <>
-      <BotAvatar bot={peer} size="activity" />
+      <BotAvatar bot={peer} className="shrink-0" size="activity" />
       <span className="truncate">{name}</span>
     </>
   );
   return (
     <div
-      className="mx-auto mt-2 flex h-6 items-center gap-1.5 px-2 text-xs text-muted-foreground dark:text-[#9a9a9a]"
+      className="mx-auto mt-2 flex min-w-0 max-w-full items-center gap-1 px-2 text-xs text-muted-foreground"
       data-a2a-activity=""
     >
-      <span className="leading-5">
-        {count === 1 && direction
-          ? direction === "incoming" ? "Message from" : "Messaged"
-          : `${count} ${count === 1 ? "message" : "messages"} with`}
-      </span>
+      <span className="shrink-0 leading-5">{label}</span>
       {onOpen ? (
         <ButtonPrimitive
           aria-label={`Open A2A exchange with ${name}`}
-          className="inline-flex h-6 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5 text-inherit transition-colors hover:bg-[#efefef] focus-visible:bg-[#efefef] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 dark:hover:bg-[#1b1b1b] dark:focus-visible:bg-[#1b1b1b]"
+          className="inline-flex h-6 min-w-0 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5 text-inherit transition-colors hover:bg-[#efefef] focus-visible:bg-[#efefef] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 dark:hover:bg-[#1b1b1b] dark:focus-visible:bg-[#1b1b1b]"
           data-a2a-peer-pill=""
+          id={id}
           onClick={(event) => onOpen(event.currentTarget)}
           type="button"
         >
@@ -954,7 +956,7 @@ const A2AActivityRow = memo(function A2AActivityRow({
         </ButtonPrimitive>
       ) : (
         <span
-          className="inline-flex h-6 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5"
+          className="inline-flex h-6 min-w-0 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5"
           data-a2a-peer-pill=""
         >
           {peerContent}
@@ -1625,7 +1627,8 @@ export const ChatPane = memo(function ChatPane({
                       ) : entry.type === "a2a" ? (
                         <A2AActivityRow
                           count={entry.entries.length}
-                          direction={entry.entries[0]?.message ? a2aProjectionFor(entry.entries[0].message)?.direction : undefined}
+                          direction={entry.direction}
+                          id={`exchange-trigger:${channel.id}:${entry.id}`}
                           onOpen={
                             entry.peerId && onOpenA2A && selectedBot
                               ? (trigger) =>

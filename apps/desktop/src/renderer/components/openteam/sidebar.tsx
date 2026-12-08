@@ -49,6 +49,7 @@ import type {
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
 import { accountPresentation } from "../../lib/account";
+import { a2aProjectionFor } from "../../lib/a2a-events";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
@@ -460,6 +461,12 @@ const sidebarSensors = [
 function latestMessagePreview(row: ChannelRowData, botById: ReadonlyMap<string, BotView>) {
   const { channel, latest } = row;
   if (!latest) return "";
+  const exchange = channel.kind === "bot_dm" ? a2aProjectionFor(latest) : null;
+  if (exchange) {
+    const peer = (exchange.peerId && botById.get(exchange.peerId)?.name) ||
+      exchange.peerName || "another bot";
+    return exchange.direction === "incoming" ? `Message from ${peer}` : `Messaged ${peer}`;
+  }
   const summary = channelMessageSummary(latest);
   const author = latest.senderBotId ? botById.get(latest.senderBotId)?.name : null;
   return summary && author && channel.kind !== "bot_dm" ? `${author}: ${summary}` : summary;

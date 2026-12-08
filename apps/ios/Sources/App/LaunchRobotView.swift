@@ -74,7 +74,10 @@ struct LaunchContentView: View {
     .persistentSystemOverlays(showingLaunch && screen != .home ? .hidden : .automatic)
     .background(
       NativeErrorPresenter(
-        message: Binding(get: { showingLaunch ? nil : store.error }, set: { store.error = $0 }))
+        message: Binding(get: { showingLaunch ? nil : store.error }, set: { _ in store.dismissError() }),
+        retry: store.notificationRetry == nil ? nil : {
+          Task { await store.retryNotification() }
+        })
         .frame(width: 0, height: 0))
     .task {
       let clock = ContinuousClock()

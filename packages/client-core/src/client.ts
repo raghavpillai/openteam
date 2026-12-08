@@ -478,7 +478,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         { method: "PATCH", body: JSON.stringify({ instructions }) }
       ),
     bootstrap: (signal?: AbortSignal) =>
-      transport.request<ClientBootstrapView>("/api/v0/client-bootstrap", { signal }),
+      transport.project<ClientBootstrapView>("/api/v0/client-bootstrap", { signal }),
     listenForEvents: async (
       after: string,
       handlers: ProductEventHandlers,
@@ -518,21 +518,22 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       transport.request<ClientRuntimeView>("/api/v0/client-runtime", { signal }),
     channelHistory: (
       channelId: string,
-      options: { beforeSequence?: string; limit?: number } = {}
+      options: { beforeSequence?: string; limit?: number; signal?: AbortSignal } = {}
     ) => {
       const params = new URLSearchParams();
       if (options.beforeSequence) params.set("before", options.beforeSequence);
       if (options.limit !== undefined) params.set("limit", String(options.limit));
       const query = params.size > 0 ? `?${params}` : "";
-      return transport.request<ChannelHistoryPage>(
-        `/api/v0/channels/${encodeURIComponent(channelId)}/history${query}`
-      );
+      const path = `/api/v0/channels/${encodeURIComponent(channelId)}/history${query}`;
+      return options.beforeSequence
+        ? transport.request<ChannelHistoryPage>(path, { signal: options.signal })
+        : transport.project<ChannelHistoryPage>(path, { signal: options.signal });
     },
     channelState: (channelId: string) =>
       transport.request<ChannelClientState>(
         `/api/v0/channels/${encodeURIComponent(channelId)}/client-state`
       ),
-    messageContext: (messageId: string, options: ChannelMessageContextOptions = {}) => {
+    messageContext: (messageId: string, options: ChannelMessageContextOptions = {}, signal?: AbortSignal) => {
       const params = new URLSearchParams();
       if (options.direction) {
         params.set("direction", options.direction);
@@ -543,7 +544,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       }
       const query = params.size > 0 ? `?${params}` : "";
       return transport.request<ChannelMessageContextView>(
-        `/api/v0/channel-messages/${encodeURIComponent(messageId)}/context${query}`
+        `/api/v0/channel-messages/${encodeURIComponent(messageId)}/context${query}`, { signal }
       );
     },
     messageDeliveryStatus: (channelId: string, clientId: string) =>

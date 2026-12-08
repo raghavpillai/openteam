@@ -144,6 +144,32 @@ The `NativePush` scheme checks notification taps and read sync against
 fixture address from `NATIVE_SMOKE_SERVER` and `NATIVE_PUSH_SERVER`; pass them to
 `xcodebuild` with a `TEST_RUNNER_` prefix.
 
+For throttled notification UI tests, start the parity server, push fixture and
+HTTP link in separate terminals. Use an isolated simulator.
+
+```sh
+SWIFT_PARITY_PORT=20015 bun apps/ios/scripts/parity-server.ts
+SWIFT_PUSH_QA_SIMULATOR=<simulator-udid> bun apps/ios/scripts/native-push-fixture.ts
+node apps/ios/scripts/native-push-link.cjs
+```
+
+Run the `NativePush` scheme with both endpoints. The test runner controls
+notification injection directly while the app's API traffic goes through the link.
+
+```sh
+TEST_RUNNER_NATIVE_PUSH_SERVER=http://127.0.0.1:20016 \
+TEST_RUNNER_NATIVE_PUSH_APP_SERVER=http://127.0.0.1:20017 \
+xcodebuild -project apps/ios/OpenTeamNative.xcodeproj -scheme NativePush \
+  -destination 'platform=iOS Simulator,id=<simulator-udid>' \
+  -parallel-testing-enabled NO CODE_SIGN_IDENTITY=- test
+```
+
+The link defaults to 96 kbps down, 32 kbps up and 600 ms round-trip latency.
+Set `downBytesPerSecond`, `upBytesPerSecond` and `rttMs` by posting JSON to
+`http://127.0.0.1:20017/__link/control`. The socket fault test uses this endpoint
+to disconnect active requests and restore the link. Request traces are available
+at `/__link/state`.
+
 The `SystemIntents` scheme runs hosted tests of the real intents, Keychain and
 Spotlight with synthetic data. Start the fixture and the upload proxy (port 20086,
 which forwards to the fixture on 20084 and supplies real TCP backpressure) in

@@ -101,6 +101,7 @@ module.exports = async (fixture) => {
     await js("notificationFixture.control({contextDelay: 800}); notificationFixture.announce(25)");
     await until("notificationFixture.calls.some(c => c.messageId === 'notice-25')");
     await js(`document.querySelector('[data-channel-id="' + notificationFixture.otherId + '"] button').click()`);
+    await until("notificationFixture.calls.some(c => c.kind === 'context-aborted' && c.messageId === 'notice-25')");
     await pause(1000);
     await check(visible("other-message"), "Old request navigated back to the notified bot");
     await check(progressGone, "Cancelled notification left progress visible");

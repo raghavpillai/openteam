@@ -3,6 +3,8 @@ import XCTest
 /// Optional suite: real UNUserNotificationCenter + simctl push, inert loopback server.
 @MainActor final class NativePushUITests: XCTestCase {
   let base = ProcessInfo.processInfo.environment["NATIVE_PUSH_SERVER"] ?? "http://127.0.0.1:20016"
+  /// The app's API traffic can go through `scripts/native-push-link.cjs` (a throttled link).
+  let linkedServer = ProcessInfo.processInfo.environment["NATIVE_PUSH_APP_SERVER"]
   override func tearDown() async throws {
     if (testRun?.failureCount ?? 0) > 0, let state = try? await request("/__push/state"),
       let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
@@ -16,8 +18,9 @@ import XCTest
       print("NOTIFICATION_FAILURE_ACTIONS \(actions)")
     }
   }
-  func request(_ path: String, _ body: [String: Any]? = nil) async throws -> [String: Any] {
-    var request = URLRequest(url: URL(string: base + path)!)
+  func request(_ path: String, _ body: [String: Any]? = nil, endpoint: String? = nil) async throws -> [String: Any] {
+    var request = URLRequest(url: URL(string: (endpoint ?? base) + path)!)
+    request.timeoutInterval = 10
     if let body {
       request.httpMethod = "POST"
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -34,7 +37,7 @@ import XCTest
     app.terminate()
     _ = try await request("/__push/reset", [:])
     app.launchArguments = [
-      "--ui-testing", "--server", base, "--appearance", "dark", "--qa-native-push",
+      "--ui-testing", "--server", linkedServer ?? base, "--appearance", "dark", "--qa-native-push",
       "--qa-push-reset", "--qa-push-token", String(repeating: "ab", count: 32),
     ]
     if coldSession { app.launchArguments.append("--qa-push-cold-launch") }
@@ -202,5 +205,88 @@ import XCTest
     after.name = "native-notification-opened-chat"
     after.lifetime = .keepAlways
     add(after)
+  }
+  private func selectNotification(_ body: String, in app: XCUIApplication) -> Date {
+    let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.01)).press(
+      forDuration: 0.1,
+      thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.8)))
+    let notification = springboard.staticTexts[body]
+    XCTAssertTrue(notification.waitForExistence(timeout: 8))
+    let selected = Date()
+    openNotification(notification, in: app)
+    return selected
+  }
+
+  private func prepareUncachedNotification(in app: XCUIApplication) async throws -> (id: String, otherChannel: String, title: String) {
+    _ = try await waitRegistered()
+    let bootstrap = try await request("/api/v0/client-bootstrap")
+    let channels = try XCTUnwrap(bootstrap["channels"] as? [[String: Any]])
+    let destination = try XCTUnwrap(channels[0]["id"] as? String)
+    let title = try XCTUnwrap(channels[0]["name"] as? String)
+    let other = try XCTUnwrap(channels[1]["id"] as? String)
+    app.buttons["channel-" + other].tap()
+    XCTAssertTrue(app.tables["chat-history"].waitForExistence(timeout: 8))
+    try background(app)
+    let sent = try await request("/api/v0/channels/" + destination + "/messages", [
+      "clientId": UUID().uuidString, "content": "Reply addressed by the notification",
+    ])
+    let message = try XCTUnwrap(sent["message"] as? [String: Any])
+    let id = try XCTUnwrap(message["id"] as? String)
+    _ = try await request("/__qa/control", ["failures": [
+      "GET /api/v0/channel-messages/" + id + "/context": ["delayMs": 16000, "count": 1],
+    ]])
+    _ = try await request("/__push/deliver", [
+      "qaID": "Open this reply while the network is slow", "kind": "message", "channelId": destination,
+      "messageId": id, "messageSequence": try XCTUnwrap(message["sequence"] as? String),
+      "notificationSequence": "500",
+    ])
+    _ = selectNotification("Open this reply while the network is slow", in: app)
+    return (id, other, title)
+  }
+
+  private func waitForLink(_ endpoint: String, id: String, state: String) async throws {
+    for _ in 0..<40 {
+      let link = try await request("/__link/state", endpoint: endpoint)
+      let requests = link["requests"] as? [[String: Any]] ?? []
+      if requests.contains(where: {
+        ($0["path"] as? String)?.contains("/channel-messages/" + id + "/context") == true
+          && $0["state"] as? String == state
+      }) { return }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTFail("The notification context request never reached \(state)")
+  }
+
+  func testChangingChatsCancelsTheSlowNotificationDownload() async throws {
+    guard let link = linkedServer else { throw XCTSkip("Run with the native push link to observe cancellation") }
+    let app = try await launch()
+    let target = try await prepareUncachedNotification(in: app)
+    let details = app.buttons["conversation-details"]
+    XCTAssertTrue(details.waitForExistence(timeout: 3))
+    XCTAssertTrue(details.label.contains(target.title), "The destination should be visible while the reply is loading")
+    try await waitForLink(link, id: target.id, state: "started")
+    app.chatBackButton.tap()
+    app.buttons["channel-" + target.otherChannel].tap()
+    try await waitForLink(link, id: target.id, state: "cancelled")
+    XCTAssertFalse(app.tables["chat-history"].staticTexts["Reply addressed by the notification"].exists)
+    XCTAssertFalse(app.descendants(matching: .any).matching(identifier: "notification-opening").firstMatch.exists)
+  }
+
+  func testNotificationRetriesAfterSocketDisconnect() async throws {
+    guard let link = linkedServer else { throw XCTSkip("Run with the native push link for socket faults") }
+    let app = try await launch()
+    let target = try await prepareUncachedNotification(in: app)
+    try await waitForLink(link, id: target.id, state: "started")
+    _ = try await request("/__link/control", ["offline": true], endpoint: link)
+    let retry = app.alerts.buttons["Retry"]
+    let offeredRetry = retry.waitForExistence(timeout: 12)
+    _ = try await request("/__link/control", ["offline": false], endpoint: link)
+    XCTAssertTrue(offeredRetry)
+    try await waitForLink(link, id: target.id, state: "cancelled")
+    retry.tap()
+    let reply = app.tables["chat-history"].staticTexts["Reply addressed by the notification"]
+    XCTAssertTrue(reply.waitForExistence(timeout: 10))
+    XCTAssertTrue(reply.isHittable)
   }
 }

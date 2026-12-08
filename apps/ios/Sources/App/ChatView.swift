@@ -44,7 +44,10 @@ struct ChatView: View {
   /// first page loads; a saved one keeps the brief spinner while its rows settle.
   @State private var transcriptMissingAtOpen: Bool?
   @State private var awaitingNewerPage = false
-  @State private var requestedInitialHistory = false
+  // SwiftUI reuses this view when a link or notification replaces the open chat.
+  @State private var initialHistoryChannel: String?
+  private var requestedInitialHistory: Bool { initialHistoryChannel == channel.id }
+  private var positioningNotification: Bool { store.notificationNeedsPositioning(channel.id) }
   private var hasLater: Bool { store.historyWindows[channel.id]?.hasLater == true }
   private var showsLoadError: Bool {
     store.historyLoadFailures.contains(channel.id) && !store.hasCachedHistory(channel.id)
@@ -55,7 +58,8 @@ struct ChatView: View {
   }
   private var readTarget: NotificationReadMarker? {
     guard scenePhase == .active, didPositionHistory, bottomVisible, followsLatest, !hasLater,
-      store.activeChannel == channel.id, thread == nil, exchange == nil,
+      store.activeChannel == channel.id, store.navigation.last == channel.id,
+      thread == nil, exchange == nil, !positioningNotification, !store.transcriptBehind(channel.id),
       store.focusedMessage == nil else { return nil }
     return NotificationReadMarker(json: .object([
       "channelId": .string(channel.id),
@@ -111,7 +115,7 @@ struct ChatView: View {
         .accessibilityHidden(!didPositionHistory)
         .overlay(alignment: .bottomTrailing) { latestButton }
       }
-      if !didPositionHistory && !showsLoadError {
+      if !didPositionHistory && !showsLoadError && !positioningNotification {
         if transcriptMissingAtOpen == true {
           ChatSkeletonBubbles().accessibilityIdentifier("chat-skeleton")
         } else if transcriptMissingAtOpen == false {
@@ -151,7 +155,10 @@ struct ChatView: View {
       ChatOpenTrace.mark("list-shown", channel.id + " last=" + (store.messages(channel.id).last?.id ?? ""))
     }
     .onChange(of: store.focusedMessage) { _, id in
-      if didPositionHistory, let id, thread == nil { focus(id) }
+      if let id { focusIfVisible(id) }
+    }
+    .onAppear {
+      if let id = store.focusedMessage { focusIfVisible(id) }
     }
     .onChange(of: store.online) { _, online in
       if online && showsLoadError { Task { await store.loadHistory(channel.id) } }
@@ -159,7 +166,7 @@ struct ChatView: View {
     .onChange(of: store.state.outbox.count) { old, new in
       if new > old { Task { await jumpToLatest() } }
     }
-    .task(id: channel.id) {
+    .task(id: "\(channel.id):\(positioningNotification)") {
       store.activeChannel = channel.id
       if !didCaptureBoundary {
         // Freeze the entry cursor before viewing marks the channel read. The
@@ -170,6 +177,8 @@ struct ChatView: View {
       ChatOpenTrace.mark("chat-open", channel.id + " saved=\(store.hasCachedHistory(channel.id))"
         + " behind=\(store.transcriptBehind(channel.id)) catchingUp=\(store.catchingUp)"
         + " busy=\(store.busy.contains("history-" + channel.id))")
+      // A reused list is already positioned and won't report it again.
+      if let id = store.focusedMessage { focusIfVisible(id) }
       if store.hasCachedHistory(channel.id) {
         savedTranscriptAtOpen = true
         resolveOpeningBoundary()
@@ -177,17 +186,19 @@ struct ChatView: View {
         // to open with the reply in place. One that is only unverified (the app
         // is still catching up after the background) shows at once: most have
         // nothing new, and a reply its page does bring is placed without an entrance.
-        if store.focusedMessage == nil && store.transcriptBehind(channel.id) {
+        if store.focusedMessage == nil, !positioningNotification, !historyAvailable,
+          store.transcriptBehind(channel.id) {
           awaitingNewerPage = true
         } else {
           historyAvailable = true
         }
       }
+      guard !positioningNotification, !requestedInitialHistory else { return }
       // open(_:messageID:) already fetched an authoritative context page.
       // Showing that result must not wait for an unrelated latest-page request.
-      if store.focusedMessage == nil { await store.loadHistory(channel.id) }
+      if store.focusedMessage == nil { await store.loadHistory(channel.id, firstViewport: true) }
       guard !Task.isCancelled else { return }
-      requestedInitialHistory = true
+      initialHistoryChannel = channel.id
       resolveOpeningBoundary()
       if !store.busy.contains("history-" + channel.id) { historyAvailable = true }
       if store.focusedRoutine != nil { details = true }
@@ -399,8 +410,14 @@ struct ChatView: View {
     followsLatest = true
     scrollRequest = HistoryScrollRequest(id: "bottom")
   }
+  private func focusIfVisible(_ id: String) {
+    guard didPositionHistory, store.navigation.last == channel.id, thread == nil else { return }
+    focus(id)
+  }
   private func focus(_ id: String) {
+    guard store.navigation.last == channel.id else { return }
     let fromNotification = store.focusedNotification == id
+    if fromNotification { initialHistoryChannel = channel.id }
     store.focusedNotification = nil
     followsLatest = false
     let message = store.messages(channel.id).first(where: { $0.id == id })
@@ -1283,6 +1300,7 @@ struct ThreadPage: View {
   @State private var exchange: BotExchangePeer?
   @State private var details = false
   @State private var ready = false
+  @State private var visible = false
   @State private var showsLoading = false
   @State private var focusRequest = UUID()
   @State private var dismissFocusRequest: UUID?
@@ -1343,27 +1361,43 @@ struct ThreadPage: View {
       .navigationDestination(isPresented: $details) { ConversationDetails(channelID: channel.id) }
       .background(NativeBackGesture().frame(width: 0, height: 0))
       .onAppear {
+        visible = true
         store.activeChannel = channel.id
         var draft = store.draft(draftKey)
         draft.replyTo = root.id
         draft.isFork = branchesReplies
         store.saveDraft(draft, channel: draftKey)
       }
-      .onDisappear { store.flushPersistence() }
+      .onDisappear {
+        visible = false
+        store.flushPersistence()
+      }
       // As in the main chat, sending a reply glides to it from any position.
       .onChange(of: pendingCount) { old, new in
         if new > old { scrollRequest = HistoryScrollRequest(id: "bottom") }
       }
       .onChange(of: store.focusedMessage) { _, id in
-        guard let id else { return }
-        if messages.contains(where: { $0.id == id }) {
-          scrollRequest = HistoryScrollRequest(id: id)
-        } else if let message = store.messages(channel.id).first(where: { $0.id == id }),
-          let target = ThreadProjection.root(for: message, in: store.messages(channel.id)) {
-          onThread(target, true)
-        }
-        store.focusedMessage = nil
+        if let id { focus(id) }
       }
+      .onAppear {
+        if let id = store.focusedMessage { focus(id) }
+      }
+  }
+  private func focus(_ id: String) {
+    guard visible, store.navigation.last == channel.id else { return }
+    let fromNotification = store.focusedNotification == id
+    if messages.contains(where: { $0.id == id }) {
+      scrollRequest = HistoryScrollRequest(id: id, animated: !fromNotification)
+    } else if fromNotification {
+      // Preserve the target until its parent can route it.
+      dismiss()
+      return
+    } else if let message = store.messages(channel.id).first(where: { $0.id == id }),
+      let target = ThreadProjection.root(for: message, in: store.messages(channel.id)) {
+      onThread(target, true)
+    }
+    if fromNotification { store.focusedNotification = nil }
+    store.focusedMessage = nil
   }
   private var pending: [PendingSend] {
     store.state.outbox.filter { $0.channelId == channel.id && $0.draftKey == draftKey }

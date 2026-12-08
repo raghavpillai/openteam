@@ -399,22 +399,14 @@ final class NativeNotifications {
   }
   func tapped(_ push: NativePush) async {
     guard push.isAlert else { return }
-    store?.noteNotified(push.channelId, sequence: push.data["messageSequence"].string)
     pendingTap = push
     await routePendingTap()
     await reportForQA(push, stage: "routed")
   }
   func routePendingTap() async {
     guard let push = pendingTap, let store, store.phase == .ready else { return }
-    let current = epoch
     pendingTap = nil
     guard push.scope == reads.scope else { return }
-    if store.channel(push.channelId) == nil { await store.refresh() }
-    guard current == epoch, push.scope == reads.scope, store.phase == .ready else { return }
-    guard store.channel(push.channelId) != nil else {
-      store.error = "This conversation is no longer available."
-      return
-    }
     let thread = push.data["threadMessageId"].string
     let message = thread.isEmpty ? push.data["messageId"].string : thread
     await store.openNotification(push.channelId, messageID: message.isEmpty ? nil : message,
@@ -509,9 +501,8 @@ final class NotificationAppDelegate: NSObject, UIApplicationDelegate,
     let push = NativeNotifications.payload(response.notification.request.content.userInfo)
     let action = response.actionIdentifier
     Task { @MainActor in
-      // UIKit's notification completion updates scene snapshots and must run
-      // on the main thread, including when routing suspends for a network read.
-      defer { completionHandler() }
+      // Acknowledge the tap to UIKit before any network read holds up activation.
+      completionHandler()
       #if DEBUG && targetEnvironment(simulator)
         Task { await NativeNotifications.shared.reportForQA(push, stage: action) }
       #endif

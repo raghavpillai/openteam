@@ -256,6 +256,16 @@ export function useOpenTeam() {
     else setHistoryRevision((value) => value + 1);
   }, []);
 
+  const refreshChannelActivity = useCallback(async (channelId: string) => {
+    const state = await api.channelState(channelId);
+    if (!historyLru.current.includes(channelId)) return;
+    const cursor = channelStates.current.get(channelId)?.revision ?? bootstrapRef.current?.cursor;
+    if (cursor && compareSequence({ sequence: state.revision }, { sequence: cursor }) < 0) return;
+    channelStates.current.set(channelId, state);
+    bumpHistoryRevision(true);
+    publishBootstrap(true);
+  }, [bumpHistoryRevision, publishBootstrap]);
+
   const fetchChannel = useCallback(
     async (channelId: string, replaceHistory: boolean, quiet: boolean, background = false) => {
       let existingLoad = channelLoads.current.get(channelId);
@@ -267,10 +277,10 @@ export function useOpenTeam() {
       if (existingLoad) return existingLoad.task;
       const requestLease = historyRequests.current.supersede(channelId);
       const existing = histories.current.get(channelId);
-      const pageSize =
-        background && existing && existing.loadedAt > 0
-          ? BACKGROUND_REFRESH_PAGE_SIZE
-          : MESSAGE_HISTORY_PAGE_SIZE;
+      const cold = !existing?.loadedAt;
+      const pageSize = cold || background
+        ? BACKGROUND_REFRESH_PAGE_SIZE
+        : MESSAGE_HISTORY_PAGE_SIZE;
       histories.current.set(channelId, loadingChannelHistory(existing));
       setHistoryRevision((value) => value + 1);
       let task!: Promise<void>;
@@ -327,8 +337,8 @@ export function useOpenTeam() {
           // now-known cursor instead of letting its older state win the merge.
           for (let attempt = 0; attempt < 2; attempt += 1) {
             const requestBootstrapEpoch = bootstrapEpoch.current;
-            // Run state is only shown in an open chat, and can be far larger.
-            const stateRequest = background ? null : api.channelState(channelId);
+            // On a cold open, give the transcript the connection first.
+            const stateRequest = background || cold ? null : api.channelState(channelId);
             // The history read may fail first; still observe this rejection.
             stateRequest?.catch(() => undefined);
             const page = await readMessageState(() =>
@@ -340,10 +350,10 @@ export function useOpenTeam() {
             // run activity, and can be far larger, so it never delays them.
             if (pageIsCurrent || attempt === 1) applyLatestPage(page);
             if (!stateRequest) {
-              if (pageIsCurrent) break;
-              continue;
+              if (!pageIsCurrent && attempt === 0) continue;
+              if (background) break;
             }
-            state = await stateRequest;
+            state = await (stateRequest ?? api.channelState(channelId));
             if (!stillRequested()) return;
             stateIsCurrent =
               pageIsCurrent && observedBootstrap(state.revision, requestBootstrapEpoch);
@@ -676,11 +686,12 @@ export function useOpenTeam() {
     [loadContextPage]
   );
 
-  const ensureMessageLoaded = useCallback(
-    async (channelId: string, messageId: string): Promise<boolean> => {
+  const loadMessageContext = useCallback(
+    async (channelId: string, messageId: string, notificationSignal?: AbortSignal) => {
+      const matches = (message: ChannelMessageView) => message.id === messageId;
       const cached = histories.current.get(channelId);
-      const targetIsPrimary = Boolean(cached?.messages.some((message) => message.id === messageId));
-      if (targetIsPrimary) {
+      const primary = cached?.messages.find(matches);
+      if (primary) {
         if (cached && (cached.searchContext.length > 0 || cached.searchThreadContext.length > 0)) {
           const transition = clearMessageContext(
             cached,
@@ -690,31 +701,28 @@ export function useOpenTeam() {
           setHistoryRevision((value) => value + 1);
           publishBootstrap(true);
         }
-        return true;
+        return primary.id;
       }
-      if (cached?.searchContext.some((message) => message.id === messageId)) return true;
+      const visibleContext = cached?.searchContext.find(matches);
+      if (visibleContext) return visibleContext.id;
       const window = historyWindows.current.get(channelId);
-      const tailHasTarget = window?.latestTail?.messages.some(
-        (message) => message.id === messageId
-      );
-      const reset = cached && window && tailHasTarget ? resetToLatestTail(cached, window) : null;
-      if (reset) {
+      const tail = window?.latestTail?.messages.find(matches);
+      const reset = cached && window && tail ? resetToLatestTail(cached, window) : null;
+      if (reset && tail) {
         installHistoryTransition(channelId, reset);
         setHistoryRevision((value) => value + 1);
         publishBootstrap(false);
-        return true;
+        return tail.id;
       }
       touchHistory(channelId);
       const contextLease = searchContextRequests.current.supersede(channelId);
       try {
-        const context = await readMessageState(() => api.messageContext(messageId));
-        if (
-          context.channelId !== channelId ||
-          !context.messages.some((message) => message.id === messageId)
-        )
-          return false;
-        if (!searchContextRequests.current.isCurrent(contextLease)) return false;
-        if (!historyLru.current.includes(channelId)) return false;
+        const context = await readMessageState(() =>
+          api.messageContext(messageId, notificationSignal ? { before: 20, after: 20 } : undefined, notificationSignal));
+        const target = context.messages.find(matches);
+        if (context.channelId !== channelId || !target) return undefined;
+        if (notificationSignal?.aborted || !searchContextRequests.current.isCurrent(contextLease)) return undefined;
+        if (!historyLru.current.includes(channelId)) return undefined;
         const current = histories.current.get(channelId) ?? loadingChannelHistory();
         const transition = enterMessageContext(
           current,
@@ -724,18 +732,26 @@ export function useOpenTeam() {
         installHistoryTransition(channelId, transition, [...context.messages, ...context.threadContext]);
         setHistoryRevision((value) => value + 1);
         publishBootstrap(true);
-        // Activity hydration runs independently of revealing the target. The
-        // context window keeps a latest-page refresh from replacing this page.
-        void fetchChannel(channelId, false, true).catch(() => undefined);
-        return context.messages.some((message) => message.id === messageId);
+        if (notificationSignal) {
+          // The context already supplies the transcript for this opening.
+          void refreshChannelActivity(channelId).catch(() => undefined);
+        } else {
+          void fetchChannel(channelId, false, true).catch(() => undefined);
+        }
+        return target.id;
       } catch (cause) {
-        if (!searchContextRequests.current.isCurrent(contextLease)) return false;
+        if (notificationSignal?.aborted || !searchContextRequests.current.isCurrent(contextLease)) return undefined;
         setError(clientErrorMessage(cause, "Could not load message context"));
         throw cause;
       }
     },
-    [fetchChannel, installHistoryTransition, publishBootstrap, readMessageState, touchHistory]
+    [fetchChannel, installHistoryTransition, publishBootstrap, readMessageState, refreshChannelActivity, touchHistory]
   );
+  const ensureMessageLoaded = useCallback(async (channelId: string, messageId: string) =>
+    Boolean(await loadMessageContext(channelId, messageId)), [loadMessageContext]);
+  const ensureNotificationLoaded = useCallback(
+    (channelId: string, messageId: string, signal: AbortSignal) =>
+      loadMessageContext(channelId, messageId, signal), [loadMessageContext]);
 
   const clearSearchContext = useCallback(
     (channelId: string, options: { preserveWindow?: boolean } = {}) => {
@@ -891,7 +907,13 @@ export function useOpenTeam() {
                   now: Date.now(),
                 })
               ) {
-                await fetchChannel(activeChannel, false, true);
+                if (historyWindows.current.get(activeChannel)?.context?.hasMoreAfter) {
+                  if (!channelStates.current.has(activeChannel)) {
+                    void refreshChannelActivity(activeChannel).catch(() => undefined);
+                  }
+                } else {
+                  await fetchChannel(activeChannel, false, true);
+                }
               }
               void syncBackgroundHistories();
               setError(null);
@@ -914,7 +936,7 @@ export function useOpenTeam() {
       refreshInFlight.current = task;
       return task;
     },
-    [fetchChannel, invalidateHistory, publishBootstrap, readMessageState, syncBackgroundHistories]
+    [fetchChannel, invalidateHistory, publishBootstrap, readMessageState, refreshChannelActivity, syncBackgroundHistories]
   );
 
   const reactionController = useMemo(
@@ -1150,6 +1172,7 @@ export function useOpenTeam() {
     snapshot,
     detachedMessageIds,
     capabilities,
+    ensureNotificationLoaded,
     error,
     liveConnected,
     refreshing,

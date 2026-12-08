@@ -39,7 +39,9 @@ final class AppStore {
   private var drafts: [String: Draft] = [:]
   private var persistenceTask: Task<Void, Never>?
   private var writer: StateWriter?
-  var error: String?
+  var error: String? {
+    didSet { if error != oldValue { notificationRetry = nil } }
+  }
   let reactionMutations = ReactionMutations()
   var online = false
   private(set) var connectionUnavailable = false
@@ -69,8 +71,11 @@ final class AppStore {
   var navigation: [String] = [] {
     didSet {
       ChatOpenTrace.mark("navigation", navigation.joined(separator: ","))
-      navigationGeneration = UUID()
-      openingNotification = nil
+      if !showingNotificationDestination {
+        navigationGeneration = UUID()
+        cancelNotificationOpening()
+        notificationRetry = nil
+      }
       if navigation.last != fetchedOpening { fetchedOpening = nil }
       botVoiceLaunch.cancelPending(unless: navigation.last)
     }
@@ -79,6 +84,19 @@ final class AppStore {
   var focusedMessage: String?
   var focusedNotification: String?
   private(set) var openingNotification: UUID?
+  private var openingNotificationChannel: String?
+  @ObservationIgnored private var notificationLookup: Task<Void, Never>?
+  @ObservationIgnored private var showingNotificationDestination = false
+  private(set) var notificationRetry: (channelID: String, messageID: String?, sequence: String?)?
+  func notificationNeedsPositioning(_ channelID: String) -> Bool {
+    openingNotificationChannel == channelID || notificationRetry?.channelID == channelID
+  }
+  private func cancelNotificationOpening() {
+    notificationLookup?.cancel()
+    notificationLookup = nil
+    openingNotification = nil
+    openingNotificationChannel = nil
+  }
   var activeChannel: String? {
     didSet {
       // The chat's first read after it opens brings what it missed, not arrivals.
@@ -99,6 +117,11 @@ final class AppStore {
   private func show(_ id: String, fetched: Bool) {
     fetchedOpening = fetched && activeChannel != id && historyWindows[id]?.hasLater != true ? id : nil
     navigation = [id]
+  }
+  private func showNotificationDestination(_ id: String, fetched: Bool) {
+    showingNotificationDestination = true
+    defer { showingNotificationDestination = false }
+    if navigation != [id] || fetched { show(id, fetched: fetched) }
   }
   func arrivedLive(_ message: Message) -> Bool {
     guard let caughtUp = caughtUpThrough[message.channelId] else { return false }
@@ -144,6 +167,7 @@ final class AppStore {
   private var unreadIntents: [String: UUID] = [:]
   @ObservationIgnored private var sidebarWrite: (id: UUID, task: Task<JSON?, Never>)?
   private var needsIdentityRefresh = false
+  private var verifiedBootstrapForStartup: UUID?
   @ObservationIgnored private var questionReceiptCaches: [String: QuestionReceiptCache] = [:]
   @ObservationIgnored private var questionReceiptOrder: [String] = []
   private var generation = UUID() {
@@ -577,6 +601,7 @@ final class AppStore {
     // The notification prompt waits until first-run setup is finished.
     try activate(next, persistSession: !testing, requestPushPermission: false)
     apply(bootstrap)
+    verifiedBootstrapForStartup = generation
     #if canImport(UIKit)
       if launchComplete, onboarding != .showing {
         Task { await NativeNotifications.shared.resume(requestPermission: true) }
@@ -616,6 +641,7 @@ final class AppStore {
     focusedNotification = nil
     openingNotification = nil
     needsIdentityRefresh = false
+    verifiedBootstrapForStartup = nil
     stateSyncs.removeAll()
     awaitingInitialSync = !launchComplete
     syncUnavailable = false
@@ -821,7 +847,7 @@ final class AppStore {
     return id
   }
   @discardableResult
-  func refresh(quiet: Bool = false, flushPending: Bool = true) async -> Bool {
+  func refresh(quiet: Bool = false, flushPending: Bool = true, bootstrapAlreadyLoaded: Bool = false) async -> Bool {
     guard let api, phase == .ready else { return false }
     let epoch = generation
     // Independent of bootstrap/settings latency; keep saved icons on screen.
@@ -829,14 +855,16 @@ final class AppStore {
     let sync = beginStateSync()
     defer { stateSyncs.remove(sync) }
     do {
-      let bootstrap = try await reactionMutations.read {
-        try await api.get("/api/v0/client-bootstrap", as: Bootstrap.self)
+      if !bootstrapAlreadyLoaded {
+        let bootstrap = try await reactionMutations.read {
+          try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
+        }
+        guard epoch == generation, !Task.isCancelled else { return false }
+        apply(bootstrap)
+        online = true
+        syncUnavailable = false
+        persist()
       }
-      guard epoch == generation, !Task.isCancelled else { return false }
-      apply(bootstrap)
-      online = true
-      syncUnavailable = false
-      persist()
       let root = try await api.request("/api/v0/settings")
       guard epoch == generation, !Task.isCancelled else { return false }
       if root["settings"]["sidebarPreferences"]["version"].int == 2 {
@@ -978,6 +1006,8 @@ final class AppStore {
     lifecycle?.cancel()
     guard phase == .ready, foreground, launchComplete || testing else { return }
     let epoch = generation
+    let hasFreshBootstrap = verifiedBootstrapForStartup == epoch
+    verifiedBootstrapForStartup = nil
     syncUnavailable = false
     let sync = beginStateSync()
     catchUpSync = sync
@@ -987,12 +1017,15 @@ final class AppStore {
       guard let self else { return }
       // Retain incomplete startup work independently of reachability and of
       // other requests changing the loading indicator while startup is running.
-      var needsReconciliation = !(await refreshSession(epoch: epoch, sync: sync))
+      var needsReconciliation = !(await refreshSession(epoch: epoch, sync: sync,
+        bootstrapAlreadyLoaded: hasFreshBootstrap))
       guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
       // Sending may include a progressing upload. Keep consuming acceptance
       // events while it runs so acknowledgement reconciliation stays responsive.
       Task { if epoch == generation { await flush() } }
       guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
+      await waitForNotificationLookup()
+      guard epoch == generation, !Task.isCancelled else { return }
       if let activeChannel { await loadHistory(activeChannel) }
       syncBackgroundHistories(epoch: epoch)
       var cursor = state.bootstrap?.cursor ?? "0"
@@ -1009,12 +1042,22 @@ final class AppStore {
           let reconnectSync = !wasOnline || needsReconciliation ? beginStateSync() : nil
           defer { if let reconnectSync { stateSyncs.remove(reconnectSync) } }
           online = true
-          if reconnectSync != nil || !batch.events.isEmpty
-            || activeChannel.map({ historyLoadFailures.contains($0) }) == true
-          {
+          let recoveringHistory = activeChannel.map { historyLoadFailures.contains($0) } == true
+          if reconnectSync == nil, !recoveringHistory, let last = batch.events.last,
+            batch.events.allSatisfy(hasAppliedReadEvent) {
+            // Acknowledging a message already updated the unread state. Advance
+            // only through this batch so the next poll still observes any edits.
+            cursor = last.sequence
+          } else if reconnectSync != nil || !batch.events.isEmpty || recoveringHistory {
+            // The notification's page may have been captured before these
+            // events. Reconcile after it lands so advancing the cursor cannot
+            // leave its transcript behind.
+            await waitForNotificationLookup()
+            try Task.checkCancellation()
+            guard epoch == generation else { return }
             // Reconcile authoritative bounded projections. Advance the cursor only after reconciliation succeeds.
             let bootstrap = try await reactionMutations.read {
-              try await api.get("/api/v0/client-bootstrap", as: Bootstrap.self)
+              try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
             }
             try Task.checkCancellation()
             guard epoch == generation else { return }
@@ -1028,10 +1071,17 @@ final class AppStore {
                 applySidebarSnapshot(root["settings"]["sidebarPreferences"])
               }
             }
+            await waitForNotificationLookup()
+            try Task.checkCancellation()
+            guard epoch == generation else { return }
             if let activeChannel {
+              let historyOpening = historyOpenings[activeChannel]
               // Events on a connection that stayed up are replies arriving now.
               try await fetchHistory(activeChannel, before: nil, api: api, epoch: epoch,
                 live: reconnectSync == nil && !batch.events.isEmpty)
+              // A notification that took ownership during this fetch must be
+              // reconciled against the same events before we move the cursor.
+              if historyOpening != historyOpenings[activeChannel] { continue }
               // What the avatars show never holds up the next poll.
               Task { [weak self] in await self?.refreshChannelActivity(activeChannel) }
             }
@@ -1054,7 +1104,24 @@ final class AppStore {
       }
     }
   }
-  private func refreshSession(epoch: UUID, sync: UUID) async -> Bool {
+  private func waitForNotificationLookup() async {
+    while !Task.isCancelled, let activeChannel, openingNotificationChannel == activeChannel,
+      let lookup = notificationLookup {
+      await lookup.value
+    }
+  }
+  private func hasAppliedReadEvent(_ event: ProductEvent) -> Bool {
+    guard event.topic == "channel.read", let marker = NotificationReadMarker(json: event.payload),
+      event.entityId == marker.channelId, let channel = channel(marker.channelId),
+      case .number(let unread) = event.payload["unreadCount"],
+      let localUnread = channel.unreadCount, Double(localUnread) == unread,
+      let message = NotificationReads.sequence(channel.notificationState?["lastReadSequence"].string ?? ""),
+      let activity = NotificationReads.sequence(channel.notificationState?["lastReadNotificationSequence"].string ?? "")
+    else { return false }
+    return !NotificationReads.less(message, marker.lastReadSequence)
+      && !NotificationReads.less(activity, marker.lastReadNotificationSequence)
+  }
+  private func refreshSession(epoch: UUID, sync: UUID, bootstrapAlreadyLoaded: Bool) async -> Bool {
     defer { stateSyncs.remove(sync) }
     if needsIdentityRefresh, let saved = record {
       do {
@@ -1084,7 +1151,7 @@ final class AppStore {
         return false
       }
     }
-    return await refresh(quiet: true, flushPending: false)
+    return await refresh(quiet: true, flushPending: false, bootstrapAlreadyLoaded: bootstrapAlreadyLoaded)
   }
   /// Replies keep landing in chats that are not open, usually with a notification.
   /// Read the newest page of those chats in the background, one at a time, so
@@ -1127,7 +1194,7 @@ final class AppStore {
     }
     return transcriptBehind(id)
   }
-  func loadHistory(_ id: String, older: Bool = false) async {
+  func loadHistory(_ id: String, older: Bool = false, firstViewport: Bool = false) async {
     guard let api, !busy.contains("history-" + id),
       older || historyWindows[id]?.hasLater != true else { return }
     let epoch = generation
@@ -1135,7 +1202,8 @@ final class AppStore {
     defer { busy.remove("history-" + id) }
     do {
       try await fetchHistory(
-        id, before: older ? histories[id]?.beforeSequence : nil, api: api, epoch: epoch)
+        id, before: older ? histories[id]?.beforeSequence : nil, api: api, epoch: epoch,
+        limit: firstViewport && !hasCachedHistory(id) ? 24 : 60)
     } catch {
       if epoch == generation, !Task.isCancelled,
         !(error is CancellationError), (error as? URLError)?.code != .cancelled
@@ -1147,21 +1215,23 @@ final class AppStore {
     }
   }
   private func fetchHistory(_ id: String, before: String?, api: API, epoch: UUID,
-    live: Bool = false) async throws {
+    live: Bool = false, limit: Int = 60) async throws {
     // Poll reconciliation also comes here. A search context already has its
     // own contiguous page; only explicit pagination should extend that window.
-    guard before != nil || historyWindows[id]?.hasLater != true else { return }
+    guard before != nil ||
+      (historyWindows[id]?.hasLater != true && openingNotificationChannel != id) else { return }
     let windowID = historyWindows[id]?.id
     let opening = historyOpenings[id]
-    var query = ["limit": "60"]
+    var query = ["limit": String(limit)]
     if let before { query["before"] = before }
     let page: History
     ChatOpenTrace.mark("history-request", id + (before == nil ? "" : " older"))
     defer { ChatOpenTrace.mark("history-done", id + " last=" + (messages(id).last?.id ?? "")) }
     do {
       page = try await reactionMutations.read {
-        try await api.get(
-          "/api/v0/channels/\(API.segment(id))/history", as: History.self, query: query)
+        let path = "/api/v0/channels/\(API.segment(id))/history"
+        if before != nil { return try await api.get(path, as: History.self, query: query) }
+        return try await api.getChatView(path, as: History.self, query: query)
       }
     } catch {
       // Superseded reads must not reach the caller's error handling either.
@@ -1228,7 +1298,8 @@ final class AppStore {
   }
   @discardableResult
   func loadContext(_ channelID: String, messageID: String, preservingTimeline: Bool = false,
-    opening: UUID? = nil, historyOpening: UUID? = nil) async -> Bool {
+    opening: UUID? = nil, historyOpening: UUID? = nil, nearbyMessages: Int? = nil,
+    onFailure: ((Error) -> Void)? = nil) async -> Bool {
     guard let api,
       historyOpening == nil || historyOpenings[channelID] == historyOpening else { return false }
     let epoch = generation
@@ -1238,10 +1309,12 @@ final class AppStore {
     // Importing a reply's thread context keeps the current timeline's ownership.
     let request = historyOpening ?? (preservingTimeline ? historyOpenings[channelID] : UUID())
     if !preservingTimeline { historyOpenings[channelID] = request }
+    let query = nearbyMessages.map { ["before": String($0), "after": String($0)] } ?? [:]
     do {
       let page = try await reactionMutations.read {
         try await api.get(
-          "/api/v0/channel-messages/\(API.segment(messageID))/context", as: MessageContext.self)
+          "/api/v0/channel-messages/\(API.segment(messageID))/context", as: MessageContext.self,
+          query: query)
       }
       guard epoch == generation, !Task.isCancelled,
         navigationGeneration == navigation, historyOpenings[channelID] == request,
@@ -1268,7 +1341,9 @@ final class AppStore {
     } catch {
       if epoch == generation, !Task.isCancelled, navigationGeneration == navigation,
         historyOpenings[channelID] == request,
-        !preservingTimeline || historyWindows[channelID]?.id == windowID { handle(error) }
+        !preservingTimeline || historyWindows[channelID]?.id == windowID {
+        if let onFailure { onFailure(error) } else { handle(error) }
+      }
       return false
     }
   }
@@ -1304,7 +1379,8 @@ final class AppStore {
     }
   }
   @discardableResult
-  func loadLatest(_ channelID: String, opening: UUID? = nil, historyOpening: UUID? = nil) async -> Bool {
+  func loadLatest(_ channelID: String, opening: UUID? = nil, historyOpening: UUID? = nil,
+    onFailure: ((Error) -> Void)? = nil) async -> Bool {
     guard let api,
       historyOpening == nil || historyOpenings[channelID] == historyOpening else { return false }
     let epoch = generation
@@ -1313,7 +1389,7 @@ final class AppStore {
     historyOpenings[channelID] = request
     do {
       let page = try await reactionMutations.read {
-        try await api.get(
+        try await api.getChatView(
           "/api/v0/channels/\(API.segment(channelID))/history", as: History.self, query: ["limit": "60"])
       }
       guard epoch == generation, !Task.isCancelled,
@@ -1323,7 +1399,9 @@ final class AppStore {
       return true
     } catch {
       if epoch == generation, !Task.isCancelled, navigationGeneration == navigation,
-        historyOpenings[channelID] == request { handle(error) }
+        historyOpenings[channelID] == request {
+        if let onFailure { onFailure(error) } else { handle(error) }
+      }
       return false
     }
   }
@@ -2016,6 +2094,8 @@ final class AppStore {
   }
   func open(_ channelID: String, messageID: String? = nil) async {
     focusedNotification = nil
+    cancelNotificationOpening()
+    notificationRetry = nil
     let epoch = generation
     let opening = UUID()
     navigationGeneration = opening
@@ -2029,18 +2109,68 @@ final class AppStore {
   /// A notification opens its message even when this chat is already showing
   /// an older search window. Cached visible messages need no network round trip.
   func openNotification(_ channelID: String, messageID: String?, sequence: String?) async {
+    cancelNotificationOpening()
     let epoch = generation
     let opening = UUID()
     navigationGeneration = opening
     openingNotification = opening
-    defer { if openingNotification == opening { openingNotification = nil } }
+    openingNotificationChannel = channelID
+    notificationRetry = nil
+    focusedMessage = nil
+    focusedNotification = nil
+    let lookup = Task {
+      defer {
+        if openingNotification == opening {
+          notificationLookup = nil
+          openingNotification = nil
+          openingNotificationChannel = nil
+        }
+      }
+      await resolveNotification(channelID, messageID: messageID, sequence: sequence,
+        epoch: epoch, opening: opening)
+    }
+    notificationLookup = lookup
+    await withTaskCancellationHandler { await lookup.value } onCancel: { lookup.cancel() }
+  }
+  private func resolveNotification(_ channelID: String, messageID: String?, sequence: String?,
+    epoch: UUID, opening: UUID) async {
+    guard epoch == generation, navigationGeneration == opening, !Task.isCancelled else { return }
+    func failed(_ error: Error) {
+      handle(error)
+      let status = (error as? APIError)?.status
+      if let urlError = error as? URLError, urlError.code != .cancelled {
+        notificationRetry = (channelID, messageID, sequence)
+      } else if let status, status >= 500 || status == 429 {
+        notificationRetry = (channelID, messageID, sequence)
+      }
+    }
+    if channel(channelID) == nil {
+      guard let api else { return }
+      do {
+        // A new conversation only needs the directory. Settings and queued
+        // sends can continue through regular foreground sync.
+        let bootstrap = try await reactionMutations.read {
+          try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
+        }
+        guard epoch == generation, navigationGeneration == opening, !Task.isCancelled else { return }
+        apply(bootstrap)
+        persist()
+        guard channel(channelID) != nil else {
+          throw APIError("This conversation is no longer available.", status: 404)
+        }
+      } catch {
+        if epoch == generation, navigationGeneration == opening, !Task.isCancelled { failed(error) }
+        return
+      }
+    }
     noteNotified(channelID, sequence: sequence)
-    let cached = messages(channelID).first {
+    let channelMessages = messages(channelID)
+    let cached = channelMessages.first {
       messageID == nil ? $0.sequence == sequence : $0.id == messageID
     }
     let cachedVisible = cached.map {
       hasCachedHistory(channelID) && historyWindows[channelID]?.contains($0) == true
-        && !$0.metadata["branched"].bool
+        && (!$0.metadata["branched"].bool || ThreadProjection.root(for: $0, in: channelMessages) != nil)
     } == true
     var resolvedID = messageID ?? cached?.id
     if resolvedID == nil, let preview = latestMessage(channelID), preview.sequence == sequence {
@@ -2049,9 +2179,11 @@ final class AppStore {
     // Own the whole opening, including a legacy lookup and its follow-on fetch.
     // Cached targets keep the current ownership so its adjacent pages can finish.
     let request = cachedVisible ? historyOpenings[channelID] : UUID()
+    let sequenceAnchor = NotificationReads.sequence(sequence ?? "")
     if !cachedVisible {
       historyOpenings[channelID] = request
-      if resolvedID == nil, let value = NotificationReads.sequence(sequence ?? ""),
+      showNotificationDestination(channelID, fetched: false)
+      if resolvedID == nil, let value = sequenceAnchor,
         let number = UInt64(value), number < UInt64.max, let api {
         do {
           // Legacy pushes carry a sequence instead of an ID. Resolve that row
@@ -2068,27 +2200,37 @@ final class AppStore {
           resolvedID = target.id
         } catch {
           if epoch == generation, navigationGeneration == opening, !Task.isCancelled,
-            historyOpenings[channelID] == request { handle(error) }
+            historyOpenings[channelID] == request { failed(error) }
           return
         }
       }
       if let resolvedID {
         guard await loadContext(channelID, messageID: resolvedID, opening: opening,
-          historyOpening: request) else { return }
+          historyOpening: request, nearbyMessages: 20, onFailure: failed) else { return }
       } else {
         // An alert without a usable message identity still opens the chat.
-        guard await loadLatest(channelID, opening: opening, historyOpening: request) else { return }
+        guard await loadLatest(channelID, opening: opening, historyOpening: request,
+          onFailure: failed) else { return }
       }
     }
     guard epoch == generation, navigationGeneration == opening, !Task.isCancelled,
       historyOpenings[channelID] == request else { return }
     let target = messages(channelID).first {
-      resolvedID == nil ? $0.sequence == sequence : $0.id == resolvedID
+      resolvedID == nil ? $0.sequence == sequenceAnchor : $0.id == resolvedID
     }
     focusedNotification = target?.id
     focusedMessage = target?.id
     // A cached target fetched nothing; that transcript's first read is still a catch-up.
-    show(channelID, fetched: !cachedVisible)
+    showNotificationDestination(channelID, fetched: !cachedVisible)
+  }
+  func dismissError() {
+    error = nil
+    notificationRetry = nil
+  }
+  func retryNotification() async {
+    guard let target = notificationRetry else { return }
+    dismissError()
+    await openNotification(target.channelID, messageID: target.messageID, sequence: target.sequence)
   }
   func deepLink(_ url: URL) async {
     let parts = url.pathComponents.filter { $0 != "/" }

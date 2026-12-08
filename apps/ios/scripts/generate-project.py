@@ -91,7 +91,7 @@ share_file('ShareExtension/ShareViewController.swift', 'sourcecode.swift')
 share_file('ShareExtension/ConversationDonation.swift', 'sourcecode.swift', app_too=True)
 share_file('NotificationService/RobotNotificationArtwork.json', 'text.json', ref=uid('notification-RobotNotificationArtwork.json'), app_too=True)
 share_file('NotificationService/RobotNotificationAvatar.swift', 'sourcecode.swift', ref=uid('notification-RobotNotificationAvatar.swift'), app_too=True)
-for path in ['Sources/Core/API.swift', 'Sources/Core/Models.swift', 'Sources/Core/ShareDirectory.swift', 'Sources/Core/UserFacingError.swift', 'Sources/Core/SessionRecord.swift', 'Sources/App/SecureSession.swift', 'Sources/App/NativeDesign.swift']:
+for path in ['Sources/Core/API.swift', 'Sources/Core/ChatViewDelta.swift', 'Sources/Core/Models.swift', 'Sources/Core/ShareDirectory.swift', 'Sources/Core/UserFacingError.swift', 'Sources/Core/SessionRecord.swift', 'Sources/App/SecureSession.swift', 'Sources/App/NativeDesign.swift']:
     share_file(path, 'sourcecode.swift')
 share_config = configs('share', dict(PRODUCT_NAME='OpenTeamShare', PRODUCT_BUNDLE_IDENTIFIER='dev.openteam.mobile.swift.share', INFOPLIST_FILE='ShareExtension/Info.plist', GENERATE_INFOPLIST_FILE='NO', CODE_SIGN_ENTITLEMENTS='ShareExtension/ShareExtension.entitlements', CURRENT_PROJECT_VERSION='1', MARKETING_VERSION=release['version'], APPLICATION_EXTENSION_API_ONLY='YES', SKIP_INSTALL='YES', SWIFT_VERSION='5.0', LD_RUNPATH_SEARCH_PATHS=['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']))
 share_phases = phases('share', share_resources)

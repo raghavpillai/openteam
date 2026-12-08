@@ -4,6 +4,9 @@ const PREVIEW_FORMATS: Readonly<Record<string, string>> = {
   "image/webp": "webp",
 };
 const MAX_SOURCE_PIXELS = 32_000_000;
+// libjpeg decodes a JPEG already scaled down, so a 48 or 50 MP phone photo costs
+// about what a 12 MP one does. Other formats decode at full size.
+const MAX_JPEG_SOURCE_PIXELS = 64_000_000;
 const MAX_PREVIEW_PIXELS = 4_000_000;
 const MAX_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_PREVIEWS = 4;
@@ -64,7 +67,10 @@ export async function assetImagePreview(
       codec.cache(false);
       return codec;
     }));
-    const input = sharp(path, { limitInputPixels: MAX_SOURCE_PIXELS, autoOrient: true });
+    const input = sharp(path, {
+      limitInputPixels: format === "jpeg" ? MAX_JPEG_SOURCE_PIXELS : MAX_SOURCE_PIXELS,
+      autoOrient: true,
+    });
     const metadata = await input.metadata();
     if (
       metadata.format !== format ||
@@ -89,7 +95,9 @@ export async function assetImagePreview(
     const preview = await input
       .resize(scaledWidth, scaledHeight, { fit: "inside", withoutEnlargement: true })
       .keepIccProfile()
-      .webp({ lossless: true, effort: 2 })
+      // A JPEG is already lossy, and a lossless preview of a camera photo stays
+      // near the original's size. Screenshots and graphics keep sharp edges.
+      .webp(format === "jpeg" ? { quality: 85, effort: 4 } : { lossless: true, effort: 2 })
       .toBuffer();
     return preview.length < byteSize ? preview : null;
   } catch {

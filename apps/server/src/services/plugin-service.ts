@@ -543,6 +543,7 @@ export class PluginService {
     const connection = await this.connectionOrThrow(connectionId);
     this.assertAvailable(connection);
     const mode = oauthCallbackMode(this.publicUrl, jsonObject(connection.configuration));
+    const setupUrl = `openteam://app/v1/plugin/add?id=${encodeURIComponent(connection.installation.pluginKey)}`;
     if (mode === "desktop" || (mode === "manual" && this.authMode === "required")) {
       return {
         connectionId,
@@ -550,11 +551,20 @@ export class PluginService {
         requiresUserAction: true,
         pluginId: connection.installation.pluginKey,
         accountLabel: connection.alias,
-        setupUrl: `openteam://app/v1/plugin/add?id=${encodeURIComponent(connection.installation.pluginKey)}`,
+        setupUrl,
         instructions: `Open this plugin in OpenTeam and start sign-in for account ${JSON.stringify(connection.alias)}${force ? " (use Reauthorize in account settings for an already connected account)" : ""}. If an older sign-in is pending, select Start again. Complete sign-in there; do not paste the callback into chat.`,
       };
     }
-    return runAuthentication(this.authenticate(connectionId, force));
+    const started = await runAuthentication(this.authenticate(connectionId, force));
+    if (started.status === "ready") return started;
+    // The provider's authorization URL stays out of agent results; the user opens it from account settings.
+    return {
+      connectionId,
+      status: started.status,
+      pluginId: connection.installation.pluginKey,
+      accountLabel: connection.alias,
+      setupUrl,
+    };
   });
 
   authenticate = (connectionId: string, force = false, desktop?: PluginOAuthDesktopContext, sessionId: string | null = null) => serviceEffect(async () => {

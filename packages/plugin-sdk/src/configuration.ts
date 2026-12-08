@@ -3,17 +3,16 @@ import type { ConfigValue, PluginDefinition, PluginField, SecretEdit } from "./t
 export const isSecretKey = (key: string): boolean =>
   /token|secret|password|authorization|api.?key|cookie|credential/i.test(key);
 
-/** OAuth endpoints can receive credentials; never accept userinfo or remote plain HTTP. */
+/** OAuth endpoints can receive credentials; never accept userinfo. Plain HTTP is the owner's choice (a tailnet or home network). */
 export function validateMcpUrl(value: string): string {
   let url: URL;
   try {
     url = new URL(value.trim());
   } catch {
-    throw new Error("Enter the complete MCP URL, including https:// and its endpoint path.");
+    throw new Error("Enter the complete MCP URL, including http:// or https:// and its endpoint path.");
   }
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
-    throw new Error("Use an HTTPS MCP URL, or HTTP on localhost for a server on the same computer.");
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new Error("Use an HTTP or HTTPS MCP URL.");
   }
   const credentialQuery = [...url.searchParams.keys()].some(
     key => isSecretKey(key) || /^(code|approval_code|pairing_code|state)$/i.test(key)

@@ -136,11 +136,12 @@ test("packaged OAuth rejects unsafe endpoints and incomplete token delivery conf
   expect(() => parsePluginDefinition(dynamic)).toThrow("manual client");
 });
 
-test("MCP URL fields normalize reachable schemes and reject credential-bearing or insecure links", () => {
+test("MCP URL fields accept HTTP(S) and reject credential-bearing or non-web links", () => {
   const field = [{ key: "url", label: "MCP URL", format: "mcp-url" as const, required: true, secret: false }];
-  for (const value of ["https://environment.example/mcp", "http://localhost:3773/mcp", "http://127.0.0.1:3773/mcp", "http://[::1]:3773/mcp"])
+  for (const value of ["https://environment.example/mcp", "http://localhost:3773/mcp", "http://127.0.0.1:3773/mcp", "http://[::1]:3773/mcp",
+    "http://100.64.1.2:8123/api/mcp", "http://192.168.1.2:3773/mcp"])
     expect(validateValues(field, { url: ` ${value} ` }).url).toBe(value);
-  for (const value of ["AUTO-example", "environment.example/mcp", "http://100.64.1.2:3773/mcp", "http://192.168.1.2:3773/mcp", "https://user:pass@example.com/mcp",
+  for (const value of ["AUTO-example", "environment.example/mcp", "https://user:pass@example.com/mcp", "http://user:pass@192.168.1.2/mcp",
     "https://example.com/pair#code=private", "https://example.com/mcp#", "https://example.com/mcp?token=private", "https://example.com/mcp?code=private",
     "file:///tmp/mcp", "javascript:alert(1)"])
     expect(() => validateMcpUrl(value)).toThrow();

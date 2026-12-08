@@ -169,3 +169,23 @@ test("preflight refusals carry status-only bodies, and an unreachable browser is
   f.browser.prepare = async () => { throw Object.assign(new Error("No live browser tab matches the form domain."), { kind: "tab_missing" }); };
   await expect(f.host.prepare("bot", "tab", form)).rejects.toMatchObject({ kind: "tab_missing" });
 });
+
+test("a form's page check does not hold up any bot's turn start or end", async () => {
+  const f = await fixture();
+  type Checked = Awaited<ReturnType<FormBrowser["prepare"]>>;
+  const answers: Array<(value: Checked) => void> = [];
+  f.browser.prepare = () => new Promise<Checked>((resolve) => { answers.push(resolve); });
+  const first = f.host.prepare("bot", "form", form);
+  const soon = <T>(work: Promise<T>) => Promise.race([work.then(() => "done"), Bun.sleep(2_000).then(() => "blocked")]);
+  expect(await soon(f.host.beginTurn("other", "run"))).toBe("done");
+  expect(await soon(f.host.endTurn("other", "run"))).toBe("done");
+  expect(await soon(f.host.beginTurn("bot", "run"))).toBe("done");
+  // The same request arriving again runs its own check; the first one saved stands.
+  const second = f.host.prepare("bot", "form", form);
+  while (answers.length < 2) await Bun.sleep(1);
+  answers[0]!({ binding: { pageId: "page", domain: "example.com" }, reachable: ["email"] });
+  expect((await first).fields.map((field) => field.id)).toEqual(["email"]);
+  answers[1]!({ binding: { pageId: "page", domain: "example.com" }, reachable: ["email", "password"] });
+  expect((await second).fields.map((field) => field.id)).toEqual(["email"]);
+  await expect(f.host.prepare("other", "form", form)).rejects.toThrow("Form is unavailable");
+});

@@ -203,26 +203,34 @@ export class UserFormHost {
 
   async prepare(botId: string, formId: string, raw: unknown) {
     const form = parseUserForm(raw);
-    return this.state(async (state) => {
+    const saved = (state: FormState) => {
       const existing = state.forms[formId];
-      if (existing) {
-        if (existing.botId !== botId) throw new Error("Form is unavailable");
-        return {...existing.form,...(existing.preflightNote ? {preflightNote:existing.preflightNote} : {})};
-      }
-      let binding: FormPageBinding | undefined;
-      let preflightNote: string | undefined;
-      if (form.fields.some((field) => field.target)) {
-        const prepared = await this.preflight(botId, form);
-        if (normalizeFormDomain(prepared.binding.domain) !== form.domain)
-          throw new Error("The browser page does not match the requested domain");
-        const reachable = new Set(prepared.reachable);
-        const skipped = Object.fromEntries(form.fields.filter(field=>field.target&&!reachable.has(field.id)).map(field=>[field.id,prepared.failureKinds?.[field.id] ?? "target_missing"]));
-        if (Object.keys(skipped).length) preflightNote = userFormSkippedFieldsNote(skipped);
-        if (!form.fields.some((field) => field.target && reachable.has(field.id)))
-          throw new FormPreparationError(userFormUnreachableResult(form, skipped), { error: "form_preflight_failed", fieldKinds: skipped });
-        form.fields = form.fields.filter((field) => !field.target || reachable.has(field.id));
-        binding = prepared.binding;
-      }
+      if (!existing) return undefined;
+      if (existing.botId !== botId) throw new Error("Form is unavailable");
+      return {...existing.form,...(existing.preflightNote ? {preflightNote:existing.preflightNote} : {})};
+    };
+    const existing = await this.state(async (state) => saved(state));
+    if (existing) return existing;
+    // The page check runs outside the queue. Every bot's turn start and end waits
+    // on that queue, so a slow or stuck check must not hold it.
+    let binding: FormPageBinding | undefined;
+    let preflightNote: string | undefined;
+    if (form.fields.some((field) => field.target)) {
+      const prepared = await this.preflight(botId, form);
+      if (normalizeFormDomain(prepared.binding.domain) !== form.domain)
+        throw new Error("The browser page does not match the requested domain");
+      const reachable = new Set(prepared.reachable);
+      const skipped = Object.fromEntries(form.fields.filter(field=>field.target&&!reachable.has(field.id)).map(field=>[field.id,prepared.failureKinds?.[field.id] ?? "target_missing"]));
+      if (Object.keys(skipped).length) preflightNote = userFormSkippedFieldsNote(skipped);
+      if (!form.fields.some((field) => field.target && reachable.has(field.id)))
+        throw new FormPreparationError(userFormUnreachableResult(form, skipped), { error: "form_preflight_failed", fieldKinds: skipped });
+      form.fields = form.fields.filter((field) => !field.target || reachable.has(field.id));
+      binding = prepared.binding;
+    }
+    return this.state(async (state) => {
+      // The same request can arrive twice; the first one saved stands.
+      const raced = saved(state);
+      if (raced) return raced;
       state.forms[formId] = { botId, form, binding, createdAt: Date.now(),preflightNote };
       return {...form,...(preflightNote ? {preflightNote} : {})};
     });

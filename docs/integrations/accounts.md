@@ -13,6 +13,7 @@ Each plugin signs in to its service in one of a few ways. This page explains wha
 | GitHub | A fine-grained personal access token |
 | Gmail, Google Calendar, Google Drive, Google Docs, Google Sheets, Google Slides | Your own Google OAuth app. See [Google](google.md). |
 | Slack (managed) | Your own Slack app. See [Slack](slack.md). Needs an HTTPS server address. |
+| X | Your own X app's OAuth 2.0 client ID (Native App), with API credits in the X Developer Console. See the [X guide](../../packages/plugins/x/README.md). |
 | Slack (stealth) | The browser token (`xoxc-`) and session cookie (`xoxd-`) from your signed-in Slack session. See the [stealth setup guide](../../packages/plugins/slack-stealth/README.md). |
 | WhatsApp | Scan a QR code with WhatsApp on your phone. No setup fields or API key. See [WhatsApp](#whatsapp). |
 | Email | The mailbox's email address and an app password. See [Email](email.md). |

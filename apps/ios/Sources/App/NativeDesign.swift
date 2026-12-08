@@ -579,19 +579,6 @@ private struct ChatButtonGlass: ViewModifier {
     else { content.nativeChatGlass(regularInLightMode: regularInLightMode) }
   }
 }
-struct AccountMark: View {
-  var name: String
-  var size: CGFloat = 38
-  var initialsScale: CGFloat = 0.35
-  var initials: String {
-    String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased()
-  }
-  var body: some View {
-    Text(initials.isEmpty ? "OT" : initials).font(.system(size: size * initialsScale, weight: .medium))
-      .foregroundStyle(NativePalette.muted).frame(width: size, height: size)
-      .background(NativePalette.muted.opacity(0.13), in: Circle())
-  }
-}
 struct SheetHeading: View {
   var title = ""
   var close: () -> Void

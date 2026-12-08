@@ -26,13 +26,15 @@ struct SettingsView: View {
           NavigationLink {
             AccountConnectionView()
           } label: {
+            // The same server mark the inbox button shows, so pressing it lands on a match.
             HStack(spacing: 10) {
-              AccountMark(name: store.accountDisplayName, size: 40, initialsScale: 0.42)
+              ServerMark(connection: store.serverConnection, size: 40)
               VStack(alignment: .leading, spacing: 3) {
-                Text(store.accountDisplayName).font(.body)
-                Text(store.server).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
-                  .lineLimit(1)
-                Text("Self-hosted").font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+                Text(ServerConnection.serverLabel).font(.body)
+                Text("\(store.serverConnection.label) · \(store.server)").font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted).lineLimit(1)
+                Text("Signed in as \(store.accountDisplayName)").font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted).lineLimit(1)
               }
             }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
               .contentShape(Rectangle())

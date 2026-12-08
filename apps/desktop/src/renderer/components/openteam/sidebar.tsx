@@ -49,6 +49,7 @@ import type {
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
 import { a2aProjectionFor } from "../../lib/a2a-events";
+import { accountPresentation } from "../../lib/account";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
@@ -224,6 +225,9 @@ export function AccountMenu({
   onOpenSettings: () => void;
 }) {
   const auth = useAuthSession();
+  // The footer shows the server, so the menu says who is signed in to it.
+  const account = accountPresentation(auth.user, auth.mode);
+  const signedIn = auth.user ? `Signed in as ${account.name}` : account.detail;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
@@ -361,6 +365,13 @@ export function AccountMenu({
           side={compact ? "right" : "top"}
           sideOffset={8}
         >
+          <p
+            className="truncate px-2.5 pb-1.5 pt-1 text-[12px] leading-4 text-foreground-tertiary"
+            data-account-signed-in=""
+            title={signedIn}
+          >
+            {signedIn}
+          </p>
           {hasUpdate && update ? (
             <DesktopUpdateCard
               onUpdate={() => void downloadUpdate()}

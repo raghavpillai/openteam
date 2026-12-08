@@ -340,7 +340,7 @@ struct AttachmentView: View {
         .accessibilityIdentifier("attachment-" + asset.id)
       if let failure, !isImage { InlineFailure(message: failure) { Task { await load(open: true) } } }
     }
-    // Reconnecting retries a photo whose download failed.
+    // Reconnecting retries a failed photo at once.
     .task(id: modals.fullScreen == nil ? "\(asset.id):\(store.online)" : nil) {
       guard modals.fullScreen == nil else { return }
       let api = store.api
@@ -349,18 +349,27 @@ struct AttachmentView: View {
       guard store.api?.baseURL == api?.baseURL, store.api?.token == api?.token else { return }
       if isImage, currentLocalPreview?.image == nil, loaded == nil, thumbnail == nil {
         if asset.byteSize > 32 * 1024 {
-          loading = true
-          failure = nil
-          do {
-            thumbnail = try await AssetImagePreview.load(asset, store: store, points: previewSize,
-              scale: displayScale, fit: "cover")
-          } catch {
-            loading = false
-            if (error as? APIError)?.unauthorized == true { store.handle(error) }
-            else if !UserFacingError.isCancelled(error) { failure = UserFacingError.message(error) }
-            return
+          // A brief outage may never mark the app offline, so a visible photo
+          // keeps retrying its preview with backoff.
+          var delay: Double = 2
+          while true {
+            loading = true
+            do {
+              thumbnail = try await AssetImagePreview.load(asset, store: store, points: previewSize,
+                scale: displayScale, fit: "cover")
+              failure = nil
+              loading = false
+              break
+            } catch {
+              loading = false
+              if (error as? APIError)?.unauthorized == true { store.handle(error); return }
+              if UserFacingError.isCancelled(error) { return }
+              failure = UserFacingError.message(error)
+              try? await Task.sleep(for: .seconds(delay))
+              guard !Task.isCancelled else { return }
+              delay = min(delay * 2, 30)
+            }
           }
-          loading = false
         }
         if thumbnail == nil, !Task.isCancelled { await load(open: false) }
       }
@@ -482,7 +491,10 @@ struct NativePhotoGallery: View {
               Image(uiImage: image).resizable().scaledToFit().padding(.horizontal, 16)
                 .accessibilityLabel(item.caption.isEmpty ? item.asset.fileName : item.caption)
                 .overlay(alignment: .bottom) {
-                  if let failure = failures[item.id] { photoFailure(failure).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18)).padding(12) }
+                  if let failure = failures[item.id] {
+                    photoFailure(failure, compact: true)
+                      .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18)).padding(12)
+                  }
                 }
             } else if let failure = failures[item.id] {
               photoFailure(failure).padding(24)
@@ -551,11 +563,13 @@ struct NativePhotoGallery: View {
         Button("OK", role: .cancel) { saved = false; actionError = nil }
       } message: { Text(actionError ?? "") }
   }
-  private func photoFailure(_ message: String) -> some View {
-    VStack(spacing: 14) {
+  private func photoFailure(_ message: String, compact: Bool = false) -> some View {
+    VStack(spacing: compact ? 6 : 14) {
       Text(message).multilineTextAlignment(.center).foregroundStyle(NativePalette.muted)
+        .font(compact ? .footnote : .body)
       Button("Retry") { retry += 1 }.accessibilityIdentifier("photo-retry")
-    }.padding(16)
+        .font(compact ? .subheadline.weight(.semibold) : .body)
+    }.padding(compact ? 10 : 16)
   }
   private func thumbnailButton(for item: GalleryItem) -> some View {
     Button {

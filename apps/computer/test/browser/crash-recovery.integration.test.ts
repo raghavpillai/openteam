@@ -216,6 +216,23 @@ realBrowserTest("a stuck DevTools socket during the reload is retried, so the ta
   });
 }, 120_000);
 
+realBrowserTest("a tab that crashed while the session was disconnected is found and reloaded on reconnect", async () => {
+  await withChrome(async (endpoint, root, url) => {
+    const stale = await BrowserUseSession.connect(endpoint, root, true, root);
+    await stale.execute("browser_navigate", { url: url("/") });
+    // The connection drops first, so this session never sees the crash event.
+    await (stale as unknown as { browser: { close(): Promise<void> } }).browser.close();
+    expect(stale.connected).toBeFalse();
+    const target = await pageTarget(endpoint);
+    await crash(endpoint, target);
+    const session = await stale.reconnect(endpoint);
+    const snapshot = text(await session.execute("browser_snapshot", {}));
+    expect(snapshot).toContain(`A browser tab crashed and was reloaded (${url("/")})`);
+    expect(snapshot).toContain("Main content");
+    expect(await pageTarget(endpoint)).toBe(target);
+  });
+}, 120_000);
+
 realBrowserTest("a SIGTERM renderer exit on a busy page with late cross-origin frames recovers end to end", async () => {
   await withChrome(async (endpoint, root, url) => {
     const stale = await BrowserUseSession.connect(endpoint, root, true, root);

@@ -281,15 +281,14 @@ export class BrowserUseSession {
 
   async reconnect(endpoint: string): Promise<BrowserUseSession> {
     // A crashed tab blocks every new connection until it is reloaded, so revive
-    // it over raw CDP first, then drop this connection's dead Page objects.
-    let notice: string | null = null;
+    // crashed tabs over raw CDP first, then drop this connection's dead Page
+    // objects. Every tab is checked: a crash event can be missed, for example
+    // when the old connection dropped at the same time.
     const crashReloads = new Map(this.crashReloads);
-    if (this.crashedViews.size) {
-      const targets = (await Promise.all(this.crashedViews.values())).filter((id): id is string => !!id);
-      notice = await reviveCrashedTabs(endpoint, targets, crashReloads).catch(error =>
-        `A browser tab crashed and could not be reloaded (${error instanceof Error ? error.message : String(error)}).`);
-      await Promise.race([this.browser.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000))]);
-    }
+    const known = (await Promise.all(this.crashedViews.values())).filter((id): id is string => !!id);
+    const notice = await reviveCrashedTabs(endpoint, known, crashReloads).catch(error =>
+      `A browser tab crashed and could not be reloaded (${error instanceof Error ? error.message : String(error)}).`);
+    if (this.crashedViews.size || notice) await Promise.race([this.browser.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000))]);
     // Retain exact IDs and selection. Desktop sessions also adopt new native
     // tabs from their same scoped endpoint; isolated leases never do so.
     // The failed action is not replayed. Element refs must be observed again.
@@ -1647,7 +1646,7 @@ const CRASH_LOOP_MS = 5 * 60_000;
 const RECONNECT_ATTEMPT_MS = [15_000, 30_000];
 
 /** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
-async function reviveCrashedTabs(endpoint: string, targets: string[], crashReloads: Map<string, number>): Promise<string> {
+async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>): Promise<string | null> {
   const http = endpoint.replace(/^ws(s?):/, "http$1:").replace(/\/devtools\/browser\/.*$/, "");
   const version = await (await fetch(`${http}/json/version`, { signal: AbortSignal.timeout(2_000) })).json() as { webSocketDebuggerUrl?: string };
   if (!version.webSocketDebuggerUrl) throw new Error("Chrome did not report a CDP endpoint");
@@ -1659,9 +1658,12 @@ async function reviveCrashedTabs(endpoint: string, targets: string[], crashReloa
   }
   const reloaded: string[] = [], closed: string[] = [];
   try {
-    for (const targetId of targets) {
-      const { targetInfo } = await cdp.call<{ targetInfo: { url: string } }>("Target.getTargetInfo", { targetId }).catch(() => ({ targetInfo: null as null | { url: string } }));
-      if (!targetInfo) continue;
+    const { targetInfos } = await cdp.call<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets");
+    const pages = targetInfos.filter(target => target.type === "page");
+    const crashed = (await Promise.all(pages.map(async target =>
+      known.includes(target.targetId) || await reportsCrashed(cdp!, target.targetId) ? target : null))).filter(target => target !== null);
+    for (const { targetId, url } of crashed) {
+      const targetInfo = { url };
       const last = crashReloads.get(targetId);
       if (last !== undefined && Date.now() - last < CRASH_LOOP_MS) {
         await cdp.call("Target.closeTarget", { targetId });
@@ -1689,5 +1691,22 @@ async function reviveCrashedTabs(endpoint: string, targets: string[], crashReloa
   const parts: string[] = [];
   if (reloaded.length) parts.push(`A browser tab crashed and was reloaded (${reloaded.join(", ")}). Take a new snapshot; element refs from before the crash no longer work.`);
   if (closed.length) parts.push(`A browser tab crashed again within 5 minutes of being reloaded, so it was closed instead (${closed.join(", ")}). Reopening the same page may crash it again; try a lighter page or a different approach.`);
-  return parts.join(" ") || "A browser tab crashed and has since closed.";
+  return parts.join(" ") || (known.length ? "A browser tab crashed and has since closed." : null);
+}
+
+/** A crashed tab answers Inspector.enable and then reports Inspector.targetCrashed, while page commands never answer. */
+async function reportsCrashed(cdp: CdpConnection, targetId: string): Promise<boolean> {
+  const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true }).catch(() => ({ sessionId: "" }));
+  if (!sessionId) return false;
+  let off = () => {};
+  const crashed = new Promise<boolean>(resolve => {
+    off = cdp.on("Inspector.targetCrashed", (_params, eventSession) => { if (eventSession === sessionId) resolve(true); });
+  });
+  try {
+    await cdp.call("Inspector.enable", {}, sessionId).catch(() => {});
+    return await Promise.race([crashed, new Promise<boolean>(resolve => setTimeout(() => resolve(false), 1_000))]);
+  } finally {
+    off();
+    await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+  }
 }

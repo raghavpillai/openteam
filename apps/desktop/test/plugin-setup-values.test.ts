@@ -77,6 +77,6 @@ test("token setups with a URL field save the token together with the URL", () =>
     mcpUrl: "https://home.example.com/api/mcp",
     token: "abc",
   });
-  expect(() => tokenSetupValues(urlAndToken, { mcpUrl: "http://homeassistant.local:8123/api/mcp", token: "abc" })).toThrow();
+  expect(() => tokenSetupValues(urlAndToken, { mcpUrl: "https://user:pass@home.example.com/api/mcp", token: "abc" })).toThrow();
   expect(tokenSetupValues([urlAndToken[1]!], { token: "abc" })).toBeNull();
 });

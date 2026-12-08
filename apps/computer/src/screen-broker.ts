@@ -1,6 +1,8 @@
 import { ComputerControlStore, type ComputerControl } from "./screen/control-store";
 import { removeDesktopMemory } from "./desktop-memory";
 import { type ChildProcess } from "node:child_process";
+import { closeSync, openSync, renameSync, statSync, writeSync } from "node:fs";
+import type { Readable } from "node:stream";
 import { managedBrowserNetworkArguments } from "./browser-network";
 import { randomBytes } from "node:crypto";
 import { chmod, chown, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -780,7 +782,11 @@ export class ScreenBroker {
           "about:blank",
         ],
         session,
-        env
+        env,
+        "/workspace",
+        false,
+        // Keep Chrome's own diagnostics (renderer exits, GPU and network errors).
+        join(session.runtimeDirectory, "chrome.log")
       );
       session.browserProcess = child;
       child.once("exit", () => {
@@ -814,14 +820,16 @@ export class ScreenBroker {
     session: ScreenSession,
     env = environment(this.home, session),
     cwd = "/workspace",
-    critical = false
+    critical = false,
+    stderrLog?: string
   ): ChildProcess {
     const child = spawn(command, args, {
       cwd,
       env,
       ...agentProcessIdentity(),
-      stdio: "ignore",
+      stdio: stderrLog ? ["ignore", "ignore", "pipe"] : "ignore",
     });
+    if (stderrLog) appendToRotatingLog(child.stderr, stderrLog);
     session.processes.push(child);
     child.once("error", (error) => {
       const tracked = removeProcess(session, child);
@@ -977,4 +985,33 @@ export class ScreenBroker {
     this.mappingWrites = persist.catch(() => undefined);
     await persist;
   }
+}
+
+const PROCESS_LOG_BYTES = 5 * 1024 * 1024;
+
+/** Appends a process's output to `path`, keeping at most one rotated `path.1` of the same size. */
+export function appendToRotatingLog(stream: Readable | null, path: string): void {
+  if (!stream) return;
+  // Synchronous writes keep rotation ordered; diagnostics output is small.
+  let fd: number | null = null;
+  let size = 0;
+  const open = () => {
+    try { size = statSync(path).size; } catch { size = 0; }
+    try { fd = openSync(path, "a", 0o600); } catch { fd = null; }
+  };
+  const close = () => {
+    if (fd !== null) try { closeSync(fd); } catch {}
+    fd = null;
+  };
+  stream.on("data", (chunk: Buffer) => {
+    if (fd === null) open();
+    if (size > 0 && size + chunk.length > PROCESS_LOG_BYTES) {
+      close();
+      try { renameSync(path, `${path}.1`); } catch {}
+      open();
+    }
+    if (fd === null) return;
+    try { writeSync(fd, chunk); size += chunk.length; } catch {}
+  });
+  stream.once("close", close);
 }

@@ -1,0 +1,85 @@
+{
+  "key": "x",
+  "version": "1.0.0",
+  "name": "X",
+  "description": "Search posts, read timelines and mentions, look up accounts, follow news and trends, and manage bookmarks and lists.",
+  "publisher": "X",
+  "category": "Inbox & Collaboration",
+  "featured": true,
+  "components": ["mcp", "skills"],
+  "homepageUrl": "https://docs.x.com/tools/mcp",
+  "setup": {
+    "kind": "oauth_client",
+    "connectionKey": "x",
+    "title": "Connect X",
+    "description": "Create an X app with OAuth 2.0, then sign in with the X account bots should use.",
+    "documentationUrl": "https://docs.x.com/tools/mcp",
+    "steps": [
+      "In the X Developer Console, create a developer account if you don't have one, then create an app inside a Project. Keep it in the Pay-per-use package and the Production environment.",
+      "Under User authentication settings, turn on OAuth 2.0. Choose Native App as the app type and Read and write as the permission.",
+      "Add the callback URI shown below to the app's callback URIs, exactly as written. You can register both the server callback and the manual one, http://127.0.0.1:42813/callback, on the same app.",
+      "From Keys and tokens, copy the OAuth 2.0 Client ID (the long string, not the numeric app ID) into this form. A Native App has no client secret.",
+      "Save and authorize. Sign in with the X account bots should act as and approve access. X API calls are billed to your developer account's credits, so add credits in the console before heavy use."
+    ],
+    "fields": [
+      {
+        "key": "clientId",
+        "label": "OAuth 2.0 Client ID",
+        "placeholder": "Paste the client ID",
+        "required": true,
+        "secret": false,
+        "helpText": "From Keys and tokens in the X Developer Console."
+      }
+    ],
+    "requiredScopes": [
+      "tweet.read",
+      "users.read",
+      "follows.read",
+      "space.read",
+      "mute.read",
+      "like.read",
+      "list.read",
+      "list.write",
+      "block.read",
+      "block.write",
+      "bookmark.read",
+      "bookmark.write",
+      "developer.billing.write",
+      "developer.write",
+      "offline.access"
+    ],
+    "dashboardUrl": "https://console.x.com"
+  },
+  "skills": [
+    {
+      "name": "x-api",
+      "description": "Read before the first X call in a conversation and again on any X error: checking the account and credit balance, estimating what a call costs, search operators and pagination, and what each X error means for the user.",
+      "path": "skills/x-api"
+    }
+  ],
+  "connections": [
+    {
+      "key": "x",
+      "name": "X",
+      "transport": "http",
+      "auth": "oauth",
+      "endpoint": "https://api.x.com/mcp",
+      "tools": [],
+      "oauth": {
+        "clientType": "public",
+        "registration": "manual",
+        "tokenEndpointAuthMethod": "none",
+        "shareClientCredentials": true,
+        "supportsLoopbackRedirect": true
+      }
+    }
+  ],
+  "schemaVersion": 1,
+  "icon": "assets/icon.png",
+  "installationSteps": [
+    "Install X from Marketplace.",
+    "Create an X app with OAuth 2.0 and register the callback URI shown on the Connect X card.",
+    "Paste the OAuth 2.0 Client ID, authorize your X account, and wait for tool discovery to confirm Connected.",
+    "Run a small read test such as get_users_me. Every Bot can use the connected account."
+  ]
+}

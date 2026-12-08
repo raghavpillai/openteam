@@ -36,6 +36,7 @@ import {
   toolSnapshot,
 } from "./values";
 import { pluginSecretOwner } from "../process-secrets";
+import { accountDetails } from "./account-details";
 
 export class PluginQueries {
   constructor(
@@ -86,9 +87,13 @@ export class PluginQueries {
             configuredEnvironment: pluginSecrets
               .filter((secret) => secret.ownerKey === pluginSecretOwner(install.pluginKey))
               .map((secret) => secret.name),
-            connections: install.connections.map((connection) =>
-              connectionView(this.publicUrl, install.pluginKey, connection, definitionFromManifest(install.manifest))
-            ),
+            connections: install.connections.map((connection) => {
+              const definition = definitionFromManifest(install.manifest);
+              return {
+                ...connectionView(this.publicUrl, install.pluginKey, connection, definition),
+                accountDetails: accountDetails(install.pluginKey, connection, definition),
+              };
+            }),
           })
         ),
         botCount,
@@ -124,6 +129,10 @@ export class PluginQueries {
             id: string;
             authType: string;
             connectorKey: string;
+            pluginKey: string;
+            endpoint: string | null;
+            transport: string;
+            accountIdentity: string | null;
             status: PluginConnectionStatusesView["connections"][number]["status"];
             statusMessage: string | null;
             configuration: Prisma.JsonValue;
@@ -134,6 +143,7 @@ export class PluginQueries {
           }>>(Prisma.sql`
             SELECT c."id", c."authType", c."connectorKey", c."status", c."statusMessage",
               c."configuration", c."credentials", c."toolSnapshot", c."updatedAt",
+              c."transport", c."endpoint", c."accountIdentity", i."pluginKey",
               jsonb_build_object(
                 'key', i."pluginKey", 'name', i."name", 'skills', '[]'::jsonb,
                 'setup', i."manifest"->'setup', 'setupFields', i."manifest"->'setupFields',
@@ -145,27 +155,31 @@ export class PluginQueries {
             FROM "PluginConnection" c JOIN "PluginInstallation" i ON i."id" = c."installationId"
             WHERE c."id" IN (${Prisma.join(ids)}) ORDER BY c."id"
           `)
-        ).map((connection) => ({
-          id: connection.id,
-          revision: connection.updatedAt.toISOString(),
-          status: connection.status,
-          statusMessage: connection.statusMessage,
-          authorizationUrl:
-            typeof jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl ===
-            "string"
-              ? String(jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl)
-              : null,
-          authorizationExpiresAt: oauthAuthorizationExpiry(connection.credentials),
-            ...(definitionFromManifest(connection.manifest)?.connections.find(
+        ).map((connection) => {
+          const definition = definitionFromManifest(connection.manifest);
+          return {
+            id: connection.id,
+            revision: connection.updatedAt.toISOString(),
+            accountDetails: accountDetails(connection.pluginKey, connection, definition),
+            status: connection.status,
+            statusMessage: connection.statusMessage,
+            authorizationUrl:
+              typeof jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl ===
+              "string"
+                ? String(jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl)
+                : null,
+            authorizationExpiresAt: oauthAuthorizationExpiry(connection.credentials),
+            ...(definition?.connections.find(
               (c) => c.key === connection.connectorKey
             )?.deviceLink
               ? { deviceLink: publicDeviceLink(connection.credentials) }
               : {}),
-          oauthCallbackMode: connectionCallbackMode(this.publicUrl, connection),
-          setupPhase: connectionSetupPhase(connection, definitionFromManifest(connection.manifest)),
-          configured: connectionConfigured(connection, definitionFromManifest(connection.manifest)),
-          tools: publicTools(connection.toolSnapshot),
-        })),
+            oauthCallbackMode: connectionCallbackMode(this.publicUrl, connection),
+            setupPhase: connectionSetupPhase(connection, definition),
+            configured: connectionConfigured(connection, definition),
+            tools: publicTools(connection.toolSnapshot),
+          };
+        }),
       };
     });
 

@@ -33,6 +33,7 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
 const routes = [
   effectRoute("GET", "/api/plugin-management", ({ app }) => app.plugins.management.overview()),
   bodyRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/test$/, PluginTestInput, ({ app }, id, input) => app.plugins.testTool(id, input)),
+  effectRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/check-account$/, ({ app }, id) => app.plugins.checkAccount(id)),
   bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) => app.plugins.management.importFiles(input.files, input.sourceUrl), 201),
   bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) => app.plugins.management.importUrl(input.url), 201),
   bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) => app.plugins.management.saveDraft(id, input.definition)),

@@ -295,13 +295,14 @@ export class PluginTransport {
       runtimeGeneration?: number;
     },
     toolName: string,
-    args: unknown
+    args: unknown,
+    signal?: AbortSignal
   ): Promise<unknown> {
     try {
       const result =
         connection.transport === "stdio"
-          ? await this.callStdio(connection, toolName, args)
-          : await this.callHttp(connection, toolName, args);
+          ? await this.callStdio(connection, toolName, args, signal)
+          : await this.callHttp(connection, toolName, args, signal);
       return boundPluginResult(await this.redactValue(result, connection));
     } catch (error) {
       throw await this.redactError(error, connection);
@@ -359,6 +360,7 @@ export class PluginTransport {
         credentials: toJson({ ...credentials, oauth }),
         runtimeGeneration: { increment: 1 },
         status: "needs_auth",
+        accountIdentity: null,
         statusMessage: new OAuthReauthorizationRequiredError().message,
         lastCheckedAt: new Date(),
       } });
@@ -447,7 +449,7 @@ export class PluginTransport {
     args: unknown,
     signal?: AbortSignal
   ): Promise<unknown> {
-    const { configuration, runtimeGeneration } = await this.stdioRuntime(connection);
+    const { configuration, runtimeGeneration } = await this.stdioRuntime(connection, signal);
     const response = await this.callComputer(`/v1/mcp/connections/${connection.id}/call`, {
       configuration,
       runtimeGeneration,
@@ -477,11 +479,12 @@ export class PluginTransport {
     configuration: Prisma.JsonValue;
     credentials?: Prisma.JsonValue;
     runtimeGeneration?: number;
-  }) {
+  }, signal?: AbortSignal) {
     // A database lock serializes refreshes across server processes, including rotating tokens.
     const result = await this.prisma.$transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "PluginConnection" WHERE id = ${connection.id}::uuid FOR UPDATE`;
+        signal?.throwIfAborted();
         const current = await tx.pluginConnection.findUniqueOrThrow({
           where: { id: connection.id },
           include: { installation: { select: { manifest: true } } },
@@ -508,7 +511,7 @@ export class PluginTransport {
           if (provider.snapshot().state && !provider.tokens())
             throw new ApiError(409, "plugin_oauth_in_progress", "Complete sign-in in this account's settings.");
           try {
-            env = { ...env, [oauth.accessTokenEnv]: await packagedAccessToken(provider, oauth) };
+            env = { ...env, [oauth.accessTokenEnv]: await packagedAccessToken(provider, oauth, signal) };
           } catch (error) {
             if (!(error instanceof OAuthReauthorizationRequiredError)) throw error;
             const credentials = jsonObject(current.credentials);
@@ -521,6 +524,7 @@ export class PluginTransport {
                 credentials: toJson({ ...credentials, oauth: failedOAuth }),
                 runtimeGeneration: { increment: 1 },
                 status: "needs_auth",
+                accountIdentity: null,
                 statusMessage: error.message,
                 lastCheckedAt: new Date(),
               },

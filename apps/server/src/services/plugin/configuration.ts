@@ -245,6 +245,7 @@ export class PluginConfiguration {
             runtimeGeneration: { increment: 1 },
             status: "disconnected",
             statusMessage: null,
+            accountIdentity: null,
           },
         });
         if (updated.count !== 1)

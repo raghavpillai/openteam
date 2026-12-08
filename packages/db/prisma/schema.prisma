@@ -1007,6 +1007,8 @@ model PluginConnection {
   credentials   Json                   @default("{}")
   runtimeGeneration Int                @default(0)
   toolSnapshot  Json                   @default("[]")
+  /// Display identity confirmed by a read-only provider check.
+  accountIdentity String?
   /// Last cursor returned by the connector's declared event poll tool.
   eventCursor   Json?
   eventsPolledAt DateTime?

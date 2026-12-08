@@ -35,12 +35,14 @@ const client = (provider: OpenTeamOAuthProvider) => {
   if (!value) throw new Error("Configure an OAuth client ID before authorizing this account");
   return value;
 };
-const fetchWithTimeout: FetchLike = (input, init) =>
-  fetch(input, {
+const fetchWithTimeout: FetchLike = (input, init) => {
+  const timeout = AbortSignal.timeout(30_000);
+  return fetch(input, {
     ...init,
-    signal: AbortSignal.timeout(30_000),
+    signal: init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout,
     redirect: "error",
   });
+};
 
 export async function beginPackagedOAuth(provider: OpenTeamOAuthProvider, oauth: PackagedOAuth) {
   const server = metadata(oauth, provider);
@@ -75,7 +77,8 @@ export async function finishPackagedOAuth(
   );
 }
 
-export async function packagedAccessToken(provider: OpenTeamOAuthProvider, oauth: PackagedOAuth) {
+export async function packagedAccessToken(provider: OpenTeamOAuthProvider, oauth: PackagedOAuth, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const tokens = provider.tokens();
   if (!tokens) throw new OAuthReauthorizationRequiredError();
   const expiresAt = provider.snapshot().tokensExpireAt;
@@ -90,7 +93,7 @@ export async function packagedAccessToken(provider: OpenTeamOAuthProvider, oauth
     metadata: server,
     clientInformation: client(provider),
     refreshToken: tokens.refresh_token,
-    fetchFn: fetchWithTimeout,
+    fetchFn: signal ? (input, init) => fetchWithTimeout(input, { ...init, signal }) : fetchWithTimeout,
   }).catch((error: unknown) => {
     // The SDK keeps invalid_grant in the type, while message contains only the
     // provider's description (which may be empty, localized, or contain secrets).

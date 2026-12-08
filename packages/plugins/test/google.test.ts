@@ -15,8 +15,8 @@ import { slidesTools } from "../google-slides/connector/server";
 
 const surfaces = {
   gmail: { tools: gmailTools, references: ["gmail"], extra: ["get_profile", "search_messages", "send_reviewed_email"] },
-  calendar: { tools: calendarTools, references: ["calendar"], extra: [] },
-  drive: { tools: driveTools, references: ["drive", "driveFiles"], extra: [] },
+  calendar: { tools: calendarTools, references: ["calendar"], extra: ["get_profile"] },
+  drive: { tools: driveTools, references: ["drive", "driveFiles"], extra: ["get_profile"] },
   docs: { tools: docsTools, references: ["docs"], extra: [] },
   sheets: { tools: sheetsTools, references: ["sheets"], extra: [] },
   slides: { tools: () => slidesTools(), references: ["slides"], extra: [] },
@@ -82,4 +82,25 @@ test("Google API errors surface actionable messages and redact tokens", async ()
     Response.json({ error: { message: "Denied secret-token" } }, { status: 403 })
   );
   await expect(api.request("/drive/v3/files")).rejects.toThrow("Google API 403: Denied [redacted]");
+});
+
+test("Calendar and Drive profile tools use their own grant and request only account fields", async () => {
+  const requests: Array<{ url: string; auth: string | null }> = [];
+  const provider = async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(input);
+    requests.push({ url: url.toString(), auth: new Headers(init?.headers).get("Authorization") });
+    return url.pathname === "/drive/v3/about"
+      ? Response.json({ user: { emailAddress: "drive@example.test", displayName: "Drive User" }, storageQuota: {} })
+      : Response.json({ id: "calendar@example.test", summary: "Calendar User" });
+  };
+  const calendar = calendarTools(new GoogleApi("https://www.googleapis.com/calendar/v3", "calendar-token", provider));
+  const drive = driveTools(new GoogleApi("https://www.googleapis.com", "drive-token", provider));
+  expect(await calendar.find((tool) => tool.name === "get_profile")!.run({}))
+    .toEqual({ emailAddress: "calendar@example.test" });
+  expect(await drive.find((tool) => tool.name === "get_profile")!.run({}))
+    .toEqual({ emailAddress: "drive@example.test", displayName: "Drive User" });
+  expect(requests).toEqual([
+    { url: "https://www.googleapis.com/calendar/v3/users/me/calendarList/primary?fields=id", auth: "Bearer calendar-token" },
+    { url: "https://www.googleapis.com/drive/v3/about?fields=user%28emailAddress%2CdisplayName%29", auth: "Bearer drive-token" },
+  ]);
 });

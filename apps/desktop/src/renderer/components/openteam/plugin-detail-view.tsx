@@ -864,6 +864,7 @@ export function PluginDetail({
   data,
   plugin,
   onAddAccount,
+  onCheckAccount,
   onAuthenticate,
   onCancelAuthentication,
   onConfigureToken,
@@ -884,6 +885,7 @@ export function PluginDetail({
   data: PluginSettingsView;
   plugin: PluginCatalogItemView;
   onAddAccount: (connection: PluginConnectionView, alias: string, onCreated: () => void) => void;
+  onCheckAccount: (connection: PluginConnectionView) => void;
   onAuthenticate: (connection: PluginConnectionView, force?: boolean) => void;
   onCancelAuthentication: (connection: PluginConnectionView) => void;
   onConfigureToken: (connection: PluginConnectionView, token: string) => void;
@@ -1059,6 +1061,7 @@ export function PluginDetail({
                 connection={connection}
                 busy={busy === connection.id}
                 onRename={(alias) => onRename(connection, alias)}
+                onCheckAccount={() => onCheckAccount(connection)}
                 onRemove={() => onRemoveAccount(connection)}
                 onCancelAuthentication={() => onCancelAuthentication(connection)}
                 onConnect={(force = false) => {

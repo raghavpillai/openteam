@@ -1,5 +1,25 @@
 export const COMPACT_SIDEBAR_WIDTH = 88;
 export const MIN_EXPANDED_SIDEBAR_WIDTH = 240;
+// The sidebar's saved width, also read before the workspace loads (workspace-skeleton.tsx).
+export const SIDEBAR_WIDTH_KEY = "openteam:sidebar-width";
+export const DEFAULT_SIDEBAR_WIDTH = 280;
+export const MAX_SIDEBAR_WIDTH = 400;
+export const maxSidebarWidth = () =>
+  Math.max(
+    DEFAULT_SIDEBAR_WIDTH,
+    Math.min(MAX_SIDEBAR_WIDTH, Math.round(window.innerWidth * 0.45))
+  );
+export const clampSidebarWidth = (width: number) =>
+  Math.min(maxSidebarWidth(), Math.max(COMPACT_SIDEBAR_WIDTH, width));
+export const normalizeSidebarWidth = (width: number) =>
+  width < MIN_EXPANDED_SIDEBAR_WIDTH ? COMPACT_SIDEBAR_WIDTH : clampSidebarWidth(width);
+export const readSidebarWidth = () => {
+  const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+  return normalizeSidebarWidth(
+    Number.isFinite(stored) && stored > 0 ? stored : DEFAULT_SIDEBAR_WIDTH
+  );
+};
+
 const SIDEBAR_SNAP_DISTANCE = 30;
 const SIDEBAR_EXPAND_THRESHOLD = 220;
 const CHAT_MIN_WIDTH = 424;

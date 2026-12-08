@@ -4,6 +4,7 @@ import { forceLogOut, refreshAuthSession } from "../../client/auth";
 import { useAuthSession } from "../../hooks/use-auth-session";
 import { LoadingOrb } from "../ui/loading-orb";
 import { FirstRunShell, isFirstRun } from "./first-run-shell";
+import { WorkspaceSkeleton } from "./workspace-skeleton";
 
 // Sign-in screens load only when someone is signed out, keeping them out of every launch.
 const SignInFlow = lazy(() => import("./sign-in-flow"));
@@ -11,8 +12,10 @@ const SignInFlow = lazy(() => import("./sign-in-flow"));
 function Checking({ signedIn = false }: { signedIn?: boolean }) {
   // A first run shows setup's frame, so what comes next fades in on a frame that is already
   // there: the server check when someone is signed in, otherwise the sign-in screens.
-  // Returning launches keep the plain spinner.
+  // A returning launch that was signed in last time shows the workspace's frame, which the
+  // workspace then fills in place; anyone else gets the plain spinner.
   if (isFirstRun()) return <FirstRunShell serverCheck={signedIn} />;
+  if (signedIn) return <WorkspaceSkeleton />;
   return (
     <main
       aria-live="polite"

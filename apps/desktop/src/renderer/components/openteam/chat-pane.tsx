@@ -2,6 +2,7 @@ import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-cor
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";
 import { AttachmentComposerSource } from "./attachment-composer";
+import { rememberedBubbles as readRememberedBubbles, SkeletonBubbles } from "./workspace-skeleton";
 import { ResourceActivityProvider } from "../../hooks/resource-activity";
 import { ThinkingCaption } from "./thinking-caption";
 import { thinkingActivity } from "../../lib/thinking-activity";
@@ -1521,6 +1522,9 @@ export const ChatPane = memo(function ChatPane({
       ? null
       : { index, messageId: focusMessage.messageId, nonce: focusMessage.nonce };
   }, [focusMessage, messagesById, renderedTimeline]);
+  // Where this conversation's bubbles sat last time, drawn until its transcript first lays out.
+  const [remembered] = useState(() => readRememberedBubbles(channel.id));
+  const rememberedBubbles = remembered ? <SkeletonBubbles bubbles={remembered} /> : undefined;
   const content = (
     <div
       className={cn(
@@ -1537,6 +1541,7 @@ export const ChatPane = memo(function ChatPane({
           <ConversationTimestampPeek />
           <ConversationContent
             initialContentPending={initialHistoryPending}
+            placeholder={rememberedBubbles}
             warmLayout={conversationLayoutIsWarm(channel.id, historyGeneration)}
             overlayScrollbars
             className="max-w-none gap-1 px-4 pt-11"

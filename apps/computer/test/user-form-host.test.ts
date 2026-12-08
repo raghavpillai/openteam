@@ -169,3 +169,39 @@ test("preflight refusals carry status-only bodies, and an unreachable browser is
   f.browser.prepare = async () => { throw Object.assign(new Error("No live browser tab matches the form domain."), { kind: "tab_missing" }); };
   await expect(f.host.prepare("bot", "tab", form)).rejects.toMatchObject({ kind: "tab_missing" });
 });
+
+test("a form's page check does not hold up any bot's turn start or end", async () => {
+  const f = await fixture();
+  type Checked = Awaited<ReturnType<FormBrowser["prepare"]>>;
+  const answers: Array<(value: Checked) => void> = [];
+  f.browser.prepare = () => new Promise<Checked>((resolve) => { answers.push(resolve); });
+  const first = f.host.prepare("bot", "form", form);
+  const soon = <T>(work: Promise<T>) => Promise.race([work.then(() => "done"), Bun.sleep(2_000).then(() => "blocked")]);
+  expect(await soon(f.host.beginTurn("other", "run"))).toBe("done");
+  expect(await soon(f.host.endTurn("other", "run"))).toBe("done");
+  expect(await soon(f.host.beginTurn("bot", "run"))).toBe("done");
+  // The same request arriving again runs its own check; the first one saved stands.
+  const second = f.host.prepare("bot", "form", form);
+  while (answers.length < 2) await Bun.sleep(1);
+  answers[0]!({ binding: { pageId: "page", domain: "example.com" }, reachable: ["email"] });
+  expect((await first).fields.map((field) => field.id)).toEqual(["email"]);
+  answers[1]!({ binding: { pageId: "page", domain: "example.com" }, reachable: ["email", "password"] });
+  expect((await second).fields.map((field) => field.id)).toEqual(["email"]);
+  await expect(f.host.prepare("other", "form", form)).rejects.toThrow("Form is unavailable");
+});
+
+test("a page that stops answering during a fill does not hold the queue every bot's turns wait on", async () => {
+  const f = await fixture();
+  const host = new UserFormHost(f.root, async () => f.browser, 100);
+  await host.prepare("bot", "form", form);
+  let fills = 0;
+  f.browser.fill = () => { fills++; return new Promise(() => {}); };
+  const soon = <T>(work: Promise<T>, ms: number) => Promise.race([work, Bun.sleep(ms).then(() => "pending" as const)]);
+  const receipt = await soon(host.submit("bot", "form", { email: "alice@example.com", password: "SECRET-TEST" }), 5_000);
+  if (receipt === "pending") throw new Error("the submit was still pending after 5 s");
+  // The first fill is given up on; nothing more is asked of a browser that has stopped answering.
+  expect(fills).toBe(1);
+  expect(receipt.fields.map((field) => field.status)).toEqual(["held", "held"]);
+  expect(receipt.fillFailureKinds).toEqual({ email: "fill_op_failed", password: "fill_op_failed" });
+  expect(await soon(host.beginTurn("other", "run").then(() => "done" as const), 2_000)).toBe("done");
+});

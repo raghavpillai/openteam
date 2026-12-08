@@ -1,6 +1,7 @@
 import { mkdir, stat } from "node:fs/promises";
 import type { Browser, BrowserContext, CDPSession, Page } from "playwright-core";
 import type { Protocol } from "playwright-core/types/protocol";
+import { withTabSession } from "./tab-session";
 
 interface BrowserDownload {
   filename: string;
@@ -48,23 +49,25 @@ export class BrowserDownloads {
     return downloads;
   }
 
-  private async owner(frameId: string): Promise<Page | undefined> {
+  private owner(frameId: string): Promise<Page | undefined> {
     const contains = (tree: Protocol.Page.FrameTree): boolean =>
       tree.frame.id === frameId || Boolean(tree.childFrames?.some(contains));
-    const matches = await Promise.all(
-      this.pages().map(async (page) => {
-        let cdp: CDPSession | undefined;
-        try {
-          cdp = await this.context.newCDPSession(page);
-          return contains((await cdp.send("Page.getFrameTree")).frameTree) ? page : undefined;
-        } catch {
-          return undefined;
-        } finally {
-          await cdp?.detach().catch(() => {});
-        }
-      })
-    );
-    return matches.find(Boolean);
+    const pages = this.pages();
+    // The first tab that holds the frame settles it. A tab whose page process
+    // has died never answers, so the others are not made to wait for it.
+    return new Promise((resolve) => {
+      let unanswered = pages.length;
+      if (!unanswered) resolve(undefined);
+      for (const page of pages)
+        void withTabSession(this.context, page, async (cdp) =>
+          contains((await cdp.send("Page.getFrameTree")).frameTree)
+        )
+          .catch(() => false)
+          .then((holds) => {
+            if (holds) resolve(page);
+            else if (--unanswered === 0) resolve(undefined);
+          });
+    });
   }
 
   private started(event: Protocol.Browser.downloadWillBeginPayload) {

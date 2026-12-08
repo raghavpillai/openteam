@@ -12,6 +12,7 @@ import { agentWriteStream } from "../agent-file-stream";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { BrowserDownloads } from "./downloads";
+import { withTabSession } from "./tab-session";
 import type { Browser, BrowserContext, CDPSession, Dialog, ElementHandle, Frame, Locator, Page } from "playwright-core";
 import { outOfProcessPlaywright } from "./playwright-driver";
 import { CdpConnection } from "./cdp-connection";
@@ -88,6 +89,7 @@ export const formWriteFrameAllowed = (consentedHost: string, topUrl: string, con
   };
   return parseFrameUrl(controlFrameUrl)?.protocol === "https:" || onSite(controlFrameUrl) ? onSite(topUrl) : false;
 };
+const TAB_TITLE_MS = 2_000;
 const FORM_FRAME_READ_MS = 4_000;
 const withinFormFrameRead = async <T>(read: Promise<T>): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -325,7 +327,14 @@ export class BrowserUseSession {
   }
 
   get connected(): boolean {
-    return this.browser.isConnected() && this.crashedViews.size === 0;
+    return !this.retired && this.browser.isConnected() && this.crashedViews.size === 0;
+  }
+
+  private retired = false;
+  /** Gives up on this connection after a command that never returned. `reconnect()` replaces it. */
+  retire(): void {
+    this.retired = true;
+    void this.browser.close().catch(() => {});
   }
 
   private readonly privateValues = new Set<string>();
@@ -348,11 +357,8 @@ export class BrowserUseSession {
   private readonly formPageIds = new WeakMap<Page, string>();
   private async formPageId(page: Page): Promise<string> {
     const known = this.formPageIds.get(page); if (known) return known;
-    const cdp = await this.context.newCDPSession(page);
-    try {
-      const { targetInfo } = await cdp.send("Target.getTargetInfo");
-      this.formPageIds.set(page, targetInfo.targetId); return targetInfo.targetId;
-    } finally { await cdp.detach(); }
+    const { targetInfo } = await withTabSession(this.context, page, cdp => cdp.send("Target.getTargetInfo"));
+    this.formPageIds.set(page, targetInfo.targetId); return targetInfo.targetId;
   }
 
   async formPages(domain: string): Promise<FormPageBinding[]> {
@@ -387,7 +393,8 @@ export class BrowserUseSession {
   }
 
   private async formPage(binding: FormPageBinding): Promise<Page> {
-    for (const page of this.leasedPages()) if (await this.formPageId(page) === binding.pageId) {
+    // A tab that cannot be identified is not the form's tab; it must not stop the search.
+    for (const page of this.leasedPages()) if (await this.formPageId(page).catch(() => undefined) === binding.pageId) {
       if (normalizeFormDomain(page.url()) !== binding.domain) throw Object.assign(new Error("The form page changed domain"), {kind:"domain_mismatch",liveHost:normalizeFormDomain(page.url())});
       if (binding.url && page.url() !== binding.url) throw Object.assign(new Error("The form page moved"), {kind:"page_moved"});
       return page;
@@ -1089,9 +1096,16 @@ export class BrowserUseSession {
     ].join("\n"), [...this.privateValues]);
   }
 
+  // Every result lists every tab. A tab stuck in a script, or whose page process dies
+  // as it is asked, never answers for its title; it is then listed without one.
   private async tabRows(): Promise<string[]> {
+    const title = async (page: Page) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { return await Promise.race([page.title().catch(() => ""), new Promise<string>(resolve => { timer = setTimeout(() => resolve(""), TAB_TITLE_MS); })]); }
+      finally { clearTimeout(timer); }
+    };
     return Promise.all(this.leasedPages().map(async (page, index) =>
-      `- ${index}:${this.idFor(page) === this.currentViewId ? " (current)" : ""} [${await page.title().catch(() => "")}](${page.url()})`));
+      `- ${index}:${this.idFor(page) === this.currentViewId ? " (current)" : ""} [${await title(page)}](${page.url()})`));
   }
 
   private async navigate(args: JsonObject, page?: Page) {

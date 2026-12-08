@@ -134,7 +134,7 @@ realBrowserTest("calls on a tab whose own page process is dead fail instead of w
     await expect(within(30_000, "browser_navigate", session.execute("browser_navigate", { url: `${work}?again` }))).rejects.toThrow(/crashed/i);
     await expect(within(30_000, "browser_snapshot", session.execute("browser_snapshot", {}))).rejects.toThrow(/crashed/i);
     // The check that follows every click and key press, and the reload it can lead to.
-    expect(await within(30_000, "the check after an action", internal.recoverAfterAction(page, "Pressed a key"))).toBe("Pressed a key");
+    expect(await within<string>(30_000, "the check after an action", internal.recoverAfterAction(page, "Pressed a key"))).toBe("Pressed a key");
     await within(30_000, "reloading from history", recoverErrorPage(internal.context, page).catch(() => undefined));
   });
 }, 150_000);

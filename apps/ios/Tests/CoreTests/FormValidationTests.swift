@@ -7,12 +7,13 @@ final class FormValidationTests: XCTestCase {
   func json(_ value: String) throws -> JSON {
     try JSONDecoder().decode(JSON.self, from: Data(value.utf8))
   }
-  func testMCPURLSetupRequiresHTTPSOrLoopbackAndRejectsApprovalLinks() throws {
+  func testMCPURLSetupAcceptsHTTPAndRejectsApprovalLinks() throws {
     let fields = try json(#"[{"key":"url","label":"MCP URL","format":"mcp-url","required":true}]"#).array
-    for value in ["https://environment.example/mcp", "http://localhost:3773/mcp", "http://127.0.0.1:3773/mcp", "http://[::1]:3773/mcp"] {
+    for value in ["https://environment.example/mcp", "http://localhost:3773/mcp", "http://127.0.0.1:3773/mcp", "http://[::1]:3773/mcp",
+      "http://100.64.1.2:8123/api/mcp", "http://192.168.1.5/mcp"] {
       XCTAssertNoThrow(try FormValidation.fields(fields, values: ["url": .string(value)]))
     }
-    for value in ["AUTO-example", "http://192.168.1.5/mcp", "https://user:pass@example.com/mcp", "https://example.com/pair#token=private", "https://example.com/mcp?code=private"] {
+    for value in ["AUTO-example", "ftp://example.com/mcp", "https://user:pass@example.com/mcp", "https://example.com/pair#token=private", "https://example.com/mcp?code=private"] {
       XCTAssertThrowsError(try FormValidation.fields(fields, values: ["url": .string(value)]))
     }
   }

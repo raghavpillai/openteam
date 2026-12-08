@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrowserUseSession } from "../../src/browser/use";
+import { recoverErrorPage } from "../../src/browser/reference-driver";
 import { realBrowserTest, text } from "./real-browser";
 
 const FORM = {
@@ -30,6 +31,8 @@ async function withDesktopBrowser(run: (s: {
   work: string;
   /** Kills the background tab's page process, as a renderer crash does. */
   crashBackground: () => Promise<void>;
+  /** Kills the page process of the tab the bot works in. */
+  crashWork: () => Promise<void>;
   /** Starts a download in the work tab from outside the browser tools, like a desktop click. */
   download: () => Promise<void>;
 }) => Promise<void>) {
@@ -79,6 +82,7 @@ async function withDesktopBrowser(run: (s: {
     await run({
       session, endpoint, work,
       crashBackground: () => command("/mail", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
+      crashWork: () => command("/work", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
       download: async () => {
         await command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }, (message) => message.id === 2);
         for (let attempt = 0; attempt < 100 && !await Bun.file(join(downloads, "report.csv")).exists(); attempt++) await Bun.sleep(100);
@@ -119,5 +123,18 @@ realBrowserTest("a connection given up on is replaced by one with the same tabs"
     const next = await within(30_000, "reconnecting", session.reconnect(endpoint));
     const after = await within(30_000, "browser_snapshot after reconnecting", next.execute("browser_snapshot", {}));
     expect(after.details).toMatchObject({ viewId: before, url: work });
+  });
+}, 150_000);
+
+realBrowserTest("calls on a tab whose own page process is dead fail instead of waiting", async () => {
+  await withDesktopBrowser(async ({ session, work, crashWork }) => {
+    const internal = session as any;
+    const page = internal.leasedPages().find((candidate: any) => candidate.url() === work);
+    await crashWork();
+    await expect(within(30_000, "browser_navigate", session.execute("browser_navigate", { url: `${work}?again` }))).rejects.toThrow(/crashed/i);
+    await expect(within(30_000, "browser_snapshot", session.execute("browser_snapshot", {}))).rejects.toThrow(/crashed/i);
+    // The check that follows every click and key press, and the reload it can lead to.
+    expect(await within(30_000, "the check after an action", internal.recoverAfterAction(page, "Pressed a key"))).toBe("Pressed a key");
+    await within(30_000, "reloading from history", recoverErrorPage(internal.context, page).catch(() => undefined));
   });
 }, 150_000);

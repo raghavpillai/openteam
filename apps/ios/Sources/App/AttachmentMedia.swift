@@ -477,14 +477,15 @@ struct NativePhotoGallery: View {
                 .padding(.horizontal, controlsVisible ? 16 : 0)
                 .accessibilityLabel(item.caption.isEmpty ? item.asset.fileName : item.caption)
                 .accessibilityIdentifier("photo-image-" + item.asset.id)
-            } else if let failure = failures[item.id] {
-              VStack(spacing: 14) {
-                Text(failure).multilineTextAlignment(.center).foregroundStyle(NativePalette.muted)
-                Button("Retry") { retry += 1 }.accessibilityIdentifier("photo-retry")
-              }.padding(24)
             } else if let image = thumbnails[item.id] {
+              // A full photo that fails to load leaves its preview in place.
               Image(uiImage: image).resizable().scaledToFit().padding(.horizontal, 16)
                 .accessibilityLabel(item.caption.isEmpty ? item.asset.fileName : item.caption)
+                .overlay(alignment: .bottom) {
+                  if let failure = failures[item.id] { photoFailure(failure).background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18)).padding(12) }
+                }
+            } else if let failure = failures[item.id] {
+              photoFailure(failure).padding(24)
             } else { LoadingOrb(theme: .dark, label: "Loading photo") }
           }.padding(.bottom, controlsVisible ? 18 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -550,6 +551,12 @@ struct NativePhotoGallery: View {
         Button("OK", role: .cancel) { saved = false; actionError = nil }
       } message: { Text(actionError ?? "") }
   }
+  private func photoFailure(_ message: String) -> some View {
+    VStack(spacing: 14) {
+      Text(message).multilineTextAlignment(.center).foregroundStyle(NativePalette.muted)
+      Button("Retry") { retry += 1 }.accessibilityIdentifier("photo-retry")
+    }.padding(16)
+  }
   private func thumbnailButton(for item: GalleryItem) -> some View {
     Button {
       NativeHaptics.play(.selection, source: "attachment.photo-selection")
@@ -567,8 +574,9 @@ struct NativePhotoGallery: View {
       .accessibilityLabel("Photo \((items.firstIndex { $0.id == item.id } ?? 0) + 1)")
       .accessibilityIdentifier("photo-thumbnail-" + item.asset.id)
       .accessibilityAddTraits(item.id == selected ? .isSelected : [])
-      .task(id: files[selected]?.image != nil) {
-        if files[selected]?.image != nil { await loadThumbnail(item) }
+      // The selected photo downloads first; the strip follows once it loads or fails.
+      .task(id: files[selected]?.image != nil || failures[selected] != nil) {
+        if files[selected]?.image != nil || failures[selected] != nil { await loadThumbnail(item) }
       }
   }
   private func toggleControls() {

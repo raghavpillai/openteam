@@ -882,7 +882,7 @@ export function PluginDetail({
   busy: string | null;
   data: PluginSettingsView;
   plugin: PluginCatalogItemView;
-  onAddAccount: (connection: PluginConnectionView, alias: string) => Promise<boolean>;
+  onAddAccount: (connection: PluginConnectionView, alias: string, onCreated: () => void) => void;
   onAuthenticate: (connection: PluginConnectionView, force?: boolean) => void;
   onCancelAuthentication: (connection: PluginConnectionView) => void;
   onConfigureToken: (connection: PluginConnectionView, token: string) => void;

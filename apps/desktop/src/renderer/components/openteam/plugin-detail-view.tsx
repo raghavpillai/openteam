@@ -25,7 +25,7 @@ import { Accordion } from "radix-ui";
 import { lazy,Suspense,useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
 import { api } from "../../client/openteam-api";
 import { cn } from "../../lib/cn";
-import { pluginSetupValues } from "../../lib/plugin-setup-values";
+import { pluginSetupValues, tokenSetupValues } from "../../lib/plugin-setup-values";
 import { AnimatedCollapse } from "../ui/animated-collapse";
 const loadPluginSettingsDetail = () => import("./plugin-settings-detail");
 const PluginAuthSelect = lazy(() =>
@@ -450,7 +450,17 @@ function PluginSetupCard({
   const submit = () => {
     if (setup.kind === "token") {
       if (connection.configured) onAuthenticate();
-      else onConfigureToken(values.token?.trim() ?? "");
+      else {
+        // Save the token with the account's other setup values, such as its MCP URL.
+        let submitted: Record<string, ConfigValue> | null;
+        try { submitted = tokenSetupValues(setup.fields, values); } catch (error) {
+          setValidationError(error instanceof Error ? error.message : "Check the connection details.");
+          return;
+        }
+        setValidationError(null);
+        if (submitted) onConfigureValues(submitted);
+        else onConfigureToken(values.token?.trim() ?? "");
+      }
       return;
     }
     if (setup.kind === "oauth_client" && (!connection.configured || Object.keys(values).length)) {

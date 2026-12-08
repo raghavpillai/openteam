@@ -22,7 +22,7 @@
     "steps": [
       "In Home Assistant, go to Settings → Devices & services → Add integration and add Model Context Protocol Server.",
       "Go to Settings → System → AI and copy the URL you want. The Device control URL (ending in /api/mcp/assist) reads and controls the entities you expose to voice assistants. The main URL (ending in /api/mcp) also lets an administrator account read sensor and energy history, logs, automations and traces, call any action, and manage areas, devices, integrations and template or group helpers.",
-      "Use an HTTPS address that OpenTeam's server can reach, such as your Home Assistant Cloud address (https://….ui.nabu.casa), a Tailscale or Cloudflare tunnel, or your own reverse proxy. Plain HTTP addresses such as http://homeassistant.local:8123 aren't accepted.",
+      "Use an address that OpenTeam's server can reach, such as your Home Assistant Cloud address (https://….ui.nabu.casa), a Tailscale address (http://100.x.y.z:8123/api/mcp), a Cloudflare tunnel, or your own reverse proxy. Plain HTTP sends the token unencrypted, so use it only on a network you trust, such as a tailnet.",
       "Open your Home Assistant profile, choose Security, and create a long-lived access token. Bots can do what that account can do, so use an administrator account only if you want them to manage your setup.",
       "Paste the URL and token below."
     ],
@@ -34,7 +34,7 @@
         "required": true,
         "secret": false,
         "placeholder": "https://your-home.ui.nabu.casa/api/mcp/assist",
-        "helpText": "Copy it from Settings → System → AI in Home Assistant. It must be an HTTPS address that OpenTeam's server can reach."
+        "helpText": "Copy it from Settings → System → AI in Home Assistant. It must be an address that OpenTeam's server can reach."
       },
       {
         "key": "token",

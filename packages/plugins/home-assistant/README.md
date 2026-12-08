@@ -19,7 +19,7 @@ Use **Add Another Account** for another home or a different Home Assistant user.
 
 ## Reaching Home Assistant
 
-OpenTeam's server makes the MCP requests, so the URL must be an HTTPS address that server can reach. Home Assistant Cloud (`https://<id>.ui.nabu.casa`) works from anywhere. A Tailscale or Cloudflare tunnel, or your own reverse proxy, also works. Plain HTTP addresses such as `http://homeassistant.local:8123` aren't accepted.
+OpenTeam's server makes the MCP requests, so the URL must be an address that server can reach. Home Assistant Cloud (`https://<id>.ui.nabu.casa`) works from anywhere. A Tailscale address (`http://100.x.y.z:8123/api/mcp`), a Cloudflare tunnel or your own reverse proxy also works. Plain HTTP sends the token unencrypted, so use it only on a network you trust, such as a tailnet.
 
 If you use a reverse proxy, set **Settings → System → Network → Home Assistant URL** to the address you paste here, and configure Home Assistant's [trusted proxies](https://www.home-assistant.io/integrations/http/#reverse-proxies).
 

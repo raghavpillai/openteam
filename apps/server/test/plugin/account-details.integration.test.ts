@@ -72,11 +72,14 @@ test("remote connection details expose only the configured host", () => {
 test("an account check can cancel a stalled OAuth token refresh", async () => {
   const started = Promise.withResolvers<AbortSignal | null | undefined>();
   const stalledFetch = Promise.withResolvers<Response>();
-  const fetch = spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+  const waitForAbort = (_input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     init?.signal?.addEventListener("abort", () => stalledFetch.reject(init.signal?.reason), { once: true });
     started.resolve(init?.signal);
     return stalledFetch.promise;
-  });
+  };
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation(
+    Object.assign(waitForAbort, { preconnect: fetch.preconnect })
+  );
   const origin = "http://127.0.0.1:8080";
   const provider = new OpenTeamOAuthProvider({
     redirectUrl: `${origin}/callback`,
@@ -100,7 +103,7 @@ test("an account check can cancel a stalled OAuth token refresh", async () => {
     await expect(result).rejects.toMatchObject({ name: "AbortError" });
     expect(provider.tokens()?.access_token).toBe("fixture-old-token");
   } finally {
-    fetch.mockRestore();
+    fetchMock.mockRestore();
   }
 });
 

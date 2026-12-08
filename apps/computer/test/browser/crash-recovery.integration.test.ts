@@ -156,6 +156,66 @@ realBrowserTest("a tab that crashes again soon after its reload is closed instea
   });
 }, 120_000);
 
+/** A TCP proxy to Chrome that accepts the listed DevTools WebSocket upgrades (1-based) and never answers them. */
+async function stallingProxy(endpoint: string, stalled: number[]) {
+  const net = require("node:net") as typeof import("node:net");
+  const target = new URL(endpoint);
+  let upgrades = 0;
+  const server = net.createServer(client => {
+    client.once("data", first => {
+      client.pause(); // Keep later chunks buffered until the pipe below is attached.
+      if (/upgrade: websocket/i.test(first.toString("latin1")) && stalled.includes(++upgrades))
+        return; // Hold the socket open and never answer, as Chrome did after a crash.
+      const upstream = net.connect(Number(target.port), target.hostname, () => {
+        upstream.write(first);
+        client.pipe(upstream).pipe(client);
+      });
+      upstream.on("error", () => client.destroy());
+      client.on("error", () => upstream.destroy());
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as import("node:net").AddressInfo).port;
+  const { webSocketDebuggerUrl } = await (await fetch(`${endpoint}/json/version`)).json() as { webSocketDebuggerUrl: string };
+  return { endpoint: webSocketDebuggerUrl.replace(`:${target.port}/`, `:${port}/`), stop: () => { server.close(); } };
+}
+
+realBrowserTest("reconnect gives up on a DevTools socket that never answers and connects on a fresh one", async () => {
+  await withChrome(async (endpoint, root, url) => {
+    const stale = await BrowserUseSession.connect(endpoint, root, true, root);
+    await stale.execute("browser_navigate", { url: url("/") });
+    await crash(endpoint, await pageTarget(endpoint));
+    await untilDisconnected(stale);
+    // Chrome names the proxy in webSocketDebuggerUrl, so upgrade 1 is the raw
+    // CDP socket that reloads the tab and upgrade 2 is Playwright's first attempt.
+    const proxy = await stallingProxy(endpoint, [2]);
+    try {
+      const started = Date.now();
+      const session = await stale.reconnect(proxy.endpoint);
+      // The stuck first attempt is abandoned after 15 s instead of holding the call for Playwright's 30 s.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(14_000);
+      expect(Date.now() - started).toBeLessThan(40_000);
+      expect(text(await session.execute("browser_snapshot", {}))).toContain("Main content");
+    } finally { proxy.stop(); }
+  });
+}, 120_000);
+
+realBrowserTest("a stuck DevTools socket during the reload is retried, so the tab is still revived", async () => {
+  await withChrome(async (endpoint, root, url) => {
+    const stale = await BrowserUseSession.connect(endpoint, root, true, root);
+    await stale.execute("browser_navigate", { url: url("/") });
+    await crash(endpoint, await pageTarget(endpoint));
+    await untilDisconnected(stale);
+    const proxy = await stallingProxy(endpoint, [1]);
+    try {
+      const session = await stale.reconnect(proxy.endpoint);
+      const snapshot = text(await session.execute("browser_snapshot", {}));
+      expect(snapshot).toContain("was reloaded");
+      expect(snapshot).toContain("Main content");
+    } finally { proxy.stop(); }
+  });
+}, 120_000);
+
 realBrowserTest("a SIGTERM renderer exit on a busy page with late cross-origin frames recovers end to end", async () => {
   await withChrome(async (endpoint, root, url) => {
     const stale = await BrowserUseSession.connect(endpoint, root, true, root);

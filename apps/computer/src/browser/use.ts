@@ -243,9 +243,9 @@ export class BrowserUseSession {
   // The runtime endpoint belongs to one bot desktop. Native Chrome and its
   // managed workers must see the same tabs; explicit false retains an isolated
   // lease for callers that intentionally share an endpoint with unrelated work.
-  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }): Promise<BrowserUseSession> {
+  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }, connectTimeoutMs?: number): Promise<BrowserUseSession> {
     const driver = await outOfProcessPlaywright();
-    const browser = await driver.playwright.chromium.connectOverCDP(endpoint);
+    const browser = await driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined);
     const context = browser.contexts()[0];
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
@@ -293,8 +293,20 @@ export class BrowserUseSession {
     // Retain exact IDs and selection. Desktop sessions also adopt new native
     // tabs from their same scoped endpoint; isolated leases never do so.
     // The failed action is not replayed. Element refs must be observed again.
-    const session = await BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages, this.downloadDirectory,
-      { targets: this.targetIds, selected: this.currentViewId, nextId: this.nextViewId });
+    // Right after a crash, Chrome can leave a new DevTools socket unanswered for
+    // a minute while a fresh one connects at once: give up on a stuck socket
+    // early, then allow a slow but healthy connect the usual 30 s.
+    let session: BrowserUseSession | undefined;
+    for (const [attempt, timeout] of RECONNECT_ATTEMPT_MS.entries()) {
+      try {
+        session = await BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages, this.downloadDirectory,
+          { targets: this.targetIds, selected: this.currentViewId, nextId: this.nextViewId }, timeout);
+        break;
+      } catch (error) {
+        if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
+      }
+    }
+    if (!session) throw new Error("Could not reconnect to the browser");
     session.registerPrivateValues([...this.privateValues]);
     session.configureObservationMode(this.observationMode);
     session.crashReloads = crashReloads;
@@ -304,7 +316,12 @@ export class BrowserUseSession {
 
   private markCrashed(page: Page): void {
     const viewId = this.idFor(page);
-    if (!this.crashedViews.has(viewId)) this.crashedViews.set(viewId, this.targetFor(page).catch(() => this.targetIds.get(viewId) ?? null));
+    if (this.crashedViews.has(viewId)) return;
+    const fallback = () => this.targetIds.get(viewId) ?? null;
+    this.crashedViews.set(viewId, Promise.race([
+      this.targetFor(page).catch(fallback),
+      new Promise<string | null>(resolve => setTimeout(() => resolve(fallback()), 3_000)),
+    ]));
   }
 
   get connected(): boolean {
@@ -1627,12 +1644,19 @@ export { BROWSER_USE_TOOLS } from "./tool-definitions";
 
 const CRASH_LOOP_MS = 5 * 60_000;
 
+const RECONNECT_ATTEMPT_MS = [15_000, 30_000];
+
 /** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
 async function reviveCrashedTabs(endpoint: string, targets: string[], crashReloads: Map<string, number>): Promise<string> {
   const http = endpoint.replace(/^ws(s?):/, "http$1:").replace(/\/devtools\/browser\/.*$/, "");
   const version = await (await fetch(`${http}/json/version`, { signal: AbortSignal.timeout(2_000) })).json() as { webSocketDebuggerUrl?: string };
   if (!version.webSocketDebuggerUrl) throw new Error("Chrome did not report a CDP endpoint");
-  const cdp = await CdpConnection.connect(version.webSocketDebuggerUrl);
+  // A DevTools socket opened right after a crash can go unanswered; a fresh one usually connects at once.
+  let cdp: CdpConnection | undefined;
+  for (let attempt = 1; !cdp; attempt++) {
+    try { cdp = await CdpConnection.connect(version.webSocketDebuggerUrl); }
+    catch (error) { if (attempt >= 3) throw error; }
+  }
   const reloaded: string[] = [], closed: string[] = [];
   try {
     for (const targetId of targets) {
@@ -1646,9 +1670,17 @@ async function reviveCrashedTabs(endpoint: string, targets: string[], crashReloa
         continue;
       }
       const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+      // Like browser_navigate, wait (bounded) for DOMContentLoaded, so the next
+      // call attaches to a parsed page rather than one still building its frames.
+      let stopWaiting = () => {};
+      const loaded = new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 8_000);
+        const off = cdp.on("Page.domContentEventFired", (_params, eventSession) => { if (eventSession === sessionId) resolve(); });
+        stopWaiting = () => { clearTimeout(timer); off(); };
+      });
+      await cdp.call("Page.enable", {}, sessionId).catch(() => {});
       await cdp.call("Page.reload", {}, sessionId);
-      // Wait (bounded) for the new renderer to answer before Playwright attaches.
-      await Promise.race([cdp.call("Runtime.evaluate", { expression: "1" }, sessionId).catch(() => {}), new Promise(resolve => setTimeout(resolve, 10_000))]);
+      await loaded.finally(stopWaiting);
       await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
       crashReloads.set(targetId, Date.now());
       reloaded.push(targetInfo.url);

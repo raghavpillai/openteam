@@ -1,5 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Effect } from "effect";
+import { OpenTeamOAuthProvider } from "../../src/plugins/oauth-provider";
+import { packagedAccessToken } from "../../src/plugins/packaged-oauth";
 import { PluginService } from "../../src/services/plugin-service";
 import { accountDetails, readAccountIdentity } from "../../src/services/plugin/account-details";
 import { dbIt, gate } from "../harness";
@@ -67,9 +69,43 @@ test("remote connection details expose only the configured host", () => {
     .toBeUndefined();
 });
 
+test("an account check can cancel a stalled OAuth token refresh", async () => {
+  const started = Promise.withResolvers<AbortSignal | null | undefined>();
+  const stalledFetch = Promise.withResolvers<Response>();
+  const fetch = spyOn(globalThis, "fetch").mockImplementation((_input, init) => {
+    init?.signal?.addEventListener("abort", () => stalledFetch.reject(init.signal?.reason), { once: true });
+    started.resolve(init?.signal);
+    return stalledFetch.promise;
+  });
+  const origin = "http://127.0.0.1:8080";
+  const provider = new OpenTeamOAuthProvider({
+    redirectUrl: `${origin}/callback`,
+    clientInformation: { client_id: "fixture-client" },
+    initial: {
+      tokens: { access_token: "fixture-old-token", refresh_token: "fixture-refresh-token", token_type: "Bearer" },
+      tokensExpireAt: 1,
+    },
+    save: async () => { throw new Error("The canceled refresh should not change credentials"); },
+  });
+  const controller = new AbortController();
+  try {
+    const result = packagedAccessToken(provider, {
+      clientType: "public", registration: "manual",
+      authorizationServer: { issuer: origin, authorizationUrl: `${origin}/authorize`, tokenUrl: `${origin}/token` },
+      accessTokenEnv: "PROVIDER_ACCESS_TOKEN",
+    }, controller.signal);
+    const signal = await started.promise;
+    controller.abort();
+    expect(signal?.aborted).toBe(true);
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(provider.tokens()?.access_token).toBe("fixture-old-token");
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 dbIt("account details stay on the checked account and a delayed check cannot restore a replaced identity", async ({ db, onClose }) => {
-  const checkStarted = gate();
-  const releaseCheck = gate();
+  let heldCheck: { started: ReturnType<typeof gate>; release: ReturnType<typeof gate> } | undefined;
   let checkCalls = 0;
   const provider = Bun.serve({
     hostname: "127.0.0.1", port: 0,
@@ -91,9 +127,9 @@ dbIt("account details stay on the checked account and a delayed check cannot res
       } else if (message.method === "tools/call" && message.params.name === "get_me") {
         checkCalls++;
         const token = request.headers.get("authorization");
-        if (checkCalls === 2) {
-          checkStarted.resolve();
-          await releaseCheck.promise;
+        if (heldCheck) {
+          heldCheck.started.resolve();
+          await heldCheck.release.promise;
         }
         result = { structuredContent: { login: token === "Bearer fixture-work-token" ? "maya-work" : "maya-personal" }, content: [] };
       } else {
@@ -105,7 +141,7 @@ dbIt("account details stay on the checked account and a delayed check cannot res
   const service = new PluginService(db);
   const otherServer = new PluginService(db);
   onClose(async () => {
-    releaseCheck.resolve();
+    heldCheck?.release.resolve();
     await service.close();
     await otherServer.close();
     provider.stop(true);
@@ -134,16 +170,21 @@ dbIt("account details stay on the checked account and a delayed check cannot res
   expect((await run(service.pollConnectionStatuses([work!.id]))).connections[0]?.accountDetails)
     .toMatchObject({ method: "Access token", canCheck: true, verifiedIdentity: "@maya-work" });
 
-  const delayedCheck = run(Effect.flip(service.checkAccount(work!.id)));
-  await checkStarted.promise;
-  try {
-    await configure(otherServer, work!.id, "fixture-replacement-token");
-  } finally {
-    releaseCheck.resolve();
+  for (const writer of [otherServer, service]) {
+    heldCheck = { started: gate(), release: gate() };
+    const delayedCheck = run(Effect.flip(service.checkAccount(work!.id)));
+    await heldCheck.started.promise;
+    try {
+      const scope = writer === service ? "local" : "other";
+      await configure(writer, work!.id, `fixture-${scope}-replacement-token`);
+    } finally {
+      heldCheck.release.resolve();
+      heldCheck = undefined;
+    }
+    expect(await delayedCheck).toMatchObject({ status: 409, code: "plugin_connection_changed" });
+    expect((await settings()).find(account => account.id === work!.id)?.accountDetails?.verifiedIdentity)
+      .toBeUndefined();
   }
-  expect(await delayedCheck).toMatchObject({ code: "plugin_connection_changed" });
-  expect((await settings()).find(account => account.id === work!.id)?.accountDetails?.verifiedIdentity)
-    .toBeUndefined();
   await run(service.checkAccount(personalId));
   expect((await settings()).find(account => account.id === personalId)?.accountDetails?.verifiedIdentity)
     .toBe("@maya-personal");

@@ -9,6 +9,7 @@ import {
 import { createHash } from "node:crypto";
 import { equalOAuthState, validateDesktopCallback, parseManualCallback, oauthCallbackMode, MANUAL_OAUTH_REDIRECT, type PluginOAuthDesktopContext } from "../plugins/oauth-callback";
 import type { PluginOAuthCallbackInput } from "@openteam/contracts/plugin-management";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { normalizeAccountLabel, pluginToolArguments } from "./plugin/tool-arguments";
 import { connectionNamespaces } from "@openteam/plugin-sdk";
 import type { ConfigurePluginConnectionInput, PluginTestInput, RunOrigin } from "@openteam/contracts";
@@ -485,7 +486,21 @@ export class PluginService {
 
       const args = check.args ?? {};
       if (check.inputSchema) validateJsonSchema(check.inputSchema, args);
-      const result = await this.transport.testConnection(connection, check.name, args, AbortSignal.timeout(8_000)).catch(() => {
+      const currentConnection = {
+        id: connectionId,
+        status: "ready" as const,
+        connectedAt: connection.connectedAt,
+        runtimeGeneration: connection.runtimeGeneration,
+        installation: { status: "installed" as const },
+      };
+      const connectionChanged = () => new ApiError(409, "plugin_connection_changed", "The connection changed. Check the current account again.");
+      const result = await this.transport.testConnection(connection, check.name, args, AbortSignal.timeout(8_000)).catch(async (error: unknown) => {
+        // Configuration closes the local client before committing the replacement credentials.
+        if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed) throw connectionChanged();
+        // An expired provider grant should prompt plugin sign-in without expiring the OpenTeam session.
+        if (error instanceof OAuthReauthorizationRequiredError) throw new ApiError(409, error.code, error.message);
+        const current = await this.prisma.pluginConnection.findFirst({ where: currentConnection, select: { id: true } });
+        if (!current) throw connectionChanged();
         throw new ApiError(502, "plugin_account_check_failed", "Could not check this account. Try again.");
       });
       const identity = readAccountIdentity(pluginKey, result);
@@ -493,17 +508,10 @@ export class PluginService {
         throw new ApiError(502, "plugin_account_check_failed", "The provider did not return an account identity.");
 
       const saved = await this.prisma.pluginConnection.updateMany({
-        where: {
-          id: connectionId,
-          status: "ready",
-          connectedAt: connection.connectedAt,
-          runtimeGeneration: connection.runtimeGeneration,
-          installation: { status: "installed" },
-        },
+        where: currentConnection,
         data: { accountIdentity: identity },
       });
-      if (!saved.count)
-        throw new ApiError(409, "plugin_connection_changed", "The connection changed. Check the current account again.");
+      if (!saved.count) throw connectionChanged();
       const { connections: [status] } = await runAuthentication(this.pollConnectionStatuses([connectionId]));
       if (!status) throw new ApiError(404, "connection_not_found", "Connection not found");
       return status;

@@ -533,18 +533,25 @@ struct HomeView: View {
             settings = SettingsSheet()
           } label: {
             HStack(spacing: SidebarMetrics.accountGap) {
-              SidebarAccountMark(name: store.accountDisplayName)
-              Text(store.accountDisplayName)
-                .font(
-                  portraitLayout ? .body.weight(.medium) : .system(size: SidebarMetrics.accountFont)
-                )
-                .lineLimit(1)
-                .foregroundStyle(accountHovered ? NativePalette.chatMuted : NativePalette.text)
-                .opacity(marketplaceHovered ? 0 : 1)
-                .blur(radius: marketplaceHovered && !reduceMotion ? 2 : 0)
-                .accessibilityIdentifier("sidebar-account-name")
+              ServerMark(connection: store.serverConnection, material: true)
+              VStack(alignment: .leading, spacing: 1) {
+                Text(ServerConnection.serverLabel)
+                  .font(
+                    portraitLayout ? .body.weight(.medium) : .system(size: SidebarMetrics.accountFont)
+                  )
+                  .foregroundStyle(accountHovered ? NativePalette.chatMuted : NativePalette.text)
+                  .accessibilityIdentifier("sidebar-server-name")
+                Text(store.serverConnection.label)
+                  .font(.footnote)
+                  .foregroundStyle(NativePalette.muted)
+                  .accessibilityIdentifier("sidebar-server-status")
+              }
+              .lineLimit(1)
+              .opacity(marketplaceHovered ? 0 : 1)
+              .blur(radius: marketplaceHovered && !reduceMotion ? 2 : 0)
             }.frame(height: 44).contentShape(Rectangle())
-          }.buttonStyle(.plain).accessibilityLabel("Settings, " + store.accountDisplayName)
+          }.buttonStyle(.plain)
+            .accessibilityLabel("Settings, " + store.serverConnection.accessibilityDescription)
             .accessibilityIdentifier("settings-button")
             .onHover { inside in
               withAnimation(reduceMotion ? nil : .smooth(duration: 0.3)) { accountHovered = inside }
@@ -587,9 +594,10 @@ struct HomeView: View {
   }
   private var accountControl: some View {
     Button { settings = SettingsSheet() } label: {
-      AccountMark(name: store.accountDisplayName, size: 32, initialsScale: 0.42)
+      ServerMark(connection: store.serverConnection, size: 32)
         .frame(width: 44, height: 44).nativeInboxGlass()
-    }.buttonStyle(.plain).accessibilityLabel("Settings, " + store.accountDisplayName)
+    }.buttonStyle(.plain)
+      .accessibilityLabel("Settings, " + store.serverConnection.accessibilityDescription)
       .accessibilityIdentifier("settings-button")
   }
   private var searchControl: some View {
@@ -702,13 +710,9 @@ struct HomeView: View {
   private var profileToolbarItem: some ToolbarContent {
     ToolbarItem(id: "inbox.profile", placement: .bottomBar) {
       Button { settings = SettingsSheet() } label: {
-        let initials = AccountMark(name: store.accountDisplayName).initials
-        Text(initials.isEmpty ? "OT" : initials)
-          .font(.system(size: 15, weight: .medium))
-          .foregroundStyle(Color(uiColor: .secondaryLabel))
-          .frame(width: 36, height: 36)
-          .background(NativePalette.muted.opacity(0.13), in: Circle())
-      }.accessibilityLabel("Settings").accessibilityIdentifier("settings-button")
+        ServerMark(connection: store.serverConnection, size: 36)
+      }.accessibilityLabel("Settings, " + store.serverConnection.accessibilityDescription)
+        .accessibilityIdentifier("settings-button")
     }.inboxVerticalAction()
   }
   private var pluginsToolbarItem: some ToolbarContent {

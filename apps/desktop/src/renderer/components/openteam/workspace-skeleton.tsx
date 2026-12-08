@@ -1,7 +1,5 @@
 import { Plus, Search } from "lucide-react";
 import type { ComponentProps, CSSProperties } from "react";
-import { getAuthSnapshot } from "../../client/auth";
-import { accountPresentation } from "../../lib/account";
 import { cn } from "../../lib/cn";
 import {
   COMPACT_SIDEBAR_WIDTH,
@@ -18,6 +16,7 @@ import {
   VOICE_ACTION_CLASS,
 } from "../ai-elements/composer-icons";
 import { Button } from "../ui/button";
+import { ServerIdentity } from "./server-identity";
 import { Skeleton } from "../ui/skeleton";
 
 // Startup mounts this three times in a row (session check, workspace bundle, first snapshot).
@@ -129,8 +128,6 @@ export function WorkspaceSkeleton({
   const sidebar = rememberedFits ? remembered.sidebar : defaultSidebar(width, compact);
   const bubbles = remembered ? remembered.bubbles : DEFAULT_BUBBLES;
   const pill = remembered ? remembered.pill : DEFAULT_PILL;
-  const auth = getAuthSnapshot();
-  const account = accountPresentation(auth.user, auth.mode);
   return (
     <main
       aria-busy="true"
@@ -196,8 +193,10 @@ export function WorkspaceSkeleton({
         )}
         <div className={cn("sidebar-account-footer", !compact && "mt-auto")}>
           <span className="sidebar-account-button">
-            <span className="sidebar-account-avatar">{account.initials}</span>
-            {!compact && <span className="sidebar-account-name">{account.name}</span>}
+            <ServerIdentity
+              connection={problem ? "unreachable" : "connecting"}
+              showLabel={!compact}
+            />
           </span>
           {!compact && (
             <span className="sidebar-connect-apps">

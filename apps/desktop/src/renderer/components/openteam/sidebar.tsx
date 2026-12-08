@@ -48,8 +48,8 @@ import type {
 } from "../../hooks/use-sidebar-preferences";
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
-import { accountPresentation } from "../../lib/account";
 import { a2aProjectionFor } from "../../lib/a2a-events";
+import { accountPresentation } from "../../lib/account";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
@@ -118,6 +118,7 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { SERVER_LABEL, ServerIdentity, type ServerConnection, serverConnectionLabel } from "./server-identity";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
@@ -224,6 +225,9 @@ export function AccountMenu({
   onOpenSettings: () => void;
 }) {
   const auth = useAuthSession();
+  // The footer shows the server, so the menu says who is signed in to it.
+  const account = accountPresentation(auth.user, auth.mode);
+  const signedIn = auth.user ? `Signed in as ${account.name}` : account.detail;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const openingUpdateDialog = useRef(false);
@@ -361,6 +365,13 @@ export function AccountMenu({
           side={compact ? "right" : "top"}
           sideOffset={8}
         >
+          <p
+            className="truncate px-2.5 pb-1.5 pt-1 text-[12px] leading-4 text-foreground-tertiary"
+            data-account-signed-in=""
+            title={signedIn}
+          >
+            {signedIn}
+          </p>
           {hasUpdate && update ? (
             <DesktopUpdateCard
               onUpdate={() => void downloadUpdate()}
@@ -2263,6 +2274,7 @@ export const Sidebar = memo(function Sidebar({
   onLayoutChange,
   pendingBot,
   preferences,
+  serverConnection = "connected",
 }: {
   channels: ChannelView[];
   botById: ReadonlyMap<string, BotView>;
@@ -2286,9 +2298,8 @@ export const Sidebar = memo(function Sidebar({
   onLayoutChange?: (layout: { compact: boolean; width: number }) => void;
   pendingBot?: { name: string } | null;
   preferences: SidebarPreferencesController;
+  serverConnection?: ServerConnection;
 }) {
-  const auth = useAuthSession();
-  const account = accountPresentation(auth.user, auth.mode);
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [sectionDraft, setSectionDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SidebarSection | null>(null);
@@ -3195,20 +3206,14 @@ export const Sidebar = memo(function Sidebar({
       <div className="sidebar-account-footer">
         <AccountMenu compact={compact} onOpenSettings={onOpenSettings}>
           <ButtonPrimitive
-            aria-label={`Account: ${account.name}`}
+            aria-label={`${SERVER_LABEL}, ${serverConnectionLabel(serverConnection)}`}
+            data-server-connection={serverConnection}
             data-sidebar-account-trigger=""
             className="sidebar-account-button"
-            title={account.name}
+            title={`${SERVER_LABEL} · ${serverConnectionLabel(serverConnection)}`}
             type="button"
           >
-            <span
-              className="sidebar-account-avatar"
-              data-sidebar-account-avatar=""
-              aria-hidden="true"
-            >
-              {account.initials}
-            </span>
-            <span className="sidebar-account-name">{account.name}</span>
+            <ServerIdentity connection={serverConnection} />
           </ButtonPrimitive>
         </AccountMenu>
         <ButtonPrimitive

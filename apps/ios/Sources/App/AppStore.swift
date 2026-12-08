@@ -29,6 +29,9 @@ final class AppStore {
   var server = UserDefaults.standard.string(forKey: "server") ?? ""
   var userName = ""
   var accountDisplayName: String { record?.displayName ?? "OpenTeam owner" }
+  var serverConnection: ServerConnection {
+    ServerConnection(online: online, unavailable: connectionUnavailable)
+  }
   var accountServer: String { record?.server ?? server }
   var state = SavedState()
   private(set) var sidebarPluginsVerified = false

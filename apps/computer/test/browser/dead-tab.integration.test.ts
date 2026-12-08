@@ -33,6 +33,8 @@ async function withDesktopBrowser(run: (s: {
   crashBackground: () => Promise<void>;
   /** Kills the page process of the tab the bot works in. */
   crashWork: () => Promise<void>;
+  /** Leaves the background tab's page alive but stuck in a script, so it answers nothing. */
+  hangBackground: () => Promise<void>;
   /** Starts a download in the work tab from outside the browser tools, like a desktop click. */
   download: () => Promise<void>;
 }) => Promise<void>) {
@@ -83,6 +85,10 @@ async function withDesktopBrowser(run: (s: {
       session, endpoint, work,
       crashBackground: () => command("/mail", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
       crashWork: () => command("/work", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
+      hangBackground: async () => {
+        await command("/mail", "Runtime.evaluate", { expression: "setTimeout(() => { for (;;) {} }, 100)" }, (message) => message.id === 2);
+        await Bun.sleep(500);
+      },
       download: async () => {
         await command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }, (message) => message.id === 2);
         for (let attempt = 0; attempt < 100 && !await Bun.file(join(downloads, "report.csv")).exists(); attempt++) await Bun.sleep(100);
@@ -136,5 +142,17 @@ realBrowserTest("calls on a tab whose own page process is dead fail instead of w
     // The check that follows every click and key press, and the reload it can lead to.
     expect(await within<string>(30_000, "the check after an action", internal.recoverAfterAction(page, "Pressed a key"))).toBe("Pressed a key");
     await within(30_000, "reloading from history", recoverErrorPage(internal.context, page).catch(() => undefined));
+  });
+}, 150_000);
+
+realBrowserTest("a background tab that has stopped answering does not hold up the tab the bot works in", async () => {
+  await withDesktopBrowser(async ({ session, work, hangBackground, download }) => {
+    await hangBackground();
+    const seen = await within(30_000, "browser_snapshot", session.execute("browser_snapshot", {}));
+    expect(text(seen)).toContain("6-Digit Code");
+    await download();
+    expect(text(await within(30_000, "browser_navigate after a download", session.execute("browser_navigate", { url: `${work}?again` })))).toContain("report.csv");
+    const [binding] = await within(30_000, "finding the form's tab", session.formPages(FORM.domain));
+    expect((await within(30_000, "checking the form's fields", session.prepareForm(binding!, FORM))).reachable).toEqual(["otp"]);
   });
 }, 150_000);

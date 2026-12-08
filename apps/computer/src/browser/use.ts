@@ -89,6 +89,7 @@ export const formWriteFrameAllowed = (consentedHost: string, topUrl: string, con
   };
   return parseFrameUrl(controlFrameUrl)?.protocol === "https:" || onSite(controlFrameUrl) ? onSite(topUrl) : false;
 };
+const TAB_TITLE_MS = 2_000;
 const FORM_FRAME_READ_MS = 4_000;
 const withinFormFrameRead = async <T>(read: Promise<T>): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1095,9 +1096,16 @@ export class BrowserUseSession {
     ].join("\n"), [...this.privateValues]);
   }
 
+  // Every result lists every tab. A tab stuck in a script, or whose page process dies
+  // as it is asked, never answers for its title; it is then listed without one.
   private async tabRows(): Promise<string[]> {
+    const title = async (page: Page) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try { return await Promise.race([page.title().catch(() => ""), new Promise<string>(resolve => { timer = setTimeout(() => resolve(""), TAB_TITLE_MS); })]); }
+      finally { clearTimeout(timer); }
+    };
     return Promise.all(this.leasedPages().map(async (page, index) =>
-      `- ${index}:${this.idFor(page) === this.currentViewId ? " (current)" : ""} [${await page.title().catch(() => "")}](${page.url()})`));
+      `- ${index}:${this.idFor(page) === this.currentViewId ? " (current)" : ""} [${await title(page)}](${page.url()})`));
   }
 
   private async navigate(args: JsonObject, page?: Page) {

@@ -17,7 +17,7 @@
     "steps": [
       "In the X Developer Console, create a developer account if you don't have one, then create an app inside a Project. Keep it in the Pay-per-use package and the Production environment.",
       "Under User authentication settings, turn on OAuth 2.0. Choose Native App as the app type and Read and write as the permission.",
-      "Add this account's exact OpenTeam callback URL, shown in account settings, as a callback URI. With an HTTP OpenTeam address, register the manual callback http://127.0.0.1:42813/callback instead. You can register both.",
+      "Add the callback URI shown below to the app's callback URIs, exactly as written. You can register both the server callback and the manual one, http://127.0.0.1:42813/callback, on the same app.",
       "From Keys and tokens, copy the OAuth 2.0 Client ID (the long string, not the numeric app ID) into this form. A Native App has no client secret.",
       "Save and authorize. Sign in with the X account bots should act as and approve access. X API calls are billed to your developer account's credits, so add credits in the console before heavy use."
     ],
@@ -78,7 +78,7 @@
   "icon": "assets/icon.png",
   "installationSteps": [
     "Install X from Marketplace.",
-    "Create an X app with OAuth 2.0 and register the callback URL shown in account settings.",
+    "Create an X app with OAuth 2.0 and register the callback URI shown on the Connect X card.",
     "Paste the OAuth 2.0 Client ID, authorize your X account, and wait for tool discovery to confirm Connected.",
     "Run a small read test such as get_users_me. Every Bot can use the connected account."
   ]

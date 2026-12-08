@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { BrowserUseSession } from "../../src/browser/use";
 import { recoverErrorPage } from "../../src/browser/reference-driver";
 import { UserFormHost } from "../../src/user-form-host";
-import { formAdapter, realBrowserTest, text } from "./real-browser";
+import { formAdapter, realBrowserTest, refIn, text } from "./real-browser";
 
 const FORM = {
   title: "Code", instruction: "Enter the code", domain: "127.0.0.1",
@@ -167,7 +167,10 @@ realBrowserTest("a form page that stops answering before the user submits does n
     const root = await mkdtemp(join(tmpdir(), "openteam-dead-tab-forms-"));
     try {
       const host = new UserFormHost(root, async () => formAdapter(session), 2_000);
-      await within(30_000, "showing the form", host.prepare("travel", "form", FORM));
+      // Bots usually point a field at a snapshot ref, and reading a ref has no limit of its own.
+      const ref = refIn(text(await session.execute("browser_snapshot", {})), "6-Digit Code");
+      const form = { ...FORM, fields: [{ ...FORM.fields[0], target: { kind: "ref", value: ref } }] };
+      await within(30_000, "showing the form", host.prepare("travel", "form", form));
       await hangWork();
       const receipt = await within(30_000, "submitting the form", host.submit("travel", "form", { otp: "123456" }));
       expect(receipt.fields).toEqual([{ id: "otp", status: "held" }]);

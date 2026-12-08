@@ -15,11 +15,18 @@ let chromePid = 0;
 /** Ends every page renderer of the test browser with SIGTERM, which Chrome reports as "Error code: 15". */
 function killRenderers(): number {
   const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
-  const children = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="]).toString().split("\n")
-    .map(line => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean)
-    .filter(match => Number(match![2]) === chromePid && match![3]!.includes("--type=renderer") && !match![3]!.includes("--extension-process"));
-  for (const match of children) process.kill(Number(match![1]), "SIGTERM");
-  return children.length;
+  const processes = execFileSync("ps", ["-A", "-o", "pid=,ppid=,args="]).toString().split("\n")
+    .map(line => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(match => match !== null)
+    .map(match => ({ pid: Number(match[1]), ppid: Number(match[2]), args: match[3]! }));
+  // Linux renderers hang off the zygote, and a distro launcher may wrap the browser, so search every descendant.
+  const tree = new Set([chromePid]);
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const entry of processes) if (tree.has(entry.ppid) && !tree.has(entry.pid)) { tree.add(entry.pid); grew = true; }
+  }
+  const renderers = processes.filter(entry => tree.has(entry.pid) && entry.args.includes("--type=renderer") && !entry.args.includes("--extension-process"));
+  for (const entry of renderers) process.kill(entry.pid, "SIGTERM");
+  return renderers.length;
 }
 
 async function withChrome(run: (endpoint: string, root: string, url: (path: string, host?: string) => string) => Promise<void>) {

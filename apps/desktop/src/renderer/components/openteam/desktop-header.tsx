@@ -110,8 +110,8 @@ export function DesktopHeader({
   const directTail = (
     <>
       <ArrowLeftRight className="size-3.5 shrink-0 text-muted-foreground" />
-      <BotAvatar bot={directMembers[1]?.bot} mode="still" size="xs" />
-      <span className="ml-0.5 text-[13px] font-medium">{directMembers[1]?.name ?? "Agent"}</span>
+      <BotAvatar bot={directMembers[1]?.bot} className="shrink-0" mode="still" size="xs" />
+      <span className="min-w-0 truncate text-[13px] font-medium">{directMembers[1]?.name ?? "Agent"}</span>
     </>
   );
 
@@ -127,22 +127,22 @@ export function DesktopHeader({
             )}
           >
             <h2
-              aria-label={selected.name}
+              aria-label={directChannel ? directMembers.map(({ name }) => name).join(" ↔ ") : selected.name}
               className="pointer-events-auto inline-flex h-6 max-w-full items-center gap-1.5 overflow-hidden"
               data-chat-header-title=""
             >
               {directChannel ? (
                 <div
-                  className="inline-flex min-w-max shrink-0 items-center gap-1.5 whitespace-nowrap"
+                  className="inline-flex h-9 min-w-0 max-w-full items-center gap-2 rounded-full border-[0.5px] border-border bg-[var(--conversation-surface)] px-3 shadow-[var(--conversation-pill-shadow)]"
                   data-a2a-header-pair=""
                 >
-                  <BotAvatar bot={directMembers[0]?.bot} mode="still" size="xs" />
-                  <span className="ml-0.5 text-[13px] font-medium">
+                  <BotAvatar bot={directMembers[0]?.bot} className="shrink-0" mode="still" size="xs" />
+                  <span className="min-w-0 truncate text-[13px] font-medium">
                     {directMembers[0]?.name ?? "Agent"}
                   </span>
                   {exchange ? (
                     <span
-                      className="a2a-exchange-header-tail shrink-0 whitespace-nowrap"
+                      className="a2a-exchange-header-tail min-w-0"
                       data-a2a-exchange-header-tail=""
                       data-state={exchange.phase}
                     >

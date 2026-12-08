@@ -324,6 +324,7 @@ interface A2AActivityEntry<T> {
   id: string;
   createdAt: string;
   entries: T[];
+  direction: A2AProjection["direction"];
   peerId: string | null;
   peerName: string | null;
 }
@@ -356,6 +357,7 @@ export const collapseA2ATimeline = <T extends { id: string; createdAt: string }>
     if (
       active &&
       activeKey === key &&
+      active.direction === projection.direction &&
       samePeer(active.projection, projection) &&
       !shouldShowIdleGapTimestamp(active.lastCreatedAt, entry.createdAt)
     ) {
@@ -368,6 +370,7 @@ export const collapseA2ATimeline = <T extends { id: string; createdAt: string }>
       id: `a2a:${entry.id}`,
       createdAt: entry.createdAt,
       entries: [entry],
+      direction: projection.direction,
       peerId: projection.peerId,
       peerName: projection.peerName,
       projection,

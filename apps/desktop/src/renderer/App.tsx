@@ -1102,7 +1102,9 @@ export default function App() {
       if (!restoreA2AFocusAfterClose.current) return;
       restoreA2AFocusAfterClose.current = false;
       a2aExchangeTrigger.current = null;
-      trigger?.focus();
+      // The transcript may remount its activity row while the exchange is open.
+      const target = trigger?.isConnected ? trigger : document.getElementById(trigger?.id ?? "");
+      target?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [a2aExchange]);

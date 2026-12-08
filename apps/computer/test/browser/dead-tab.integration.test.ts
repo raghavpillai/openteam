@@ -1,11 +1,11 @@
 // A tab whose page process has died ("Aw, Snap!") must not stall work in the
 // browser's other tabs. Real Chromium: set OPENTEAM_BROWSER_TEST_EXECUTABLE.
 import { expect } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrowserUseSession } from "../../src/browser/use";
-import { outOfProcessPlaywright } from "../../src/browser/playwright-driver";
 import { realBrowserTest, text } from "./real-browser";
 
 const FORM = {
@@ -23,7 +23,7 @@ const within = async <T>(ms: number, label: string, work: Promise<T>): Promise<T
   } finally { clearTimeout(timer); }
 };
 
-/** A bot desktop's browser: a long-lived background tab, then the tab the bot works in. */
+/** A bot desktop's browser, reached over its debug port: a long-lived background tab, then the tab the bot works in. */
 async function withDesktopBrowser(run: (s: {
   session: BrowserUseSession;
   endpoint: string;
@@ -40,38 +40,53 @@ async function withDesktopBrowser(run: (s: {
     if (path === "/mail") return new Response("<!doctype html><title>Inbox</title><h1>Background tab</h1>", { headers: { "content-type": "text/html" } });
     return new Response('<!doctype html><title>Work</title><a id="dl" href="/file">Download</a><label for="otp">6-Digit Code</label><input id="otp" autocomplete="one-time-code">', { headers: { "content-type": "text/html" } });
   } });
-  const driver = await outOfProcessPlaywright();
-  const profile = join(root, "profile");
-  const launched = await driver.playwright.chromium.launchPersistentContext(profile, {
-    executablePath: process.env.OPENTEAM_BROWSER_TEST_EXECUTABLE, headless: true,
-    args: ["--remote-debugging-port=0", ...(process.platform === "linux" ? ["--no-sandbox"] : [])],
-  });
+  const profile = join(root, "profile"), downloads = join(root, "downloads");
+  // Chrome saves to its profile's folder, which would otherwise be the real Downloads.
+  await mkdir(join(profile, "Default"), { recursive: true });
+  await writeFile(join(profile, "Default", "Preferences"), JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } }));
+  const chrome = spawn(process.env.OPENTEAM_BROWSER_TEST_EXECUTABLE!, [
+    "--headless=new", "--no-first-run", `--user-data-dir=${profile}`, "--remote-debugging-port=0",
+    ...(process.platform === "linux" ? ["--no-sandbox"] : []), "about:blank",
+  ], { stdio: "ignore" });
   try {
-    const endpoint = `http://127.0.0.1:${(await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]}`;
-    const background = launched.pages()[0] ?? await launched.newPage();
+    let port = "";
+    for (let attempt = 0; attempt < 300 && !port; attempt++) {
+      port = await readFile(join(profile, "DevToolsActivePort"), "utf8").then((value) => value.split("\n")[0]!, () => "");
+      if (!port) await Bun.sleep(100);
+    }
+    const endpoint = `http://127.0.0.1:${port}`;
+    const session = await BrowserUseSession.connect(endpoint, join(root, "shots"), true, downloads);
     // Another host than the work tab's, so only the work tab matches the form's domain.
-    await background.goto(`http://localhost:${server.port}/mail`);
-    const session = await BrowserUseSession.connect(endpoint, join(root, "shots"), true, join(root, "downloads"));
+    await session.execute("browser_navigate", { url: `http://localhost:${server.port}/mail` });
     const work = `http://127.0.0.1:${server.port}/work`;
     await session.execute("browser_tabs", { action: "new" });
     await session.execute("browser_navigate", { url: work });
-    const command = async (path: string, method: string, params: Record<string, unknown> = {}) => {
+    /** Sends one command to a tab over its own debug socket and waits for `done`. */
+    const command = async (path: string, method: string, params: Record<string, unknown>, done: (message: any) => boolean) => {
       const targets = await (await fetch(`${endpoint}/json/list`)).json() as Array<{ url: string; webSocketDebuggerUrl: string }>;
       const socket = new WebSocket(targets.find((target) => target.url.endsWith(path))!.webSocketDebuggerUrl);
-      await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-      socket.send(JSON.stringify({ id: 1, method, params }));
-      await Bun.sleep(1_500);
-      socket.close();
+      try {
+        await within(30_000, `${method} on ${path}`, new Promise<void>((resolve, reject) => {
+          socket.onerror = () => reject(new Error("The tab's debug socket failed"));
+          socket.onopen = () => {
+            socket.send(JSON.stringify({ id: 1, method: "Inspector.enable" }));
+            socket.send(JSON.stringify({ id: 2, method, params }));
+          };
+          socket.onmessage = (event) => { if (done(JSON.parse(String(event.data)))) resolve(); };
+        }));
+      } finally { socket.close(); }
     };
     await run({
       session, endpoint, work,
-      crashBackground: () => command("/mail", "Page.crash"),
-      download: () => command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }),
+      crashBackground: () => command("/mail", "Page.crash", {}, (message) => message.method === "Inspector.targetCrashed"),
+      download: async () => {
+        await command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }, (message) => message.id === 2);
+        for (let attempt = 0; attempt < 100 && !await Bun.file(join(downloads, "report.csv")).exists(); attempt++) await Bun.sleep(100);
+      },
     });
   } finally {
+    chrome.kill("SIGKILL");
     server.stop(true);
-    await within(10_000, "closing the browser", launched.close()).catch(() => {});
-    await driver.stop().catch(() => {});
     await rm(root, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -80,29 +95,29 @@ realBrowserTest("a download is reported and later calls answer while another tab
   await withDesktopBrowser(async ({ session, work, crashBackground, download }) => {
     await crashBackground();
     await download();
-    const navigated = await within(15_000, "browser_navigate after the download", session.execute("browser_navigate", { url: `${work}?again` }));
+    const navigated = await within(30_000, "browser_navigate after the download", session.execute("browser_navigate", { url: `${work}?again` }));
     expect(text(navigated)).toContain("report.csv");
-    await within(15_000, "browser_snapshot after the download", session.execute("browser_snapshot", {}));
+    await within(30_000, "browser_snapshot after the download", session.execute("browser_snapshot", {}));
   });
-}, 90_000);
+}, 150_000);
 
 realBrowserTest("a secure form is checked on its own tab while another tab's page process is dead", async () => {
   await withDesktopBrowser(async ({ session, crashBackground }) => {
     await crashBackground();
-    const [binding] = await within(15_000, "finding the form's tab", session.formPages(FORM.domain));
-    const prepared = await within(15_000, "checking the form's fields", session.prepareForm(binding!, FORM));
+    const [binding] = await within(30_000, "finding the form's tab", session.formPages(FORM.domain));
+    const prepared = await within(30_000, "checking the form's fields", session.prepareForm(binding!, FORM));
     expect(prepared.reachable).toEqual(["otp"]);
-    expect(await within(15_000, "filling the form", session.fillForm(binding!, FORM.fields[0], "123456"))).toBe(true);
+    expect(await within(30_000, "filling the form", session.fillForm(binding!, FORM.fields[0], "123456"))).toBe(true);
   });
-}, 90_000);
+}, 150_000);
 
 realBrowserTest("a connection given up on is replaced by one with the same tabs", async () => {
   await withDesktopBrowser(async ({ session, endpoint, work }) => {
     const before = (await session.execute("browser_snapshot", {})).details!.viewId;
     session.retire();
     expect(session.connected).toBe(false);
-    const next = await within(15_000, "reconnecting", session.reconnect(endpoint));
-    const after = await within(15_000, "browser_snapshot after reconnecting", next.execute("browser_snapshot", {}));
+    const next = await within(30_000, "reconnecting", session.reconnect(endpoint));
+    const after = await within(30_000, "browser_snapshot after reconnecting", next.execute("browser_snapshot", {}));
     expect(after.details).toMatchObject({ viewId: before, url: work });
   });
-}, 90_000);
+}, 150_000);

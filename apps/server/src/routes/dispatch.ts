@@ -1,5 +1,5 @@
 import type { Effect, Schema } from "effect";
-import { json, parseBody } from "../http";
+import { chatJson, json, parseBody } from "../http";
 import { type RouteContext, run } from "./context";
 
 type RouteHandler = (context: RouteContext) => Promise<Response | undefined>;
@@ -31,6 +31,16 @@ export const effectRoute = <A>(
 ): RouteHandler =>
   route(method, pattern, async (context, id, secondaryId) =>
     json(await run(operation(context, id, secondaryId)), status)
+  );
+
+/** A large read, gzipped for clients that accept it. */
+export const compressedRoute = <A>(
+  method: string,
+  pattern: PathPattern,
+  operation: (context: RouteContext, id: string, secondaryId: string) => Effect.Effect<A, Error>
+): RouteHandler =>
+  route(method, pattern, async (context, id, secondaryId) =>
+    chatJson(context.request, await run(operation(context, id, secondaryId)))
   );
 
 export const bodyRoute = <A, I, B>(

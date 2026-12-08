@@ -36,3 +36,10 @@ struct QAFixture {
     XCTFail("iOS password prompt did not dismiss")
   }
 }
+
+extension XCUIApplication {
+  /// The chat back control, whether the custom `chat-back` button or the system one.
+  var chatBackButton: XCUIElement {
+    buttons.matching(NSPredicate(format: "identifier IN {'chat-back', 'BackButton'}")).firstMatch
+  }
+}

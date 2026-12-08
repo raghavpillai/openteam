@@ -168,6 +168,7 @@ export default function App() {
     mutate,
     clearSearchContext,
     ensureMessageLoaded,
+    ensureNotificationLoaded,
     reactToMessage,
     historyByChannel,
     jumpToLatest,
@@ -334,9 +335,12 @@ export default function App() {
     );
   }, []);
   const searchLoadNonce = useRef(0);
+  const notificationRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => notificationRequest.current?.abort(), []);
   const invalidateSearchNavigation = useCallback(
     (channelIds: Array<string | null | undefined>, preserveChannelId?: string) => {
       searchLoadNonce.current += 1;
+      notificationRequest.current?.abort();
       setSearchMessageTarget(null);
       setNotificationOpening(null);
       for (const channelId of new Set(channelIds.filter((id): id is string => Boolean(id)))) {
@@ -458,6 +462,8 @@ export default function App() {
     const { channelId } = target;
     invalidateSearchNavigation([selectedId, searchMessageTarget?.channelId, channelId], channelId);
     const nonce = ++searchLoadNonce.current;
+    const request = new AbortController();
+    notificationRequest.current = request;
     setNotificationOpening({ target });
     setA2AExchange(null);
     a2aExchangeTrigger.current = null;
@@ -471,30 +477,33 @@ export default function App() {
         const message = await resolveNotificationMessage(
           target,
           snapshot?.channelMessages ?? [],
-          api.channelHistory
+          api.channelHistory,
+          request.signal
         );
         if (searchLoadNonce.current !== nonce) return;
-        const found = await ensureMessageLoaded(channelId, message.messageId);
+        const messageId = await ensureNotificationLoaded(channelId, message.messageId, request.signal);
         if (searchLoadNonce.current !== nonce) return;
-        if (!found) throw new Error("This message could not be loaded.");
+        if (!messageId) throw new Error("This message could not be loaded.");
         setSearchMessageTarget({
           channelId,
-          messageId: message.messageId,
+          messageId,
           nonce,
           readThroughSequence: message.sequence,
         });
         setNotificationOpening(null);
       } catch (cause) {
-        if (searchLoadNonce.current === nonce) {
+        if (!request.signal.aborted && searchLoadNonce.current === nonce) {
           setNotificationOpening({
             target,
             error: requestErrorMessage(cause, "Couldn’t open this message."),
           });
         }
+      } finally {
+        if (notificationRequest.current === request) notificationRequest.current = null;
       }
     })();
   }, [
-    ensureMessageLoaded,
+    ensureNotificationLoaded,
     invalidateSearchNavigation,
     searchMessageTarget?.channelId,
     selectedId,
@@ -929,6 +938,7 @@ export default function App() {
             async () => {
               const historyStatus = historyByChannelRef.current.get(channelId);
               searchLoadNonce.current += 1;
+              notificationRequest.current?.abort();
               setNotificationOpening(null);
               clearSearchContext(channelId, { preserveWindow: true });
               setSearchMessageTarget((current) =>

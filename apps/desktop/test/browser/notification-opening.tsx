@@ -106,9 +106,13 @@ Object.assign(api, {
       revision: String(cursor),
     };
   },
-  messageContext: async (id: string) => {
+  messageContext: async (id: string, _options: unknown, signal?: AbortSignal) => {
     calls.push({ kind: "context", messageId: id });
+    signal?.addEventListener("abort", () => {
+      calls.push({ kind: "context-aborted", messageId: id });
+    }, { once: true });
     await pause(contextDelay);
+    signal?.throwIfAborted();
     if (contextFailures-- > 0) throw new Error("Simulated context outage");
     const target = messages.find((m) => m.id === id);
     if (!target) throw new Error("Message is unavailable");

@@ -508,7 +508,10 @@ export const ConversationScrollButton = ({
       restingDistanceRef.current <= NEAR_BOTTOM_FOLLOW_PX &&
       !hasSelectionInside(current.scrollRef.current)
     ) {
-      void glideConversationToBottom(current);
+      // The glide flushes the timeline's rows synchronously. A commit from a
+      // discrete update runs this effect inside React's own flush, where that
+      // cannot happen, so start after it (still before the next paint).
+      queueMicrotask(() => void glideConversationToBottom(current));
       return;
     }
 

@@ -84,4 +84,29 @@ final class NativeSmokeTests: XCTestCase {
     XCTAssertEqual(app.state, .runningForeground)
     app.terminate()
   }
+  /// Photos show the server's downscaled preview, or their original when the server has none.
+  func testPhotoShowsItsPreviewOrFallsBackToItsOriginal() async throws {
+    continueAfterFailure = false
+    for previewFails in [false, true] {
+      try await fixture.post("/__qa/scene", ["scene": "photo"])
+      if previewFails {
+        try await fixture.post("/__qa/control", ["failures": [
+          "GET /api/v0/assets/photo-fixture/preview": ["status": 404, "count": 20],
+        ]])
+      }
+      let app = XCUIApplication()
+      app.launchArguments = ["--ui-testing", "--server", fixture.base, "--open-channel", "channel-research"]
+      app.launch()
+      let photo = app.buttons["attachment-photo-fixture"]
+      XCTAssertTrue(photo.waitForExistence(timeout: 15))
+      let loaded = expectation(for: NSPredicate(format: "value == %@", "Loaded"), evaluatedWith: photo)
+      await fulfillment(of: [loaded], timeout: 20)
+      let requests = try await fixture.state()["requests"] as? [[String: Any]] ?? []
+      let paths = requests.compactMap { $0["path"] as? String }
+      XCTAssertTrue(paths.contains("/api/v0/assets/photo-fixture/preview"))
+      XCTAssertEqual(paths.contains("/api/v0/assets/photo-fixture"), previewFails,
+        previewFails ? "A failed preview falls back to the original" : "A preview avoids the original")
+      app.terminate()
+    }
+  }
 }

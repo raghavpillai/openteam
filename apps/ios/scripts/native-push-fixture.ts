@@ -1,4 +1,5 @@
 /** Disposable loopback fixture. Injects real simulator notifications; never contacts APNs. */
+import { chatViewJson } from "../../server/src/chat-view-delta";
 const upstream = process.env.SWIFT_PUSH_QA_UPSTREAM ?? "http://127.0.0.1:20015";
 const port = Number(process.env.SWIFT_PUSH_QA_PORT ?? 20016);
 const udid = process.env.SWIFT_PUSH_QA_SIMULATOR;
@@ -78,7 +79,13 @@ Bun.serve({ hostname: "127.0.0.1", port, idleTimeout: 40, async fetch(request) {
     return reply({cursor:String(cursor),badgeCount,readStates:Object.values(reads),notificationRouting:routing()});
   }
   if (path.endsWith("/read") && request.method === "POST") receipts.push({method:request.method,path,...body});
-  const response = await fetch(upstream + path + url.search, {method:request.method, headers:request.headers, body: text || undefined});
+  // Bun's fetch decodes gzip but keeps its content-encoding header, so relaying
+  // a compressed upstream response would mislabel the body. Bootstrap is
+  // reshaped below, so it asks for the full view instead of a delta.
+  const headers = new Headers(request.headers);
+  headers.set("accept-encoding", "identity");
+  if (path === "/api/v0/client-bootstrap") headers.set("accept", "application/json");
+  const response = await fetch(upstream + path + url.search, {method:request.method, headers, body: text || undefined});
   if (epoch !== fixtureEpoch) return reply({message:"QA session reset"},503);
   if (path === "/api/v0/client-bootstrap" && response.ok) {
     const value: any = await response.json();
@@ -87,7 +94,7 @@ Bun.serve({ hostname: "127.0.0.1", port, idleTimeout: 40, async fetch(request) {
         .reduce((latest, alert) => BigInt(alert.notificationSequence) > latest ? BigInt(alert.notificationSequence) : latest, 123n);
       return {...c, notificationState:{channelId:c.id,lastReadSequence:"0",lastReadNotificationSequence:"0",notificationCursor:String(notificationCursor), ...reads[c.id]}};
     });
-    return reply(value);
+    return chatViewJson({ request, path, authenticatedSessionId: String(epoch) }, value);
   }
   if (path.endsWith("/read") && request.method === "POST" && response.ok) {
     const value: any = await response.json();

@@ -3,9 +3,14 @@
  * Unimplemented routes answer 404 `not_implemented_in_fixture`.
  */
 import { CLIENT_CAPABILITIES } from "../../../packages/contracts/src/capabilities";
+import { chatViewJson } from "../../server/src/chat-view-delta";
+import { assetImagePreview } from "../../server/src/asset-image-preview";
 import { mobileFixture } from "./fixtures/snapshot";
 import type { ChannelMessageView, ClientBootstrapView, ClientSnapshot } from "../../../packages/contracts/src/index";
 import { randomUUID } from "node:crypto";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { validateFixtureRequest } from "./validate-fixture-request";
 import { ServerSetupFixture } from "./server-setup-fixture";
 
@@ -29,7 +34,7 @@ const serverRelease = { releaseVersion: "0.0.0", apiProtocolVersion: 1, minimumC
 const deliveries = new Map<string, ChannelMessageView>();
 const uploadedAssets = new Map<string, { data: Uint8Array; mimeType: string }>();
 const wakeups = new Set<() => void>();
-const requestLog: Array<{ method: string; path: string; query?: string; clientId?: string }> = [];
+const requestLog: Array<{ method: string; path: string; query?: string; clientId?: string; cachedView?: boolean }> = [];
 const emptySidebar = () => ({ version: 2, pinnedIds: [], unreadIds: [], unassignedCollapsed: false, sections: [], sectionByChannel: {}, channelOrderByGroup: {} });
 function reset() {
   uploadedAssets.clear();
@@ -43,7 +48,8 @@ function reset() {
 reset();
 /** "history-pages": one read Bot chat (`visual-chat`) with 180 alternating messages, served 60 at a time.
  * "attachment": the Research chat holds one private image message.
- * "bot-reply": the Research chat holds one empty bot reply for /__qa/update-message to fill. */
+ * "bot-reply": the Research chat holds one empty bot reply for /__qa/update-message to fill.
+ * "photo": the Research chat holds one 2400×1800 JPEG, served with the server's previews. */
 function scene(name: string) {
   if (name === "history-pages") {
     const bot = { ...mobileFixture.bots[0]!, id: "bot-visual-chat", name: "New Bot", title: "New Bot", color: "#FF6600", icon: "chip", description: "", conversationId: "conversation-visual-chat", dmChannelId: "visual-chat" };
@@ -57,17 +63,19 @@ function scene(name: string) {
         sourceRunId: null, content: `Page message ${i}`, metadata: { type: "text" }, createdAt: new Date(start.getTime() + i * 1000).toISOString() } as any;
     });
     pagedHistory = true; sequence = 180;
-  } else if (name === "attachment" || name === "bot-reply") {
+  } else if (name === "attachment" || name === "bot-reply" || name === "photo") {
     snapshot.runs = [];
     snapshot.channelMessages = snapshot.channelMessages.filter(m => m.channelId !== "channel-research");
     snapshot.channelMessages.push({ id: "content-fixture", sequence: "400", channelId: "channel-research", sender: "bot", senderBotId: "bot-research", sourceRunId: null, content: "", createdAt: "2026-09-16T12:00:00.000Z",
-      metadata: name === "bot-reply" ? {} : { attachments: [{ assetId: "private-fixture-image", fileName: "Fixture image.png", mimeType: "image/png", byteSize: 6000, kind: "image" }] } } as any);
+      metadata: name === "bot-reply" ? {} : { attachments: [name === "photo" ? photo : { assetId: "private-fixture-image", fileName: "Fixture image.png", mimeType: "image/png", byteSize: 6000, kind: "image" }] } } as any);
     sequence = 400;
   } else throw new Error(`Unknown scene: ${name}`);
 }
-function emit(topic = "channel.message.created", entityId: string | null = null) {
-  events.push({ sequence: String(++sequence), topic, entityId, payload: {}, createdAt: new Date().toISOString() });
+function emit(topic = "channel.message.created", entityId: string | null = null, payload: unknown = {}) {
+  const cursor = String(++sequence);
+  events.push({ sequence: cursor, topic, entityId, payload, createdAt: new Date().toISOString() });
   for (const wake of wakeups) wake(); wakeups.clear();
+  return cursor;
 }
 function bootstrap(): ClientBootstrapView {
   return { cursor: String(sequence), workspace: snapshot.workspace, bots: snapshot.bots, channels: snapshot.channels,
@@ -75,6 +83,15 @@ function bootstrap(): ClientBootstrapView {
     channelRounds: [], subagents: snapshot.subagents, runtime: snapshot.runtime, capabilities: CLIENT_CAPABILITIES };
 }
 const response = (data: unknown, status = 200) => Response.json(data, { status });
+// A camera-sized photo, so clients ask for the server's preview of it.
+const photoPath = join(mkdtempSync(join(tmpdir(), "openteam-parity-photo-")), "photo.jpg");
+{
+  const { default: sharp } = await import(Bun.resolveSync("sharp", new URL("../../server/src/", import.meta.url).pathname));
+  const shapes = Array.from({ length: 24 }, (_, i) => `<circle cx="${(i * 397) % 2400}" cy="${(i * 263) % 1800}" r="${90 + (i * 37) % 160}" fill="hsl(${i * 15},70%,55%)" fill-opacity="0.7"/>`).join("");
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1800"><defs><linearGradient id="g"><stop offset="0" stop-color="#0b3d91"/><stop offset="1" stop-color="#f6a623"/></linearGradient></defs><rect width="2400" height="1800" fill="url(#g)"/>${shapes}</svg>`;
+  await Bun.write(photoPath, await sharp(Buffer.from(svg)).jpeg({ quality: 92 }).toBuffer());
+}
+const photo = { assetId: "photo-fixture", fileName: "Photo.jpg", mimeType: "image/jpeg", byteSize: Bun.file(photoPath).size, kind: "image", width: 2400, height: 1800 };
 const fixturePNG = () => new Response(Bun.file(new URL("./fixtures/attachment.png", import.meta.url)), { headers: { "Content-Type": "image/png" } });
 const server = Bun.serve({
   hostname: "127.0.0.1", port, idleTimeout: 40,
@@ -101,6 +118,14 @@ const server = Bun.serve({
         sourceRunId: null, content: input.content, metadata: { type: "text" }, createdAt: new Date().toISOString() } as any);
       emit("channel.message.created", input.channelId); return response({ ok: true });
     }
+    if (path === "/__qa/replay-read" && method === "POST") {
+      const channel = snapshot.channels.find(c => c.id === input.channelId);
+      if (!channel) return response({ error: "Unknown chat" }, 404);
+      return response({ cursor: emit("channel.read", channel.id, {
+        channelId: channel.id, lastReadSequence: input.lastReadSequence,
+        lastReadNotificationSequence: input.lastReadNotificationSequence, unreadCount: input.unreadCount,
+      }) });
+    }
     if (path === "/__qa/control" && method === "POST") {
       if (input.onboarding) {
         snapshot.bots = []; snapshot.channels = []; snapshot.runs = []; snapshot.channelMessages = [];
@@ -121,7 +146,9 @@ const server = Bun.serve({
     if (path === "/health") return response({ status: "ready", purpose: "swift-parity-fixture" });
     if (offline) return response({ error: { message: "Fixture offline", code: "offline" } }, 503);
     // Count attempts before injected latency/failures, including canceled searches.
+    const view = request.headers.get("accept")?.match(/openteam-view=([^;]+)/)?.[1];
     if (path.startsWith("/api/v0/")) requestLog.push({ method, path, query: url.search,
+      ...(view ? { cachedView: view !== "1" } : {}),
       ...(input.clientId ? { clientId: input.clientId } : {}) });
     const failure = failures[`${method} ${path}`] ?? Object.entries(failures).find(
       ([key]) => key.endsWith("/*") && `${method} ${path}`.startsWith(key.slice(0, -1))
@@ -157,11 +184,17 @@ const server = Bun.serve({
     if (path.endsWith("/screen/frame")) return new Response(Bun.file(new URL("./fixtures/computer.png", import.meta.url)), { headers: { "Content-Type": "image/png" } });
     if (path.startsWith("/api/v0/assets/")) {
       contentReceipts.push({ path, authenticated: request.headers.has("authorization") });
+      if (path === "/api/v0/assets/photo-fixture/preview") {
+        const bytes = await assetImagePreview(photoPath, photo.mimeType, photo.byteSize, url.searchParams, request.signal);
+        return bytes ? new Response(new Uint8Array(bytes), { headers: { "Content-Type": "image/webp" } }) : response({}, 404);
+      }
+      if (path === "/api/v0/assets/photo-fixture") return new Response(Bun.file(photoPath), { headers: { "Content-Type": photo.mimeType } });
       const uploaded = uploadedAssets.get(path.split("/").at(-1)!);
       return uploaded ? new Response(uploaded.data, { headers: { "Content-Type": uploaded.mimeType } }) : fixturePNG();
     }
     if (path === "/api/v0/system/version") return response(serverRelease);
-    if (path === "/api/v0/client-bootstrap") return response(bootstrap());
+    const chatView = { request, path, authenticatedSessionId: request.headers.get("authorization") };
+    if (path === "/api/v0/client-bootstrap") return chatViewJson(chatView, bootstrap());
     if (path === "/api/v0/client-snapshot") return response({ ...snapshot, cursor: String(sequence) });
     if (path === "/api/v0/client-runtime") return response({ runtime: snapshot.runtime });
     if (path === "/api/v0/settings") return response({ settings: { sidebarPreferences: settings }, valid: true });
@@ -176,8 +209,11 @@ const server = Bun.serve({
     if (path.endsWith("/history")) {
       const channelId = path.split("/")[4]; const before = url.searchParams.get("before");
       const messages = snapshot.channelMessages.filter(m => m.channelId === channelId && (!before || Number(m.sequence) < Number(before)));
-      const page = pagedHistory ? messages.slice(-60) : messages;
-      return response({ channelId, messages: page, threadContext: [], threadContextTruncated: false, beforeSequence: page[0]?.sequence ?? null, hasMore: pagedHistory && messages.length > page.length, revision: String(sequence) });
+      const limit = Number(url.searchParams.get("limit")) || 60;
+      const page = pagedHistory || limit < 60 ? messages.slice(-limit) : messages;
+      const value = { channelId, messages: page, threadContext: [], threadContextTruncated: false, beforeSequence: page[0]?.sequence ?? null, hasMore: messages.length > page.length, revision: String(sequence) };
+      // Like the server, only the latest page is a reusable view.
+      return before ? response(value) : chatViewJson(chatView, value);
     }
     if (path.endsWith("/client-state")) return response({ channelId: path.split("/")[4], revision: String(sequence), channelRounds: [], runs: snapshot.runs, runItems: [], subagents: snapshot.subagents.filter(task => task.parentChannelId === path.split("/")[4]), truncated: { channelRounds: false, runs: false, runItems: false, subagents: false } });
     if (path.includes("/message-deliveries/")) {
@@ -213,8 +249,9 @@ const server = Bun.serve({
       const history = snapshot.channelMessages.filter(m => m.channelId === message.channelId);
       const index = history.findIndex(m => m.id === message.id), limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") ?? 60)));
       const direction = url.searchParams.get("direction");
-      const start = direction === "after" ? index + 1 : direction === "before" ? Math.max(0, index - limit) : Math.max(0, index - 20);
-      const end = direction === "before" ? index : direction === "after" ? Math.min(history.length, start + limit) : Math.min(history.length, index + 21);
+      const before = Number(url.searchParams.get("before") ?? 20), after = Number(url.searchParams.get("after") ?? 20);
+      const start = direction === "after" ? index + 1 : direction === "before" ? Math.max(0, index - limit) : Math.max(0, index - before);
+      const end = direction === "before" ? index : direction === "after" ? Math.min(history.length, start + limit) : Math.min(history.length, index + after + 1);
       const messages = history.slice(start, end);
       return response({ channelId: message.channelId, targetMessageId: message.id, messages, threadContext: [], threadContextTruncated: false, beforeSequence: messages[0]?.sequence ?? null, afterSequence: messages.at(-1)?.sequence ?? null, hasMoreBefore: start > 0, hasMoreAfter: end < history.length, revision: String(sequence) });
     }

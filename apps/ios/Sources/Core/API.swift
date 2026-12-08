@@ -38,6 +38,7 @@ public struct API: Sendable {
   public let baseURL: URL
   public let token: String?
   private let session: URLSession
+  private let chatViews = ChatViewCache()
   private let onReachable: (@Sendable () async -> Void)?
   public init(
     server: String, token: String? = nil, session: URLSession? = nil, timeout: TimeInterval = 35,
@@ -207,6 +208,25 @@ public struct API: Sendable {
   ) async throws -> T {
     let (data, _) = try await raw(path, query: query, timeout: timeout)
     return try JSONDecoder().decode(type, from: data)
+  }
+  public func getChatView<T: Decodable & Sendable>(
+    _ path: String, as type: T.Type, query: [String: String] = [:]
+  ) async throws -> T {
+    let cached = await chatViews.get(path)
+    for attempt in 0..<2 {
+      let base = attempt == 0 ? cached : nil
+      let (data, response) = try await raw(path, query: query,
+        headers: ["Accept": "application/json; openteam-view=" + (base?.tag ?? "1")])
+      try Task.checkCancellation()
+      if response.value(forHTTPHeaderField: "x-openteam-view") == nil {
+        return try JSONDecoder().decode(type, from: data)
+      }
+      guard let full = try? CachedChatView.decode(data, basedOn: base),
+        let value = try? JSONDecoder().decode(type, from: full.data) else { continue }
+      await chatViews.save(full, path: path)
+      return value
+    }
+    throw APIError("The server returned an invalid response.")
   }
   public func raw(
     _ path: String, method: String = "GET", data: Data? = nil,

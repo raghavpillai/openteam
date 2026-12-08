@@ -8,7 +8,8 @@ import {
   type SearchCategory,
   UploadAssetInput,
 } from "@openteam/contracts";
-import { json, parseBody } from "../http";
+import { chatJson, json, parseBody } from "../http";
+import { chatViewJson } from "../chat-view-delta";
 import {
   assetUploadByteLimit,
   decodeFileNameHeader,
@@ -65,13 +66,13 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
     return json(await app.updateUserTimeZone(await parseBody(request, UpdateUserTimeZoneInput)));
   }
   if (request.method === "GET" && path === "/api/notification-state") {
-    return json(await run(app.notifications.snapshot()), 200, { "cache-control": "no-store" });
+    return chatJson(request, await run(app.notifications.snapshot()));
   }
 
   if (request.method === "GET" && path === "/api/client-bootstrap") {
     const startedAt = performance.now();
     const bootstrap = await run(app.clientBootstrap());
-    return json(bootstrap, 200, {
+    return chatViewJson(context, bootstrap, {
       "server-timing": `bootstrap;dur=${(performance.now() - startedAt).toFixed(2)}`,
     });
   }

@@ -6,7 +6,7 @@ import {
 } from "@openteam/contracts";
 import { json } from "../http";
 import { type RouteContext, run } from "./context";
-import { dispatchRoutes, effectRoute } from "./dispatch";
+import { compressedRoute, dispatchRoutes } from "./dispatch";
 import { boundedQueryInteger } from "./input";
 
 export async function pluginQueryRoutes(context: RouteContext): Promise<Response | undefined> {
@@ -37,4 +37,4 @@ export async function pluginQueryRoutes(context: RouteContext): Promise<Response
   return dispatchRoutes(context, routes);
 }
 
-const routes = [effectRoute("GET", "/api/plugins", ({ app }) => app.pluginSettings())];
+const routes = [compressedRoute("GET", "/api/plugins", ({ app }) => app.pluginSettings())];

@@ -6,7 +6,8 @@ import type { ChannelNotificationState, DesktopNotificationTarget } from "@opent
 export async function resolveNotificationMessage(
   target: DesktopNotificationTarget,
   messages: readonly ChannelMessageView[],
-  history: (channelId: string, options: { beforeSequence?: string; limit: number }) => Promise<ChannelHistoryPage>
+  history: (channelId: string, options: { beforeSequence?: string; limit: number; signal?: AbortSignal }) => Promise<ChannelHistoryPage>,
+  signal?: AbortSignal
 ): Promise<{ messageId: string; sequence?: string }> {
   const id = target.threadMessageId ?? target.messageId;
   const cached = messages.find((message) => message.channelId === target.channelId &&
@@ -19,7 +20,7 @@ export async function resolveNotificationMessage(
     if (sequence > 9223372036854775807n) throw new Error("This message is no longer available.");
     if (sequence < 9223372036854775807n) beforeSequence = String(sequence + 1n);
   }
-  const page = await history(target.channelId, { beforeSequence, limit: 1 });
+  const page = await history(target.channelId, { beforeSequence, limit: 1, ...(signal ? { signal } : {}) });
   const message = target.messageSequence
     ? page.messages.find((row) => BigInt(row.sequence ?? "0") === BigInt(target.messageSequence!))
     : page.messages.at(-1);

@@ -1011,10 +1011,15 @@ export class RuntimeTools {
       );
     if (!sessions().length) {
       const endpoint = existingEndpoint ?? await this.screens.browserEndpointForAgent(botId, this.workspaceRoot);
-      this.browserUseSessions.set(
-        botId,
-        await BrowserUseSession.connect(endpoint, join(this.workspaceRoot, "shared", "screenshots"))
-      );
+      // A session that lost a tab's page process, or was given up on, is replaced through
+      // reconnect(): it reloads crashed tabs first, and no new connection can be made while one is open.
+      const stale = [...this.browserUseSessions.entries()]
+        .filter(([id]) => id === botId || this.browserSessionScreens.get(id) === botId).at(-1)?.[1];
+      const fresh = stale
+        ? await stale.reconnect(endpoint)
+        : await BrowserUseSession.connect(endpoint, join(this.workspaceRoot, "shared", "screenshots"));
+      for (const [id, session] of this.browserUseSessions) if (session === stale) this.browserUseSessions.set(id, fresh);
+      this.browserUseSessions.set(botId, fresh);
       this.browserSessionScreens.set(botId, botId);
     }
     const resolveSession = async (binding: FormPageBinding) => {

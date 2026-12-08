@@ -96,7 +96,7 @@ export class InternalToolService {
         select: { id: true, parentBotId: true, parentRunId: true, subagentType: true },
       });
       // Private supervisor operation, never registered in any model catalog.
-      if (request.tool === "RefreshToolCatalog") return {namespaces:await this.plugins.dynamicNamespaces(childIdentity?.parentBotId ?? request.botId)};
+      if (request.tool === "RefreshToolCatalog") { await this.plugins.refreshRemoteTools(); return {namespaces:await this.plugins.dynamicNamespaces(childIdentity?.parentBotId ?? request.botId)}; }
       if (request.tool === "ReadProcessSecrets") return { environment: await processEnvironment(this.prisma, request.botId) };
       if (run.origin === "routine" && AUTOMATION_PARENT_ONLY_TOOLS.has(request.tool)) {
         throw new ApiError(403, "automation_tool_forbidden", AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED);

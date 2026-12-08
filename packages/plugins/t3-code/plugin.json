@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "key": "t3-code",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "name": "T3 Code",
   "description": "Start coding tasks in your T3 Code projects, follow progress, and continue existing threads from OpenTeam.",
   "publisher": "OpenTeam",

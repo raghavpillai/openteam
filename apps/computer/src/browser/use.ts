@@ -1672,17 +1672,19 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
         continue;
       }
       const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-      // Like browser_navigate, wait (bounded) for DOMContentLoaded, so the next
-      // call attaches to a parsed page rather than one still building its frames.
-      let stopWaiting = () => {};
-      const loaded = new Promise<void>(resolve => {
-        const timer = setTimeout(resolve, 8_000);
-        const off = cdp.on("Page.domContentEventFired", (_params, eventSession) => { if (eventSession === sessionId) resolve(); });
-        stopWaiting = () => { clearTimeout(timer); off(); };
-      });
-      await cdp.call("Page.enable", {}, sessionId).catch(() => {});
       await cdp.call("Page.reload", {}, sessionId);
-      await loaded.finally(stopWaiting);
+      // Like browser_navigate, wait (bounded) until the new document is parsed, so
+      // the next call attaches to a page rather than one still building its frames.
+      // The crashed renderer never answers Page.enable, so poll the new one instead.
+      for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
+        const state = await Promise.race([
+          cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
+            .then(reply => reply.result?.value, () => undefined),
+          new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
+        ]);
+        if (state === "interactive" || state === "complete") break;
+        await new Promise(resolve => setTimeout(resolve, 200));
+      }
       await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
       crashReloads.set(targetId, Date.now());
       reloaded.push(targetInfo.url);

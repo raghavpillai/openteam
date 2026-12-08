@@ -19,6 +19,7 @@ Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure ap
 | [Google Sheets](google-sheets/README.md) | Packaged MCP, Google OAuth | Read, write, and format spreadsheets |
 | [Google Slides](google-slides/README.md) | Packaged MCP, Google OAuth | Create, edit, and render presentations |
 | [Granola](granola/README.md) | Remote MCP, OAuth | Use meeting notes, decisions, and action items |
+| [Home Assistant](home-assistant/README.md) | Remote MCP, long-lived access token, bundled skill | Check and control your home, look into history, logs and automations, and organize areas and devices |
 | [Linear](linear/README.md) | Remote MCP, OAuth | Find, create, and update issues, projects, and comments |
 | [Notion](notion/README.md) | Remote MCP, OAuth | Work with documents, research, meetings, and tasks |
 | [OpenStreetMap](openstreetmap/README.md) | Packaged MCP, no account | Find places and nearby spots with hours, plan walking, cycling and driving routes, and show them on maps |

@@ -527,11 +527,10 @@ export function PluginDialog({
               busy={busy}
               data={data}
               key={selected.key}
-              onAddAccount={(connection, alias) => {
-                let created = false;
-                return mutate(`account:${connection.id}`, async () => {
+              onAddAccount={(connection, alias, onCreated) => {
+                void mutate(`account:${connection.id}`, async () => {
                   await api.addPluginAccount(connection.id, alias);
-                  created = true;
+                  onCreated();
                   const settings = await api.pluginSettings();
                   setData(settings);
                   const account = settings.installs
@@ -546,7 +545,7 @@ export function PluginDialog({
                     const result = await api.authenticatePlugin(account.id);
                     openAutomaticPluginSignIn(account.oauthCallbackMode, result.authorizationUrl);
                   }
-                }).then((success) => success || created);
+                });
               }}
               onAuthenticate={authenticateConnection}
               onCancelAuthentication={cancelAuthentication}

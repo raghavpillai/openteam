@@ -210,7 +210,7 @@ export function AddPluginAccount({
 }: {
   connections: PluginConnectionView[];
   busy: boolean;
-  onAdd: (connection: PluginConnectionView, alias: string) => Promise<boolean>;
+  onAdd: (connection: PluginConnectionView, alias: string, onCreated: () => void) => void;
 }) {
   const [open, setOpen] = useState(false);
   const formId = useId();
@@ -221,6 +221,10 @@ export function AddPluginAccount({
     if (open) labelRef.current?.focus({ preventScroll: true });
   }, [open]);
   const choices = [...new Map(connections.map((c) => [c.connectorKey, c])).values()];
+  const closeForm = () => {
+    setOpen(false);
+    setAlias("");
+  };
   return (
     <div className="border-t border-black/[0.065] [overflow-anchor:none] dark:border-white/[0.07]">
       <AnimatedCollapse open={open} id={formId}>
@@ -231,18 +235,14 @@ export function AddPluginAccount({
             if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
-              setOpen(false);
-              setAlias("");
+              closeForm();
             }
           }}
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
             const connection = choices.find((c) => c.connectorKey === connector);
-            if (connection && !busy && alias.trim().length >= 2 &&
-              (await onAdd(connection, alias.trim()))) {
-              setOpen(false);
-              setAlias("");
-            }
+            const trimmedAlias = alias.trim();
+            if (connection && !busy && trimmedAlias.length >= 2) onAdd(connection, trimmedAlias, closeForm);
           }}
         >
           {choices.length > 1 && (
@@ -268,10 +268,7 @@ export function AddPluginAccount({
           <ButtonPrimitive
             className={button}
             type="button"
-            onClick={() => {
-              setOpen(false);
-              setAlias("");
-            }}
+            onClick={closeForm}
           >
             Cancel
           </ButtonPrimitive>

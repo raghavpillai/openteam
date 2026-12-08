@@ -19,7 +19,7 @@ Plugins connect your bots to services such as Gmail, GitHub, Slack, and Notion. 
 | Linear | Find, create, and update issues, projects, and comments |
 | Notion | Work with pages for documents, research, meetings, and tasks |
 | Granola | Use meeting notes, decisions, and action items |
-| Home Assistant | Check and control your smart home, and look into history, logs and automations through Home Assistant's built-in MCP server |
+| Home Assistant | Check and control your smart home, and look into sensor history, logs and automations through Home Assistant's built-in MCP server |
 | OpenStreetMap | Find places and nearby spots with opening hours, plan routes, and show them on maps. Free, with no account |
 | Google Maps | Find places with Google ratings, reviews, photos and live opening hours, plan routes, and show them on maps. Uses your own Google Maps Platform API key |
 | Plaid | Connect banks with your own Plaid keys and query balances, transactions, investments, and loans |

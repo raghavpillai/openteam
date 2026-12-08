@@ -12,6 +12,7 @@ import { agentWriteStream } from "../agent-file-stream";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { BrowserDownloads } from "./downloads";
+import { withTabSession } from "./tab-session";
 import type { Browser, BrowserContext, CDPSession, Dialog, ElementHandle, Frame, Locator, Page } from "playwright-core";
 import { outOfProcessPlaywright } from "./playwright-driver";
 import { normalizeFormDomain, formFieldIsSecret, type UserForm, type UserFormField } from "@openteam/contracts";
@@ -307,11 +308,8 @@ export class BrowserUseSession {
   private readonly formPageIds = new WeakMap<Page, string>();
   private async formPageId(page: Page): Promise<string> {
     const known = this.formPageIds.get(page); if (known) return known;
-    const cdp = await this.context.newCDPSession(page);
-    try {
-      const { targetInfo } = await cdp.send("Target.getTargetInfo");
-      this.formPageIds.set(page, targetInfo.targetId); return targetInfo.targetId;
-    } finally { await cdp.detach(); }
+    const { targetInfo } = await withTabSession(this.context, page, cdp => cdp.send("Target.getTargetInfo"));
+    this.formPageIds.set(page, targetInfo.targetId); return targetInfo.targetId;
   }
 
   async formPages(domain: string): Promise<FormPageBinding[]> {
@@ -346,7 +344,8 @@ export class BrowserUseSession {
   }
 
   private async formPage(binding: FormPageBinding): Promise<Page> {
-    for (const page of this.leasedPages()) if (await this.formPageId(page) === binding.pageId) {
+    // A tab that cannot be identified is not the form's tab; it must not stop the search.
+    for (const page of this.leasedPages()) if (await this.formPageId(page).catch(() => undefined) === binding.pageId) {
       if (normalizeFormDomain(page.url()) !== binding.domain) throw Object.assign(new Error("The form page changed domain"), {kind:"domain_mismatch",liveHost:normalizeFormDomain(page.url())});
       if (binding.url && page.url() !== binding.url) throw Object.assign(new Error("The form page moved"), {kind:"page_moved"});
       return page;

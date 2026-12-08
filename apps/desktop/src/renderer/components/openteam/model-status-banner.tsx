@@ -1,8 +1,13 @@
 import type { ClientSnapshot } from "@openteam/contracts";
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { api } from "../../client/openteam-api";
+import { requestRuntimeRefresh } from "../../lib/runtime-refresh";
 
 const MODEL_STATUS_TOAST_ID = "openteam-model-status";
+// Wait for the server's two-second runtime cache to expire.
+const CONFIRM_UNAVAILABLE_DELAY_MS = 3_000;
+const CONFIRM_REQUEST_TIMEOUT_MS = 5_000;
 
 type Problem = Exclude<ClientSnapshot["runtime"]["inference"], "ready">;
 
@@ -54,13 +59,43 @@ export function ModelStatusBanner({
       toast.dismiss(MODEL_STATUS_TOAST_ID);
       return;
     }
-    const notice = NOTICES[inference];
-    toast.warning(notice.title, {
-      id: MODEL_STATUS_TOAST_ID,
-      description: notice.description,
-      duration: Number.POSITIVE_INFINITY,
-      action: { label: notice.action, onClick: () => openSettings.current() },
-    });
+    const showNotice = () => {
+      const notice = NOTICES[inference];
+      toast.warning(notice.title, {
+        id: MODEL_STATUS_TOAST_ID,
+        description: notice.description,
+        duration: Number.POSITIVE_INFINITY,
+        action: { label: notice.action, onClick: () => openSettings.current() },
+      });
+    };
+    if (inference !== "unavailable") {
+      showNotice();
+      return;
+    }
+
+    toast.dismiss(MODEL_STATUS_TOAST_ID);
+    const controller = new AbortController();
+    const confirmUnavailable = async () => {
+      try {
+        const signal = AbortSignal.any([
+          controller.signal,
+          AbortSignal.timeout(CONFIRM_REQUEST_TIMEOUT_MS),
+        ]);
+        const view = await api.runtime(signal);
+        if (controller.signal.aborted) return;
+        if (view.runtime.inference === "unavailable") showNotice();
+        else requestRuntimeRefresh();
+      } catch {
+        if (!controller.signal.aborted) {
+          retry = setTimeout(confirmUnavailable, CONFIRM_UNAVAILABLE_DELAY_MS);
+        }
+      }
+    };
+    let retry = setTimeout(confirmUnavailable, CONFIRM_UNAVAILABLE_DELAY_MS);
+    return () => {
+      clearTimeout(retry);
+      controller.abort();
+    };
   }, [inference, paused]);
 
   return null;

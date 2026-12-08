@@ -181,9 +181,22 @@ const server = Bun.serve({
       if (url.pathname === "/health/authenticated" && !authorized(request))
         return json({ error: "unauthorized" }, 401);
       try {
+        const timed = async <T,>(step: string, run: () => Promise<T>): Promise<T> => {
+          const started = performance.now();
+          try {
+            return await run();
+          } finally {
+            const elapsed = performance.now() - started;
+            if (elapsed >= 1_000) {
+              console.warn(`Computer health: ${step} took ${Math.round(elapsed)}ms`);
+            }
+          }
+        };
         const [inference, agentReady] = await Promise.all([
-          runtime.inferenceDiagnostics(url.searchParams.get("model") ?? undefined),
-          readiness.check(),
+          timed("inference diagnostics", () =>
+            runtime.inferenceDiagnostics(url.searchParams.get("model") ?? undefined)
+          ),
+          timed("agent workspace readiness", () => readiness.check()),
         ]);
         return json(
           {

@@ -75,8 +75,28 @@ export class RuntimeHealth {
       ]);
       computer = result.computer;
       inference = result.inference;
-    } catch {
-      // Snapshots remain usable while the runtime is down.
+      const lastSeenAt = new Date();
+      void this.once("computer-heartbeat", async () => {
+        const started = performance.now();
+        try {
+          await this.prisma.computer.update({
+            where: { id: COMPUTER_ID },
+            data: { status: computer, lastSeenAt },
+          });
+        } catch {
+          console.warn("Could not save computer health heartbeat");
+        } finally {
+          const elapsed = performance.now() - started;
+          if (elapsed >= 1_000) {
+            console.warn(`Saving computer health heartbeat took ${Math.round(elapsed)}ms`);
+          }
+        }
+      });
+    } catch (error) {
+      console.warn(
+        "Computer health check failed",
+        error instanceof Error ? error.message : String(error)
+      );
     } finally {
       if (timer) clearTimeout(timer);
       controller.abort();
@@ -100,38 +120,48 @@ export class RuntimeHealth {
     computer: Snapshot["runtime"]["computer"];
     inference: Snapshot["runtime"]["inference"];
   }> {
-    const configuredInference = await this.inferenceSettings?.();
+    const settingsStarted = performance.now();
+    const configuredInference = await this.inferenceSettings?.().finally(() => {
+      const elapsed = performance.now() - settingsStarted;
+      if (elapsed >= 1_000)
+        console.warn(`Reading inference settings took ${Math.round(elapsed)}ms`);
+    });
     const healthUrl = new URL("/health/authenticated", this.computerUrl);
     if (configuredInference?.modelId) {
       healthUrl.searchParams.set("model", formatPiModelRef(configuredInference));
     }
-    const response = await fetch(healthUrl, {
-      signal,
-      headers: {
-        authorization: `Bearer ${process.env.OPENTEAM_CONTROL_TOKEN ?? "local-compose-only-change-me"}`,
-      },
-    });
-    const body = (await response.json()) as {
-      status?: string;
-      inference?: { ready?: boolean; authenticated?: boolean };
-    };
-    const computer = response.ok && body.status === "ready" ? "ready" : "unavailable";
-    const inference =
-      configuredInference && !configuredInference.modelId
-        ? "missing"
-        : body.inference?.ready
-          ? body.inference.authenticated
-            ? "ready"
-            : "missing"
-          : "unavailable";
-    await this.prisma.computer.update({
-      where: { id: COMPUTER_ID },
-      data: {
-        status: computer === "ready" ? "ready" : "unavailable",
-        lastSeenAt: new Date(),
-      },
-    });
-    return { computer, inference };
+    signal.throwIfAborted();
+    const requestStarted = performance.now();
+    try {
+      const response = await fetch(healthUrl, {
+        signal,
+        headers: {
+          authorization: `Bearer ${process.env.OPENTEAM_CONTROL_TOKEN ?? "local-compose-only-change-me"}`,
+        },
+      });
+      if (!response.ok && response.status !== 503) {
+        console.warn(`Computer health HTTP request returned ${response.status}`);
+      }
+      const body = (await response.json()) as {
+        status?: string;
+        inference?: { ready?: boolean; authenticated?: boolean };
+      };
+      const computer = response.ok && body.status === "ready" ? "ready" : "unavailable";
+      const inference =
+        configuredInference && !configuredInference.modelId
+          ? "missing"
+          : body.inference?.ready
+            ? body.inference.authenticated
+              ? "ready"
+              : "missing"
+            : "unavailable";
+      return { computer, inference };
+    } finally {
+      const elapsed = performance.now() - requestStarted;
+      if (elapsed >= 1_000) {
+        console.warn(`Computer health HTTP request took ${Math.round(elapsed)}ms`);
+      }
+    }
   }
 
   async runtimeStatusCached(): Promise<Snapshot["runtime"]> {

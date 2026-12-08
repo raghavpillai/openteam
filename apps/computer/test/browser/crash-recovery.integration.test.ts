@@ -192,9 +192,9 @@ realBrowserTest("reconnect gives up on a DevTools socket that never answers and 
     try {
       const started = Date.now();
       const session = await stale.reconnect(proxy.endpoint);
-      // The stuck first attempt is abandoned after 15 s instead of holding the call for Playwright's 30 s.
-      expect(Date.now() - started).toBeGreaterThanOrEqual(14_000);
-      expect(Date.now() - started).toBeLessThan(40_000);
+      // The stuck first attempt is abandoned at Playwright's 30 s and a fresh socket connects.
+      expect(Date.now() - started).toBeGreaterThanOrEqual(29_000);
+      expect(Date.now() - started).toBeLessThan(55_000);
       expect(text(await session.execute("browser_snapshot", {}))).toContain("Main content");
     } finally { proxy.stop(); }
   });

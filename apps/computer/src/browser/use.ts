@@ -293,8 +293,9 @@ export class BrowserUseSession {
     // tabs from their same scoped endpoint; isolated leases never do so.
     // The failed action is not replayed. Element refs must be observed again.
     // Right after a crash, Chrome can leave a new DevTools socket unanswered for
-    // a minute while a fresh one connects at once: give up on a stuck socket
-    // early, then allow a slow but healthy connect the usual 30 s.
+    // a minute while a fresh one connects at once, so a stuck attempt gets one
+    // more try. Each keeps the usual 30 s: on a busy box a healthy connect can
+    // take 20 s or more, and cutting it short only starts it over.
     let session: BrowserUseSession | undefined;
     for (const [attempt, timeout] of RECONNECT_ATTEMPT_MS.entries()) {
       try {
@@ -1643,7 +1644,7 @@ export { BROWSER_USE_TOOLS } from "./tool-definitions";
 
 const CRASH_LOOP_MS = 5 * 60_000;
 
-const RECONNECT_ATTEMPT_MS = [15_000, 30_000];
+const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
 
 /** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
 async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>): Promise<string | null> {
@@ -1653,7 +1654,7 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
   // A DevTools socket opened right after a crash can go unanswered; a fresh one usually connects at once.
   let cdp: CdpConnection | undefined;
   for (let attempt = 1; !cdp; attempt++) {
-    try { cdp = await CdpConnection.connect(version.webSocketDebuggerUrl); }
+    try { cdp = await CdpConnection.connect(version.webSocketDebuggerUrl, 5_000); }
     catch (error) { if (attempt >= 3) throw error; }
   }
   const reloaded: string[] = [], closed: string[] = [];

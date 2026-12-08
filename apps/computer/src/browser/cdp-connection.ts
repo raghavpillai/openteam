@@ -17,12 +17,15 @@ export class CdpConnection {
     socket.addEventListener("error", () => this.failPending(new Error("Browser CDP failed")));
   }
 
-  static async connect(url: string): Promise<CdpConnection> {
+  static async connect(url: string, timeoutMs = 2_000): Promise<CdpConnection> {
     const socket = new WebSocket(url);
     await new Promise<void>((resolve, reject) => {
       const timeout = setTimeout(
-        () => reject(new Error("Browser CDP connection timed out")),
-        2_000
+        () => {
+          socket.close();
+          reject(new Error("Browser CDP connection timed out"));
+        },
+        timeoutMs
       );
       socket.addEventListener(
         "open",

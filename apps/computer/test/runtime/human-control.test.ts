@@ -34,12 +34,16 @@ async function fixture(
       signal?: AbortSignal
     ) => Promise<unknown>;
   };
-  let connections = 0;
+  let connections = 0,
+    retired = 0;
   internals.browserSession = async () => {
     connections++;
     return {
       configureUploads() {},
       registerPrivateValues() {},
+      retire() {
+        retired++;
+      },
       execute,
     } as unknown as BrowserUseSession;
   };
@@ -51,7 +55,7 @@ async function fixture(
   } as ActiveTurn;
   const call = (signal?: AbortSignal) =>
     internals.callBrowserUse(turn, "browser_click", {}, signal);
-  return { broker, turn, call, connections: () => connections };
+  return { broker, tools, turn, call, connections: () => connections, retired: () => retired };
 }
 test("taking control cancels active browser input, drains cleanup and rejects queued actions", async () => {
   const started = deferred(),
@@ -151,4 +155,23 @@ test("a browser readiness probe cannot launch Chrome after the user takes contro
   ready.resolve(false);
   await expect(endpoint).rejects.toThrow("input lease");
   expect(launches).toBe(0);
+});
+
+test("a browser command that never returns is given up on, and frees the desktop for the next input", async () => {
+  let stuck = true;
+  const aborted = deferred();
+  const f = await fixture(async (_tool, _args, signal) => {
+    if (!stuck) return { content: [], details: {} };
+    signal!.addEventListener("abort", () => aborted.resolve(), { once: true });
+    return new Promise(() => {});
+  });
+  Object.assign(f.tools, { browserCallTimeoutMs: 50 });
+  await expect(f.call()).rejects.toThrow("The browser did not answer within 3 minutes");
+  await aborted.promise;
+  expect(f.retired()).toBe(1);
+  expect(f.turn.lastGraphicalSurface).toBeUndefined();
+  stuck = false;
+  await expect(f.call()).resolves.toEqual({ content: [], details: {} });
+  expect(f.retired()).toBe(1);
+  expect((await f.broker.takeover("bot", "/workspace", true, { controlId: "desktop" })).controlSession?.id).toBe("desktop");
 });

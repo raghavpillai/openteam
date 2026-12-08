@@ -26,6 +26,7 @@ const within = async <T>(ms: number, label: string, work: Promise<T>): Promise<T
 /** A bot desktop's browser: a long-lived background tab, then the tab the bot works in. */
 async function withDesktopBrowser(run: (s: {
   session: BrowserUseSession;
+  endpoint: string;
   work: string;
   /** Kills the background tab's page process, as a renderer crash does. */
   crashBackground: () => Promise<void>;
@@ -63,7 +64,7 @@ async function withDesktopBrowser(run: (s: {
       socket.close();
     };
     await run({
-      session, work,
+      session, endpoint, work,
       crashBackground: () => command("/mail", "Page.crash"),
       download: () => command("/work", "Runtime.evaluate", { expression: "document.querySelector('#dl').click()", userGesture: true }),
     });
@@ -92,5 +93,16 @@ realBrowserTest("a secure form is checked on its own tab while another tab's pag
     const prepared = await within(15_000, "checking the form's fields", session.prepareForm(binding!, FORM));
     expect(prepared.reachable).toEqual(["otp"]);
     expect(await within(15_000, "filling the form", session.fillForm(binding!, FORM.fields[0], "123456"))).toBe(true);
+  });
+}, 90_000);
+
+realBrowserTest("a connection given up on is replaced by one with the same tabs", async () => {
+  await withDesktopBrowser(async ({ session, endpoint, work }) => {
+    const before = (await session.execute("browser_snapshot", {})).details!.viewId;
+    session.retire();
+    expect(session.connected).toBe(false);
+    const next = await within(15_000, "reconnecting", session.reconnect(endpoint));
+    const after = await within(15_000, "browser_snapshot after reconnecting", next.execute("browser_snapshot", {}));
+    expect(after.details).toMatchObject({ viewId: before, url: work });
   });
 }, 90_000);

@@ -113,6 +113,10 @@ const GRAPHICAL_WORKER_READ_DESCRIPTION =
 
 /** The reference's per-call guard: its 15-minute tier less a minute of headroom. */
 const TOOL_CALL_TIMEOUT_MS = 840_000;
+/** Well above the longest browser command: a navigation with its retries ends within 90 seconds. */
+const BROWSER_CALL_TIMEOUT_MS = 180_000;
+const BROWSER_CALL_STALLED =
+  "The browser did not answer within 3 minutes, so this call was stopped. It may or may not have taken effect. The next browser call reconnects; take a new snapshot before acting, because earlier element refs no longer work.";
 /** Tools that wait on the user or a whole subagent run rather than on a service. */
 const USER_PACED_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "Task",
@@ -424,6 +428,7 @@ export class RuntimeTools {
   readonly userForms: UserFormHost;
   private readonly mutationTails = new Map<string, Promise<unknown>>();
   private readonly toolCallTimeoutMs = TOOL_CALL_TIMEOUT_MS;
+  private readonly browserCallTimeoutMs = BROWSER_CALL_TIMEOUT_MS;
   private readonly browserSessionScreens = new Map<string, string>();
 
   async recoverFormOutcomes(active: ActiveTurn) {
@@ -956,20 +961,39 @@ export class RuntimeTools {
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     try {
       return await this.screens.withAgentBrowserInput(active.screenBotId, active.cwd, async controlSignal => {
-        const combined = signal && controlSignal ? AbortSignal.any([signal, controlSignal]) : signal ?? controlSignal;
-        combined?.throwIfAborted();
-        const browser = await this.browserSession(active);
-        combined?.throwIfAborted();
-        this.browserUseSessions.set(active.botId, browser);
-        this.browserSessionScreens.set(active.botId, active.screenBotId);
-        browser.configureUploads(this.workspaceRoot, [this.agentDir]);
-        browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
-        const result = await browser.execute(toolName, args, combined);
-        // Some browser commands cannot cancel midway. Drain them before granting human input,
-        // and report the interruption even if the underlying command completed successfully.
-        combined?.throwIfAborted();
-        active.lastGraphicalSurface = "browser";
-        return result;
+        const stalled = new AbortController();
+        const combined = AbortSignal.any([signal, controlSignal, stalled.signal].filter((part): part is AbortSignal => part !== undefined));
+        let session: BrowserUseSession | undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const call = (async () => {
+          combined.throwIfAborted();
+          const browser = session = await this.browserSession(active);
+          combined.throwIfAborted();
+          this.browserUseSessions.set(active.botId, browser);
+          this.browserSessionScreens.set(active.botId, active.screenBotId);
+          browser.configureUploads(this.workspaceRoot, [this.agentDir]);
+          browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
+          const result = await browser.execute(toolName, args, combined);
+          // Some browser commands cannot cancel midway. Drain them before granting human input,
+          // and report the interruption even if the underlying command completed successfully.
+          combined.throwIfAborted();
+          active.lastGraphicalSurface = "browser";
+          return result;
+        })();
+        // Every browser command has its own, much shorter limit. One that is still
+        // pending here will not return, and it holds this desktop's input queue and
+        // the worker's turn until it does. Stop waiting, and give up on its connection:
+        // the session runs one command at a time, so the next would wait behind it.
+        const stall = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new Error(BROWSER_CALL_STALLED);
+            session?.retire();
+            stalled.abort(error);
+            reject(error);
+          }, this.browserCallTimeoutMs);
+        });
+        try { return await Promise.race([call, stall]); }
+        finally { clearTimeout(timer); }
       });
     } catch (error) {
       active.lastGraphicalSurface = undefined;

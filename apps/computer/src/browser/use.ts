@@ -285,7 +285,14 @@ export class BrowserUseSession {
   }
 
   get connected(): boolean {
-    return this.browser.isConnected();
+    return !this.retired && this.browser.isConnected();
+  }
+
+  private retired = false;
+  /** Gives up on this connection after a command that never returned. `reconnect()` replaces it. */
+  retire(): void {
+    this.retired = true;
+    void this.browser.close().catch(() => {});
   }
 
   private readonly privateValues = new Set<string>();

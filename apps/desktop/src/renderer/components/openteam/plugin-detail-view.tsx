@@ -908,6 +908,10 @@ export function PluginDetail({
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
   const [setupRequest, setSetupRequest] = useState<{ accountId: string; sequence: number } | null>(null);
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
+  // Install, uninstall and environment saves share one busy key; remember which
+  // control started the work so only that one shows progress.
+  const [pluginAction, setPluginAction] = useState<"install" | "uninstall" | "environment" | null>(null);
+  const pluginBusy = busy === plugin.key;
   const install = installFor(data, plugin.key);
   const connections = install?.connections ?? [];
   const pluginTools = uniquePluginTools(connections);
@@ -942,21 +946,30 @@ export function PluginDetail({
           <ButtonPrimitive
             className={cn(primaryButton, "h-9 px-4")}
             disabled={
-              busy === plugin.key ||
+              pluginBusy ||
               plugin.setupFields.some((field) => field.required && !setupValues[field.key]?.trim())
             }
-            onClick={() => onInstall(plugin, setupValues)}
+            onClick={() => {
+              setPluginAction("install");
+              onInstall(plugin, setupValues);
+            }}
             type="button"
-            loading={busy === plugin.key}
+            loading={pluginBusy && pluginAction === "install"}
+            loadingLabel="Adding…"
           >
             Add
           </ButtonPrimitive>
         ) : (
           <ButtonPrimitive
             className={cn(secondaryButton, "h-9 px-4")}
-            disabled={busy === plugin.key}
-            onClick={() => onRemove(plugin)}
+            disabled={pluginBusy}
+            onClick={() => {
+              setPluginAction("uninstall");
+              onRemove(plugin);
+            }}
             type="button"
+            loading={pluginBusy && pluginAction === "uninstall"}
+            loadingLabel="Uninstalling…"
           >
             Uninstall
           </ButtonPrimitive>
@@ -997,6 +1010,7 @@ export function PluginDetail({
             const values = Object.fromEntries(
               Object.entries(environmentValues).filter(([, value]) => value.trim())
             );
+            setPluginAction("environment");
             void onUpdateEnvironment(plugin, values).then((saved) => {
               if (saved) setEnvironmentValues({});
             });
@@ -1025,8 +1039,10 @@ export function PluginDetail({
           </div>
           <ButtonPrimitive
             className={cn(secondaryButton, "mt-2 h-8 px-3")}
-            disabled={busy === plugin.key || !Object.values(environmentValues).some((value) => value.trim())}
+            disabled={pluginBusy || !Object.values(environmentValues).some((value) => value.trim())}
             type="submit"
+            loading={pluginBusy && pluginAction === "environment"}
+            loadingLabel="Saving…"
           >
             Save
           </ButtonPrimitive>

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { StdioMcpManager } from "../../src/mcp-manager";
 
 const directory = await mkdtemp(join(tmpdir(), "mcp-login-"));
-const manager = new StdioMcpManager(directory, 800);
+const manager = new StdioMcpManager(directory, 5_000);
 const config = { command: "node", args: [join(import.meta.dir, "gated-mcp.mjs"), directory] };
 const starts = async () =>
   (await readFile(join(directory, "starts"), "utf8").catch(() => ""))
@@ -44,9 +44,14 @@ try {
 
   await manager.close("ramp");
   await rm(join(directory, "approved"));
-  await assert.rejects(manager.discover("ramp", config));
+  await Promise.all([
+    assert.rejects(manager.discover("ramp", config), /Request timed out/),
+    waitFor(async () => (await starts()).length === 2),
+  ]);
   assert.equal(manager.status("ramp").state, "error");
-  for (let i = 0; i < 5; i++) await assert.rejects(manager.discover("ramp", config), /Reconnect/);
+  for (let i = 0; i < 5; i++) {
+    await assert.rejects(manager.discover("ramp", config), /Reconnect/);
+  }
   assert.equal((await starts()).length, 2, "expired login must require explicit reconnect");
 
   await manager.close("ramp");

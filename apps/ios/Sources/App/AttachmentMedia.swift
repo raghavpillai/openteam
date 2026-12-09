@@ -56,29 +56,50 @@ extension LoadedAttachment {
   }()
   static func clear() { images.removeAllObjects() }
   /// The server's downscaled copy of a photo for a frame of `points`, as desktop
-  /// requests it. Nil when the server has none (GIFs, a preview no smaller than the
-  /// original, a busy server); callers then show the original. Network failures
-  /// throw instead: on a slow link, falling back would download the whole photo.
+  /// requests it. Nil lets callers use the original when a preview is unavailable.
   static func load(_ asset: Asset, store: AppStore, points: CGSize, scale: CGFloat, fit: String)
     async throws -> UIImage?
   {
+    try Task.checkCancellation()
     // Round up to reuse nearby sizes while covering the device pixels.
     let width = Int((points.width * scale / 32).rounded(.up)) * 32
     let height = Int((points.height * scale / 32).rounded(.up)) * 32
     guard ["image/jpeg", "image/png", "image/webp"].contains(asset.mimeType),
       (1...2048).contains(width), (1...2048).contains(height), let api = store.api else { return nil }
+    func checkSession() throws {
+      try Task.checkCancellation()
+      guard store.api?.resourceGeneration == api.resourceGeneration else { throw CancellationError() }
+    }
     let key = "\(api.resourceGeneration):\(asset.assetId):\(width)x\(height):\(fit)" as NSString
     if let image = images.object(forKey: key) { return image }
     let data: Data
     do {
       (data, _) = try await api.raw("/api/v0/assets/\(API.segment(asset.assetId))/preview",
         query: ["width": String(width), "height": String(height), "fit": fit])
-    } catch let error as APIError where error.status > 0 && !error.unauthorized { return nil }
-    try Task.checkCancellation()
-    guard store.api?.resourceGeneration == api.resourceGeneration,
-      let image = UIImage(data: data), let frame = image.cgImage else { return nil }
+    } catch {
+      try checkSession()
+      // This endpoint uses 404 when it cannot produce a preview for the asset.
+      if (error as? APIError)?.status == 404 { return nil }
+      throw error
+    }
+    try checkSession()
+    guard let image = UIImage(data: data), let frame = image.cgImage else { return nil }
     images.setObject(image, forKey: key, cost: frame.width * frame.height * 4)
     return image
+  }
+
+  static func canRetry(_ error: Error) -> Bool {
+    if let error = error as? APIError {
+      return [408, 429, 500, 502, 503, 504].contains(error.status)
+    }
+    guard let error = error as? URLError else { return false }
+    switch error.code {
+    case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+      .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable:
+      return true
+    default:
+      return false
+    }
   }
 }
 
@@ -343,31 +364,33 @@ struct AttachmentView: View {
     // Reconnecting retries a failed photo at once.
     .task(id: modals.fullScreen == nil ? "\(asset.id):\(store.online)" : nil) {
       guard modals.fullScreen == nil else { return }
-      let api = store.api
+      let generation = store.api?.resourceGeneration
       if let preview = currentLocalPreview { await preview.load() }
-      guard !Task.isCancelled else { return }
-      guard store.api?.baseURL == api?.baseURL, store.api?.token == api?.token else { return }
+      guard !Task.isCancelled, store.api?.resourceGeneration == generation else { return }
       if isImage, currentLocalPreview?.image == nil, loaded == nil, thumbnail == nil {
         if asset.byteSize > 32 * 1024 {
-          // A brief outage may never mark the app offline, so a visible photo
-          // keeps retrying its preview with backoff.
-          var delay: Double = 2
+          // A brief outage may never mark the app offline. Retry within this
+          // visible row's task with a bounded backoff.
+          var retryDelays = [2, 4, 8, 16, 30].makeIterator()
           while true {
             loading = true
             do {
-              thumbnail = try await AssetImagePreview.load(asset, store: store, points: previewSize,
+              let preview = try await AssetImagePreview.load(asset, store: store, points: previewSize,
                 scale: displayScale, fit: "cover")
-              failure = nil
               loading = false
+              guard !Task.isCancelled, store.api?.resourceGeneration == generation else { return }
+              thumbnail = preview
+              failure = nil
               break
             } catch {
               loading = false
+              guard !Task.isCancelled, store.api?.resourceGeneration == generation,
+                !UserFacingError.isCancelled(error) else { return }
               if (error as? APIError)?.unauthorized == true { store.handle(error); return }
-              if UserFacingError.isCancelled(error) { return }
               failure = UserFacingError.message(error)
-              try? await Task.sleep(for: .seconds(delay))
-              guard !Task.isCancelled else { return }
-              delay = min(delay * 2, 30)
+              guard AssetImagePreview.canRetry(error), let delay = retryDelays.next() else { return }
+              do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+              guard store.api?.resourceGeneration == generation else { return }
             }
           }
         }

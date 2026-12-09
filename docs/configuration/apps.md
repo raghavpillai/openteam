@@ -21,6 +21,8 @@ Each bot also has its own settings. Open the bot and select its name at the top 
 
 On desktop, **Settings → General → Use bot colors for messages** colors your sent messages with the bot's color. It is off by default.
 
+If you can't open Settings to sign out, choose **OpenTeam → Force Log Out** on macOS or **File → Force Log Out** on Windows or Linux. This clears the saved sign-in on that desktop and returns you to the sign-in screen.
+
 ## Keyboard shortcuts and ScreenBot
 
 On desktop, open **Settings → Keyboard** to change or reset the shortcuts for **Search**, the sidebar, settings, dictation, and moving between bots. Choose **Change…**, press the new combination, or press **Esc** to cancel. The app checks for conflicting and reserved shortcuts before saving.

@@ -38,7 +38,6 @@ import { DesktopScreenBot } from "./screenbot";
 import { ScreenBotShortcutController, requestInputMonitoring } from "./screenbot-shortcut";
 import { desktopSignIn, desktopSignOut } from "./auth-client";
 import { downloadAssetRequests } from "./asset-downloads";
-import { createOpenTeamClient } from "@openteam/client-core";
 import { DesktopPluginOAuth } from "./plugin-oauth";
 import { ProviderSignInCallback } from "./provider-sign-in";
 import { DesktopAuthTokenStore } from "./auth-token-store";
@@ -625,6 +624,7 @@ ipcMain.handle("openteam:plugin-oauth:start", async (event, connectionId: unknow
   if (!serverUrl) throw new Error("Connect to your OpenTeam server before authorizing a plugin.");
   const generation = pluginOAuth.sessionGeneration;
   const token = (await requireAuthTokenStore(event).read()).token;
+  const { createOpenTeamClient } = await import("@openteam/client-core/client");
   if (enrollmentServerUrl !== serverUrl || generation !== pluginOAuth.sessionGeneration) throw new Error("The server or sign-in session changed. Try again.");
   const client = createOpenTeamClient({ baseUrl: serverUrl, getAuthToken: () => token,
     fetch: (input, init) => net.fetch(input instanceof Request ? input.url : String(input), {

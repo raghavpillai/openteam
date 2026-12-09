@@ -419,6 +419,7 @@ const readLazyClosures = async () => {
     };
     const boundarySources = {
       workspace: ["src/renderer/App.tsx"],
+      workspaceShapeCapture: ["src/renderer/lib/workspace-shape-capture.ts"],
       largeCode: ["src/renderer/components/ai-elements/message-response/large-code.tsx"],
       pluginDetail: ["src/renderer/components/openteam/plugin-detail-view.tsx"],
       pluginConnection: ["src/renderer/components/openteam/plugins/connection-configuration.tsx"],

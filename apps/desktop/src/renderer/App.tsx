@@ -26,7 +26,6 @@ import type { SearchAction } from "./components/openteam/search-dialog";
 import { Sidebar } from "./components/openteam/sidebar";
 import { FirstRunShell } from "./components/openteam/first-run-shell";
 import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
-import { captureWorkspaceShape } from "./lib/workspace-shape-capture";
 import {
   clearLandingRow,
   LANDING_HOLD_MS,
@@ -1134,23 +1133,20 @@ export default function App() {
   const shapeReady = Boolean(snapshot) && !showSetup && !pendingBot && !landing && !a2aExchange;
   useEffect(() => {
     if (!shapeReady) return;
-    const capture = () => captureWorkspaceShape(selectedId ?? null);
-    const onHide = () => { if (document.visibilityState === "hidden") capture(); };
-    // Once the roster or chat settles, and again until its transcript has laid out.
-    let attempts = 0;
-    let settled = 0;
-    const settle = () => {
-      settled = window.setTimeout(() => {
-        if (!capture() && ++attempts < 10) settle();
-      }, 1500);
-    };
-    settle();
-    window.addEventListener("pagehide", capture);
-    document.addEventListener("visibilitychange", onHide);
+    let active = true;
+    let stopCapture: (() => void) | undefined;
+    // Measuring the live workspace only helps subsequent launches.
+    void import("./lib/workspace-shape-capture").then(
+      ({ watchWorkspaceShape }) => {
+        if (active) stopCapture = watchWorkspaceShape(selectedId ?? null);
+      },
+      () => {
+        // The skeleton still has a default layout if the capture module cannot load.
+      }
+    );
     return () => {
-      window.clearTimeout(settled);
-      window.removeEventListener("pagehide", capture);
-      document.removeEventListener("visibilitychange", onHide);
+      active = false;
+      stopCapture?.();
     };
   }, [shapeReady, selectedId, visibleChannels, sidebarLayout]);
   const directPerspectiveBotId =

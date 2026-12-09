@@ -149,7 +149,10 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // The startup skeleton (the workspace's remembered layout drawn while the session, bundle and
 // snapshot load, then held in the transcript until it lays out): 1,409,698 B versus the same
 // main build's 1,399,740 B. Measuring the layout stays out of the entry bundle.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_411_000);
+// v0.0.21 QA: the server footer, photo recovery and view delta handling are present at
+// startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
+// from 1,416,872 B.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_415_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -257,7 +260,9 @@ atMost("renderer bytes", result.renderer.bytes, 18_000_000);
 // Main at 331378a9 with shared avatar life, location and the compact map credit:
 // 4,506,780 B gzip. Keep the startup and individual lazy-module ceilings unchanged.
 // The same production build compresses to 4,511,856 B.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_513_000);
+// v0.0.21 QA: remembered workspace and Marketplace layouts, provider-aware voice note
+// settings and view delta handling bring the production build to 4,518,322 B gzip.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_519_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -298,6 +303,8 @@ if (result.renderer.violations.wasm.length > 0) {
 const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B.
   workspace: 838_000,
+  // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
+  workspaceShapeCapture: 3_500,
   largeCode: 600_000,
   // Sign-in recovery (Start again, session-mismatch guidance) and plugin setup
   // secrets for Bot processes bring the measured October closure to 51,380 bytes.
@@ -399,8 +406,9 @@ const lazyBudgets: Record<string, number> = {
   // 69,096 with the web search stage's shared tint and five-step progress.
   signIn: 69_500,
   // 40,608 with Messages (#165); 62,814 with the shared Select (#187).
-  // The loading Marketplace draws its remembered layout: 66,920 B versus 63,668 B on main.
-  pluginSettings: 67_000,
+  // The remembered Marketplace reached 67,068 B. Keeping the shared Select with its
+  // callers brings the Marketplace to 43,230 B.
+  pluginSettings: 44_000,
   pluginSettingsDetail: 30_000,
   pluginManagement: 38_000,
   skillImport: 100_000,

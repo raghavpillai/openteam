@@ -109,4 +109,26 @@ final class NativeSmokeTests: XCTestCase {
       app.terminate()
     }
   }
+
+  func testVisiblePhotoRetriesTransientPreviewWithoutDownloadingOriginal() async throws {
+    continueAfterFailure = false
+    let original = "/api/v0/assets/photo-fixture"
+    let preview = original + "/preview"
+    try await fixture.post("/__qa/scene", ["scene": "photo"])
+    try await fixture.post("/__qa/control", ["failures": [
+      "GET \(preview)": ["status": 503, "count": 1],
+      "GET \(original)": ["status": 503, "count": 1],
+    ]])
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--server", fixture.base, "--open-channel", "channel-research"]
+    app.launch()
+    defer { app.terminate() }
+    let photo = app.buttons["attachment-photo-fixture"]
+    XCTAssertTrue(photo.waitForExistence(timeout: 15))
+    let loaded = expectation(for: NSPredicate(format: "value == %@", "Loaded"), evaluatedWith: photo)
+    await fulfillment(of: [loaded], timeout: 10, enforceOrder: false)
+    let requests = try await fixture.state()["requests"] as? [[String: Any]] ?? []
+    let paths = requests.compactMap { $0["path"] as? String }.filter { $0 == preview || $0 == original }
+    XCTAssertEqual(paths, [preview, preview])
+  }
 }

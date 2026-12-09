@@ -1,3 +1,4 @@
+import Synchronization
 import XCTest
 
 /// Optional suite: real UNUserNotificationCenter + simctl push, inert loopback server.
@@ -5,17 +6,22 @@ import XCTest
   let base = ProcessInfo.processInfo.environment["NATIVE_PUSH_SERVER"] ?? "http://127.0.0.1:20016"
   /// The app's API traffic can go through `scripts/native-push-link.cjs` (a throttled link).
   let linkedServer = ProcessInfo.processInfo.environment["NATIVE_PUSH_APP_SERVER"]
-  override func tearDown() async throws {
-    if (testRun?.failureCount ?? 0) > 0, let state = try? await request("/__push/state"),
-      let data = try? JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]) {
+  private let snapshots = Mutex<[String: Data]>([:])
+
+  private struct FixtureFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+  }
+
+  override func tearDown() {
+    guard (testRun?.totalFailureCount ?? 0) > 0 else { return }
+    // Use snapshots already read by the test. Teardown must finish even when
+    // the fixture or link is unavailable.
+    for (name, data) in snapshots.withLock({ $0 }) {
       let evidence = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
-      evidence.name = "native-push-failure-state"
+      evidence.name = "native-push-failure-" + name
       evidence.lifetime = .keepAlways
       add(evidence)
-      let actions = (state["observations"] as? [[String: Any]] ?? []).filter {
-        $0["stage"] as? String != "snapshot"
-      }
-      print("NOTIFICATION_FAILURE_ACTIONS \(actions)")
     }
   }
   func request(_ path: String, _ body: [String: Any]? = nil, endpoint: String? = nil) async throws -> [String: Any] {
@@ -27,8 +33,17 @@ import XCTest
       request.httpBody = try JSONSerialization.data(withJSONObject: body)
     }
     let (data, response) = try await URLSession.shared.data(for: request)
-    XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
-    let value = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let status = (response as? HTTPURLResponse)?.statusCode
+    guard status == 200 else {
+      throw FixtureFailure(message: "\(path) expected HTTP 200, received \(status.map(String.init) ?? "no HTTP response")")
+    }
+    guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw FixtureFailure(message: "\(path) did not return a JSON object")
+    }
+    if path == "/__push/state" { snapshots.withLock { $0["state"] = data } }
+    if path == "/__link/state" || path == "/__link/control" {
+      snapshots.withLock { $0["link"] = data }
+    }
     return value
   }
   func launch(coldSession: Bool = false) async throws -> XCUIApplication {
@@ -42,24 +57,38 @@ import XCTest
     ]
     if coldSession { app.launchArguments.append("--qa-push-cold-launch") }
     app.launch()
-    let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
-    if allow.waitForExistence(timeout: 3) { allow.tap() }
+    try await waitForRegistration()
     XCTAssertTrue(app.buttons["settings-button"].waitForExistence(timeout: 12))
     return app
   }
-  func waitRegistered() async throws -> [String: Any] {
-    for _ in 0..<40 {
-      let value = try await request("/__push/state")
-      if let registration = value["registration"] as? [String: Any] { return registration }
+  private func waitForRegistration() async throws {
+    let allow = XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons["Allow"]
+    // The throttled bootstrap and launch handoff can delay the system prompt.
+    // Watch for it until the fixture sees the actual registration POST.
+    let deadline = ContinuousClock.now + .seconds(35)
+    var acceptedPermission = false
+    repeat {
+      let state = try await request("/__push/state")
+      if state["registration"] is [String: Any] { return }
+      if !acceptedPermission, allow.exists, allow.isHittable {
+        allow.tap()
+        acceptedPermission = true
+      }
       try await Task.sleep(for: .milliseconds(250))
-    }
-    XCTFail("Native token was not registered")
-    return [:]
+    } while ContinuousClock.now < deadline
+    throw FixtureFailure(message: "The push fixture did not receive a device registration within 35 seconds")
   }
   private func background(_ app: XCUIApplication) throws {
+    func isBackgrounded() -> Bool {
+      app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended
+    }
     XCUIDevice.shared.press(.home)
-    guard app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended else {
-      throw XCTSkip("This simulator keeps OpenTeam active after Home. Background lifecycle coverage requires a runtime that actually backgrounds the app.")
+    if isBackgrounded() { return }
+    // Some simulators leave the app active after Home. Switching apps exercises
+    // the same background lifecycle before we inject the notification.
+    XCUIApplication(bundleIdentifier: "com.apple.Preferences").activate()
+    guard isBackgrounded() else {
+      throw XCTSkip("This simulator keeps OpenTeam active after Home and after switching to Settings.")
     }
   }
   private func openNotification(_ notification: XCUIElement, in app: XCUIApplication) {
@@ -127,7 +156,6 @@ import XCTest
   }
   private func notifiedBot() async throws -> (XCUIApplication, String, String) {
     let app = try await launch()
-    _ = try await waitRegistered()
     let bootstrap = try await request("/api/v0/client-bootstrap")
     let channels = try XCTUnwrap(bootstrap["channels"] as? [[String: Any]])
     let bot = try XCTUnwrap(channels.first { $0["kind"] as? String == "bot_dm" })
@@ -156,7 +184,6 @@ import XCTest
   }
   func testNotificationTapColdLaunchesTheCorrectConversation() async throws {
     let app = try await launch(coldSession: true)
-    _ = try await waitRegistered()
     let bootstrap = try await request("/api/v0/client-bootstrap")
     let channels = try XCTUnwrap(bootstrap["channels"] as? [[String: Any]])
     let channel = try XCTUnwrap(channels.first?["id"] as? String)
@@ -219,7 +246,6 @@ import XCTest
   }
 
   private func prepareUncachedNotification(in app: XCUIApplication) async throws -> (id: String, otherChannel: String, title: String) {
-    _ = try await waitRegistered()
     let bootstrap = try await request("/api/v0/client-bootstrap")
     let channels = try XCTUnwrap(bootstrap["channels"] as? [[String: Any]])
     let destination = try XCTUnwrap(channels[0]["id"] as? String)

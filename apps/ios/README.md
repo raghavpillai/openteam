@@ -161,8 +161,11 @@ TEST_RUNNER_NATIVE_PUSH_SERVER=http://127.0.0.1:20016 \
 TEST_RUNNER_NATIVE_PUSH_APP_SERVER=http://127.0.0.1:20017 \
 xcodebuild -project apps/ios/OpenTeamNative.xcodeproj -scheme NativePush \
   -destination 'platform=iOS Simulator,id=<simulator-udid>' \
-  -parallel-testing-enabled NO CODE_SIGN_IDENTITY=- test
+  -parallel-testing-enabled NO -collect-test-diagnostics never CODE_SIGN_IDENTITY=- test
 ```
+
+The tests attach fixture and link snapshots on failure. This command skips
+Xcode's simulator-wide diagnostic collection so failures can finish promptly.
 
 The link defaults to 96 kbps down, 32 kbps up and 600 ms round-trip latency.
 Set `downBytesPerSecond`, `upBytesPerSecond` and `rttMs` by posting JSON to

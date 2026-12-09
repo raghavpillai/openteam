@@ -42,8 +42,18 @@ async function withDesktopBrowser(run: (s: {
   download: () => Promise<void>;
 }) => Promise<void>) {
   const root = await mkdtemp(join(tmpdir(), "openteam-dead-tab-"));
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (request) => {
+  const allowStall = Promise.withResolvers<void>();
+  const stallStarted = Promise.withResolvers<void>();
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async (request) => {
     const path = new URL(request.url).pathname;
+    if (path === "/stall-renderer") {
+      await allowStall.promise;
+      return new Response(null, { status: 204 });
+    }
+    if (path === "/renderer-stalling" && request.method === "POST") {
+      stallStarted.resolve();
+      return new Response(null, { status: 204 });
+    }
     if (path === "/file") return new Response("a,b\n1,2\n", { headers: { "content-type": "application/octet-stream", "content-disposition": 'attachment; filename="report.csv"' } });
     if (path === "/mail") return new Response("<!doctype html><title>Inbox</title><h1>Background tab</h1>", { headers: { "content-type": "text/html" } });
     return new Response('<!doctype html><title>Work</title><a id="dl" href="/file">Download</a><label for="otp">6-Digit Code</label><input id="otp" autocomplete="one-time-code">', { headers: { "content-type": "text/html" } });
@@ -85,8 +95,15 @@ async function withDesktopBrowser(run: (s: {
       } finally { socket.close(); }
     };
     const hang = async (path: string) => {
-      await command(path, "Runtime.evaluate", { expression: "setTimeout(() => { for (;;) {} }, 100)" }, (message) => message.id === 2);
-      await Bun.sleep(500);
+      // Let DevTools acknowledge the setup before the target's renderer becomes unresponsive.
+      await command(path, "Runtime.evaluate", {
+        expression: `void fetch('/stall-renderer').then(() => {
+          navigator.sendBeacon('/renderer-stalling');
+          for (;;) {}
+        })`,
+      }, (message) => message.id === 2);
+      allowStall.resolve();
+      await within(30_000, `renderer stalling on ${path}`, stallStarted.promise);
     };
     await run({
       session, endpoint, work,
@@ -101,6 +118,7 @@ async function withDesktopBrowser(run: (s: {
     });
   } finally {
     chrome.kill("SIGKILL");
+    allowStall.resolve();
     server.stop(true);
     await rm(root, { recursive: true, force: true }).catch(() => {});
   }

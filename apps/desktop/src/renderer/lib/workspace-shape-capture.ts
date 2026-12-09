@@ -26,7 +26,7 @@ function box(rect: DOMRect, origin: DOMRect, radius: number): ShapeBox {
 }
 
 /** Saves the layout on screen; returns whether its transcript had laid out. */
-export function captureWorkspaceShape(channelId: string | null): boolean {
+function captureWorkspaceShape(channelId: string | null): boolean {
   const aside = document.querySelector<HTMLElement>("[data-sidebar]");
   const main = document.querySelector<HTMLElement>("[data-workspace-main]");
   if (!aside || !main) return false;
@@ -94,4 +94,28 @@ export function captureWorkspaceShape(channelId: string | null): boolean {
     // A full or blocked store only costs the next launch its remembered layout.
   }
   return settled;
+}
+
+export function watchWorkspaceShape(channelId: string | null): () => void {
+  const capture = () => captureWorkspaceShape(channelId);
+  const onHide = () => {
+    if (document.visibilityState === "hidden") capture();
+  };
+  // Once the roster or chat settles, and again until its transcript has laid out.
+  let attempts = 0;
+  let settled = 0;
+  const settle = () => {
+    settled = window.setTimeout(() => {
+      if (!capture() && ++attempts < 10) settle();
+    }, 1500);
+  };
+  settle();
+  window.addEventListener("pagehide", capture);
+  document.addEventListener("visibilitychange", onHide);
+  onHide();
+  return () => {
+    window.clearTimeout(settled);
+    window.removeEventListener("pagehide", capture);
+    document.removeEventListener("visibilitychange", onHide);
+  };
 }

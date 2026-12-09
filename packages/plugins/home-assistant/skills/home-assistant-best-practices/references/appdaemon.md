@@ -66,7 +66,7 @@ class MyApp(Hass):
 - **Always register callbacks in `initialize()`**, never in `__init__()`. AppDaemon
     calls `initialize()` after the plugin connection is established; `__init__()` runs
     before that and HA API calls will fail silently.
-  
+
     Store handles from `listen_state()`, `listen_event()`, or `run_*()` only if you need to cancel a specific listener or timer during runtime (e.g., for one-shot listeners). For reload safety, this is not required—AppDaemon automatically cleans up all listeners and timers on reload.
 
 ## Listening to State Changes

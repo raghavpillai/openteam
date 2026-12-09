@@ -1,6 +1,6 @@
 {
   "name": "@openteam/computer",
-  "version": "0.0.20",
+  "version": "0.0.21",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",

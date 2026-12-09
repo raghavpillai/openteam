@@ -30,6 +30,8 @@ Ask for a specific format, such as Markdown or CSV, and ask the bot to attach it
 
 Select an attachment to preview it, or download it to open it in another app. On desktop, the preview supports documents, spreadsheets, text, images, audio, and video, with a message box for asking the bot about the file. Downloads use the server currently selected in the app, including a remote server.
 
+On a slow connection, photo previews use a smaller copy when available. On iPhone and iPad, a visible photo retries its preview after a short outage. If a full-size download fails, you can keep viewing the preview and choose **Retry** to try the download again.
+
 On iPhone and iPad, CSV and TSV files have a native spreadsheet preview. Tap a cell to see its value, select cells or a row, and copy the selection. Column headers and row numbers stay visible as you scroll. Other supported documents use the system preview; choose **Share** to save a file or open it elsewhere. Preview support varies by format, and a large spreadsheet may show only part of its data; keep the original file for complete analysis.
 
 ## Open links

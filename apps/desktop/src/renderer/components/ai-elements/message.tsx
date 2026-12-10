@@ -3,6 +3,7 @@
 import { messageContainsMarkdownSyntax } from "@openteam/product-core/markdown";
 import {
   Component,
+  type ClipboardEvent,
   type ComponentProps,
   type HTMLAttributes,
   type ReactNode,
@@ -53,6 +54,45 @@ export function Message({
   );
 }
 
+function trimMessageSelectionForCopy(event: ClipboardEvent<HTMLDivElement>) {
+  const { currentTarget } = event;
+  const doc = currentTarget.ownerDocument;
+  const selection = doc.getSelection();
+  if (event.defaultPrevented || !selection || selection.isCollapsed) return;
+
+  const text = selection.toString();
+  const trimmed = text.trimEnd();
+  if (!trimmed || trimmed === text) return;
+
+  const range = selection.getRangeAt(0);
+  const { anchorNode, anchorOffset, focusNode, focusOffset } = selection;
+  if (!anchorNode || !focusNode || !currentTarget.contains(range.startContainer)) return;
+
+  const walker = doc.createTreeWalker(currentTarget, NodeFilter.SHOW_TEXT);
+  for (let node = walker.lastChild(); node instanceof Text; node = walker.previousNode()) {
+    if (!range.intersectsNode(node)) continue;
+    const end = node === range.endContainer ? range.endOffset : node.length;
+    const trimmedEnd = node.data.slice(0, end).trimEnd().length;
+    if (!trimmedEnd || range.comparePoint(node, trimmedEnd) !== 0) continue;
+
+    const copyRange = range.cloneRange();
+    copyRange.setEnd(node, trimmedEnd);
+    const restore = () => selection.setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset);
+
+    // Let Chromium copy the shortened selection so it still writes rich HTML.
+    selection.removeAllRanges();
+    selection.addRange(copyRange);
+    if (selection.toString() !== trimmed) {
+      restore();
+      return;
+    }
+    setTimeout(() => {
+      if (selection.rangeCount && selection.getRangeAt(0) === copyRange) restore();
+    }, 0);
+    return;
+  }
+}
+
 export function MessageContent({
   from,
   className,
@@ -66,6 +106,7 @@ export function MessageContent({
         className
       )}
       data-role={from}
+      onCopy={trimMessageSelectionForCopy}
       {...props}
     />
   );

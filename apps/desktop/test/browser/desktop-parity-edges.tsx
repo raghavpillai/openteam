@@ -87,26 +87,6 @@ async function inputScenario() {
   draw();
   await pause(200);
   editor().focus();
-  for (const [pasted, expected] of [
-    ["A copied message.\n\n\n\n", "A copied message."],
-    ["  First paragraph.\r\n\r\nSecond paragraph.\r\n\t \r\n", "  First paragraph.\n\nSecond paragraph."],
-    ["Text with a trailing space ", "Text with a trailing space "],
-    ["\n\n", "\n\n"],
-  ]) {
-    // Let Chromium build the expected markup for each line and its whitespace.
-    document.execCommand("insertText", false, expected);
-    const expectedMarkup = editor().innerHTML;
-    document.execCommand("undo");
-    await pause(50);
-    const clipboardData = new DataTransfer();
-    clipboardData.setData("text/plain", pasted);
-    editor().dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
-    check(editor().innerHTML === expectedMarkup, `Unexpected pasted text: ${JSON.stringify(editor().innerText)}`);
-    document.execCommand("undo");
-    await pause(50);
-    check(!editor().innerText, "Undo did not clear the pasted text");
-  }
-  reports.push("paste drops trailing blank lines, preserves paragraphs and indentation, and supports undo");
   for (const value of ["First", "Second", "Third"]) {
     await type(value);
     enter();
@@ -198,6 +178,51 @@ const newChat = (id: string, kind: "bot_dm" | "group") => {
   loadingOlder = false;
   loadOlder = undefined;
 };
+async function copyScenario() {
+  newChat("copy", "bot_dm");
+  const text = "First paragraph.\n\nSecond paragraph.";
+  const richText = "A **formatted** paragraph.\n\nAnother paragraph.";
+  messages = [message(channel.id, 0, text + "\n\n\n\n"), message(channel.id, 1, richText), message(channel.id, 2, "Next message.")];
+  drawChat();
+  const bubble = (index: number) => document.querySelector(`[data-message-bubble-id="${messages[index]!.id}"]`)!;
+  await until(() => bubble(1)?.querySelector("p"), "Formatted message never rendered");
+  await pause(350);
+
+  const selection = window.getSelection()!;
+  const plain = bubble(0).querySelector("span")!.firstChild as Text;
+  const formatted = bubble(1).querySelector("p")!.firstChild!;
+  const next = bubble(2).querySelector("span")!.firstChild!;
+  for (const [start, end, offset, expected] of [
+    [plain, plain, plain.length, text],
+    [formatted, next, 0, "A formatted paragraph.\n\nAnother paragraph."],
+  ] as const) {
+    selection.setBaseAndExtent(end, offset, start, 0);
+    const selected = selection.toString();
+    check(selected !== expected && selected.trimEnd() === expected, `Expected trailing blank lines in ${JSON.stringify(selected)}`);
+    start.parentElement!.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true }));
+    check(selection.toString() === expected, `Unexpected copied selection: ${JSON.stringify(selection.toString())}`);
+    await pause(25);
+    check(selection.anchorNode === end && selection.anchorOffset === offset && selection.focusNode === start && selection.focusOffset === 0,
+      "Copy changed the visible selection or its direction");
+  }
+  selection.removeAllRanges();
+
+  const { writeText } = navigator.clipboard;
+  let copied: string | undefined;
+  navigator.clipboard.writeText = async (value) => { copied = value; };
+  try {
+    bubble(0).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
+    const copyItem = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "Copy");
+    await until(copyItem, "The context menu did not offer Copy");
+    copyItem()!.click();
+    check(copied === text, "The Copy menu wrote trailing blank lines");
+  } finally {
+    navigator.clipboard.writeText = writeText;
+  }
+  reports.push("highlighted message and Copy menu write only through the final character");
+  render(null);
+  await pause(50);
+}
 async function chatScenario(kind: "bot_dm" | "group") {
   newChat(kind, kind);
   const at = new Date(Date.now() - 3600000).toISOString();
@@ -624,6 +649,7 @@ try {
   document.documentElement.dataset.theme = "dark";
   await controller.restore();
   await inputScenario();
+  await copyScenario();
   for (const kind of ["bot_dm", "group"] as const) await chatScenario(kind);
   await historyScenario();
   // The narrow width is the one that can overflow; every draft-review check runs there.

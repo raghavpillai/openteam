@@ -357,11 +357,7 @@ export function MentionEditor({
           onPaste?.(event);
           if (event.defaultPrevented) return;
           event.preventDefault();
-          const text = event.clipboardData.getData("text/plain");
-          const trimmed = text.trimEnd();
-          // Trailing line breaks in copied text expand the composer with empty rows.
-          const hasTrailingLineBreak = /[\r\n]/.test(text.slice(trimmed.length));
-          document.execCommand("insertText", false, trimmed && hasTrailingLineBreak ? trimmed : text);
+          document.execCommand("insertText", false, event.clipboardData.getData("text/plain"));
           emit();
           refreshPicker();
         }}

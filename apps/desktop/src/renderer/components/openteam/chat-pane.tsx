@@ -350,7 +350,7 @@ const messageImages = (message: ChannelMessageView) =>
 
 const copyMessage = (message: ChannelMessageView) => {
   if (!navigator.clipboard) return;
-  void navigator.clipboard.writeText(message.content).catch(() => undefined);
+  void navigator.clipboard.writeText(message.content.trimEnd()).catch(() => undefined);
 };
 
 const copyRequestId = (message: ChannelMessageView) => {

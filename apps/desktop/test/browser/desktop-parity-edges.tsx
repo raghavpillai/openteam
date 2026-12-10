@@ -182,25 +182,40 @@ async function copyScenario() {
   newChat("copy", "bot_dm");
   const text = "First paragraph.\n\nSecond paragraph.";
   const richText = "A **formatted** paragraph.\n\nAnother paragraph.";
-  messages = [message(channel.id, 0, text + "\n\n\n\n"), message(channel.id, 1, richText), message(channel.id, 2, "Next message.")];
+  messages = [
+    message(channel.id, 0, text + "\n\n\n\n"),
+    message(channel.id, 1, richText),
+    message(channel.id, 2, "Next message.  \n\n\n"),
+    message(channel.id, 3, "\`\`\`python\nif True:\n    print('ok')  \n\n\`\`\`"),
+  ];
   drawChat();
   const bubble = (index: number) => document.querySelector(`[data-message-bubble-id="${messages[index]!.id}"]`)!;
-  await until(() => bubble(1)?.querySelector("p"), "Formatted message never rendered");
+  await until(() => bubble(3)?.querySelector("pre code span[style]"), "Code message never rendered");
   await pause(350);
 
   const selection = window.getSelection()!;
   const plain = bubble(0).querySelector("span")!.firstChild as Text;
   const formatted = bubble(1).querySelector("p")!.firstChild!;
-  const next = bubble(2).querySelector("span")!.firstChild!;
-  for (const [start, end, offset, expected] of [
-    [plain, plain, plain.length, text],
-    [formatted, next, 0, "A formatted paragraph.\n\nAnother paragraph."],
+  const next = bubble(2).querySelector("span")!.firstChild as Text;
+  const code = bubble(3).querySelector("pre code")!;
+  const codeNodes = document.createTreeWalker(code, NodeFilter.SHOW_TEXT);
+  const codeStart = codeNodes.firstChild() as Text;
+  codeNodes.currentNode = code;
+  const codeEnd = codeNodes.lastChild() as Text;
+  for (const [start, end, offset, trim, expected] of [
+    [plain, plain, plain.length, true, text],
+    [formatted, next, 0, true, "A formatted paragraph.\n\nAnother paragraph."],
+    [formatted, next, next.length, true, undefined],
+    [plain, plain, "First ".length, false, "First "],
+    [codeStart, codeEnd, codeEnd.length, false, "if True:\n    print('ok')  "],
   ] as const) {
     selection.setBaseAndExtent(end, offset, start, 0);
     const selected = selection.toString();
-    check(selected !== expected && selected.trimEnd() === expected, `Expected trailing blank lines in ${JSON.stringify(selected)}`);
+    const target = expected ?? selected.replace(/\n+$/, "");
+    check(trim ? selected !== target && selected.startsWith(target) : selected === target,
+      `Unexpected test selection: ${JSON.stringify(selected)}`);
     start.parentElement!.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true }));
-    check(selection.toString() === expected, `Unexpected copied selection: ${JSON.stringify(selection.toString())}`);
+    check(selection.toString() === target, `Unexpected copied selection: ${JSON.stringify(selection.toString())}`);
     await pause(25);
     check(selection.anchorNode === end && selection.anchorOffset === offset && selection.focusNode === start && selection.focusOffset === 0,
       "Copy changed the visible selection or its direction");
@@ -208,18 +223,40 @@ async function copyScenario() {
   selection.removeAllRanges();
 
   const { writeText } = navigator.clipboard;
-  let copied: string | undefined;
-  navigator.clipboard.writeText = async (value) => { copied = value; };
+  const { execCommand } = document;
+  let copiedMessage: string | undefined;
+  let copiedSelection: string | undefined;
+  navigator.clipboard.writeText = async (value) => { copiedMessage = value; };
+  document.execCommand = (command, ...args) => {
+    if (command !== "copy") return execCommand.call(document, command, ...args);
+    copiedSelection = selection.toString();
+    return true;
+  };
+  const copyItem = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')]
+    .find((item) => item.textContent?.trim() === label);
   try {
     bubble(0).dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 30, clientY: 30 }));
-    const copyItem = () => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "Copy");
-    await until(copyItem, "The context menu did not offer Copy");
-    copyItem()!.click();
-    check(copied === text, "The Copy menu wrote trailing blank lines");
+    await until(() => copyItem("Copy message"), "The context menu did not offer Copy message");
+    check(!copyItem("Copy selection"), "Copy selection was offered without a highlight");
+    copyItem("Copy message")!.click();
+    check(copiedMessage === text, "Copy message wrote trailing blank lines");
+    await until(() => !copyItem("Copy message"), "The first context menu did not close");
+
+    selection.setBaseAndExtent(plain, 0, plain, "First paragraph.".length);
+    const rect = selection.getRangeAt(0).getBoundingClientRect();
+    bubble(0).dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true, cancelable: true, button: 2, clientX: rect.left + 1, clientY: rect.top + 1,
+    }));
+    await until(() => copyItem("Copy selection"), "The context menu did not offer Copy selection");
+    check(copyItem("Copy message"), "Copy message was missing with a highlight");
+    copyItem("Copy selection")!.click();
+    check(copiedSelection === "First paragraph.", "Copy selection did not copy the highlight");
   } finally {
+    document.execCommand = execCommand;
     navigator.clipboard.writeText = writeText;
+    selection.removeAllRanges();
   }
-  reports.push("highlighted message and Copy menu write only through the final character");
+  reports.push("message copy removes trailing blank lines, preserves selected spaces and code, and offers distinct menu actions");
   render(null);
   await pause(50);
 }
@@ -649,7 +686,6 @@ try {
   document.documentElement.dataset.theme = "dark";
   await controller.restore();
   await inputScenario();
-  await copyScenario();
   for (const kind of ["bot_dm", "group"] as const) await chatScenario(kind);
   await historyScenario();
   // The narrow width is the one that can overflow; every draft-review check runs there.
@@ -658,6 +694,7 @@ try {
   await questionScenario();
   for (const mode of ["failed", "uncertain-late-echo", "retry-failure"] as const) await sendScenario(mode);
   await threadReplyActions();
+  await copyScenario();
   console.log("FIXTURE_RESULT " + JSON.stringify({ reports }));
 } catch (error) {
   console.log("FIXTURE_RESULT " + JSON.stringify({ error: String(error), reports }));

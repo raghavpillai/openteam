@@ -87,6 +87,7 @@ import {
   turnInterruptedEventFor,
 } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
+import { messageSelectionCopyAction, trimTrailingMessageBlankLines } from "../../lib/message-clipboard";
 import { botMessageColorStyle, readBotMessageColors, subscribeBotMessageColors } from "../../lib/message-colors";
 import {
   desktopDurableSendController,
@@ -350,7 +351,7 @@ const messageImages = (message: ChannelMessageView) =>
 
 const copyMessage = (message: ChannelMessageView) => {
   if (!navigator.clipboard) return;
-  void navigator.clipboard.writeText(message.content.trimEnd()).catch(() => undefined);
+  void navigator.clipboard.writeText(trimTrailingMessageBlankLines(message.content)).catch(() => undefined);
 };
 
 const copyRequestId = (message: ChannelMessageView) => {
@@ -411,6 +412,7 @@ const MessageRow = memo(function MessageRow({
   onResendSend: (nonce: string) => Promise<void>;
 }) {
   const [entranceActive, setEntranceActive] = useState(animateEntrance);
+  const [copySelection, setCopySelection] = useState<(() => void) | null>(null);
   useLayoutEffect(() => {
     if (entranceActive) onConsumeEntrance(entranceKey);
   }, [entranceActive, entranceKey, onConsumeEntrance]);
@@ -555,7 +557,7 @@ const MessageRow = memo(function MessageRow({
           className="w-[156px] min-w-0"
         >
           <DropdownMenuItem className="h-8 text-[13px]" onSelect={() => copyMessage(message)}>
-            <Copy className="size-3.5" /> Copy
+            <Copy className="size-3.5" /> Copy message
           </DropdownMenuItem>
           <DropdownMenuItem className="h-8 text-[13px]" onSelect={() => copyRequestId(message)}>
             <Copy className="size-3.5" /> Copy request ID
@@ -573,7 +575,7 @@ const MessageRow = memo(function MessageRow({
     </MessageActions>
   );
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={(open) => { if (!open) setCopySelection(null); }}>
       <ContextMenuTrigger asChild>
         <Message
           className={`group/message${separatedFromPrevious && !hasAgentGutter ? " mt-3" : ""}`}
@@ -585,6 +587,10 @@ const MessageRow = memo(function MessageRow({
           data-pending={pending || undefined}
           aria-busy={pending || undefined}
           from={from}
+          onContextMenu={(event) => {
+            const action = messageSelectionCopyAction(event);
+            setCopySelection(() => action);
+          }}
           onAnimationEnd={(event) => {
             if (
               event.animationName === "message-row-enter" ||
@@ -807,8 +813,13 @@ const MessageRow = memo(function MessageRow({
             </ContextMenuItem>
           </>
         )}
+        {copySelection && (
+          <ContextMenuItem onSelect={copySelection}>
+            <Copy className="size-4" /> Copy selection
+          </ContextMenuItem>
+        )}
         <ContextMenuItem onSelect={() => copyMessage(message)}>
-          <Copy className="size-4" /> Copy
+          <Copy className="size-4" /> Copy message
         </ContextMenuItem>
         {from === "user" && (
           <ContextMenuItem onSelect={() => copyRequestId(message)}>

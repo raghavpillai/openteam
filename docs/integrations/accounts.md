@@ -55,7 +55,7 @@ Plugins that sign in through the browser have a **Sign-in callback** setting, wh
 
 ## Check the connected account
 
-Select **Check account** beside a connected account when the button is available. The account or destination returned by the provider appears below the account label. GitHub, Gmail, Google Calendar, Google Drive, Linear, Granola, Notion, T3 Code, Signal, and WhatsApp can provide this detail. Availability depends on the tools and profile information the connection exposes. Signal and WhatsApp show only the last four digits of a phone number.
+Select **Check account** beside a connected account when the button is available. The account or destination returned by the provider appears below the account label. GitHub, X, Gmail, Google Calendar, Google Drive, Linear, Granola, Notion, T3 Code, Signal, and WhatsApp can provide this detail. Availability depends on the tools and profile information the connection exposes. Signal and WhatsApp show only the last four digits of a phone number.
 
 You can also open the plugin in **Marketplace** and expand **Settings → Advanced settings**. Choose the account under **Connection / account**. Under **Test a tool**, pick a tool that shows who you're signed in as, enter its input, and choose **Run test**:
 

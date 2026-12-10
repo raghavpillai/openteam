@@ -24,6 +24,7 @@ test("account checks extract only the supported display identity from MCP result
 });
 
 test.each([
+  ["x", { data: { id: "12345", name: "Maya Chen", username: "Maya_Chen" } }, "@Maya_Chen"],
   ["google-calendar", { emailAddress: "maya@example.test" }, "maya@example.test"],
   ["google-drive", { displayName: "Maya Chen" }, "Maya Chen"],
   ["linear", { email: "maya@example.test", teams: [{ name: "Private" }] }, "maya@example.test"],
@@ -34,6 +35,22 @@ test.each([
   ["whatsapp", { authenticated: true, linked_jid: "15551234567:2@s.whatsapp.net" }, "•••• 4567"],
 ] as const)("%s exposes only the selected profile detail", (plugin, structuredContent, identity) => {
   expect(readAccountIdentity(plugin, { structuredContent })).toBe(identity);
+});
+
+test("a connected X account can show the handle returned by its read-only profile tool", () => {
+  const connection = {
+    authType: "oauth", connectorKey: "x", transport: "http", endpoint: "https://api.x.com/mcp",
+    configuration: {}, status: "ready", accountIdentity: null,
+    toolSnapshot: [{ name: "get_users_me", description: "Get my user", inputSchema: { type: "object" }, risk: "read" }],
+  };
+  expect(accountDetails("x", connection)).toMatchObject({ method: "Browser sign-in", canCheck: true });
+  const accountIdentity = readAccountIdentity("x", {
+    content: [{ type: "text", text: JSON.stringify({ data: { username: "Maya_Chen" } }) }],
+  });
+  expect(accountDetails("x", { ...connection, accountIdentity: accountIdentity ?? null }))
+    .toMatchObject({ verifiedIdentity: "@Maya_Chen" });
+  expect(accountDetails("x", { ...connection, toolSnapshot: [] }).canCheck).toBeUndefined();
+  expect(readAccountIdentity("x", { structuredContent: { data: { username: "invalid handle" } } })).toBeUndefined();
 });
 
 test("linked-device checks omit unlinked accounts and opaque WhatsApp identifiers", () => {

@@ -6,6 +6,7 @@
 //   updates        desktop self-update and the server update card (updates.tsx + updates-driver.cjs)
 //   notifications  notification taps through the real preload and notification manager
 //   downloads      native attachment downloads through the real main process and file:// renderer
+//   pastedImages   clipboard images through the chat composer, disk staging, and transcript
 //   onboarding     the first-run wizard in Chrome via Playwright, against strict setup endpoints
 //   transcription  saved keys and provider-aware language choices in Chrome
 //   modelStatus    transient runtime health failures, confirmed outages, and recovery
@@ -31,11 +32,26 @@ async function chat() {
   await runAndPrint({ name: "chat", page: "desktop-parity-edges", timeoutMs: 120_000 });
   await runAndPrint({ name: "question-history", page: "question-history", timeoutMs: 60_000 });
   await runAndPrint({ name: "screenbot", page: "screenbot-composer", timeoutMs: 60_000 });
+  await runAndPrint({ name: "image handoff", page: "image-handoff", driver: "image-handoff-driver.cjs", timeoutMs: 30_000 });
 }
 
 async function updates() {
   await runAndPrint({ name: "updates", page: "updates", driver: "updates-driver.cjs", timeoutMs: 120_000 });
   await runAndPrint({ name: "update queue", page: "update-queue", driver: "update-queue-driver.cjs", timeoutMs: 120_000 });
+}
+
+async function pastedImages() {
+  await runAndPrint({
+    name: "pasted images",
+    page: "pasted-image-chat",
+    driver: "pasted-image-chat-driver.cjs",
+    timeoutMs: 60_000,
+    async prepare(directory) {
+      await bundle("src/preload/index.ts", directory, "preload.cjs");
+      await bundle("src/main/delivery-file-stage.ts", directory, "staging.cjs");
+      await bundle("src/main/durable-send-journal-store.ts", directory, "journal.cjs");
+    },
+  });
 }
 
 async function notifications() {
@@ -308,7 +324,7 @@ async function onboarding() {
 }
 
 const suites = {
-  chat, updates, notifications, downloads, onboarding,
+  chat, updates, notifications, downloads, pastedImages, onboarding,
   transcription: () => import("./test-transcription-settings"),
   modelStatus: () => runAndPrint({ name: "model status", page: "model-status", timeoutMs: 60_000 }),
 };

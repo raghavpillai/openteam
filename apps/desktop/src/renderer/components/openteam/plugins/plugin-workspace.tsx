@@ -12,7 +12,7 @@ export const preloadPluginManagement = () => Promise.all([loadPrivateSkills(), l
 import { cn } from "../../../lib/cn";
 import { ButtonPrimitive } from "../../ui/button-primitive";
 import { Skeleton } from "../../ui/skeleton";
-import { usePluginPackage } from "./plugin-package";
+import { usePluginPackage } from "./plugin-package-review";
 import {
   cardFieldClass,
   downloadPlugin,
@@ -39,11 +39,17 @@ export default function PluginWorkspace({
   refresh,
   initialSection = "installed",
   initialPluginKey,
+  updateAvailable,
+  onReviewUpdate,
+  settingsEpoch = 0,
 }: {
   settings: PluginSettingsView;
   refresh: () => Promise<unknown>;
   initialSection?: Section;
   initialPluginKey?: string | null;
+  updateAvailable?: boolean;
+  onReviewUpdate?: () => void;
+  settingsEpoch?: number;
 }) {
   const section = initialSection;
   const [data, setData] = useState<PluginManagementView | null>(null);
@@ -52,18 +58,25 @@ export default function PluginWorkspace({
       ? initialPluginKey!
       : (settings.installs[0]?.pluginKey ?? "")
   );
+  const installed = settings.installs.find((entry) => entry.pluginKey === key);
+  const { view: packageView, error: packageError, retry } = usePluginPackage(
+    section === "installed" ? key : "", installed?.packageDigest, settingsEpoch, updateAvailable
+  );
   const [connectionId, setConnectionId] = useState("");
   // Sources, drafts and private skills only feed Develop and Private skills.
   const load = useCallback(async () => {
-    await refresh();
-    if (section !== "installed") setData(await api.pluginManagement());
-  }, [refresh, section]);
+    try {
+      await refresh();
+      if (section !== "installed") setData(await api.pluginManagement());
+    } catch (error) {
+      if (section === "installed") retry();
+      throw error;
+    }
+  }, [refresh, retry, section]);
   const operation = usePluginOperation(load);
   useEffect(() => {
     if (section !== "installed") void operation.run(async () => setData(await api.pluginManagement()));
   }, []);
-  const packageView = usePluginPackage(settings, section === "installed" ? key : "");
-  const installed = settings.installs.find((entry) => entry.pluginKey === key);
   const connection =
     installed?.connections.find((entry) => entry.id === connectionId) ?? installed?.connections[0];
   const resolvedConnectionId = connection?.id ?? "";
@@ -100,6 +113,18 @@ export default function PluginWorkspace({
   const packageGroup = (
     <SettingsGroup title="Package">
       {operation.error || operation.message ? <div className="pb-2">{operation.feedback}</div> : null}
+      {packageError ? (
+        <SettingRow label="Couldn’t load package details" description={packageError}>
+          <PluginButton onClick={retry}>Retry</PluginButton>
+        </SettingRow>
+      ) : null}
+      {packageView?.update && onReviewUpdate ? (
+        <SettingRow label={`Version ${packageView.update.definition.version} is available`} description={`You have ${packageView.definition.version}`}>
+          <PluginButton primary disabled={operation.busy} onClick={onReviewUpdate}>
+            Review update
+          </PluginButton>
+        </SettingRow>
+      ) : null}
       <SettingRow label="Package ID" description="Identifies the exact files installed">
         {packageView ? (
           <>
@@ -109,7 +134,7 @@ export default function PluginWorkspace({
             <CopyButton value={packageView.digest} label="Copy package ID" />
           </>
         ) : (
-          <Skeleton aria-label="Loading package" className="h-3.5 w-32 rounded-full bg-foreground/[0.08]" />
+          packageError ? null : <Skeleton aria-label="Loading package" className="h-3.5 w-32 rounded-full bg-foreground/[0.08]" />
         )}
       </SettingRow>
       {hasSkills ? (
@@ -183,7 +208,7 @@ export default function PluginWorkspace({
             loadingLabel="Restoring…"
             onClick={() =>
               void operation.run(
-                () => api.rollbackPlugin(key),
+                () => api.rollbackPlugin(key, packageView.digest),
                 hasAccounts ? "Previous version restored. Reconnect its accounts." : "Previous version restored.",
                 { key: "restore" }
               )

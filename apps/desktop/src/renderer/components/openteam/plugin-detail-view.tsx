@@ -15,6 +15,7 @@ Check,
 ChevronDown,
 ChevronLeft,
 ChevronRight,
+CircleArrowUp,
 Copy,
 ExternalLink,
 KeyRound,
@@ -933,7 +934,7 @@ function ConnectionSettingsRow({
 
 export function PluginDetail({
   advancedSettings,
-  packageNotice,
+  onReviewUpdate,
   busy,
   data,
   plugin,
@@ -954,6 +955,7 @@ export function PluginDetail({
   onRestart,
   onToggle,
   onUpdateEnvironment,
+  updateAvailable,
 }: {
   busy: string | null;
   data: PluginSettingsView;
@@ -979,8 +981,8 @@ export function PluginDetail({
   onToggle: (connection: PluginConnectionView) => void;
   onUpdateEnvironment?: (plugin: PluginCatalogItemView, values: Record<string, string>) => Promise<boolean>;
   advancedSettings?: React.ReactNode;
-  /** Shown under the description of an installed plugin, e.g. an available update. */
-  packageNotice?: React.ReactNode;
+  onReviewUpdate: () => void;
+  updateAvailable: boolean;
 }) {
   const [setupValues, setSetupValues] = useState<Record<string, string>>({});
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
@@ -1056,8 +1058,23 @@ export function PluginDetail({
       <p className="mt-4 max-w-[720px] text-[12px] leading-[18px] text-foreground-secondary">
         {plugin.description}
       </p>
+      {install && updateAvailable && (
+        <div className="mt-4 flex items-center gap-3 rounded-[14px] bg-blue-500/[0.08] px-3.5 py-3 dark:bg-blue-400/[0.12]">
+          <CircleArrowUp aria-hidden className="size-4 shrink-0 text-blue-600 dark:text-blue-400" strokeWidth={1.8} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-medium leading-[18px]">Update available</p>
+            <p className="mt-0.5 text-[12px] leading-4 text-foreground-secondary">See what changes before you update.</p>
+          </div>
+          <ButtonPrimitive
+            className={secondaryButton}
+            onClick={onReviewUpdate}
+            type="button"
+          >
+            Review update
+          </ButtonPrimitive>
+        </div>
+      )}
 
-      {install ? packageNotice : null}
       {plugin.installationSteps?.length ? (
         <StepsDisclosure
           className="mt-4"

@@ -84,7 +84,7 @@ dbIt("packaged OAuth keeps account tokens isolated, serializes refresh, and pass
   expect(await read(second.id)).toContain("Account B");
   // Rollback uses the same compatible-package replacement path as an update.
   await prisma.pluginInstallation.update({ where: { pluginKey: definition.key }, data: { previousManifest: JSON.parse(JSON.stringify({ ...definition, version: "1.0.1" })) } });
-  await run(service.management.update(definition.key, "", true));
+  await run(service.management.update(definition.key, "", { rollback: true }));
   const updated = (await run(service.settings())).installs.find(entry => entry.pluginKey === definition.key)!;
   expect(updated.connections.every(account => account.setupPhase === "ready_to_connect")).toBe(true);
   await run(service.connect(first.id));

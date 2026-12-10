@@ -97,7 +97,7 @@ More actions are on the same page under **Settings → Advanced settings**:
 | **Export** | Downloads the plugin's files as a ZIP |
 | **Restore** | Goes back to the version installed before the last update, when there is one |
 
-When a newer version of a plugin you added yourself is available, the top of its page shows what changes in it and an **Update to** button. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect.
+When a newer version of a plugin you added yourself is available, the top of its page shows **Update available**. Choose **Review update** to see what changes, then **Update plugin**. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect.
 
 **Uninstall**, at the top of the plugin's page, removes the plugin and all its accounts.
 

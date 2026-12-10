@@ -202,10 +202,7 @@ export function usePluginOperation(refresh: () => Promise<unknown>) {
     setMessage(null);
     try {
       await action();
-      if (options.refreshAfter !== false) {
-        await refresh();
-        window.dispatchEvent(new Event("openteam:plugins-changed"));
-      }
+      if (options.refreshAfter !== false) await refresh();
       if (success) setMessage(success);
       return true;
     } catch (cause) {
@@ -213,6 +210,7 @@ export function usePluginOperation(refresh: () => Promise<unknown>) {
       setError(clientErrorMessage(cause, "Plugin operation failed"));
       return false;
     } finally {
+      if (options.refreshAfter !== false) window.dispatchEvent(new Event("openteam:plugins-changed"));
       active.current = false;
       setBusy(false);
       setPending(null);

@@ -2092,6 +2092,7 @@ function CompactSidebarContent({
   onSelect,
   onNewBot,
   onOpenPlugins,
+  pluginUpdateLabel,
 }: {
   groups: Array<{ id: string; rows: ChannelRowData[] }>;
   botById: ReadonlyMap<string, BotView>;
@@ -2100,6 +2101,7 @@ function CompactSidebarContent({
   onSelect: (id: string, focusComposer?: boolean) => void;
   onNewBot: () => void;
   onOpenPlugins: () => void;
+  pluginUpdateLabel: string;
 }) {
   const scrollRef = useRef<HTMLElement>(null);
   const channelCount = groups.reduce((count, group) => count + group.rows.length, 0);
@@ -2238,11 +2240,20 @@ function CompactSidebarContent({
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button aria-label="Marketplace" data-marketplace-trigger="" className="size-7 rounded-[7px] p-0 text-foreground-tertiary hover:bg-hover" onClick={onOpenPlugins} variant="ghost">
+            <Button
+              aria-label={pluginUpdateLabel || "Marketplace"}
+              data-marketplace-trigger=""
+              className="relative size-7 rounded-[7px] p-0 text-foreground-tertiary hover:bg-hover"
+              onClick={onOpenPlugins}
+              variant="ghost"
+            >
               <MarketplaceIcon />
+              {pluginUpdateLabel && (
+                <span aria-hidden="true" className="absolute right-0.5 top-0.5 size-2 rounded-full bg-blue-500 ring-2 ring-background" />
+              )}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">Marketplace</TooltipContent>
+          <TooltipContent side="right">{pluginUpdateLabel || "Marketplace"}</TooltipContent>
         </Tooltip>
       </div>
     </>
@@ -2273,6 +2284,7 @@ export const Sidebar = memo(function Sidebar({
   maxExpandedWidth = MAX_SIDEBAR_WIDTH,
   onLayoutChange,
   pendingBot,
+  pluginUpdateCount,
   preferences,
   serverConnection = "connected",
 }: {
@@ -2297,9 +2309,13 @@ export const Sidebar = memo(function Sidebar({
   maxExpandedWidth?: number;
   onLayoutChange?: (layout: { compact: boolean; width: number }) => void;
   pendingBot?: { name: string } | null;
+  pluginUpdateCount: number;
   preferences: SidebarPreferencesController;
   serverConnection?: ServerConnection;
 }) {
+  const pluginUpdateLabel = pluginUpdateCount === 0
+    ? ""
+    : `${pluginUpdateCount} plugin ${pluginUpdateCount === 1 ? "update" : "updates"} available`;
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [sectionDraft, setSectionDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SidebarSection | null>(null);
@@ -2858,6 +2874,7 @@ export const Sidebar = memo(function Sidebar({
           onNewBot={onNewBot}
           onOpenPlugins={onOpenPlugins}
           onSelect={onSelect}
+          pluginUpdateLabel={pluginUpdateLabel}
           selectedId={selectedId}
           unreadIds={preferences.unreadIds}
         />
@@ -3217,46 +3234,57 @@ export const Sidebar = memo(function Sidebar({
           </ButtonPrimitive>
         </AccountMenu>
         <ButtonPrimitive
-          aria-label="Connect apps"
+          aria-label={pluginUpdateLabel || "Connect apps"}
           className="sidebar-connect-apps"
           data-marketplace-trigger=""
           data-sidebar-connect-apps=""
+          data-plugin-updates={pluginUpdateCount > 0 || undefined}
           onClick={onOpenPlugins}
+          title={pluginUpdateLabel || undefined}
           type="button"
         >
-          <span className="sidebar-connect-glyph" aria-hidden="true">
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="7" height="7" rx="1" />
-              <rect x="14" y="3" width="7" height="7" rx="1" />
-              <rect x="3" y="14" width="7" height="7" rx="1" />
-              <path d="M17.5 14v7M14 17.5h7" />
-            </svg>
-          </span>
-          <span className="sidebar-connect-content" aria-hidden="true">
-            <span>Connect apps</span>
-            <span className="sidebar-connect-logos">
-              {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
-                <span
-                  className="sidebar-connect-logo"
-                  key={logo}
-                  style={{ "--logo-index": index } as React.CSSProperties}
-                >
-                  <span className="sidebar-connect-logo-face">
-                    <img alt="" draggable={false} height="16" src={logo} width="16" />
-                  </span>
-                </span>
-              ))}
+          {pluginUpdateCount > 0 ? (
+            <span className="flex items-center gap-1.5 text-[13px] font-medium text-blue-800 dark:text-blue-200" aria-hidden="true">
+              <ArrowUp className="size-3.5 shrink-0" strokeWidth={2.2} />
+              {pluginUpdateCount} {pluginUpdateCount === 1 ? "update" : "updates"}
             </span>
-          </span>
+          ) : (
+            <>
+              <span className="sidebar-connect-glyph" aria-hidden="true">
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="3" width="7" height="7" rx="1" />
+                  <rect x="14" y="3" width="7" height="7" rx="1" />
+                  <rect x="3" y="14" width="7" height="7" rx="1" />
+                  <path d="M17.5 14v7M14 17.5h7" />
+                </svg>
+              </span>
+              <span className="sidebar-connect-content" aria-hidden="true">
+                <span>Connect apps</span>
+                <span className="sidebar-connect-logos">
+                  {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
+                    <span
+                      className="sidebar-connect-logo"
+                      key={logo}
+                      style={{ "--logo-index": index } as React.CSSProperties}
+                    >
+                      <span className="sidebar-connect-logo-face">
+                        <img alt="" draggable={false} height="16" src={logo} width="16" />
+                      </span>
+                    </span>
+                  ))}
+                </span>
+              </span>
+            </>
+          )}
         </ButtonPrimitive>
       </div>
 

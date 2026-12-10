@@ -45,6 +45,8 @@ module.exports = async (fixture) => {
   })()`;
   const readCalls = `notificationFixture.calls.filter(c => c.kind === 'read' && c.channelId === notificationFixture.channelId)`;
   const progressGone = `!document.querySelector('[data-notification-opening]')`;
+  const composerFocused = `document.activeElement?.matches('[data-prompt-editor] [contenteditable="true"]')
+    && !document.activeElement.closest('[aria-hidden="true"]')`;
   const reports = [];
   const test = async (name, body) => {
     manager.clear();
@@ -57,7 +59,12 @@ module.exports = async (fixture) => {
       const real = errors.filter((e) => !/is an invalid value for the `%s` css style property/.test(e));
       if (real.length) throw new Error(real.join("\n"));
     } catch (error) {
-      const state = await js(`({calls:notificationFixture.calls, targets:notificationFixture.bridgeTargets, text:document.body.innerText.slice(-2000)})`).catch(() => null);
+      const state = await js(`({calls:notificationFixture.calls, targets:notificationFixture.bridgeTargets,
+        focus: document.activeElement?.outerHTML.split(">")[0],
+        editors: [...document.querySelectorAll('[aria-label="Message"]')].map(el => ({
+          placeholder: el.dataset.placeholder, editable: el.isContentEditable, hidden: !!el.closest('[aria-hidden="true"]'),
+        })),
+        text:document.body.innerText.slice(-2000)})`).catch(() => null);
       throw new Error(`${name}: ${error.message}\n${JSON.stringify(state)}`);
     }
     reports.push(name);
@@ -82,11 +89,26 @@ module.exports = async (fixture) => {
   await test("slow context shows progress and defers read acknowledgement", async () => {
     await js("notificationFixture.control({contextDelay: 1200}); notificationFixture.announce(25)");
     await until("document.querySelector('[data-notification-opening][role=status]')");
+    await until(composerFocused, "Composer did not receive focus while opening the notification", 700);
     await pause(300);
     await check(`${readCalls}.length === 0`, "Read acknowledged before the message loaded");
     await until(visible("notice-25"));
     await until(`${readCalls}.some(c => c.sequence === '25')`);
     await check(progressGone, "Progress remained after completion");
+  });
+  await test("creating a bot focuses its new chat composer", async () => {
+    await js(`document.querySelector('[aria-label="New Bot"]').click()`);
+    await until(`document.activeElement?.getAttribute('aria-label') === 'Bot name'`);
+    await js(`(() => {
+      const input = document.activeElement;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "New chat");
+      input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+    })()`);
+    await until(`document.querySelector('[role="dialog"] button[type="submit"]:enabled')`);
+    await js(`document.querySelector('[role="dialog"] button[type="submit"]').click()`);
+    await until(`localStorage.getItem("openteam:selected-channel") === "channel-new" && (${composerFocused})`);
+    await pause(100);
+    await check(composerFocused, "Closing the dialog took focus from the new composer");
   });
   await test("newer same-channel tap supersedes a delayed older tap", async () => {
     await js("notificationFixture.control({contextDelay: 1000}); notificationFixture.announce(25)");

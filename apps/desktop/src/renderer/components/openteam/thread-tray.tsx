@@ -73,13 +73,17 @@ const ThreadMessage = ({
       .map((attachment) => ({
         url: api.assetUrl(attachment),
         mimeType: attachment.mimeType,
+        fileName: attachment.fileName,
         alt: attachment.alt ?? attachment.fileName,
         width: attachment.width,
         height: attachment.height,
       })),
     ...stagedImages.map((attachment) => ({
       url: attachment.previewUri as string,
+      fileName: attachment.fileName,
       alt: attachment.alt ?? attachment.fileName,
+      width: attachment.width,
+      height: attachment.height,
     })),
   ];
   return (

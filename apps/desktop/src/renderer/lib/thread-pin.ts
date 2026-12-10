@@ -1,6 +1,7 @@
 import type { ChannelMessageView } from "@openteam/contracts";
 import { compareEntitySequence } from "@openteam/product-core/history";
 import { messageRetainedByteSize } from "@openteam/product-core/message-window";
+import { messageRenderKey } from "@openteam/product-core/messages";
 
 const THREAD_TRAY_PIN_MAX_MESSAGES = 100;
 const THREAD_TRAY_PIN_MAX_RETAINED_BYTES = 512 * 1024;
@@ -16,7 +17,7 @@ export interface ThreadTrayPin {
 
 /**
  * Keep an open thread usable even when its source history lane is rebalanced.
- * Live authoritative objects replace pinned copies by ID. The payload snapshot
+ * Live replies replace pinned copies, including a sent reply's temporary ID. The payload snapshot
  * is a newest-reply suffix, or a window around a search result, under an explicit
  * count/byte ceiling. The latest reply ID is retained separately so submit
  * never silently falls back to root.
@@ -35,12 +36,22 @@ export const mergeThreadTrayPin = ({
   focusMessageId?: string | null;
 }): ThreadTrayPin => {
   const replyById = new Map<string, ChannelMessageView>();
-  for (const reply of previous?.replies ?? []) replyById.set(reply.id, reply);
+  const liveReplyIds = new Map(replies.map((reply) => [messageRenderKey(reply), reply.id]));
+  let latestReplyReplaced = false;
+  for (const reply of previous?.replies ?? []) {
+    const liveReplyId = liveReplyIds.get(messageRenderKey(reply));
+    if (liveReplyId && liveReplyId !== reply.id) {
+      if (reply.id === previous?.latestReplyId) latestReplyReplaced = true;
+      continue;
+    }
+    replyById.set(reply.id, reply);
+  }
   for (const reply of replies) replyById.set(reply.id, reply);
   replyById.delete(root.id);
   const candidates = [...replyById.values()].sort(compareEntitySequence);
   const newest = candidates.at(-1);
   const retainPreviousLatest =
+    !latestReplyReplaced &&
     previous?.latestReplySequence != null &&
     (!newest || compareEntitySequence(newest, { sequence: previous.latestReplySequence }) < 0);
   const latestReplyId = retainPreviousLatest ? previous.latestReplyId : (newest?.id ?? null);

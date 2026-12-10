@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { cn } from "../../lib/cn";
+import { trimMessageSelectionForCopy } from "../../lib/message-clipboard";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import {
@@ -66,6 +67,7 @@ export function MessageContent({
         className
       )}
       data-role={from}
+      onCopy={trimMessageSelectionForCopy}
       {...props}
     />
   );

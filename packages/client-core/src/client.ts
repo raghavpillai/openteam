@@ -11,6 +11,7 @@ import type {
   PluginConfigurationView,
   PluginManagementView,
   PluginPackageView,
+  PluginUpdatesView,
   PluginSkillInput,
   PluginDraftView,
   PluginOAuthCallbackInput,
@@ -368,15 +369,19 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       }),
     removePluginSource: (id: string) =>
       transport.request(`/api/v0/plugin-sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    pluginPackage: (key: string) =>
-      transport.request<PluginPackageView>(`/api/v0/plugins/${encodeURIComponent(key)}/package`),
-    updatePlugin: (key: string, digest: string) =>
+    pluginPackage: (key: string, signal?: AbortSignal) =>
+      transport.request<PluginPackageView>(`/api/v0/plugins/${encodeURIComponent(key)}/package`, { signal }),
+    pluginUpdates: (signal?: AbortSignal) =>
+      transport.request<PluginUpdatesView>("/api/v0/plugins/updates", { signal }),
+    updatePlugin: (key: string, digest: string, installedDigest?: string) =>
       transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/update`, {
         method: "POST",
-        body: JSON.stringify({ digest }),
+        body: JSON.stringify({ digest, installedDigest }),
       }),
-    rollbackPlugin: (key: string) =>
-      transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/rollback`, { method: "POST" }),
+    rollbackPlugin: (key: string, installedDigest?: string) => {
+      const query = installedDigest ? `?installedDigest=${encodeURIComponent(installedDigest)}` : "";
+      return transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/rollback${query}`, { method: "POST" });
+    },
     syncPluginSkills: () => transport.request("/api/v0/plugins/sync", { method: "POST" }),
     savePluginSkill: (id: string | null, input: PluginSkillInput) =>
       transport.request<{ id: string }>(

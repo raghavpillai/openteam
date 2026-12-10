@@ -1,13 +1,92 @@
 import { expect } from "bun:test";
 import { Effect } from "effect";
-import type { PluginDefinition } from "@openteam/plugin-sdk";
+import { createPluginTemplate, type PluginDefinition } from "@openteam/plugin-sdk";
 import { importPackageArchive } from "@openteam/plugin-sdk/archive";
 import { pluginRuntimeContext } from "../../../worker/src/plugins";
 import { PluginService } from "../../src/services/plugin-service";
-import { dbIt } from "../harness";
+import { dbIt, gate } from "../harness";
 import { startUtilityMcp } from "./fixtures/utility-plugin";
 
 const run = <T>(effect: Effect.Effect<T, unknown>) => Effect.runPromise(effect);
+
+dbIt("saving an unchanged package with no supporting files does not signal an update", async ({ db, onClose }) => {
+  const service = new PluginService(db);
+  const key = `empty-assets-${crypto.randomUUID()}`;
+  const definition = { ...createPluginTemplate("skills", key), sourceRevision: "catalog-1" };
+  const draft = await run(service.management.importFiles({ "plugin.json": JSON.stringify(definition) }));
+  const incompatible = await db.pluginDraft.create({ data: {
+    name: `Legacy ${key}`,
+    definition: { schemaVersion: 0, key: `legacy-${key}` },
+  } });
+  onClose(async () => {
+    await service.close();
+    await db.pluginInstallation.deleteMany({ where: { pluginKey: key } });
+    await db.pluginDraft.deleteMany({ where: { id: { in: [draft.id, incompatible.id] } } });
+  });
+  await run(service.management.installDraft(draft.id));
+  await run(service.management.saveDraft(draft.id, { ...definition, sourceRevision: "catalog-2" }));
+  expect((await run(service.management.packageUpdates())).pluginKeys).not.toContain(key);
+  expect((await run(service.management.package(key))).update).toBeNull();
+
+  await run(service.management.saveDraft(draft.id, { ...definition, version: "1.1.0" }));
+  expect((await run(service.management.packageUpdates())).pluginKeys).toContain(key);
+  expect((await run(service.management.package(key))).update?.changes).toEqual(["Change package version"]);
+});
+
+dbIt("source refresh preserves the last valid update and cannot overwrite a replacement source", async ({ db, onClose }) => {
+  const service = new PluginService(db);
+  const key = `source-update-${crypto.randomUUID()}`;
+  const started = gate();
+  const release = gate();
+  let oldVersion = "1.0.0";
+  let failOld = false;
+  let holdOld = false;
+  const sourceServer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const old = new URL(request.url).pathname === "/old";
+    const version = old ? oldVersion : "1.3.0";
+    if (old && failOld) return new Response(null, { status: 503 });
+    if (old && holdOld) {
+      started.resolve();
+      await release.promise;
+    }
+    return Response.json({ schemaVersion: 1, revision: version, plugins: [
+      { ...createPluginTemplate("skills", key), version },
+    ] });
+  } });
+  const oldUrl = new URL("/old", sourceServer.url).href;
+  const newUrl = new URL("/new", sourceServer.url).href;
+  onClose(async () => {
+    release.resolve();
+    sourceServer.stop(true);
+    await service.close();
+    await db.pluginInstallation.deleteMany({ where: { pluginKey: key } });
+    await db.pluginSource.deleteMany({ where: { url: { in: [oldUrl, newUrl] } } });
+  });
+
+  const { id } = await run(service.management.addSource(oldUrl));
+  await run(service.install(key));
+  expect((await run(service.management.packageUpdates())).pluginKeys).not.toContain(key);
+  oldVersion = "1.1.0";
+  await run(service.management.refreshSource(id));
+  failOld = true;
+  await expect(run(service.management.refreshSource(id))).rejects.toThrow("503");
+  expect((await run(service.management.package(key))).update?.definition.version).toBe("1.1.0");
+
+  failOld = false;
+  holdOld = true;
+  oldVersion = "1.2.0";
+  const slow = run(service.management.refreshSource(id));
+  await started.promise;
+  await run(service.management.updateSource(id, newUrl));
+  release.resolve();
+  await expect(slow).rejects.toThrow("source changed");
+  expect((await db.pluginSource.findUniqueOrThrow({ where: { id } })).status).toBe("ready");
+  expect((await run(service.management.package(key))).update?.definition.version).toBe("1.3.0");
+
+  await run(service.management.deleteSource(id));
+  expect((await run(service.management.packageUpdates())).pluginKeys).not.toContain(key);
+  expect((await run(service.management.package(key))).definition.version).toBe("1.0.0");
+});
 
 dbIt("management preserves accounts, direct tool execution and snapshots through configuration, discovery and upgrades", async h => {
   const prisma = h.db;
@@ -29,6 +108,7 @@ dbIt("management preserves accounts, direct tool execution and snapshots through
   const draft = await run(service.management.importFiles({ "plugin.json": JSON.stringify(definition) }));
   draftId = draft.id;
   await run(service.management.installDraft(draft.id));
+  expect((await run(service.management.packageUpdates())).pluginKeys).not.toContain(key);
   // A failed skill-cache sync is reported and can be retried.
   expect((await run(service.management.package(key))).skillSyncStatus).toBe("error");
   syncFails = false;
@@ -59,14 +139,28 @@ dbIt("management preserves accounts, direct tool execution and snapshots through
   expect(await notes()).toBe(1);
   await run(service.connect(first.id));
   // Updates apply only the reviewed digest, keep account aliases, and roll back.
+  await run(service.management.saveDraft(draft.id, {
+    ...definition,
+    files: { "skills/fixture/references/check.md": "Changed without a version bump" },
+  }));
+  expect((await run(service.management.packageUpdates())).pluginKeys).toContain(key);
+  expect((await run(service.management.package(key))).update?.changes).toContain("Change supporting package files");
   await run(service.management.saveDraft(draft.id, { ...definition, version: "1.1.0", skills: [{ ...definition.skills[0]!, body: "Updated instructions" }] }));
   const review = await run(service.management.package(key));
   expect(review.update?.changes).toContain("Change skill: fixture-skill");
   await expect(run(service.management.update(key, "stale"))).rejects.toThrow("review");
-  await run(service.management.update(key, review.update!.digest));
+  await expect(run(service.management.update(key, review.update!.digest, { installedDigest: "stale" }))).rejects.toThrow("installation changed");
+  const update = () => run(service.management.update(key, review.update!.digest, { installedDigest: review.digest }));
+  await update();
+  await update();
+  expect(await prisma.pluginActivity.count({ where: { installationId: install.id, kind: "plugin.updated" } })).toBe(1);
+  expect((await run(service.management.packageUpdates())).pluginKeys).not.toContain(key);
   expect((await prisma.pluginConnection.findUniqueOrThrow({ where: { id: first.id } })).alias).toBe("renamed");
   expect((await run(service.management.package(key))).definition.version).toBe("1.1.0");
-  await run(service.management.update(key, "", true));
+  const rollback = () => run(service.management.update(key, "", { rollback: true, installedDigest: review.update!.digest }));
+  await rollback();
+  await expect(rollback()).rejects.toThrow("installation changed");
+  expect((await run(service.management.packageUpdates())).pluginKeys).toContain(key);
   expect((await run(service.management.package(key))).definition.version).toBe(base.version);
   // Applying a package invalidates discovery. Reconnect before using its new snapshot.
   expect((await prisma.pluginConnection.findUniqueOrThrow({ where: { id: first.id } })).status).toBe("disconnected");
@@ -135,9 +229,19 @@ dbIt("plugins shipped with a release update with it and reconnect", async ({ db:
   expect(await service.updateReleasedPlugins()).toEqual([]);
   await prisma.pluginDraft.delete({ where: { id: draft.id } });
   // Packages fetched from upstream at install time still need a reviewed update.
-  catalog = [release("1.2.0", { upstream: { repository: "example/plugins", revision: "main", directory: "x", delivery: "install", license: null, files: {} } })];
+  catalog = [release("1.2.0", {
+    upstream: {
+      repository: "example/plugins",
+      revision: "a".repeat(40),
+      directory: "x",
+      delivery: "install",
+      license: null,
+      files: { ".cursor-plugin/plugin.json": "0".repeat(64) },
+    },
+  })];
   expect(await service.updateReleasedPlugins()).toEqual([]);
   expect(await version()).toBe("1.1.0");
+  expect((await run(service.management.packageUpdates())).pluginKeys).toContain(key);
 }, 30_000);
 
 dbIt("agent plugin actions replay their exact result: a new account is authenticated once and a server is added once", async h => {

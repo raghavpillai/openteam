@@ -17,7 +17,8 @@ import { lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState } from "rea
 import { api } from "../../client/openteam-api";
 import {
 createCoalescedRefresh,
-mergePluginConnectionStatuses
+mergePluginConnectionStatuses,
+PLUGIN_CATALOG_CHANGED,
 } from "../../lib/plugin-settings-scale";
 import { Dialog,DialogContent,DialogDescription,DialogTitle } from "../ui/dialog";
 import {
@@ -36,6 +37,7 @@ const loadPluginWorkspace = () => import("./plugins/plugin-workspace");
 const PluginWorkspace = lazy(loadPluginWorkspace);
 
 type MarketplacePage = "marketplace" | "installed" | "detail" | "custom" | "manage";
+export type PluginDialogTarget = { pluginId: string } | { page: "installed" };
 
 const secondaryButton =
   "inline-flex h-[26px] shrink-0 items-center justify-center gap-1.5 cursor-pointer rounded-full bg-[#77777717] px-3 text-[13px] text-foreground outline-none transition-colors duration-120 ease-out hover:bg-[#7777772b] focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-45";
@@ -86,10 +88,12 @@ export function PluginDialog({
   onOpenChange,
   open,
   target,
+  updateKeys,
 }: {
   onOpenChange: (open: boolean) => void;
   open: boolean;
-  target?: { pluginId: string; nonce: number } | null;
+  target?: PluginDialogTarget | null;
+  updateKeys: ReadonlySet<string>;
 }) {
   const [page, setCurrentPage] = useState<MarketplacePage>("marketplace");
   const [direction, setDirection] = useState<"push" | "pop">("push");
@@ -176,9 +180,14 @@ export function PluginDialog({
     if (!open) return;
     void reload();
     const reconnect = () => void reload();
+    const catalogChanged = () => void refresh().catch(() => undefined);
     window.addEventListener("online", reconnect);
-    return () => window.removeEventListener("online", reconnect);
-  }, [open, reload]);
+    window.addEventListener(PLUGIN_CATALOG_CHANGED, catalogChanged);
+    return () => {
+      window.removeEventListener("online", reconnect);
+      window.removeEventListener(PLUGIN_CATALOG_CHANGED, catalogChanged);
+    };
+  }, [open, refresh, reload]);
   const needsPluginAuthentication = needsAuthConnectionIds.length > 0;
   useEffect(() => {
     const bridge = window.openteam?.pluginOAuth;
@@ -218,16 +227,14 @@ export function PluginDialog({
       setError(null);
       try {
         await action();
-        if (refreshCatalog) {
-          await refresh();
-          window.dispatchEvent(new Event("openteam:plugins-changed"));
-        }
+        if (refreshCatalog) await refresh();
         return true;
       } catch (cause) {
         await refresh().catch(() => undefined);
         setError(errorMessage(cause));
         return false;
       } finally {
+        if (refreshCatalog) window.dispatchEvent(new Event("openteam:plugins-changed"));
         mutating.current = false;
         setBusy(null);
       }
@@ -257,14 +264,13 @@ export function PluginDialog({
     setError(null);
   };
   useEffect(() => {
-    if (
-      !open ||
-      !target ||
-      !data ||
-      (followedTarget.current?.nonce === target.nonce &&
-        followedTarget.current?.pluginId === target.pluginId)
-    )
+    if (!open || !target || followedTarget.current === target) return;
+    if ("page" in target) {
+      followedTarget.current = target;
+      setPage(target.page);
       return;
+    }
+    if (!data) return;
     const plugin =
       data.installs.find((candidate) => candidate.pluginKey === target.pluginId)?.catalog ??
       data.catalog.find((candidate) => candidate.key === target.pluginId);
@@ -410,7 +416,11 @@ export function PluginDialog({
               <h1 tabIndex={-1} className="text-[16px] font-semibold">Marketplace</h1>
               <div className="flex items-center gap-3">
                 {data ? (
-                  <InstalledPluginsSummary data={data} onShowInstalled={() => setPage("installed")} />
+                  <InstalledPluginsSummary
+                    data={data}
+                    updateCount={updateKeys.size}
+                    onShowInstalled={() => setPage("installed")}
+                  />
                 ) : error ? null : (
                   <InstalledPluginsSummarySkeleton />
                 )}
@@ -466,6 +476,7 @@ export function PluginDialog({
             onCategoryChange={setBrowseCategory}
             busy={busy}
             data={data}
+            updateKeys={updateKeys}
             onInstall={(plugin) => {
               if (plugin.connections.length || plugin.setup || plugin.setupFields.length)
                 openDetail(plugin);
@@ -498,6 +509,7 @@ export function PluginDialog({
               onQueryChange={setInstalledQuery}
               data={data}
               busy={busy}
+              updateKeys={updateKeys}
               onOpen={openDetail}
               onManage={() => openManagement("private")}
               onRetry={(connection) =>
@@ -529,10 +541,23 @@ export function PluginDialog({
             />
           ) : selected ? (
             <PluginDetail
-              advancedSettings={<Suspense fallback={<p className="p-4 text-[13px]">Loading settings…</p>}><PluginWorkspace initialSection="installed" settings={data} refresh={refresh} initialPluginKey={selected.key} /></Suspense>}
+              advancedSettings={(reviewRequest) => (
+                <Suspense fallback={<p className="p-4 text-[13px]">Loading settings…</p>}>
+                  <PluginWorkspace
+                    initialSection="installed"
+                    settings={data}
+                    refresh={refresh}
+                    initialPluginKey={selected.key}
+                    updateAvailable={updateKeys.has(selected.key)}
+                    reviewRequest={reviewRequest}
+                    settingsEpoch={settingsEpoch}
+                  />
+                </Suspense>
+              )}
               busy={busy}
               data={data}
               key={selected.key}
+              updateAvailable={updateKeys.has(selected.key)}
               onAddAccount={(connection, alias, onCreated) => {
                 void mutate(`account:${connection.id}`, async () => {
                   await api.addPluginAccount(connection.id, alias);

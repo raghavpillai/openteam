@@ -294,13 +294,16 @@ function DetailAccordion({
   summary,
   onOpenChange,
   open = false,
+  expanded: controlledExpanded,
 }: {
   children: React.ReactNode;
   summary: React.ReactNode;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
+  expanded?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(open);
+  const [uncontrolledExpanded, setExpanded] = useState(open);
+  const expanded = controlledExpanded ?? uncontrolledExpanded;
   return (
     <Accordion.Root
       type="single"
@@ -308,7 +311,7 @@ function DetailAccordion({
       value={expanded ? "content" : ""}
       onValueChange={(value) => {
         const nextOpen = value === "content";
-        setExpanded(nextOpen);
+        if (controlledExpanded === undefined) setExpanded(nextOpen);
         onOpenChange?.(nextOpen);
       }}
       className="plugin-management-card overflow-hidden"
@@ -890,6 +893,7 @@ export function PluginDetail({
   onRestart,
   onToggle,
   onUpdateEnvironment,
+  updateAvailable,
 }: {
   busy: string | null;
   data: PluginSettingsView;
@@ -914,12 +918,15 @@ export function PluginDetail({
   onRestart: (connection: PluginConnectionView) => void;
   onToggle: (connection: PluginConnectionView) => void;
   onUpdateEnvironment?: (plugin: PluginCatalogItemView, values: Record<string, string>) => Promise<boolean>;
-  advancedSettings?: React.ReactNode;
+  advancedSettings?: (reviewRequest: number) => React.ReactNode;
+  updateAvailable: boolean;
 }) {
   const [setupValues, setSetupValues] = useState<Record<string, string>>({});
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
   const [setupRequest, setSetupRequest] = useState<{ accountId: string; sequence: number } | null>(null);
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [reviewRequest, setReviewRequest] = useState(0);
   // Install, uninstall and environment saves share one busy key; remember which
   // control started the work so only that one shows progress.
   const [pluginAction, setPluginAction] = useState<"install" | "uninstall" | "environment" | null>(null);
@@ -990,6 +997,21 @@ export function PluginDetail({
       <p className="mt-4 max-w-[720px] text-[12px] leading-[18px] text-foreground-secondary">
         {plugin.description}
       </p>
+      {install && advancedSettings && updateAvailable && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 px-3 py-2.5">
+          <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
+          <ButtonPrimitive
+            className={secondaryButton}
+            onClick={() => {
+              setAdvancedOpen(true);
+              setReviewRequest((request) => request + 1);
+            }}
+            type="button"
+          >
+            Review update
+          </ButtonPrimitive>
+        </div>
+      )}
 
       {plugin.installationSteps?.length ? <details className="animated-disclosure mt-4 text-[12px]" open={!install && plugin.setupFields.some((field) => field.required)}><summary className="cursor-pointer">Installation steps</summary><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.installationSteps.map(step => <li key={step}>{step}</li>)}</ol></details> : null}
       {!install && plugin.setup ? <details className="animated-disclosure mt-3 text-[12px]"><summary className="cursor-pointer">Provider setup: {plugin.setup.title}</summary><p className="mt-2">{plugin.setup.description}</p><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.setup.steps.map(step => <li key={step}>{step}</li>)}</ol>{plugin.setup.documentationUrl && <a href={plugin.setup.documentationUrl} target="_blank" rel="noreferrer" className="underline">Provider setup guide</a>}</details> : null}
@@ -1177,8 +1199,15 @@ export function PluginDetail({
       </section>
       {install && advancedSettings ? <section className="mt-6">
         <h3 className="mb-2 px-3.5 text-[13px] text-foreground-tertiary">Settings</h3>
-        <DetailAccordion summary="Advanced settings">
-          <div className="border-t border-foreground/10 p-4">{advancedSettings}</div>
+        <DetailAccordion
+          summary="Advanced settings"
+          expanded={advancedOpen}
+          onOpenChange={(open) => {
+            setAdvancedOpen(open);
+            if (!open) setReviewRequest(0);
+          }}
+        >
+          <div className="border-t border-foreground/10 p-4">{advancedSettings(reviewRequest)}</div>
         </DetailAccordion>
       </section> : null}
       {recentActivity.length ? (

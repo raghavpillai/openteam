@@ -23,6 +23,7 @@ import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
 import type { SearchAction } from "./components/openteam/search-dialog";
+import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
 import { Sidebar } from "./components/openteam/sidebar";
 import { FirstRunShell } from "./components/openteam/first-run-shell";
 import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
@@ -41,6 +42,7 @@ import { AttachmentStageChannel } from "./hooks/attachment-stage-channel";
 import { AttachmentComposerProvider } from "./components/openteam/attachment-composer";
 import { type InspectorMode, useBotRowActions } from "./hooks/use-bot-row-actions";
 import { useChannelSelection } from "./hooks/use-channel-selection";
+import { usePluginUpdates } from "./hooks/use-plugin-updates";
 import { useRecentChannels } from "./hooks/use-recent-channels";
 import { useSidebarPreferences } from "./hooks/use-sidebar-preferences";
 import {
@@ -242,9 +244,7 @@ export default function App() {
     target: DesktopNotificationTarget;
     error?: string;
   } | null>(null);
-  const [pluginTarget, setPluginTarget] = useState<{ pluginId: string; nonce: number } | null>(
-    null
-  );
+  const [pluginTarget, setPluginTarget] = useState<PluginDialogTarget | null>(null);
   const [asyncTasksBotId, setAsyncTasksBotId] = useState<string | null>(null);
   const [searchMessageTarget, setSearchMessageTarget] = useState<{
     channelId: string;
@@ -359,6 +359,8 @@ export default function App() {
     settings: false,
   });
   const appReady = Boolean(snapshot);
+  const pluginUpdateKeys = usePluginUpdates(appReady, pluginsOpen, liveConnected);
+  const pluginUpdatesAvailable = pluginUpdateKeys.size > 0;
 
   const markChannelRead = useCallback(
     (channelId: string) => {
@@ -453,7 +455,7 @@ export default function App() {
         setSettingsOpen(true);
       }
       if (target?.kind === "plugin") {
-        setPluginTarget({ pluginId: target.pluginId, nonce: Date.now() });
+        setPluginTarget({ pluginId: target.pluginId });
         setPluginsOpen(true);
       }
     };
@@ -832,9 +834,9 @@ export default function App() {
     [openAbout, openSettings, openSettingsTarget]
   );
   const openPlugins = useCallback(() => {
-    setPluginTarget(null);
+    setPluginTarget(pluginUpdatesAvailable ? { page: "installed" } : null);
     setPluginsOpen(true);
-  }, []);
+  }, [pluginUpdatesAvailable]);
   const openSearch = useCallback(() => setSearchOpen(true), []);
   const selectSidebarChannel = useCallback(
     (id: string, focusComposer = false) => {
@@ -1352,6 +1354,7 @@ export default function App() {
             onSearch={openSearch}
             onSelect={selectSidebarChannel}
             pendingBot={pendingBot}
+            pluginUpdateCount={pluginUpdateKeys.size}
             preferences={sidebarPreferences}
             serverConnection={liveConnected ? "connected" : "reconnecting"}
             selectedId={
@@ -1750,6 +1753,7 @@ export default function App() {
                 onOpenChange={setPluginsOpen}
                 open={pluginsOpen}
                 target={pluginTarget}
+                updateKeys={pluginUpdateKeys}
               />
             </Suspense>
           )}

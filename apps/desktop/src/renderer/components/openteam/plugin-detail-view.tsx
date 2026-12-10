@@ -870,6 +870,7 @@ function ConnectionSettingsRow({
 
 export function PluginDetail({
   advancedSettings,
+  onReviewUpdate,
   busy,
   data,
   plugin,
@@ -890,6 +891,7 @@ export function PluginDetail({
   onRestart,
   onToggle,
   onUpdateEnvironment,
+  updateAvailable,
 }: {
   busy: string | null;
   data: PluginSettingsView;
@@ -915,6 +917,8 @@ export function PluginDetail({
   onToggle: (connection: PluginConnectionView) => void;
   onUpdateEnvironment?: (plugin: PluginCatalogItemView, values: Record<string, string>) => Promise<boolean>;
   advancedSettings?: React.ReactNode;
+  onReviewUpdate: () => void;
+  updateAvailable: boolean;
 }) {
   const [setupValues, setSetupValues] = useState<Record<string, string>>({});
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
@@ -990,6 +994,18 @@ export function PluginDetail({
       <p className="mt-4 max-w-[720px] text-[12px] leading-[18px] text-foreground-secondary">
         {plugin.description}
       </p>
+      {install && updateAvailable && (
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 px-3 py-2.5">
+          <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
+          <ButtonPrimitive
+            className={secondaryButton}
+            onClick={onReviewUpdate}
+            type="button"
+          >
+            Review update
+          </ButtonPrimitive>
+        </div>
+      )}
 
       {plugin.installationSteps?.length ? <details className="animated-disclosure mt-4 text-[12px]" open={!install && plugin.setupFields.some((field) => field.required)}><summary className="cursor-pointer">Installation steps</summary><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.installationSteps.map(step => <li key={step}>{step}</li>)}</ol></details> : null}
       {!install && plugin.setup ? <details className="animated-disclosure mt-3 text-[12px]"><summary className="cursor-pointer">Provider setup: {plugin.setup.title}</summary><p className="mt-2">{plugin.setup.description}</p><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.setup.steps.map(step => <li key={step}>{step}</li>)}</ol>{plugin.setup.documentationUrl && <a href={plugin.setup.documentationUrl} target="_blank" rel="noreferrer" className="underline">Provider setup guide</a>}</details> : null}

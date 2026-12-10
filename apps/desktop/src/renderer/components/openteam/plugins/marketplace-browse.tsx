@@ -50,6 +50,7 @@ function PluginRow({
   action,
   onOpen,
   onInstall,
+  updateAvailable,
 }: {
   plugin: PluginCatalogItemView;
   busy?: boolean;
@@ -57,22 +58,24 @@ function PluginRow({
   action?: React.ReactNode;
   onOpen: (plugin: PluginCatalogItemView) => void;
   onInstall?: (plugin: PluginCatalogItemView) => void;
+  updateAvailable: boolean;
 }) {
   return (
     <div className="flex min-w-0 items-center gap-3 rounded-2xl px-3 hover:bg-foreground/[0.05]" data-plugin-row="">
       <ButtonPrimitive
-        aria-label={`Open ${plugin.name}`}
+        aria-label={`Open ${plugin.name}${updateAvailable ? ", update available" : ""}`}
         className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-md py-3 text-left outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500"
         onClick={() => onOpen(plugin)}
         type="button"
       >
         <PluginMark logoUrl={plugin.logoUrl} name={plugin.name} />
         <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13px] font-medium leading-[18px]" data-plugin-row-name="">
-            {plugin.name}
+          <span className="flex items-center gap-1.5 text-[13px] font-medium leading-[18px]">
+            <span className="truncate" data-plugin-row-name="">{plugin.name}</span>
+            {updateAvailable && <span className="size-1.5 shrink-0 rounded-full bg-blue-500" aria-hidden="true" />}
           </span>
-          <span className="block truncate text-[13px] leading-[18px] text-foreground-secondary">
-            {subtitle ?? plugin.description}
+          <span className={cn("block truncate text-[13px] leading-[18px]", updateAvailable ? "text-blue-700 dark:text-blue-300" : "text-foreground-secondary")}>
+            {updateAvailable ? "Update available" : subtitle ?? plugin.description}
           </span>
         </span>
       </ButtonPrimitive>
@@ -97,11 +100,17 @@ function PluginRow({
   );
 }
 
-export function InstalledPluginsSummary({ data, onShowInstalled }: { data: PluginSettingsView; onShowInstalled: () => void }) {
+export function InstalledPluginsSummary({ data, updateCount, onShowInstalled }: {
+  data: PluginSettingsView;
+  updateCount: number;
+  onShowInstalled: () => void;
+}) {
   const installedCount = data.installs.length;
+  const updates = updateCount ? `${updateCount} ${updateCount === 1 ? "update" : "updates"}` : null;
   return (
       <ButtonPrimitive
-        aria-label="Your plugins"
+        aria-label={updates ? `Your plugins, ${updates} available` : "Your plugins"}
+        data-installed-plugins-summary=""
         className="flex h-8 shrink-0 cursor-pointer self-start items-center gap-2 rounded-lg text-left outline-none hover:opacity-70 focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
         onClick={onShowInstalled}
         type="button"
@@ -119,8 +128,8 @@ export function InstalledPluginsSummary({ data, onShowInstalled }: { data: Plugi
             </span>
           ))}
         </span>
-        <span className="text-[12px] text-foreground-secondary">
-          {installedCount ? `${installedCount} installed` : "Your plugins"}
+        <span className={cn("text-[12px]", updates ? "font-medium text-blue-700 dark:text-blue-300" : "text-foreground-secondary")}>
+          {updates ?? (installedCount ? `${installedCount} installed` : "Your plugins")}
         </span>
         <ChevronRight className="size-3 text-foreground-tertiary" />
       </ButtonPrimitive>
@@ -154,7 +163,7 @@ const textWidth = (element: Element | null) => {
   return Math.round(Math.min(range.getBoundingClientRect().width, element.getBoundingClientRect().width));
 };
 function rememberMarketplaceShape(root: HTMLElement, categories: readonly string[]) {
-  const summary = document.querySelector('[aria-label="Your plugins"]');
+  const summary = document.querySelector("[data-installed-plugins-summary]");
   const shape: MarketplaceShape = {
     v: 1,
     categories: [...categories],
@@ -240,6 +249,7 @@ export function MarketplaceView({
   data,
   onInstall,
   onOpen,
+  updateKeys,
 }: {
   query: string;
   category: string;
@@ -250,6 +260,7 @@ export function MarketplaceView({
   data: PluginSettingsView | null;
   onInstall: (plugin: PluginCatalogItemView) => void;
   onOpen: (plugin: PluginCatalogItemView) => void;
+  updateKeys: ReadonlySet<string>;
 }) {
   const setQuery = onQueryChange;
   const setCategory = onCategoryChange;
@@ -324,6 +335,7 @@ export function MarketplaceView({
                   busy={busy === plugin.key}
                   onOpen={onOpen}
                   onInstall={onInstall}
+                  updateAvailable={plugin.installed && updateKeys.has(plugin.key)}
                 />
               ))}
             </div>
@@ -345,18 +357,22 @@ export function InstalledPluginsView({
   data,
   busy,
   onOpen,
+  onReviewUpdate,
   onManage,
   onRetry,
   catalogFallback,
+  updateKeys,
 }: {
   data: PluginSettingsView;
   busy: string | null;
   onOpen: (plugin: PluginCatalogItemView) => void;
+  onReviewUpdate: (plugin: PluginCatalogItemView) => void;
   onManage: () => void;
   onRetry: (connection: PluginConnectionView) => void;
   catalogFallback: (install: PluginInstallView) => PluginCatalogItemView;
   query: string;
   onQueryChange: (value: string) => void;
+  updateKeys: ReadonlySet<string>;
 }) {
   const setQuery = onQueryChange;
   const [skills, setSkills] = useState<PluginPrivateSkillView[] | null>(null);
@@ -376,7 +392,9 @@ export function InstalledPluginsView({
     };
   }, []);
   const matches = (name: string) => name.toLowerCase().includes(query.trim().toLowerCase());
-  const installs = data.installs.filter((p) => matches(p.name));
+  const installs = data.installs
+    .filter((plugin) => matches(plugin.name))
+    .sort((a, b) => Number(updateKeys.has(b.pluginKey)) - Number(updateKeys.has(a.pluginKey)));
   return (
     <div className="flex min-h-0 flex-1 flex-col px-8 pb-6 max-sm:px-5">
       <h1 tabIndex={-1} className="mb-5 text-[16px] font-medium">Manage plugins and skills</h1>
@@ -408,8 +426,17 @@ export function InstalledPluginsView({
                   plugin={plugin}
                   subtitle={subtitle}
                   onOpen={onOpen}
-                  action={
-                    retry ? (
+                  updateAvailable={updateKeys.has(install.pluginKey)}
+                  action={updateKeys.has(install.pluginKey) ? (
+                    <ButtonPrimitive
+                      aria-label={`Review update for ${plugin.name}`}
+                      className={cn(pill, "bg-blue-500/10 text-blue-800 hover:bg-blue-500/20 dark:text-blue-200")}
+                      onClick={() => onReviewUpdate(plugin)}
+                      type="button"
+                    >
+                      Review update
+                    </ButtonPrimitive>
+                  ) : retry ? (
                       <ButtonPrimitive
                         className={pill}
                         disabled={busy === retry.id}

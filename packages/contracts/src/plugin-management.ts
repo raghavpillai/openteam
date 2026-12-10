@@ -23,7 +23,10 @@ export const PluginUrlInput = Schema.Struct({
   name: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
 });
 export const PluginDraftInput = Schema.Struct({ definition: Schema.Unknown });
-export const PluginUpdateInput = Schema.Struct({ digest: Schema.String });
+export const PluginUpdateInput = Schema.Struct({
+  digest: Schema.String,
+  installedDigest: Schema.optional(Schema.String),
+});
 export const PluginConfigurationInput = Schema.Struct({
   values: Schema.optional(Values),
   secrets: Schema.optional(
@@ -141,6 +144,9 @@ export interface PluginManagementView {
   sources: PluginSourceView[];
   drafts: PluginDraftView[];
   skills: PluginPrivateSkillView[];
+}
+export interface PluginUpdatesView {
+  pluginKeys: string[];
 }
 export interface PluginPackageView {
   definition: PluginDefinition;

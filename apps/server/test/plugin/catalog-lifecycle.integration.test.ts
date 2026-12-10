@@ -61,6 +61,7 @@ for (const catalog of pluginCatalog) {
         const review = await Effect.runPromise(service.management.package(catalog.key));
         expect(review.skillSyncStatus).toBe("ready");
         expect(review.update).toBeNull();
+        expect((await Effect.runPromise(service.management.packageUpdates())).pluginKeys).not.toContain(catalog.key);
         expect(review.definition.connections).toEqual(catalog.connections);
         expect(review.definition.skills).toHaveLength(catalog.skills.length);
         const archived = importPackageArchive(

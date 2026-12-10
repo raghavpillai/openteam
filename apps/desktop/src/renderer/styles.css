@@ -1555,9 +1555,17 @@ textarea,
   border-color: #f5f5f50f;
   background: #1f1f1f;
 }
-.sidebar-connect-apps:is(:hover, :focus-visible) {
+.sidebar-connect-apps:not([data-plugin-updates]):is(:hover, :focus-visible) {
   width: calc(100% - 76px);
+}
+.sidebar-connect-apps:is(:hover, :focus-visible) {
   background: #e5e5e5;
+}
+.sidebar-connect-apps[data-plugin-updates] {
+  width: 108px;
+}
+.sidebar-account-footer:has(.sidebar-connect-apps[data-plugin-updates]) .sidebar-account-button {
+  max-width: calc(100% - 116px);
 }
 :root[data-theme="dark"] .sidebar-connect-apps:is(:hover, :focus-visible) {
   background: #292929;
@@ -1651,7 +1659,7 @@ textarea,
 .sidebar-connect-apps:is(:hover, :focus-visible) .sidebar-connect-logo:nth-child(2) {
   transform: translateY(-1px) scale(1);
 }
-.sidebar-account-footer:has(.sidebar-connect-apps:is(:hover, :focus-visible))
+.sidebar-account-footer:has(.sidebar-connect-apps:not([data-plugin-updates]):is(:hover, :focus-visible))
   .sidebar-account-name {
   opacity: 0;
   filter: blur(3px);
@@ -1665,7 +1673,7 @@ textarea,
 [data-sidebar-compact="true"] .sidebar-account-footer > [data-account-update] {
   width: 36px;
 }
-[data-sidebar-compact="true"] .sidebar-account-button {
+[data-sidebar-compact="true"] .sidebar-account-footer .sidebar-account-button {
   width: 36px;
   max-width: none;
   padding: 0;

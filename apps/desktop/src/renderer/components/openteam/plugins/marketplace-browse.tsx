@@ -357,6 +357,7 @@ export function InstalledPluginsView({
   data,
   busy,
   onOpen,
+  onReviewUpdate,
   onManage,
   onRetry,
   catalogFallback,
@@ -365,6 +366,7 @@ export function InstalledPluginsView({
   data: PluginSettingsView;
   busy: string | null;
   onOpen: (plugin: PluginCatalogItemView) => void;
+  onReviewUpdate: (plugin: PluginCatalogItemView) => void;
   onManage: () => void;
   onRetry: (connection: PluginConnectionView) => void;
   catalogFallback: (install: PluginInstallView) => PluginCatalogItemView;
@@ -425,8 +427,16 @@ export function InstalledPluginsView({
                   subtitle={subtitle}
                   onOpen={onOpen}
                   updateAvailable={updateKeys.has(install.pluginKey)}
-                  action={
-                    retry ? (
+                  action={updateKeys.has(install.pluginKey) ? (
+                    <ButtonPrimitive
+                      aria-label={`Review update for ${plugin.name}`}
+                      className={cn(pill, "bg-blue-500/10 text-blue-800 hover:bg-blue-500/20 dark:text-blue-200")}
+                      onClick={() => onReviewUpdate(plugin)}
+                      type="button"
+                    >
+                      Review update
+                    </ButtonPrimitive>
+                  ) : retry ? (
                       <ButtonPrimitive
                         className={pill}
                         disabled={busy === retry.id}

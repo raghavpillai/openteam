@@ -3238,48 +3238,53 @@ export const Sidebar = memo(function Sidebar({
           className="sidebar-connect-apps"
           data-marketplace-trigger=""
           data-sidebar-connect-apps=""
+          data-plugin-updates={pluginUpdateCount > 0 || undefined}
           onClick={onOpenPlugins}
           title={pluginUpdateLabel || undefined}
           type="button"
         >
-          <span className="sidebar-connect-glyph" aria-hidden="true">
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="7" height="7" rx="1" />
-              <rect x="14" y="3" width="7" height="7" rx="1" />
-              <rect x="3" y="14" width="7" height="7" rx="1" />
-              <path d="M17.5 14v7M14 17.5h7" />
-            </svg>
-          </span>
-          {pluginUpdateLabel && (
-            <span aria-hidden="true" className="absolute right-1 top-1 size-2 rounded-full bg-blue-500 ring-2 ring-background" />
-          )}
-          <span className="sidebar-connect-content" aria-hidden="true">
-            <span>{pluginUpdateLabel || "Connect apps"}</span>
-            {!pluginUpdateLabel && (
-              <span className="sidebar-connect-logos">
-                {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
-                  <span
-                    className="sidebar-connect-logo"
-                    key={logo}
-                    style={{ "--logo-index": index } as React.CSSProperties}
-                  >
-                    <span className="sidebar-connect-logo-face">
-                      <img alt="" draggable={false} height="16" src={logo} width="16" />
-                    </span>
-                  </span>
-                ))}
+          {pluginUpdateCount > 0 ? (
+            <span className="flex items-center gap-1.5 text-[13px] font-medium text-blue-800 dark:text-blue-200" aria-hidden="true">
+              <ArrowUp className="size-3.5 shrink-0" strokeWidth={2.2} />
+              {pluginUpdateCount} {pluginUpdateCount === 1 ? "update" : "updates"}
+            </span>
+          ) : (
+            <>
+              <span className="sidebar-connect-glyph" aria-hidden="true">
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="3" width="7" height="7" rx="1" />
+                  <rect x="14" y="3" width="7" height="7" rx="1" />
+                  <rect x="3" y="14" width="7" height="7" rx="1" />
+                  <path d="M17.5 14v7M14 17.5h7" />
+                </svg>
               </span>
-            )}
-          </span>
+              <span className="sidebar-connect-content" aria-hidden="true">
+                <span>Connect apps</span>
+                <span className="sidebar-connect-logos">
+                  {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
+                    <span
+                      className="sidebar-connect-logo"
+                      key={logo}
+                      style={{ "--logo-index": index } as React.CSSProperties}
+                    >
+                      <span className="sidebar-connect-logo-face">
+                        <img alt="" draggable={false} height="16" src={logo} width="16" />
+                      </span>
+                    </span>
+                  ))}
+                </span>
+              </span>
+            </>
+          )}
         </ButtonPrimitive>
       </div>
 

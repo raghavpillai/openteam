@@ -36,7 +36,7 @@ import { openAutomaticPluginSignIn } from "./plugins/plugin-authorization";
 const loadPluginWorkspace = () => import("./plugins/plugin-workspace");
 const PluginWorkspace = lazy(loadPluginWorkspace);
 
-type MarketplacePage = "marketplace" | "installed" | "detail" | "custom" | "manage";
+type MarketplacePage = "marketplace" | "installed" | "detail" | "review" | "custom" | "manage";
 export type PluginDialogTarget = { pluginId: string } | { page: "installed" };
 
 const secondaryButton =
@@ -82,6 +82,10 @@ const PluginDetail = lazy(() =>
 );
 const CustomMcpView = lazy(() =>
   loadPluginDetail().then((module) => ({ default: module.CustomMcpView }))
+);
+const loadPluginPackageReview = () => import("./plugins/plugin-package-review");
+const PluginPackageReview = lazy(() =>
+  loadPluginPackageReview().then((module) => ({ default: module.PluginPackageReview }))
 );
 
 export function PluginDialog({
@@ -242,26 +246,40 @@ export function PluginDialog({
     [refresh]
   );
 
+  const selectedInstall = data?.installs.find((plugin) => plugin.pluginKey === selectedKey);
   const selected = useMemo(() => {
-    const pinned = data?.installs.find((plugin) => plugin.pluginKey === selectedKey)?.catalog;
+    const pinned = selectedInstall?.catalog;
     if (pinned) return pinned;
     const catalogPlugin = data?.catalog.find((plugin) => plugin.key === selectedKey);
     if (catalogPlugin) return catalogPlugin;
-    const install = data?.installs.find((plugin) => plugin.pluginKey === selectedKey);
-    return install ? catalogPluginForInstall(install) : null;
-  }, [data, selectedKey]);
+    return selectedInstall ? catalogPluginForInstall(selectedInstall) : null;
+  }, [data, selectedInstall, selectedKey]);
   useEffect(() => {
     // A custom package can disappear from the catalog when it is uninstalled.
     if (data && page === "detail" && selectedKey && !selected) {
       setPage("marketplace");
       setSelectedKey(null);
     }
-  }, [data, page, selected, selectedKey]);
+    if (data && page === "review" && !selectedInstall) goBack();
+  }, [data, page, selected, selectedInstall, selectedKey]);
   const openDetail = (plugin: PluginCatalogItemView) => {
     void loadPluginDetail();
     setSelectedKey(plugin.key);
     setPage("detail");
     setError(null);
+  };
+  const openReview = (plugin: PluginCatalogItemView) => {
+    void loadPluginPackageReview();
+    setSelectedKey(plugin.key);
+    setPage("review");
+    setError(null);
+  };
+  const openAccountsAfterUpdate = () => {
+    if (trail.current.at(-1)?.page === "detail") goBack();
+    else {
+      setDirection("pop");
+      setCurrentPage("detail");
+    }
   };
   useEffect(() => {
     if (!open || !target || followedTarget.current === target) return;
@@ -347,8 +365,9 @@ export function PluginDialog({
   };
 
   const title =
-    page === "detail" && selected
-      ? selected.name
+    page === "review" && selected
+      ? `Review update for ${selected.name}`
+      : page === "detail" && selected ? selected.name
       : page === "custom"
         ? "Add custom MCP"
         : page === "manage"
@@ -373,7 +392,7 @@ export function PluginDialog({
     <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogContent
         overlayClassName="plugin-overlay"
-        className="plugin-dialog flex h-[min(700px,calc(100dvh-48px))] w-[min(800px,calc(100vw-40px))] flex-col max-w-none gap-0 overflow-hidden rounded-[13px] border-black/10 bg-background p-0 text-foreground shadow-[0_24px_72px_rgba(0,0,0,0.24)] dark:border-[#303030]"
+        className={`plugin-dialog flex w-[min(800px,calc(100vw-40px))] max-w-none flex-col gap-0 overflow-hidden rounded-[13px] border-black/10 bg-background p-0 text-foreground shadow-[0_24px_72px_rgba(0,0,0,0.24)] dark:border-[#303030] ${page === "review" ? "h-[min(500px,calc(100dvh-48px))]" : "h-[min(700px,calc(100dvh-48px))]"}`}
         ref={dialogRef}
         onOpenAutoFocus={(event) => { event.preventDefault(); dialogRef.current?.focus(); }}
         onCloseAutoFocus={(event) => {
@@ -396,7 +415,7 @@ export function PluginDialog({
           Browse, install, connect, and configure OpenTeam plugins.
         </DialogDescription>
         <ButtonPrimitive aria-label="Close plugins" className="absolute right-3.5 top-3.5 z-10 grid size-8 cursor-pointer place-items-center rounded-full text-foreground-tertiary outline-none transition-colors hover:bg-foreground/[0.08] focus-visible:ring-2 focus-visible:ring-blue-500" onClick={() => onOpenChange(false)} type="button"><X className="size-4" strokeWidth={1.7} /></ButtonPrimitive>
-        <PluginPageStack pageKey={`${page}:${page === "detail" ? selectedKey : page === "manage" ? managementSection : ""}`} direction={direction}>
+        <PluginPageStack pageKey={`${page}:${page === "detail" || page === "review" ? selectedKey : page === "manage" ? managementSection : ""}`} direction={direction}>
         <header className={`relative flex shrink-0 items-center px-8 ${page === "marketplace" ? "h-[96px]" : "h-[64px]"}`}>
           {page !== "marketplace" ? (
             <ButtonPrimitive
@@ -511,6 +530,7 @@ export function PluginDialog({
               busy={busy}
               updateKeys={updateKeys}
               onOpen={openDetail}
+              onReviewUpdate={openReview}
               onManage={() => openManagement("private")}
               onRetry={(connection) =>
                 connection.auth === "oauth" && connection.status === "needs_auth"
@@ -529,6 +549,18 @@ export function PluginDialog({
                 initialPluginKey={selectedKey}
               />
             </Suspense>
+          ) : page === "review" ? (
+            selected && selectedInstall && (
+              <PluginPackageReview
+                plugin={selected}
+                installed={selectedInstall}
+                settingsEpoch={settingsEpoch}
+                updateAvailable={updateKeys.has(selected.key)}
+                refresh={refresh}
+                onBack={goBack}
+                onOpenPlugin={openAccountsAfterUpdate}
+              />
+            )
           ) : page === "marketplace" ? null : page === "custom" ? (
             <CustomMcpView
               onBack={goBack}
@@ -541,7 +573,7 @@ export function PluginDialog({
             />
           ) : selected ? (
             <PluginDetail
-              advancedSettings={(reviewRequest) => (
+              advancedSettings={(
                 <Suspense fallback={<p className="p-4 text-[13px]">Loading settings…</p>}>
                   <PluginWorkspace
                     initialSection="installed"
@@ -549,7 +581,7 @@ export function PluginDialog({
                     refresh={refresh}
                     initialPluginKey={selected.key}
                     updateAvailable={updateKeys.has(selected.key)}
-                    reviewRequest={reviewRequest}
+                    onReviewUpdate={() => openReview(selected)}
                     settingsEpoch={settingsEpoch}
                   />
                 </Suspense>
@@ -558,6 +590,7 @@ export function PluginDialog({
               data={data}
               key={selected.key}
               updateAvailable={updateKeys.has(selected.key)}
+              onReviewUpdate={() => openReview(selected)}
               onAddAccount={(connection, alias, onCreated) => {
                 void mutate(`account:${connection.id}`, async () => {
                   await api.addPluginAccount(connection.id, alias);

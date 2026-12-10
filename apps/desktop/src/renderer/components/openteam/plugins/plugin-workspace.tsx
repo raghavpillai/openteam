@@ -1,11 +1,8 @@
 import type { PluginSettingsView } from "@openteam/contracts";
-import type {
-  PluginManagementView,
-  PluginPackageView,
-} from "@openteam/contracts/plugin-management";
-import { clientErrorMessage } from "@openteam/product-core/redaction";
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { PluginManagementView } from "@openteam/contracts/plugin-management";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api } from "../../../client/openteam-api";
+import { usePluginPackage } from "./plugin-package-review";
 const ConnectionConfiguration = lazy(() => import("./connection-configuration").then(module => ({default:module.ConnectionConfiguration})));
 const loadPackageStudio = () => import("./package-studio");
 const PackageStudio = lazy(() => loadPackageStudio().then(module => ({default:module.PackageStudio})));
@@ -28,7 +25,7 @@ export default function PluginWorkspace({
   initialSection = "installed",
   initialPluginKey,
   updateAvailable,
-  reviewRequest = 0,
+  onReviewUpdate,
   settingsEpoch = 0,
 }: {
   settings: PluginSettingsView;
@@ -36,7 +33,7 @@ export default function PluginWorkspace({
   initialSection?: Section;
   initialPluginKey?: string | null;
   updateAvailable?: boolean;
-  reviewRequest?: number;
+  onReviewUpdate?: () => void;
   settingsEpoch?: number;
 }) {
   const section = initialSection;
@@ -47,67 +44,24 @@ export default function PluginWorkspace({
       : (settings.installs[0]?.pluginKey ?? "")
   );
   const installed = settings.installs.find((entry) => entry.pluginKey === key);
-  const installedDigest = installed?.packageDigest;
-  const [packageView, setPackage] = useState<PluginPackageView | null>(null);
-  const [packageError, setPackageError] = useState<string | null>(null);
-  const [packageReload, setPackageReload] = useState(0);
-  const reviewTarget = useRef<HTMLElement>(null);
-  const handledReviewRequest = useRef(0);
+  const { view: packageView, error: packageError, retry } = usePluginPackage(
+    section === "installed" ? key : "", installed?.packageDigest, settingsEpoch, updateAvailable
+  );
   const [connectionId, setConnectionId] = useState("");
   const load = useCallback(async () => {
     try {
       await refresh();
       if (section !== "installed") setData(await api.pluginManagement());
     } catch (error) {
-      if (section === "installed") setPackageReload((count) => count + 1);
+      if (section === "installed") retry();
       throw error;
     }
-  }, [refresh, section]);
+  }, [refresh, retry, section]);
   const operation = usePluginOperation(load);
   useEffect(() => {
     if (section !== "installed")
       void operation.run(async () => setData(await api.pluginManagement()));
   }, []);
-  useEffect(() => {
-    if (!key || section !== "installed") return;
-    const controller = new AbortController();
-    setPackage(null);
-    setPackageError(null);
-    void api
-      .pluginPackage(key, AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]))
-      .then((value) => {
-        if (!controller.signal.aborted) setPackage(value);
-      })
-      .catch((cause) => {
-        if (!controller.signal.aborted) setPackageError(clientErrorMessage(cause, "Could not load the package."));
-      });
-    return () => controller.abort();
-  }, [key, installedDigest, settingsEpoch, section, packageReload, reviewRequest, updateAvailable]);
-  useLayoutEffect(() => {
-    if (!reviewRequest) handledReviewRequest.current = 0;
-    const target = reviewTarget.current;
-    if (!target || reviewRequest === handledReviewRequest.current) return;
-
-    const details = target.closest("details");
-    if (details) details.open = true;
-    let cancelled = false;
-    const frame = requestAnimationFrame(() => {
-      const animations = [
-        ...(target.closest(".animated-collapse")?.getAnimations() ?? []),
-        ...(details?.getAnimations() ?? []),
-      ];
-      void Promise.allSettled(animations.map((animation) => animation.finished)).then(() => {
-        if (cancelled) return;
-        handledReviewRequest.current = reviewRequest;
-        target.scrollIntoView({ block: "start" });
-        target.focus({ preventScroll: true });
-      });
-    });
-    return () => {
-      cancelled = true;
-      cancelAnimationFrame(frame);
-    };
-  }, [packageView, packageError, reviewRequest]);
   const connection =
     installed?.connections.find((entry) => entry.id === connectionId) ?? installed?.connections[0];
   const resolvedConnectionId = connection?.id ?? "";
@@ -139,26 +93,16 @@ export default function PluginWorkspace({
                   </PluginButton>
                 </div>
                 {packageError ? (
-                  <div
-                    className="flex scroll-mt-3 flex-wrap items-center gap-2 text-sm"
-                    role="alert"
-                    tabIndex={-1}
-                    ref={(element) => { reviewTarget.current = element; }}
-                  >
+                  <div className="flex flex-wrap items-center gap-2 text-sm" role="alert">
                     <p>{packageError}</p>
-                    <PluginButton onClick={() => {
-                      handledReviewRequest.current = 0;
-                      setPackageReload((count) => count + 1);
-                    }}>
-                      Retry loading package
-                    </PluginButton>
+                    <PluginButton onClick={retry}>Retry loading package</PluginButton>
                   </div>
                 ) : !packageView ? (
                   <p className="text-sm text-foreground-secondary" role="status">Loading package…</p>
                 ) : (
                   <details
                     className="animated-disclosure rounded-xl border border-black/10 p-4 dark:border-white/10"
-                    open={Boolean(reviewRequest || packageView.update || packageView.skillSyncStatus === "error")}
+                    open={Boolean(packageView.update || packageView.skillSyncStatus === "error")}
                   >
                     <summary className="cursor-pointer text-sm font-medium">
                       Package version and updates
@@ -189,49 +133,11 @@ export default function PluginWorkspace({
                           </PluginButton>
                         </div>
                       )}
-                      {packageView.update && (
-                        <section
-                          aria-label="Package update"
-                          className="scroll-mt-3 rounded-lg bg-blue-500/10 p-3"
-                          ref={reviewTarget}
-                          tabIndex={-1}
-                        >
-                          <p className="font-medium">
-                            Available package: {packageView.update.definition.version}
-                          </p>
-                          <ul className="my-2 list-disc pl-5 text-sm">
-                            {packageView.update.changes.map((change) => (
-                              <li key={change}>{change}</li>
-                            ))}
-                          </ul>
-                          <p className="mb-3 text-xs">
-                            Compatible accounts and tool preferences are retained. Removed
-                            connectors lose their accounts. Reconnect after updating to refresh
-                            available tools.
-                          </p>
-                          <PluginButton
-                            primary
-                            disabled={operation.busy}
-                            onClick={() =>
-                              void operation.run(
-                                () => api.updatePlugin(key, packageView.update!.digest, packageView.digest),
-                                "Package updated."
-                              )
-                            }
-                          >
-                            Apply reviewed update
-                          </PluginButton>
-                        </section>
-                      )}
-                      {!packageView.update && reviewRequest > 0 && (
-                        <p
-                          className="scroll-mt-3 text-sm text-foreground-secondary"
-                          role="status"
-                          tabIndex={-1}
-                          ref={(element) => { reviewTarget.current = element; }}
-                        >
-                          No package update available.
-                        </p>
+                      {packageView.update && onReviewUpdate && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 p-3">
+                          <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
+                          <PluginButton disabled={operation.busy} onClick={onReviewUpdate}>Review update</PluginButton>
+                        </div>
                       )}
                       {packageView.hasRollback && (
                         <PluginButton
@@ -239,7 +145,9 @@ export default function PluginWorkspace({
                           onClick={() =>
                             void operation.run(
                               () => api.rollbackPlugin(key, packageView.digest),
-                              "Previous package restored. Reconnect its accounts."
+                              installed.connections.length > 0
+                                ? "Previous package restored. Reconnect its accounts."
+                                : "Previous package restored."
                             )
                           }
                         >

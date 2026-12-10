@@ -294,16 +294,13 @@ function DetailAccordion({
   summary,
   onOpenChange,
   open = false,
-  expanded: controlledExpanded,
 }: {
   children: React.ReactNode;
   summary: React.ReactNode;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
-  expanded?: boolean;
 }) {
-  const [uncontrolledExpanded, setExpanded] = useState(open);
-  const expanded = controlledExpanded ?? uncontrolledExpanded;
+  const [expanded, setExpanded] = useState(open);
   return (
     <Accordion.Root
       type="single"
@@ -311,7 +308,7 @@ function DetailAccordion({
       value={expanded ? "content" : ""}
       onValueChange={(value) => {
         const nextOpen = value === "content";
-        if (controlledExpanded === undefined) setExpanded(nextOpen);
+        setExpanded(nextOpen);
         onOpenChange?.(nextOpen);
       }}
       className="plugin-management-card overflow-hidden"
@@ -873,6 +870,7 @@ function ConnectionSettingsRow({
 
 export function PluginDetail({
   advancedSettings,
+  onReviewUpdate,
   busy,
   data,
   plugin,
@@ -918,15 +916,14 @@ export function PluginDetail({
   onRestart: (connection: PluginConnectionView) => void;
   onToggle: (connection: PluginConnectionView) => void;
   onUpdateEnvironment?: (plugin: PluginCatalogItemView, values: Record<string, string>) => Promise<boolean>;
-  advancedSettings?: (reviewRequest: number) => React.ReactNode;
+  advancedSettings?: React.ReactNode;
+  onReviewUpdate: () => void;
   updateAvailable: boolean;
 }) {
   const [setupValues, setSetupValues] = useState<Record<string, string>>({});
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
   const [setupRequest, setSetupRequest] = useState<{ accountId: string; sequence: number } | null>(null);
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [reviewRequest, setReviewRequest] = useState(0);
   // Install, uninstall and environment saves share one busy key; remember which
   // control started the work so only that one shows progress.
   const [pluginAction, setPluginAction] = useState<"install" | "uninstall" | "environment" | null>(null);
@@ -997,15 +994,12 @@ export function PluginDetail({
       <p className="mt-4 max-w-[720px] text-[12px] leading-[18px] text-foreground-secondary">
         {plugin.description}
       </p>
-      {install && advancedSettings && updateAvailable && (
+      {install && updateAvailable && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 px-3 py-2.5">
           <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
           <ButtonPrimitive
             className={secondaryButton}
-            onClick={() => {
-              setAdvancedOpen(true);
-              setReviewRequest((request) => request + 1);
-            }}
+            onClick={onReviewUpdate}
             type="button"
           >
             Review update
@@ -1199,15 +1193,8 @@ export function PluginDetail({
       </section>
       {install && advancedSettings ? <section className="mt-6">
         <h3 className="mb-2 px-3.5 text-[13px] text-foreground-tertiary">Settings</h3>
-        <DetailAccordion
-          summary="Advanced settings"
-          expanded={advancedOpen}
-          onOpenChange={(open) => {
-            setAdvancedOpen(open);
-            if (!open) setReviewRequest(0);
-          }}
-        >
-          <div className="border-t border-foreground/10 p-4">{advancedSettings(reviewRequest)}</div>
+        <DetailAccordion summary="Advanced settings">
+          <div className="border-t border-foreground/10 p-4">{advancedSettings}</div>
         </DetailAccordion>
       </section> : null}
       {recentActivity.length ? (

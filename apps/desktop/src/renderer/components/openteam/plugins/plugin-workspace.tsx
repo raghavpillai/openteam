@@ -1,8 +1,6 @@
 import type { PluginSettingsView } from "@openteam/contracts";
-import type {
-  PluginManagementView,
-  PluginPackageView,
-} from "@openteam/contracts/plugin-management";
+import type { PluginManagementView } from "@openteam/contracts/plugin-management";
+import { Check, Copy } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api } from "../../../client/openteam-api";
 const ConnectionConfiguration = lazy(() => import("./connection-configuration").then(module => ({default:module.ConnectionConfiguration})));
@@ -11,16 +9,31 @@ const PackageStudio = lazy(() => loadPackageStudio().then(module => ({default:mo
 const loadPrivateSkills = () => import("./private-skills");
 const PrivateSkills = lazy(() => loadPrivateSkills().then(module => ({default:module.PrivateSkills})));
 export const preloadPluginManagement = () => Promise.all([loadPrivateSkills(), loadPackageStudio()]);
+import { cn } from "../../../lib/cn";
+import { ButtonPrimitive } from "../../ui/button-primitive";
+import { Skeleton } from "../../ui/skeleton";
+import { usePluginPackage } from "./plugin-package";
 import {
+  cardFieldClass,
   downloadPlugin,
-  inputClass,
   PluginButton,
-  PluginField,
   PluginSelect,
+  SettingRow,
+  SettingsGroup,
+  SettingsRowsSkeleton,
+  StatusLabel,
   usePluginOperation,
 } from "./plugin-ui";
 
 type Section = "installed" | "private" | "develop";
+
+const skillSync = (status: string | undefined) =>
+  status === "ready"
+    ? { tone: "good" as const, label: "Ready" }
+    : status === "error"
+      ? { tone: "bad" as const, label: "Couldn't sync" }
+      : { tone: "neutral" as const, label: "Syncing" };
+
 export default function PluginWorkspace({
   settings,
   refresh,
@@ -39,30 +52,17 @@ export default function PluginWorkspace({
       ? initialPluginKey!
       : (settings.installs[0]?.pluginKey ?? "")
   );
-  const [packageView, setPackage] = useState<PluginPackageView | null>(null);
   const [connectionId, setConnectionId] = useState("");
+  // Sources, drafts and private skills only feed Develop and Private skills.
   const load = useCallback(async () => {
     await refresh();
-    setData(await api.pluginManagement());
-  }, [refresh]);
+    if (section !== "installed") setData(await api.pluginManagement());
+  }, [refresh, section]);
   const operation = usePluginOperation(load);
   useEffect(() => {
-    void operation.run(async () => setData(await api.pluginManagement()));
+    if (section !== "installed") void operation.run(async () => setData(await api.pluginManagement()));
   }, []);
-  useEffect(() => {
-    let active = true;
-    setPackage(null);
-    if (key && section === "installed")
-      void api
-        .pluginPackage(key)
-        .then((value) => {
-          if (active) setPackage(value);
-        })
-        .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [key, settings, section]);
+  const packageView = usePluginPackage(settings, section === "installed" ? key : "");
   const installed = settings.installs.find((entry) => entry.pluginKey === key);
   const connection =
     installed?.connections.find((entry) => entry.id === connectionId) ?? installed?.connections[0];
@@ -71,146 +71,151 @@ export default function PluginWorkspace({
     // Keep the implicit first selection stable when saving reorders the accounts.
     setConnectionId(resolvedConnectionId);
   }, [resolvedConnectionId]);
+  if (section !== "installed")
+    return (
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="bot-scrollbar min-h-0 flex-1 overflow-y-auto px-8 pb-8 pt-2 max-sm:px-5">
+          <Suspense fallback={<p className="text-sm">Loading plugin management…</p>}>
+            {operation.feedback}
+            {!data ? (
+              <p className="text-sm">Loading plugin management…</p>
+            ) : section === "develop" ? (
+              <PackageStudio data={data} refresh={load} />
+            ) : (
+              <PrivateSkills data={data} refresh={load} />
+            )}
+          </Suspense>
+        </div>
+      </div>
+    );
+  if (!installed)
+    return (
+      <p className="px-3.5 py-3 text-[13px] text-foreground-secondary">
+        Browse plugins or load a package from Develop to get started.
+      </p>
+    );
+  const hasSkills = packageView ? packageView.definition.skills.length > 0 : installed.hasSkills;
+  const sync = skillSync(packageView?.skillSyncStatus);
   return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className={section === "installed" ? "grid gap-4" : "bot-scrollbar min-h-0 flex-1 overflow-y-auto px-8 pb-8 pt-2 max-sm:px-5"}>
-        <Suspense fallback={<p className="text-sm">Loading plugin management…</p>}>
-        {operation.feedback}
-        {!data ? (
-          <p className="text-sm">Loading plugin management…</p>
-        ) : section === "develop" ? (
-          <PackageStudio data={data} refresh={load} />
-        ) : section === "private" ? (
-          <PrivateSkills data={data} refresh={load} />
-        ) : (
-          <div className="grid gap-5">
-            {installed && (
+    <div>
+      {operation.error || operation.message ? (
+        <div className="px-3.5 pt-3">{operation.feedback}</div>
+      ) : null}
+      <SettingsGroup title="Package">
+        <SettingRow label="Package ID" description="Identifies the exact files installed">
+          {packageView ? (
+            <>
+              <code className="font-mono text-[12px] text-foreground-secondary" title={packageView.digest}>
+                {packageView.digest.slice(0, 16)}
+              </code>
+              <CopyButton value={packageView.digest} label="Copy package ID" />
+            </>
+          ) : (
+            <Skeleton aria-label="Loading package" className="h-3.5 w-32 rounded-full bg-foreground/[0.08]" />
+          )}
+        </SettingRow>
+        {hasSkills ? (
+          <SettingRow
+            label="Skill files"
+            description={
+              !packageView
+                ? "Checking your Bots’ computers"
+                : (packageView.skillSyncError ??
+                  (packageView.skillSyncStatus === "ready"
+                    ? "Copied to your Bots’ computers"
+                    : "Copying to your Bots’ computers"))
+            }
+          >
+            {packageView ? (
               <>
-                <div className="flex flex-wrap items-center gap-2">
+                <StatusLabel tone={sync.tone}>{sync.label}</StatusLabel>
+                {packageView.skillSyncStatus !== "ready" && (
                   <PluginButton
                     disabled={operation.busy}
-                    onClick={() => void operation.run(() => downloadPlugin(key))}
+                    onClick={() =>
+                      void operation.run(() => api.syncPluginSkills(), "Skill files synced.")
+                    }
                   >
-                    Export package
+                    Retry
                   </PluginButton>
-                </div>
-                {packageView && (
-                  <details
-                    className="animated-disclosure rounded-xl border border-black/10 p-4 dark:border-white/10"
-                    open={Boolean(packageView.update || packageView.skillSyncStatus === "error")}
-                  >
-                    <summary className="cursor-pointer text-sm font-medium">
-                      Package version and updates
-                    </summary>
-                    <div className="mt-4 grid gap-4">
-                      <p className="text-xs text-foreground-secondary">
-                        Installed {packageView.definition.version} ·{" "}
-                        {packageView.definition.publisher}
-                        <br />
-                        Snapshot {packageView.digest.slice(0, 16)}
-                      </p>
-                      {packageView.definition.skills.length > 0 && (
-                        <div className="text-sm">
-                          <p>Skill files: {packageView.skillSyncStatus}</p>
-                          {packageView.skillSyncError && (
-                            <p role="alert">{packageView.skillSyncError}</p>
-                          )}
-                          <PluginButton
-                            disabled={operation.busy}
-                            onClick={() =>
-                              void operation.run(
-                                () => api.syncPluginSkills(),
-                                "Skill synchronization retried."
-                              )
-                            }
-                          >
-                            Retry skill sync
-                          </PluginButton>
-                        </div>
-                      )}
-                      {packageView.update && (
-                        <section className="rounded-lg bg-blue-500/10 p-3">
-                          <p className="font-medium">
-                            Available package: {packageView.update.definition.version}
-                          </p>
-                          <ul className="my-2 list-disc pl-5 text-sm">
-                            {packageView.update.changes.map((change) => (
-                              <li key={change}>{change}</li>
-                            ))}
-                          </ul>
-                          <p className="mb-3 text-xs">
-                            Compatible accounts and tool preferences are retained. Removed
-                            connectors lose their accounts. Reconnect after updating to refresh
-                            available tools.
-                          </p>
-                          <PluginButton
-                            primary
-                            disabled={operation.busy}
-                            onClick={() =>
-                              void operation.run(
-                                () => api.updatePlugin(key, packageView.update!.digest),
-                                "Package updated."
-                              )
-                            }
-                          >
-                            Apply reviewed update
-                          </PluginButton>
-                        </section>
-                      )}
-                      {packageView.hasRollback && (
-                        <PluginButton
-                          disabled={operation.busy}
-                          onClick={() =>
-                            void operation.run(
-                              () => api.rollbackPlugin(key),
-                              "Previous package restored. Reconnect its accounts."
-                            )
-                          }
-                        >
-                          Restore previous package
-                        </PluginButton>
-                      )}
-                    </div>
-                  </details>
-                )}
-                {installed.connections.length > 0 ? (
-                  <>
-                    <PluginField label="Connection / account">
-                      <PluginSelect
-                        label="Connection / account"
-                        value={connection?.id ?? ""}
-                        onChange={setConnectionId}
-                        options={installed.connections.map((entry) => ({
-                          value: entry.id,
-                          label: `${entry.name} · ${entry.alias} · ${entry.status.replaceAll("_", " ")}`,
-                        }))}
-                      />
-                    </PluginField>
-                    {connection && (
-                      <ConnectionConfiguration
-                        key={`${connection.id}:${installed.packageDigest ?? installed.version}`}
-                        connection={connection}
-                        settings={settings}
-                        refresh={load}
-                      />
-                    )}
-                  </>
-                ) : (
-                  <p className="text-sm text-foreground-secondary">
-                    This package provides skills for your Bots.
-                  </p>
                 )}
               </>
+            ) : (
+              <Skeleton aria-hidden className="h-3.5 w-16 rounded-full bg-foreground/[0.08]" />
             )}
-            {!settings.installs.length && (
-              <p className="text-sm text-foreground-secondary">
-                Browse plugins or load a package from Develop to get started.
-              </p>
-            )}
-          </div>
-        )}
+          </SettingRow>
+        ) : null}
+        <SettingRow label="Export package" description="Download this plugin’s files as a ZIP">
+          <PluginButton
+            disabled={operation.busy}
+            onClick={() => void operation.run(() => downloadPlugin(key), undefined, { refreshAfter: false })}
+          >
+            Export
+          </PluginButton>
+        </SettingRow>
+        {packageView?.hasRollback ? (
+          <SettingRow
+            label="Previous version"
+            description="Go back to the package installed before the last update, then reconnect its accounts"
+          >
+            <PluginButton
+              disabled={operation.busy}
+              onClick={() =>
+                void operation.run(
+                  () => api.rollbackPlugin(key),
+                  "Previous package restored. Reconnect its accounts."
+                )
+              }
+            >
+              Restore
+            </PluginButton>
+          </SettingRow>
+        ) : null}
+      </SettingsGroup>
+      {connection ? (
+        <Suspense fallback={<SettingsRowsSkeleton title="Connection" rows={3} />}>
+        <ConnectionConfiguration
+          key={`${connection.id}:${installed.packageDigest ?? installed.version}`}
+          connection={connection}
+          settings={settings}
+          refresh={load}
+          accountPicker={
+            installed.connections.length > 1 ? (
+              <PluginSelect
+                label="Connection / account"
+                className={cn(cardFieldClass, "h-7 min-h-7 w-auto max-w-[260px] py-0 text-[12px]")}
+                value={connection.id}
+                onChange={setConnectionId}
+                options={installed.connections.map((entry) => ({
+                  value: entry.id,
+                  label: entry.alias,
+                }))}
+              />
+            ) : null
+          }
+        />
         </Suspense>
-      </div>
+      ) : null}
     </div>
+  );
+}
+
+function CopyButton({ value, label }: { value: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <ButtonPrimitive
+      type="button"
+      aria-label={label}
+      title={copied ? "Copied" : label}
+      className="grid size-6 shrink-0 cursor-pointer place-items-center rounded-md text-foreground-tertiary outline-none transition-colors duration-120 ease-out hover:bg-foreground/[0.08] hover:text-foreground focus-visible:ring-2 focus-visible:ring-blue-500"
+      onClick={() => {
+        void navigator.clipboard.writeText(value).then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1200);
+        });
+      }}
+    >
+      {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+    </ButtonPrimitive>
   );
 }

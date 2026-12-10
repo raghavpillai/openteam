@@ -26,7 +26,7 @@ Keep the app internal to your workspace. Slack doesn't allow unlisted public app
 ## 2. Connect and test
 
 1. In OpenTeam, choose **Save credentials and continue**, pick your workspace, and approve access.
-2. To check the connection, expand **Settings → Advanced settings** on the plugin's page, choose the Slack account under **Connection / account**, and run a small read under **Test a tool**.
+2. To check the connection, expand **Settings → Advanced settings** on the plugin's page, choose the Slack account in the menu beside **Connection**, and run a small read under **Test a tool**.
 
 Installed plugins and their connected accounts are available to all bots. Start with a read-only request:
 
@@ -40,7 +40,7 @@ By default, when a bot writes a Slack message for you, it puts it in a **Slack m
 
 ## Connect another workspace
 
-Choose **Add Another Account** on the plugin's page, give the account a name, and sign in to the other workspace. Slack apps belong to one workspace, so a different workspace usually needs its own app. The new account starts with your first app's credentials. To use a second app, expand **Settings → Advanced settings** on the plugin's page, choose the new account under **Connection / account**, enter the app's client ID, set the client secret to **Replace** and paste the new secret, then choose **Save and authorize**.
+Choose **Add Another Account** on the plugin's page, give the account a name, and sign in to the other workspace. Slack apps belong to one workspace, so a different workspace usually needs its own app. The new account starts with your first app's credentials. To use a second app, expand **Settings → Advanced settings** on the plugin's page, choose the new account in the menu beside **Connection**, enter the app's client ID, set the client secret to **Replace** and paste the new secret, then choose **Save and authorize**.
 
 ## Fix common problems
 

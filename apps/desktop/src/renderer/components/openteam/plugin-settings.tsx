@@ -30,6 +30,8 @@ import { LoadingOrb } from "../ui/loading-orb";
 import { PluginPageStack } from "./plugins/plugin-page-stack";
 import { InstalledPluginsSummary, InstalledPluginsSummarySkeleton, InstalledPluginsView, MarketplaceView } from "./plugins/marketplace-browse";
 import { openAutomaticPluginSignIn } from "./plugins/plugin-authorization";
+import { PluginUpdateNotice } from "./plugins/plugin-package";
+import { SettingsRowsSkeleton } from "./plugins/plugin-ui";
 
 
 const loadPluginWorkspace = () => import("./plugins/plugin-workspace");
@@ -529,7 +531,8 @@ export function PluginDialog({
             />
           ) : selected ? (
             <PluginDetail
-              advancedSettings={<Suspense fallback={<p className="p-4 text-[13px]">Loading settings…</p>}><PluginWorkspace initialSection="installed" settings={data} refresh={refresh} initialPluginKey={selected.key} /></Suspense>}
+              advancedSettings={<Suspense fallback={<SettingsRowsSkeleton title="Package" rows={3} />}><PluginWorkspace initialSection="installed" settings={data} refresh={refresh} initialPluginKey={selected.key} /></Suspense>}
+              packageNotice={<PluginUpdateNotice pluginKey={selected.key} settings={data} refresh={refresh} />}
               busy={busy}
               data={data}
               key={selected.key}

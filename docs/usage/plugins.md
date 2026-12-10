@@ -94,7 +94,10 @@ More actions are on the same page under **Settings → Advanced settings**:
 | **Reauthorize** | Signs in again, for accounts that sign in through the browser |
 | **Disconnect** | Stops the connection. The sign-in is kept. |
 | **Remove account** | Deletes the account. If it's the plugin's only account, it's reset instead. |
-| **Apply reviewed update** | Installs a new version after you review the changes. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect. |
+| **Export** | Downloads the plugin's files as a ZIP |
+| **Restore** | Goes back to the version installed before the last update, when there is one |
+
+When a newer version of a plugin you added yourself is available, the top of its page shows what changes in it and an **Update to** button. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect.
 
 **Uninstall**, at the top of the plugin's page, removes the plugin and all its accounts.
 

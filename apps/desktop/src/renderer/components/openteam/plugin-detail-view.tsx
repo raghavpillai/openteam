@@ -338,13 +338,31 @@ function DetailAccordion({
   summary,
   onOpenChange,
   open = false,
+  revealOnOpen = false,
 }: {
   children: React.ReactNode;
   summary: React.ReactNode;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
+  /** Scroll the opened content into view when it would land below the fold. */
+  revealOnOpen?: boolean;
 }) {
   const [expanded, setExpanded] = useState(open);
+  const itemRef = useRef<HTMLDivElement>(null);
+  const reveal = () =>
+    window.setTimeout(() => {
+      const item = itemRef.current;
+      const scroller = item?.closest<HTMLElement>(".bot-scrollbar");
+      if (!item || !scroller) return;
+      const itemBox = item.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      const below = itemBox.bottom + 16 - viewport.bottom;
+      if (below <= 0) return;
+      // Show as much as fits, but never push the header out of view.
+      const top = Math.min(below, itemBox.top - viewport.top - 12);
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroller.scrollBy({ top, behavior: reduce ? "auto" : "smooth" });
+    }, 220);
   return (
     <Accordion.Root
       type="single"
@@ -354,10 +372,11 @@ function DetailAccordion({
         const nextOpen = value === "content";
         setExpanded(nextOpen);
         onOpenChange?.(nextOpen);
+        if (nextOpen && revealOnOpen) reveal();
       }}
       className="plugin-management-card overflow-hidden"
     >
-      <Accordion.Item value="content">
+      <Accordion.Item ref={itemRef} value="content">
         <Accordion.Header>
           <Accordion.Trigger className="group flex min-h-[42px] w-full cursor-pointer items-center px-3.5 py-3 text-left text-[13px] font-normal leading-[18px] outline-none transition-colors duration-120 ease-out hover:bg-black/[0.08] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 motion-reduce:transition-none dark:hover:bg-white/[0.08]">
             <span className="flex-1">{summary}</span>
@@ -1240,7 +1259,7 @@ export function PluginDetail({
       </section>
       {install && advancedSettings ? <section className="mt-6">
         <h3 className="mb-2 px-3.5 text-[13px] text-foreground-tertiary">Settings</h3>
-        <DetailAccordion summary="Advanced settings">
+        <DetailAccordion revealOnOpen summary="Advanced settings">
           <div className="border-t border-foreground/10">{advancedSettings}</div>
         </DetailAccordion>
       </section> : null}

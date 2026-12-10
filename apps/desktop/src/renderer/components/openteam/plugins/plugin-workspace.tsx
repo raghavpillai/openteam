@@ -95,107 +95,134 @@ export default function PluginWorkspace({
       </p>
     );
   const hasSkills = packageView ? packageView.definition.skills.length > 0 : installed.hasSkills;
+  const hasAccounts = installed.connections.length > 0;
   const sync = skillSync(packageView?.skillSyncStatus);
-  return (
-    <div>
-      {operation.error || operation.message ? (
-        <div className="px-3.5 pt-3">{operation.feedback}</div>
-      ) : null}
-      <SettingsGroup title="Package">
-        <SettingRow label="Package ID" description="Identifies the exact files installed">
+  const packageGroup = (
+    <SettingsGroup title="Package">
+      {operation.error || operation.message ? <div className="pb-2">{operation.feedback}</div> : null}
+      <SettingRow label="Package ID" description="Identifies the exact files installed">
+        {packageView ? (
+          <>
+            <code className="font-mono text-[12px] text-foreground-secondary" title={packageView.digest}>
+              {packageView.digest.slice(0, 16)}
+            </code>
+            <CopyButton value={packageView.digest} label="Copy package ID" />
+          </>
+        ) : (
+          <Skeleton aria-label="Loading package" className="h-3.5 w-32 rounded-full bg-foreground/[0.08]" />
+        )}
+      </SettingRow>
+      {hasSkills ? (
+        <SettingRow
+          label="Skill files"
+          description={
+            !packageView ? (
+              "Checking your Bots’ computers"
+            ) : packageView.skillSyncStatus === "error" ? (
+              <>
+                Your Bots don’t have this version’s skills yet
+                {packageView.skillSyncError ? (
+                  <span
+                    className="mt-0.5 line-clamp-2 block break-all font-mono text-[11px] text-foreground-tertiary"
+                    title={packageView.skillSyncError}
+                  >
+                    {packageView.skillSyncError}
+                  </span>
+                ) : null}
+              </>
+            ) : packageView.skillSyncStatus === "ready" ? (
+              "Copied to your Bots’ computers"
+            ) : (
+              "Copying to your Bots’ computers"
+            )
+          }
+        >
           {packageView ? (
             <>
-              <code className="font-mono text-[12px] text-foreground-secondary" title={packageView.digest}>
-                {packageView.digest.slice(0, 16)}
-              </code>
-              <CopyButton value={packageView.digest} label="Copy package ID" />
+              <StatusLabel tone={sync.tone}>{sync.label}</StatusLabel>
+              {packageView.skillSyncStatus !== "ready" && (
+                <PluginButton
+                  disabled={operation.busy}
+                  loading={operation.pending === "sync"}
+                  loadingLabel="Retrying…"
+                  onClick={() =>
+                    void operation.run(() => api.syncPluginSkills(), undefined, { key: "sync" })
+                  }
+                >
+                  Retry
+                </PluginButton>
+              )}
             </>
           ) : (
-            <Skeleton aria-label="Loading package" className="h-3.5 w-32 rounded-full bg-foreground/[0.08]" />
+            <Skeleton aria-hidden className="h-3.5 w-16 rounded-full bg-foreground/[0.08]" />
           )}
         </SettingRow>
-        {hasSkills ? (
-          <SettingRow
-            label="Skill files"
-            description={
-              !packageView
-                ? "Checking your Bots’ computers"
-                : (packageView.skillSyncError ??
-                  (packageView.skillSyncStatus === "ready"
-                    ? "Copied to your Bots’ computers"
-                    : "Copying to your Bots’ computers"))
-            }
-          >
-            {packageView ? (
-              <>
-                <StatusLabel tone={sync.tone}>{sync.label}</StatusLabel>
-                {packageView.skillSyncStatus !== "ready" && (
-                  <PluginButton
-                    disabled={operation.busy}
-                    onClick={() =>
-                      void operation.run(() => api.syncPluginSkills(), "Skill files synced.")
-                    }
-                  >
-                    Retry
-                  </PluginButton>
-                )}
-              </>
-            ) : (
-              <Skeleton aria-hidden className="h-3.5 w-16 rounded-full bg-foreground/[0.08]" />
-            )}
-          </SettingRow>
-        ) : null}
-        <SettingRow label="Export package" description="Download this plugin’s files as a ZIP">
+      ) : null}
+      <SettingRow label="Export package" description="Download this plugin’s files as a ZIP">
+        <PluginButton
+          disabled={operation.busy}
+          loading={operation.pending === "export"}
+          loadingLabel="Exporting…"
+          onClick={() => void operation.run(() => downloadPlugin(key), undefined, { refreshAfter: false, key: "export" })}
+        >
+          Export
+        </PluginButton>
+      </SettingRow>
+      {packageView?.hasRollback ? (
+        <SettingRow
+          label="Previous version"
+          description={
+            hasAccounts
+              ? "Go back to the package installed before the last change, then reconnect its accounts"
+              : "Go back to the package installed before the last change"
+          }
+        >
           <PluginButton
             disabled={operation.busy}
-            onClick={() => void operation.run(() => downloadPlugin(key), undefined, { refreshAfter: false })}
+            loading={operation.pending === "restore"}
+            loadingLabel="Restoring…"
+            onClick={() =>
+              void operation.run(
+                () => api.rollbackPlugin(key),
+                hasAccounts ? "Previous version restored. Reconnect its accounts." : "Previous version restored.",
+                { key: "restore" }
+              )
+            }
           >
-            Export
+            Restore
           </PluginButton>
         </SettingRow>
-        {packageView?.hasRollback ? (
-          <SettingRow
-            label="Previous version"
-            description="Go back to the package installed before the last update, then reconnect its accounts"
-          >
-            <PluginButton
-              disabled={operation.busy}
-              onClick={() =>
-                void operation.run(
-                  () => api.rollbackPlugin(key),
-                  "Previous package restored. Reconnect its accounts."
-                )
-              }
-            >
-              Restore
-            </PluginButton>
-          </SettingRow>
-        ) : null}
-      </SettingsGroup>
+      ) : null}
+    </SettingsGroup>
+  );
+  // Account settings are what people open this section for; the package facts apply to every account, so they close it.
+  return (
+    <div>
       {connection ? (
         <Suspense fallback={<SettingsRowsSkeleton title="Connection" rows={3} />}>
-        <ConnectionConfiguration
-          key={`${connection.id}:${installed.packageDigest ?? installed.version}`}
-          connection={connection}
-          settings={settings}
-          refresh={load}
-          accountPicker={
-            installed.connections.length > 1 ? (
-              <PluginSelect
-                label="Connection / account"
-                className={cn(cardFieldClass, "h-7 min-h-7 w-auto max-w-[260px] py-0 text-[12px]")}
-                value={connection.id}
-                onChange={setConnectionId}
-                options={installed.connections.map((entry) => ({
-                  value: entry.id,
-                  label: entry.alias,
-                }))}
-              />
-            ) : null
-          }
-        />
+          <ConnectionConfiguration
+            key={`${connection.id}:${installed.packageDigest ?? installed.version}`}
+            connection={connection}
+            settings={settings}
+            refresh={load}
+            accountPicker={
+              installed.connections.length > 1 ? (
+                <PluginSelect
+                  label="Connection / account"
+                  className={cn(cardFieldClass, "h-7 min-h-7 w-auto max-w-[260px] py-0 text-[12px]")}
+                  value={connection.id}
+                  onChange={setConnectionId}
+                  options={installed.connections.map((entry) => ({
+                    value: entry.id,
+                    label: entry.alias,
+                  }))}
+                />
+              ) : null
+            }
+          />
         </Suspense>
       ) : null}
+      {packageGroup}
     </div>
   );
 }

@@ -5,6 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { cn } from "../../../lib/cn";
 import { Skeleton } from "../../ui/skeleton";
+import { Check, CircleAlert } from "lucide-react";
 
 export const inputClass =
   "w-full min-w-0 min-h-9 rounded-[8px] border border-black/10 bg-[#7777770a] px-3 py-2 text-[13px] outline-none focus:ring-2 focus:ring-blue-500/40 dark:border-white/15";
@@ -180,17 +181,23 @@ export function PluginField({
 }
 export function usePluginOperation(refresh: () => Promise<unknown>) {
   const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<string | null>(null);
+  // The control behind the current message, so a section can show it beside that control.
+  const [source, setSource] = useState<string | null>(null);
   const active = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const run = async (
     action: () => Promise<unknown>,
     success?: string,
-    options: { refreshAfter?: boolean } = {}
+    /** `key` names the control that started the work, so only it shows progress. */
+    options: { refreshAfter?: boolean; key?: string } = {}
   ) => {
     if (active.current) return false;
     active.current = true;
     setBusy(true);
+    setPending(options.key ?? null);
+    setSource(options.key ?? null);
     setError(null);
     setMessage(null);
     try {
@@ -208,10 +215,13 @@ export function usePluginOperation(refresh: () => Promise<unknown>) {
     } finally {
       active.current = false;
       setBusy(false);
+      setPending(null);
     }
   };
   return {
     busy,
+    pending,
+    source,
     error,
     message,
     run,
@@ -220,14 +230,19 @@ export function usePluginOperation(refresh: () => Promise<unknown>) {
         {error && (
           <p
             role="alert"
-            className="rounded-lg bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-300"
+            className="flex items-start gap-2 rounded-[10px] bg-red-500/10 px-3 py-2 text-[12.5px] leading-[18px] text-red-700 dark:text-red-300"
           >
-            {error}
+            <CircleAlert aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+            <span className="min-w-0 break-words">{error}</span>
           </p>
         )}
         {message && (
-          <p role="status" className="text-sm text-green-700 dark:text-green-300">
-            {message}
+          <p
+            role="status"
+            className="flex items-start gap-1.5 text-[12.5px] leading-[18px] text-emerald-700 dark:text-emerald-400"
+          >
+            <Check aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+            <span className="min-w-0">{message}</span>
           </p>
         )}
       </>

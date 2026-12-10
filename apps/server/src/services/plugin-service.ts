@@ -461,7 +461,11 @@ export class PluginService {
       );
       if (!tool) throw new ApiError(404, "plugin_tool_not_found", "Tool not found");
       validateJsonSchema(tool.inputSchema, input.arguments);
-      const result = await this.transport.testConnection(connection, tool.name, input.arguments);
+      const result = await this.transport.testConnection(connection, tool.name, input.arguments).catch((error: unknown) => {
+        // An expired provider grant should prompt plugin sign-in without expiring the OpenTeam session.
+        if (error instanceof OAuthReauthorizationRequiredError) throw new ApiError(409, error.code, error.message);
+        throw error;
+      });
       await this.prisma.pluginActivity.create({
         data: {
           installationId: connection.installationId,

@@ -531,7 +531,7 @@ export function PluginDialog({
             />
           ) : selected ? (
             <PluginDetail
-              advancedSettings={<Suspense fallback={<SettingsRowsSkeleton title="Package" rows={3} />}><PluginWorkspace initialSection="installed" settings={data} refresh={refresh} initialPluginKey={selected.key} /></Suspense>}
+              advancedSettings={<Suspense fallback={<SettingsRowsSkeleton title={selected.connections.length ? "Connection" : "Package"} rows={3} />}><PluginWorkspace initialSection="installed" settings={data} refresh={refresh} initialPluginKey={selected.key} /></Suspense>}
               packageNotice={<PluginUpdateNotice pluginKey={selected.key} settings={data} refresh={refresh} />}
               busy={busy}
               data={data}

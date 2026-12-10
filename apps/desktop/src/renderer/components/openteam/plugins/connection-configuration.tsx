@@ -3,7 +3,7 @@ import type {
   PluginConfigurationInput,
   PluginConfigurationView,
 } from "@openteam/contracts/plugin-management";
-import { Check, Copy, ExternalLink } from "lucide-react";
+import { Check, Copy } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { cn } from "../../../lib/cn";
 import { ButtonPrimitive } from "../../ui/button-primitive";
@@ -20,7 +20,7 @@ import {
   type StatusTone,
 } from "./plugin-ui";
 import { PluginAuthorization, openAutomaticPluginSignIn } from "./plugin-authorization";
-import { pluginAuthorization, pluginProviderSetupSteps, pluginProviderSetupDescription } from "@openteam/product-core/plugin-authorization";
+import { pluginAuthorization } from "@openteam/product-core/plugin-authorization";
 
 export function ConnectionConfiguration({
   connection,
@@ -77,17 +77,19 @@ export function ConnectionConfiguration({
   useEffect(() => {
     void operation.run(load, undefined, { refreshAfter: false });
   }, [load]);
+  // A package that asks for its server URL as a setup field fills the endpoint from it.
+  const urlFromField = config?.fields.some((field) => field.format === "mcp-url") ?? false;
   const save = () =>
     api.savePluginConfiguration(connection.id, {
       values,
       secrets,
-      ...(connection.transport === "http"
+      ...(connection.transport === "http" && !urlFromField
         ? { endpoint }
         : connection.transport === "stdio" && config?.runtime !== "desktop"
-          ? { command, args: JSON.parse(args), cwd }
+          ? { command, args: parseJson("Arguments", args), cwd }
           : {}),
-      ...(headers.trim() ? { headers: JSON.parse(headers) } : {}),
-      ...(env.trim() ? { env: JSON.parse(env) } : {}),
+      ...(headers.trim() ? { headers: parseJson("Request headers", headers) } : {}),
+      ...(env.trim() ? { env: parseJson("Environment values", env) } : {}),
       ...(connection.auth === "oauth" ? { tokenEndpointAuthMethod: authMethod, oauthCallbackMode: callbackMode, oauthLoopbackPort: loopbackPort } : {}),
     });
   const connect = async (reauth = false) => {
@@ -100,9 +102,24 @@ export function ConnectionConfiguration({
     } else await api.connectPlugin(connection.id);
   };
   const status = connectionStatus(connection);
+  // Before provider setup there is nothing to restart or sign in to again.
+  const setUp = connection.configured && connection.setupPhase !== "provider_setup_required";
+  // Restarting only helps a connection that has run: a connected one, or one that failed.
+  const restartable = setUp && (connection.status === "ready" || connection.status === "error");
+  // Same rule as the account row: the first account stays until it is set up.
+  const removable = connection.alias !== "default" || connection.status !== "needs_auth";
   const signIn = connection.auth === "oauth";
+  // Matches the account row's "HTTPS required": this provider can't finish sign-in over plain HTTP.
+  const needsHttps = signIn && resolvedCallbackMode === "manual" && config?.manualCallbackSupported === false;
   const callbackUrl = (resolvedCallbackMode === "manual" ? config?.manualCallbackUrl : config?.callbackUrl) ?? "";
   const field = cardFieldClass;
+  // Results appear beside the control that produced them; account actions report at the top.
+  const elsewhere = ["instructions", "test", "save", "connect"];
+  const feedbackFor = (keys: string[] | null) =>
+    (operation.error || operation.message) &&
+    (keys ? keys.includes(operation.source ?? "") : !elsewhere.includes(operation.source ?? "")) ? (
+      <div className="py-2" aria-live="polite">{operation.feedback}</div>
+    ) : null;
   const monoField = cn(cardFieldClass, "font-mono text-[12px]");
   if (!config)
     return (
@@ -114,7 +131,7 @@ export function ConnectionConfiguration({
   return (
     <>
       <SettingsGroup title={accountPicker ? "Connection" : `Connection · ${connection.alias}`} action={accountPicker}>
-        {operation.error || operation.message ? <div className="pb-2">{operation.feedback}</div> : null}
+        {feedbackFor(null)}
         <PluginAuthorization connection={connection} busy={operation.busy}
           onRetry={(force = false) => void operation.run(async () => {
             const result = await api.authenticatePlugin(connection.id, force);
@@ -130,31 +147,38 @@ export function ConnectionConfiguration({
                 : connection.transport === "stdio"
                   ? "Runs on your Bot computer"
                   : "Connects to the configured server"}
-              {connection.statusMessage ? <span className="mt-0.5 block text-foreground">{connection.statusMessage}</span> : null}
+              {connection.statusMessage ? (
+                <span className="mt-0.5 block text-foreground">{connection.statusMessage}</span>
+              ) : setUp && connection.status !== "ready" && connection.status !== "error" ? (
+                <span className="mt-0.5 block">Connect it from the account row under Accounts.</span>
+              ) : null}
             </>
           }
         >
           <StatusLabel tone={status.tone}>{status.label}</StatusLabel>
         </SettingRow>
-        <SettingRow
+        {restartable && <SettingRow
           label="Tools"
           description={`${connection.tools.length} ${connection.tools.length === 1 ? "tool" : "tools"} · Reconnect to reload them`}
         >
           <PluginButton
             disabled={operation.busy}
+            loading={operation.pending === "restart"}
+            loadingLabel="Restarting…"
             onClick={() =>
               void operation.run(
                 () => api.restartPluginConnection(connection.id),
-                "Connection restarted and tools refreshed."
+                "Connection restarted and tools refreshed.",
+                { key: "restart" }
               )
             }
           >
             Restart / refresh tools
           </PluginButton>
-        </SettingRow>
-        {signIn && (
+        </SettingRow>}
+        {signIn && (connection.status === "ready" || connection.status === "error") && (
           <SettingRow label="Sign in again" description="Use this if the wrong account is connected">
-            <PluginButton disabled={operation.busy} onClick={() => void operation.run(() => connect(true))}>
+            <PluginButton disabled={operation.busy || needsHttps} loading={operation.pending === "reauthorize"} onClick={() => void operation.run(() => connect(true), "Finish signing in in your browser.", { key: "reauthorize" })}>
               Reauthorize
             </PluginButton>
           </SettingRow>
@@ -163,13 +187,14 @@ export function ConnectionConfiguration({
           <SettingRow label="Disconnect" description="Stops the connection. The sign-in is kept.">
             <PluginButton
               disabled={operation.busy}
-              onClick={() => void operation.run(() => api.disconnectPlugin(connection.id), "Disconnected.")}
+              loading={operation.pending === "disconnect"}
+              onClick={() => void operation.run(() => api.disconnectPlugin(connection.id), "Disconnected. Connect again from Accounts.", { key: "disconnect" })}
             >
               Disconnect
             </PluginButton>
           </SettingRow>
         )}
-        <SettingRow label="Remove account" description="Deletes this account and its saved sign-in">
+        {removable && <SettingRow label="Remove account" description="Deletes this account and its saved sign-in">
           {confirmingRemove ? (
             <>
               <PluginButton disabled={operation.busy} onClick={() => setConfirmingRemove(false)}>
@@ -184,43 +209,101 @@ export function ConnectionConfiguration({
               Remove account
             </PluginButton>
           )}
+        </SettingRow>}
+      </SettingsGroup>
+
+      <SettingsGroup title="Instructions">
+        <SettingRow stack label="Instructions for Bots using this connection" description="Up to 500 characters, e.g. “Reply in threads”">
+          <textarea
+            aria-label="Instructions for Bots using this connection"
+            className={field}
+            rows={3}
+            maxLength={500}
+            value={instructions}
+            onChange={(event) => setInstructions(event.target.value)}
+          />
+          <div className="flex justify-end">
+            <PluginButton
+              disabled={operation.busy || instructions === connection.instructions}
+              loading={operation.pending === "instructions"}
+              onClick={() =>
+                void operation.run(
+                  () => api.setMcpInstructions(connection.id, instructions),
+                  "Instructions saved.",
+                  { key: "instructions" }
+                )
+              }
+            >
+              Save instructions
+            </PluginButton>
+          </div>
+          {feedbackFor(["instructions"])}
         </SettingRow>
       </SettingsGroup>
 
-      {config.setup && connection.status !== "ready" && (
-        <SettingsGroup title="Provider setup">
-          <div className="pb-3 text-[12px] leading-[18px]">
-            <p className="font-medium text-[13px]">{config.setup.title}</p>
-            <p className="mt-0.5 text-foreground-secondary">{pluginProviderSetupDescription(connection.pluginKey, config.setup.description)}</p>
-            <ol className="mt-2.5 space-y-1.5">
-              {pluginProviderSetupSteps(connection.pluginKey, resolvedCallbackMode, config.setup.steps).map((step, index) => (
-                <li className="flex gap-2.5" key={step}>
-                  <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-foreground/[0.07] text-[10.5px] tabular-nums text-foreground-secondary">{index + 1}</span>
-                  <span className="min-w-0 pt-px">{step}</span>
-                </li>
-              ))}
-            </ol>
-            {config.setup.documentationUrl && (
-              <a className="mt-2.5 inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400" href={config.setup.documentationUrl} target="_blank" rel="noreferrer">
-                Open provider setup guide <ExternalLink className="size-3" />
-              </a>
+      {connection.tools.length > 0 && (
+        <SettingsGroup title="Test a tool">
+          <SettingRow wide label="Tool" description="Runs it once with this account">
+            <PluginSelect
+              className={field}
+              label="Tool to test"
+              value={testTool}
+              onChange={(value) => {
+                setTestTool(value);
+                setTestResult("");
+              }}
+              options={[
+                { value: "", label: "Choose a tool…" },
+                ...connection.tools.map(tool => ({ value: tool.name, label: tool.name })),
+              ]}
+            />
+          </SettingRow>
+          <SettingRow stack label="Arguments (JSON)">
+            <textarea
+              aria-label="Test arguments (JSON)"
+              className={monoField}
+              rows={3}
+              value={testArgs}
+              onChange={(event) => setTestArgs(event.target.value)}
+            />
+            <div className="flex items-center justify-end gap-2">
+              {connection.status !== "ready" && (
+                <span className="mr-auto text-[12px] text-foreground-tertiary">Connect the account to run tests</span>
+              )}
+              <PluginButton
+                primary
+                disabled={operation.busy || !testTool || connection.status !== "ready"}
+                loading={operation.pending === "test"}
+                loadingLabel="Running…"
+                onClick={() => {
+                  void operation.run(async () => {
+                    const response = await api.testPluginConnection(connection.id, {
+                      toolName: testTool,
+                      arguments: parseJson("Arguments", testArgs),
+                    });
+                    setTestResult(JSON.stringify(response.result, null, 2));
+                  }, undefined, { key: "test" });
+                }}
+              >
+                Run test
+              </PluginButton>
+            </div>
+            {feedbackFor(["test"])}
+            {testResult && (
+              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-[8px] bg-background p-3 font-mono text-[11.5px] leading-[17px] dark:bg-white/[0.06]">
+                {testResult}
+              </pre>
             )}
-            {config.setup.requiredScopes.length > 0 && (
-              <p className="mt-2 break-words text-[11.5px] text-foreground-tertiary">
-                Requested scopes: {config.setup.requiredScopes.join(", ")}
-              </p>
-            )}
-          </div>
+          </SettingRow>
         </SettingsGroup>
       )}
-
       {(signIn || config.fields.length > 0) && (
         <SettingsGroup title={signIn ? "Sign-in" : "Account settings"}>
           {signIn && (
             <SettingRow
               wide
               label="Sign-in callback"
-              description="Automatic uses your HTTPS server callback, or manual callback paste for HTTP. Google needs a Web application client for HTTPS and a Desktop app client for manual paste."
+              description="Automatic uses the server callback on HTTPS and callback paste on HTTP"
             >
               <PluginSelect
                 className={field}
@@ -241,10 +324,10 @@ export function ConnectionConfiguration({
               <input className={field} aria-label="Desktop callback port" type="number" min={0} max={65535} value={loopbackPort} onChange={event => setLoopbackPort(Number(event.target.value))} />
             </SettingRow>
           )}
-          {signIn && resolvedCallbackMode === "manual" && config.manualCallbackSupported === false && (
+          {needsHttps && (
             <p role="status" className="border-t border-foreground/[0.07] py-2.5 text-[12px] text-amber-700 dark:text-amber-400">This provider requires HTTPS. Configure Tailscale Serve or your own HTTPS domain before authorizing.</p>
           )}
-          {signIn && callbackMode !== "desktop" && (
+          {signIn && callbackMode !== "desktop" && !needsHttps && (
             <SettingRow
               wide
               label="OAuth callback URL"
@@ -262,43 +345,17 @@ export function ConnectionConfiguration({
               description={field.helpText}
             >
               {field.secret ? (
-                <div className="grid w-full gap-1.5">
-                  <PluginSelect
-                    className={cardFieldClass}
-                    label={`${field.label} action`}
-                    value={secrets[field.key]?.action ?? "keep"}
-                    onChange={(value) =>
-                      setSecrets({
-                        ...secrets,
-                        [field.key]:
-                          value === "replace"
-                            ? { action: "replace", value: "" }
-                            : { action: value as "keep" | "clear" },
-                      })
-                    }
-                    options={[
-                      { value: "keep", label: config.configuredSecrets.includes(field.key) ? "Keep saved value" : "Not configured" },
-                      { value: "replace", label: "Replace" },
-                      { value: "clear", label: "Clear" },
-                    ]}
-                  />
-                  {secrets[field.key]?.action === "replace" && (
-                    <input
-                      aria-label={field.label}
-                      autoComplete="off"
-                      type="password"
-                      placeholder={field.placeholder}
-                      className={cardFieldClass}
-                      value={(secrets[field.key] as { value: string }).value}
-                      onChange={(event) =>
-                        setSecrets({
-                          ...secrets,
-                          [field.key]: { action: "replace", value: event.target.value },
-                        })
-                      }
-                    />
-                  )}
-                </div>
+                <SecretInput
+                  label={field.label}
+                  placeholder={field.placeholder}
+                  saved={config.configuredSecrets.includes(field.key)}
+                  clearable={!field.required}
+                  value={secrets[field.key]}
+                  onChange={(next) => {
+                    const { [field.key]: _previous, ...rest } = secrets;
+                    setSecrets(next ? { ...rest, [field.key]: next } : rest);
+                  }}
+                />
               ) : field.enum ? (
                 <PluginSelect
                   className={cardFieldClass}
@@ -350,7 +407,7 @@ export function ConnectionConfiguration({
 
       {config.runtime !== "desktop" && (
         <SettingsGroup title="Server">
-          {connection.transport === "http" && (
+          {connection.transport === "http" && !urlFromField && (
             <SettingRow wide label="MCP server URL">
               <input aria-label="MCP server URL" className={monoField} value={endpoint} onChange={(event) => setEndpoint(event.target.value)} />
             </SettingRow>
@@ -411,108 +468,42 @@ export function ConnectionConfiguration({
         </span>
         <PluginButton
           disabled={operation.busy}
+          loading={operation.pending === "save"}
           onClick={() =>
-            void operation.run(save, "Configuration saved. You can finish connecting later.")
+            void operation.run(save, "Configuration saved. You can finish connecting later.", { key: "save" })
           }
         >
           Save configuration
         </PluginButton>
         <PluginButton
           primary
-          disabled={operation.busy}
+          disabled={operation.busy || needsHttps}
+          loading={operation.pending === "connect"}
           onClick={() =>
             void operation.run(
               () => connect(),
-              signIn ? "Finish authorization in your browser." : "Connected and tools refreshed."
+              signIn ? "Finish authorization in your browser." : "Connected and tools refreshed.",
+              { key: "connect" }
             )
           }
         >
-          {signIn ? "Save and authorize" : "Save and connect"}
+          {needsHttps ? "HTTPS required" : signIn ? "Save and authorize" : "Save and connect"}
         </PluginButton>
+        <div className="w-full empty:hidden">{feedbackFor(["save", "connect"])}</div>
       </div>
 
-      <SettingsGroup title="Instructions">
-        <SettingRow stack label="Instructions for Bots using this connection" description="Up to 500 characters, e.g. “Reply in threads”">
-          <textarea
-            aria-label="Instructions for Bots using this connection"
-            className={field}
-            rows={3}
-            maxLength={500}
-            value={instructions}
-            onChange={(event) => setInstructions(event.target.value)}
-          />
-          <div className="flex justify-end">
-            <PluginButton
-              disabled={operation.busy || instructions === connection.instructions}
-              onClick={() =>
-                void operation.run(
-                  () => api.setMcpInstructions(connection.id, instructions),
-                  "Instructions saved."
-                )
-              }
-            >
-              Save instructions
-            </PluginButton>
-          </div>
-        </SettingRow>
-      </SettingsGroup>
-
-      {connection.tools.length > 0 && (
-        <SettingsGroup title="Test a tool">
-          <SettingRow wide label="Tool" description="Runs it once with this account">
-            <PluginSelect
-              className={field}
-              label="Tool to test"
-              value={testTool}
-              onChange={(value) => {
-                setTestTool(value);
-                setTestResult("");
-              }}
-              options={[
-                { value: "", label: "Choose a tool…" },
-                ...connection.tools.map(tool => ({ value: tool.name, label: tool.name })),
-              ]}
-            />
-          </SettingRow>
-          <SettingRow stack label="Arguments (JSON)">
-            <textarea
-              aria-label="Test arguments (JSON)"
-              className={monoField}
-              rows={3}
-              value={testArgs}
-              onChange={(event) => setTestArgs(event.target.value)}
-            />
-            <div className="flex items-center justify-end gap-2">
-              {connection.status !== "ready" && (
-                <span className="mr-auto text-[12px] text-foreground-tertiary">Connect the account to run tests</span>
-              )}
-              <PluginButton
-                primary
-                disabled={operation.busy || !testTool || connection.status !== "ready"}
-                onClick={() => {
-                  void operation.run(async () => {
-                    const response = await api.testPluginConnection(connection.id, {
-                      toolName: testTool,
-                      arguments: JSON.parse(testArgs),
-                    });
-                    setTestResult(JSON.stringify(response.result, null, 2));
-                  });
-                }}
-              >
-                Run test
-              </PluginButton>
-            </div>
-            {testResult && (
-              <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all rounded-[8px] bg-background p-3 font-mono text-[11.5px] leading-[17px] dark:bg-white/[0.06]">
-                {testResult}
-              </pre>
-            )}
-          </SettingRow>
-        </SettingsGroup>
-      )}
     </>
   );
 }
+
+/** Names the field instead of surfacing the parser's message. */
+const parseJson = (label: string, text: string) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`${label} must be valid JSON, with quoted keys and text, like {"key": "value"}.`);
+  }
+};
 
 type ConnectionStatus = { tone: StatusTone; label: string };
 const connectionStatus = (connection: PluginConnectionView): ConnectionStatus =>
@@ -545,5 +536,44 @@ function CopyIconButton({ value, label }: { value: string; label: string }) {
     >
       {copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </ButtonPrimitive>
+  );
+}
+
+type SecretChange = NonNullable<PluginConfigurationInput["secrets"]>[string];
+/** A saved secret is never shown: typing replaces it, and optional ones can be cleared. */
+function SecretInput({
+  label,
+  placeholder,
+  saved,
+  clearable,
+  value,
+  onChange,
+}: {
+  label: string;
+  placeholder?: string | null;
+  saved: boolean;
+  clearable: boolean;
+  value: SecretChange | undefined;
+  onChange: (next: SecretChange | undefined) => void;
+}) {
+  const clearing = value?.action === "clear";
+  return (
+    <div className="flex w-full items-center gap-2">
+      <input
+        aria-label={label}
+        autoComplete="off"
+        type="password"
+        disabled={clearing}
+        placeholder={clearing ? "Cleared when you save" : saved ? "Saved · type to replace" : (placeholder ?? undefined)}
+        className={cn(cardFieldClass, "flex-1 disabled:opacity-60")}
+        value={value?.action === "replace" ? value.value : ""}
+        onChange={(event) => onChange(event.target.value ? { action: "replace", value: event.target.value } : undefined)}
+      />
+      {saved && clearable ? (
+        <PluginButton onClick={() => onChange(clearing ? undefined : { action: "clear" })}>
+          {clearing ? "Undo" : "Clear"}
+        </PluginButton>
+      ) : null}
+    </div>
   );
 }

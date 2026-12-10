@@ -1,10 +1,8 @@
 import type { PluginSettingsView } from "@openteam/contracts";
-import type {
-  PluginManagementView,
-  PluginPackageView,
-} from "@openteam/contracts/plugin-management";
+import type { PluginManagementView } from "@openteam/contracts/plugin-management";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { api } from "../../../client/openteam-api";
+import { usePluginPackage } from "./plugin-package-review";
 const ConnectionConfiguration = lazy(() => import("./connection-configuration").then(module => ({default:module.ConnectionConfiguration})));
 const loadPackageStudio = () => import("./package-studio");
 const PackageStudio = lazy(() => loadPackageStudio().then(module => ({default:module.PackageStudio})));
@@ -26,11 +24,17 @@ export default function PluginWorkspace({
   refresh,
   initialSection = "installed",
   initialPluginKey,
+  updateAvailable,
+  onReviewUpdate,
+  settingsEpoch = 0,
 }: {
   settings: PluginSettingsView;
   refresh: () => Promise<unknown>;
   initialSection?: Section;
   initialPluginKey?: string | null;
+  updateAvailable?: boolean;
+  onReviewUpdate?: () => void;
+  settingsEpoch?: number;
 }) {
   const section = initialSection;
   const [data, setData] = useState<PluginManagementView | null>(null);
@@ -39,31 +43,25 @@ export default function PluginWorkspace({
       ? initialPluginKey!
       : (settings.installs[0]?.pluginKey ?? "")
   );
-  const [packageView, setPackage] = useState<PluginPackageView | null>(null);
+  const installed = settings.installs.find((entry) => entry.pluginKey === key);
+  const { view: packageView, error: packageError, retry } = usePluginPackage(
+    section === "installed" ? key : "", installed?.packageDigest, settingsEpoch, updateAvailable
+  );
   const [connectionId, setConnectionId] = useState("");
   const load = useCallback(async () => {
-    await refresh();
-    setData(await api.pluginManagement());
-  }, [refresh]);
+    try {
+      await refresh();
+      if (section !== "installed") setData(await api.pluginManagement());
+    } catch (error) {
+      if (section === "installed") retry();
+      throw error;
+    }
+  }, [refresh, retry, section]);
   const operation = usePluginOperation(load);
   useEffect(() => {
-    void operation.run(async () => setData(await api.pluginManagement()));
+    if (section !== "installed")
+      void operation.run(async () => setData(await api.pluginManagement()));
   }, []);
-  useEffect(() => {
-    let active = true;
-    setPackage(null);
-    if (key && section === "installed")
-      void api
-        .pluginPackage(key)
-        .then((value) => {
-          if (active) setPackage(value);
-        })
-        .catch(() => undefined);
-    return () => {
-      active = false;
-    };
-  }, [key, settings, section]);
-  const installed = settings.installs.find((entry) => entry.pluginKey === key);
   const connection =
     installed?.connections.find((entry) => entry.id === connectionId) ?? installed?.connections[0];
   const resolvedConnectionId = connection?.id ?? "";
@@ -76,12 +74,12 @@ export default function PluginWorkspace({
       <div className={section === "installed" ? "grid gap-4" : "bot-scrollbar min-h-0 flex-1 overflow-y-auto px-8 pb-8 pt-2 max-sm:px-5"}>
         <Suspense fallback={<p className="text-sm">Loading plugin management…</p>}>
         {operation.feedback}
-        {!data ? (
-          <p className="text-sm">Loading plugin management…</p>
-        ) : section === "develop" ? (
+        {data && section === "develop" ? (
           <PackageStudio data={data} refresh={load} />
-        ) : section === "private" ? (
+        ) : data && section === "private" ? (
           <PrivateSkills data={data} refresh={load} />
+        ) : section !== "installed" ? (
+          <p className="text-sm">Loading plugin management…</p>
         ) : (
           <div className="grid gap-5">
             {installed && (
@@ -94,7 +92,14 @@ export default function PluginWorkspace({
                     Export package
                   </PluginButton>
                 </div>
-                {packageView && (
+                {packageError ? (
+                  <div className="flex flex-wrap items-center gap-2 text-sm" role="alert">
+                    <p>{packageError}</p>
+                    <PluginButton onClick={retry}>Retry loading package</PluginButton>
+                  </div>
+                ) : !packageView ? (
+                  <p className="text-sm text-foreground-secondary" role="status">Loading package…</p>
+                ) : (
                   <details
                     className="animated-disclosure rounded-xl border border-black/10 p-4 dark:border-white/10"
                     open={Boolean(packageView.update || packageView.skillSyncStatus === "error")}
@@ -128,42 +133,21 @@ export default function PluginWorkspace({
                           </PluginButton>
                         </div>
                       )}
-                      {packageView.update && (
-                        <section className="rounded-lg bg-blue-500/10 p-3">
-                          <p className="font-medium">
-                            Available package: {packageView.update.definition.version}
-                          </p>
-                          <ul className="my-2 list-disc pl-5 text-sm">
-                            {packageView.update.changes.map((change) => (
-                              <li key={change}>{change}</li>
-                            ))}
-                          </ul>
-                          <p className="mb-3 text-xs">
-                            Compatible accounts and tool preferences are retained. Removed
-                            connectors lose their accounts. Reconnect after updating to refresh
-                            available tools.
-                          </p>
-                          <PluginButton
-                            primary
-                            disabled={operation.busy}
-                            onClick={() =>
-                              void operation.run(
-                                () => api.updatePlugin(key, packageView.update!.digest),
-                                "Package updated."
-                              )
-                            }
-                          >
-                            Apply reviewed update
-                          </PluginButton>
-                        </section>
+                      {packageView.update && onReviewUpdate && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 p-3">
+                          <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
+                          <PluginButton disabled={operation.busy} onClick={onReviewUpdate}>Review update</PluginButton>
+                        </div>
                       )}
                       {packageView.hasRollback && (
                         <PluginButton
                           disabled={operation.busy}
                           onClick={() =>
                             void operation.run(
-                              () => api.rollbackPlugin(key),
-                              "Previous package restored. Reconnect its accounts."
+                              () => api.rollbackPlugin(key, packageView.digest),
+                              installed.connections.length > 0
+                                ? "Previous package restored. Reconnect its accounts."
+                                : "Previous package restored."
                             )
                           }
                         >

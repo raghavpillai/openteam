@@ -4,8 +4,9 @@ import {
   type PluginManagementView,
   type PluginPackageView,
   type PluginSkillInput,
+  type PluginUpdatesView,
 } from "@openteam/contracts";
-import type { PrismaClient } from "@openteam/db";
+import type { Prisma, PrismaClient } from "@openteam/db";
 import { Effect } from "effect";
 import {
   environmentFields,
@@ -21,7 +22,7 @@ import {
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
 import { parseOpenTeamMarketplace } from "../../plugins/openteam-marketplace";
 import { resolveUpstreamPlugin } from "../../plugins/upstream-package";
-import { serviceEffect, toJson } from "../service-utils";
+import { appendEvent, serviceEffect, toJson } from "../service-utils";
 import { retainPluginEnvironment } from "../process-secrets";
 import {
   canonicalJson,
@@ -33,6 +34,39 @@ import {
 
 export const pluginDigest = (definition: PluginDefinition): string =>
   createHash("sha256").update(canonicalJson(definition)).digest("hex");
+
+const upstreamDownloadRequired = Symbol("upstreamDownloadRequired");
+
+const comparablePackage = (definition: PluginDefinition): PluginDefinition => ({
+  ...definition,
+  sourceRevision: undefined,
+  files: definition.files ?? {},
+  binaryFiles: definition.binaryFiles ?? {},
+});
+
+async function comparePackages(
+  installed: PluginDefinition,
+  candidate?: PluginDefinition,
+  request?: Parameters<typeof resolveUpstreamPlugin>[1]
+) {
+  const digest = pluginDigest(installed);
+  if (!candidate) return { digest, update: null };
+  const definition = await resolveUpstreamPlugin(candidate, request, installed);
+  const candidateDigest = pluginDigest(definition);
+  const sameRepresentation =
+    definition.sourceRevision === installed.sourceRevision &&
+    Boolean(definition.files) === Boolean(installed.files) &&
+    Boolean(definition.binaryFiles) === Boolean(installed.binaryFiles);
+  // Catalog revisions and empty asset maps do not change package contents. Keep exact review digests.
+  const unchanged = candidateDigest === digest || (
+    !sameRepresentation &&
+    pluginDigest(comparablePackage(definition)) === pluginDigest(comparablePackage(installed))
+  );
+  return {
+    digest,
+    update: unchanged ? null : { definition, digest: candidateDigest },
+  };
+}
 
 async function fetchPackageResource(value: string): Promise<{ bytes: Uint8Array; url: string }> {
   let url: URL;
@@ -131,8 +165,12 @@ export class PluginManagement {
       }
     }
     for (const draft of drafts) {
-      const plugin = parsePluginDefinition(draft.definition);
-      plugins.set(plugin.key, plugin);
+      try {
+        const plugin = parsePluginDefinition(draft.definition);
+        plugins.set(plugin.key, plugin);
+      } catch {
+        // A draft from an older schema should not block the rest of the catalog.
+      }
     }
     return [...plugins.values()];
   };
@@ -177,6 +215,13 @@ export class PluginManagement {
       };
     });
 
+  private changeCatalog = <T>(change: (tx: Prisma.TransactionClient) => Promise<T>) =>
+    this.prisma.$transaction(async (tx) => {
+      const result = await change(tx);
+      await appendEvent(tx, "plugin.catalog.changed", null, {});
+      return result;
+    });
+
   private savePreview = async (preview: PackagePreview, sourceUrl?: string, id?: string) => {
     // The preview itself is never merged with live connection credentials.
     const data = {
@@ -185,15 +230,15 @@ export class PluginManagement {
       warnings: toJson(preview.warnings),
       sourceUrl: sourceUrl ?? null,
     };
-    id ??= (
-      await this.prisma.pluginDraft.findFirst({
+    const draft = await this.changeCatalog(async (tx) => {
+      const draftId = id ?? (await tx.pluginDraft.findFirst({
         where: { definition: { path: ["key"], equals: preview.definition.key } },
         select: { id: true },
-      })
-    )?.id;
-    const draft = id
-      ? await this.prisma.pluginDraft.update({ where: { id }, data })
-      : await this.prisma.pluginDraft.create({ data });
+      }))?.id;
+      return draftId
+        ? tx.pluginDraft.update({ where: { id: draftId }, data })
+        : tx.pluginDraft.create({ data });
+    });
     return { ...preview, id: draft.id, digest: pluginDigest(preview.definition) };
   };
   importFiles = (files: Record<string, string>, sourceUrl?: string) =>
@@ -226,7 +271,7 @@ export class PluginManagement {
     });
   deleteDraft = (id: string) =>
     serviceEffect(async () => {
-      await this.prisma.pluginDraft.delete({ where: { id } });
+      await this.changeCatalog((tx) => tx.pluginDraft.delete({ where: { id } }));
       return { deleted: true };
     });
   installDraft = (id: string) =>
@@ -274,6 +319,17 @@ export class PluginManagement {
     }
   }
 
+  private updateCatalogSource(
+    id: string,
+    updatedAt: Date,
+    data: Prisma.PluginSourceUpdateManyMutationInput
+  ) {
+    return this.changeCatalog(async (tx) => {
+      const updated = await tx.pluginSource.updateMany({ where: { id, updatedAt }, data });
+      if (!updated.count) throw new ApiError(409, "plugin_source_changed", "This source changed. Refresh it again.");
+    });
+  }
+
   addSource = (url: string, name?: string) =>
     serviceEffect(async () => {
       const resource = await fetchPackageResource(url);
@@ -281,7 +337,7 @@ export class PluginManagement {
         JSON.parse(new TextDecoder().decode(resource.bytes))
       );
       await this.validateSourceKeys(manifest.plugins);
-      const source = await this.prisma.pluginSource.create({
+      const source = await this.changeCatalog((tx) => tx.pluginSource.create({
         data: {
           url,
           name: name?.trim() || new URL(url).hostname,
@@ -289,7 +345,7 @@ export class PluginManagement {
           status: "ready",
           refreshedAt: new Date(),
         },
-      });
+      }));
       return { id: source.id };
     });
   updateSource = (id: string, url: string, name?: string) =>
@@ -301,16 +357,13 @@ export class PluginManagement {
         JSON.parse(new TextDecoder().decode(resource.bytes))
       );
       await this.validateSourceKeys(manifest.plugins, id);
-      await this.prisma.pluginSource.update({
-        where: { id },
-        data: {
-          url,
-          name: name?.trim() || existing.name,
-          manifest: toJson(manifest),
-          status: "ready",
-          error: null,
-          refreshedAt: new Date(),
-        },
+      await this.updateCatalogSource(id, existing.updatedAt, {
+        url,
+        name: name?.trim() || existing.name,
+        manifest: toJson(manifest),
+        status: "ready",
+        error: null,
+        refreshedAt: new Date(),
       });
       return { id };
     });
@@ -324,19 +377,16 @@ export class PluginManagement {
           JSON.parse(new TextDecoder().decode(resource.bytes))
         );
         await this.validateSourceKeys(manifest.plugins, id);
-        await this.prisma.pluginSource.update({
-          where: { id },
-          data: {
-            manifest: toJson(manifest),
-            status: "ready",
-            error: null,
-            refreshedAt: new Date(),
-          },
+        await this.updateCatalogSource(id, source.updatedAt, {
+          manifest: toJson(manifest),
+          status: "ready",
+          error: null,
+          refreshedAt: new Date(),
         });
         return { refreshed: true, pluginCount: manifest.plugins.length };
       } catch (error) {
-        await this.prisma.pluginSource.update({
-          where: { id },
+        await this.prisma.pluginSource.updateMany({
+          where: { id, updatedAt: source.updatedAt },
           data: {
             status: "error",
             error: error instanceof Error ? error.message.slice(0, 2000) : "Source refresh failed",
@@ -347,7 +397,7 @@ export class PluginManagement {
     });
   deleteSource = (id: string) =>
     serviceEffect(async () => {
-      await this.prisma.pluginSource.delete({ where: { id } });
+      await this.changeCatalog((tx) => tx.pluginSource.delete({ where: { id } }));
       return { deleted: true };
     });
 
@@ -360,31 +410,57 @@ export class PluginManagement {
       throw new ApiError(404, "plugin_not_installed", "Plugin not installed");
     return definition;
   }
+  packageUpdates = () =>
+    serviceEffect(async (): Promise<PluginUpdatesView> => {
+      const installations = await this.prisma.pluginInstallation.findMany({
+        select: { pluginKey: true, manifest: true },
+        orderBy: { pluginKey: "asc" },
+      });
+      const pluginKeys: string[] = [];
+      if (installations.length === 0) return { pluginKeys };
+
+      const catalog = new Map((await this.catalog()).map((plugin) => [plugin.key, plugin]));
+      for (const installation of installations) {
+        const installed = definitionFromManifest(installation.manifest);
+        const candidate = catalog.get(installation.pluginKey);
+        if (!installed || !candidate) continue;
+        try {
+          // Defer downloading newly required pinned assets until the user opens the review.
+          const { update } = await comparePackages(installed, candidate, async () => {
+            throw upstreamDownloadRequired;
+          });
+          if (update) pluginKeys.push(installation.pluginKey);
+        } catch (error) {
+          if (error === upstreamDownloadRequired) pluginKeys.push(installation.pluginKey);
+          // An invalid package should not hide updates for other installations.
+        }
+      }
+      return { pluginKeys };
+    });
+
   package = (key: string) =>
     serviceEffect(async (): Promise<PluginPackageView> => {
       const installation = await this.prisma.pluginInstallation.findUnique({
         where: { pluginKey: key },
       });
-      const definition = await this.installedDefinition(key);
+      const definition = definitionFromManifest(installation?.manifest);
+      if (!installation || !definition)
+        throw new ApiError(404, "plugin_not_installed", "Plugin not installed");
       const candidate = (await this.catalog()).find((plugin) => plugin.key === key);
-      const next = candidate
-        ? await resolveUpstreamPlugin(candidate, fetch, definition)
-        : undefined;
-      const digest = pluginDigest(definition);
+      const { digest, update } = await comparePackages(definition, candidate);
+      const changes = update ? packageChanges(definition, update.definition) : [];
+      if (update && changes.length === 0) {
+        changes.push(update.definition.version === definition.version
+          ? "Change package metadata"
+          : "Change package version");
+      }
       return {
         definition,
         digest,
-        skillSyncStatus: installation?.skillSyncStatus ?? "pending",
-        skillSyncError: installation?.skillSyncError ?? null,
-        hasRollback: Boolean(installation?.previousManifest),
-        update:
-          next && pluginDigest(next) !== digest
-            ? {
-                definition: next,
-                digest: pluginDigest(next),
-                changes: packageChanges(definition, next),
-              }
-            : null,
+        skillSyncStatus: installation.skillSyncStatus,
+        skillSyncError: installation.skillSyncError,
+        hasRollback: Boolean(installation.previousManifest),
+        update: update && { ...update, changes },
       };
     });
   /**
@@ -418,7 +494,10 @@ export class PluginManagement {
         const current = definitionFromManifest(installation.manifest);
         if (!current || !newerVersion(next.version, current.version)) continue;
         try {
-          await Effect.runPromise(this.update(installation.pluginKey, pluginDigest(next), false, true));
+          await Effect.runPromise(this.update(installation.pluginKey, pluginDigest(next), {
+            automatic: true,
+            installedDigest: pluginDigest(current),
+          }));
           updated.push({
             key: installation.pluginKey,
             from: current.version,
@@ -434,21 +513,33 @@ export class PluginManagement {
       return updated;
     });
 
-  update = (key: string, digest: string, rollback = false, automatic = false) =>
+  update = (key: string, digest: string, options: {
+    rollback?: boolean;
+    automatic?: boolean;
+    installedDigest?: string;
+  } = {}) =>
     serviceEffect(async () => {
+      const { rollback, automatic, installedDigest } = options;
       const installation = await this.prisma.pluginInstallation.findUnique({
         where: { pluginKey: key },
         include: { connections: true },
       });
       if (!installation) throw new ApiError(404, "plugin_not_installed", "Plugin not installed");
+      const previous = definitionFromManifest(installation.manifest);
+      if (!previous) throw new ApiError(409, "plugin_manifest_invalid", "Plugin package is invalid");
+      const currentDigest = pluginDigest(previous);
+      // Retrying a completed update must preserve the previous snapshot and current accounts.
+      if (!rollback && digest === currentDigest) return { updated: true, version: previous.version };
+      if (installedDigest !== undefined && installedDigest !== currentDigest)
+        throw new ApiError(409, "plugin_update_conflict", "This installation changed; review the update again");
       const candidate = rollback
         ? definitionFromManifest(installation.previousManifest)
         : (await this.catalog()).find((plugin) => plugin.key === key);
       if (!candidate)
         throw new ApiError(404, "plugin_update_missing", "Package update is unavailable");
-      const previous = definitionFromManifest(installation.manifest)!;
       const next = await resolveUpstreamPlugin(candidate, fetch, previous);
-      if (!rollback && pluginDigest(next) !== digest)
+      const nextDigest = pluginDigest(next);
+      if (!rollback && nextDigest !== digest)
         throw new ApiError(
           409,
           "plugin_update_changed",
@@ -469,7 +560,11 @@ export class PluginManagement {
       await this.prisma.$transaction(async (tx) => {
         // The UI review is tied to this installed snapshot as well as the candidate digest.
         const locked = await tx.pluginInstallation.updateMany({
-          where: { id: installation.id, updatedAt: installation.updatedAt },
+          where: {
+            id: installation.id,
+            updatedAt: installation.updatedAt,
+            manifest: { equals: toJson(installation.manifest) },
+          },
           data: {
             manifest: toJson(next),
             previousManifest: toJson(installation.manifest),
@@ -477,7 +572,7 @@ export class PluginManagement {
             name: next.name,
             description: next.description,
             publisher: next.publisher,
-            sourceDigest: pluginDigest(next),
+            sourceDigest: nextDigest,
             skillSyncStatus: "pending",
             skillSyncError: null,
           },
@@ -606,6 +701,7 @@ export class PluginManagement {
             summary: `${rollback ? "Restored" : "Updated"} ${next.name} ${next.version}${automatic ? " with OpenTeam" : ""}`,
           },
         });
+        await appendEvent(tx, "plugin.catalog.changed", installation.id, { pluginKey: key });
       });
       await this.sync();
       return { updated: true, version: next.version };

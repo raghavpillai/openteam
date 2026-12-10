@@ -87,6 +87,26 @@ async function inputScenario() {
   draw();
   await pause(200);
   editor().focus();
+  for (const [pasted, expected] of [
+    ["A copied message.\n\n\n\n", "A copied message."],
+    ["  First paragraph.\r\n\r\nSecond paragraph.\r\n\t \r\n", "  First paragraph.\n\nSecond paragraph."],
+    ["Text with a trailing space ", "Text with a trailing space "],
+    ["\n\n", "\n\n"],
+  ]) {
+    // Let Chromium build the expected markup for each line and its whitespace.
+    document.execCommand("insertText", false, expected);
+    const expectedMarkup = editor().innerHTML;
+    document.execCommand("undo");
+    await pause(50);
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", pasted);
+    editor().dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData }));
+    check(editor().innerHTML === expectedMarkup, `Unexpected pasted text: ${JSON.stringify(editor().innerText)}`);
+    document.execCommand("undo");
+    await pause(50);
+    check(!editor().innerText, "Undo did not clear the pasted text");
+  }
+  reports.push("paste drops trailing blank lines, preserves paragraphs and indentation, and supports undo");
   for (const value of ["First", "Second", "Third"]) {
     await type(value);
     enter();

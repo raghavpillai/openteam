@@ -83,6 +83,18 @@ openTeamClient.listenForEvents = async (_after, handlers, signal) => {
 Object.assign(api, {
   bootstrap: async () => bootstrap(),
   rootSettings: async () => ({ valid: true, settings: { sidebarPreferences: emptySidebarPreferences() } }),
+  createBot: async ({ name }: { name: string }) => {
+    const bot = { ...original.bots[0]!, id: "bot-new", dmChannelId: "channel-new", name };
+    original.bots.push(bot);
+    original.channels.push({
+      ...channel,
+      id: bot.dmChannelId,
+      name,
+      members: [{ ...channel.members[0]!, botId: bot.id }],
+    });
+    cursor++;
+    return bot;
+  },
   updateSidebarPreferences: async (value: unknown) => value,
   activeAgent: async () => ({ activeAgentId: null }),
   setActiveAgent: async () => ({}),

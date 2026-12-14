@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createPrismaClient } from "@openteam/db";
@@ -77,6 +77,39 @@ test.skipIf(!url)("watching recovers lost notifications and stops reconciliation
     await store.stopWatching();
     await db.bot.deleteMany({ where: { id: botId } });
     await db.$disconnect();
+    await rm(root, { recursive: true, force: true });
+  }
+}, 15_000);
+
+// Root can read every folder, so only an ordinary user sees the permission error.
+test.skipIf(!url || process.getuid?.() === 0)("a plugin's private account folder does not turn off watching", async () => {
+  const db = createPrismaClient(url!);
+  const root = await mkdtemp(join(tmpdir(), "watcher-private-folder-"));
+  const botId = crypto.randomUUID();
+  const store = new AgentDataStore(db, { root: join(root, "data"), workspaceRoot: root });
+  const account = join(root, "data/plugin-runtimes/accounts/signal");
+  const settingsPath = join(store.botDirectory(botId), "settings.json");
+  try {
+    await db.bot.create({ data: { id: botId, name: "Private folder", status: "active", defaultDirectory: root } });
+    await store.initializeBot(botId);
+    await mkdir(account, { recursive: true });
+    await chmod(account, 0o000);
+    await store.startWatching();
+    // With native notifications lost, only the backup scan can find this edit.
+    (store as unknown as { watcher: { removeAllListeners(event: string): void } }).watcher.removeAllListeners("all");
+    await atomicWrite(settingsPath, jsonFile({ notifyOnAgentUpdates: false }));
+    const deadline = Date.now() + 2500;
+    let enabled = true;
+    while (enabled && Date.now() < deadline) {
+      await Bun.sleep(25);
+      enabled = (await db.bot.findUniqueOrThrow({ where: { id: botId } })).notificationsEnabled;
+    }
+    expect(enabled).toBe(false);
+  } finally {
+    await store.stopWatching();
+    await db.bot.deleteMany({ where: { id: botId } });
+    await db.$disconnect();
+    await chmod(account, 0o700);
     await rm(root, { recursive: true, force: true });
   }
 }, 15_000);

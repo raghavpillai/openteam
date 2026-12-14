@@ -52,7 +52,7 @@ import type { ComputerInferenceRequest } from "@openteam/contracts/service-proto
 import { Prisma, type PrismaClient } from "@openteam/db";
 import { type FSWatcher, watch } from "chokidar";
 import { attachmentStorageName } from "./attachment-context";
-import { snapshotWatchedFiles } from "./file-watch-snapshot";
+import { inWatchedRoot, snapshotWatchedFiles } from "./file-watch-snapshot";
 import {
   automationDefinitionDigest,
   deleteAutomationFolder,
@@ -1518,12 +1518,10 @@ export class AgentDataStore {
       let snapshot = await snapshotWatchedFiles(this.root, privateRuntimePath);
       this.watcher = watch(this.root, {
         ignoreInitial: true,
-        // The root-owned computer runtime maintains these private projections.
-        // AgentDataStore never imports them, so recursive watches only create
-        // permission errors for the unprivileged server process.
         ignored: [
-          { path: join(this.root, "agent-transcripts"), recursive: true },
-          { path: join(this.root, "transcript-publish"), recursive: true },
+          // The computer and its plugins keep private files in the other folders.
+          // One this process cannot read would stop the whole watch.
+          (path) => !inWatchedRoot(this.root, path),
           // Ignore these before Chokidar creates an fs.watch handle. The
           // computer's SQLite snapshots can create and remove `-journal`
           // sidecars quickly enough for Bun on Docker shared volumes to return

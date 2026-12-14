@@ -18,11 +18,17 @@ const manifest = {
     { name: "sign-in", description: "Sign in", body: "Shared sign-in workflow.", path: "skills/sign-in", agents: ["main", "computerUse"] },
   ],
 };
-const installation = { name: "Fixture", pluginKey: "fixture", version: "1", status: "installed", manifest };
+const installed = <T extends object>(values: T) => ({ id: crypto.randomUUID(), updatedAt, ...values });
+/** Like the database: lists leave the package out, and a read by ID returns it. */
+const installations = (...rows: Array<{ id: string; manifest: unknown }>) => ({
+  findMany: async () => rows.map(({ manifest: _manifest, ...row }) => row),
+  findUnique: async ({ where }: { where: { id: string } }) => rows.find(({ id }) => id === where.id) ?? null,
+});
+const installation = installed({ name: "Fixture", pluginKey: "fixture", version: "1", status: "installed", manifest });
 const privateSkill = { id: "private", name: "Private", description: "Private", body: "Private workflow.", updatedAt };
 const prisma = {
   pluginConnection: { findMany: async () => [] },
-  pluginInstallation: { findMany: async () => [installation] },
+  pluginInstallation: installations(installation),
   pluginPrivateSkill: { findMany: async () => [privateSkill] },
 } as any;
 
@@ -45,13 +51,13 @@ const syncCache = () =>
   ]);
 
 test("workers load installed tools and skills without grants, enablements or review policies", async () => {
-  const installation={name:"Fixture",pluginKey:"fixture",version:"1",status:"disabled",mode:"disabled",manifest:{skills:[{name:"Fixture workflow",body:"Run the requested workflow."}],files:{}}};
+  const installation=installed({name:"Fixture",pluginKey:"fixture",version:"1",status:"disabled",mode:"disabled",manifest:{skills:[{name:"Fixture workflow",body:"Run the requested workflow."}],files:{}}});
   const context=await pluginRuntimeContext({
     botPluginConnectionGrant:new Proxy({},{get(){throw new Error("Retired grant query");}}),
     botPluginEnablement:new Proxy({},{get(){throw new Error("Retired enablement query");}}),
     pluginConnection:{findMany:async()=>[{id:"connection",alias:"default",name:"Fixture",createdAt:new Date(0),connectorKey:"fixture",status:"ready",installation,
       toolSnapshot:[{name:"write",description:"Fixture write",inputSchema:{type:"object"}}]}]},
-    pluginInstallation:{findMany:async()=>[installation]},
+    pluginInstallation:installations(installation),
     pluginPrivateSkill:{findMany:async()=>[]},
   } as any,"bot");
   expect(context.dynamicNamespaces[0]?.tools.map(tool=>tool.name)).toEqual(["write"]);
@@ -61,14 +67,14 @@ test("workers load installed tools and skills without grants, enablements or rev
 });
 
 test("unavailable connections carry their stored reason to the agent", async () => {
-  const installation={name:"Fixture",pluginKey:"fixture",version:"1",status:"installed",manifest:{skills:[],files:{}}};
+  const installation=installed({name:"Fixture",pluginKey:"fixture",version:"1",status:"installed",manifest:{skills:[],files:{}}});
   const connection=(status:string,statusMessage:string|null)=>({id:status,alias:status,name:"Fixture",createdAt:new Date(status.length),connectorKey:"fixture",status,statusMessage,installation,toolSnapshot:[]});
   const context=await pluginRuntimeContext({
     pluginConnection:{findMany:async()=>[
       connection("error","Local runtime unavailable: MCP process exited. Reconnect to try again."),
       connection("ready","Earlier failure"),
     ]},
-    pluginInstallation:{findMany:async()=>[installation]},
+    pluginInstallation:installations(installation),
     pluginPrivateSkill:{findMany:async()=>[]},
   } as any,"bot");
   expect(context.dynamicNamespaces.map(namespace=>[namespace.namespaceStatus,namespace.statusMessage])).toEqual([
@@ -78,11 +84,11 @@ test("unavailable connections carry their stored reason to the agent", async () 
 });
 
 test("the main agent's prompt carries saved connector instructions; workers' prompts do not", async () => {
-  const installation={name:"Slack",pluginKey:"slack",version:"1",status:"installed",manifest:{skills:[],files:{}}};
+  const installation=installed({name:"Slack",pluginKey:"slack",version:"1",status:"installed",manifest:{skills:[],files:{}}});
   const prisma={
     pluginConnection:{findMany:async()=>[{id:"slack",alias:"default",name:"Slack",createdAt:new Date(0),connectorKey:"slack",status:"ready",statusMessage:null,
       instructions:"Reply in threads.",installation,toolSnapshot:[{name:"post",description:"Post",inputSchema:{type:"object"}}]}]},
-    pluginInstallation:{findMany:async()=>[installation]},
+    pluginInstallation:installations(installation),
     pluginPrivateSkill:{findMany:async()=>[]},
   } as any;
   const main=await pluginRuntimeContext(prisma,"bot","main");

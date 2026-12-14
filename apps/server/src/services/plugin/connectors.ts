@@ -2,7 +2,7 @@ import {deliverExternalFiles, type ExternalFile} from "./external-files";
 import {createHash} from "node:crypto";
 import { ApiError } from "@openteam/contracts";
 import type { PrismaClient } from "@openteam/db";
-import type { AgentDataStore } from "@openteam/messaging";
+import { WITHOUT_PLUGIN_PACKAGE, type AgentDataStore } from "@openteam/messaging";
 import { Effect } from "effect";
 import type { McpHttpClientManager } from "../../plugins/mcp-client-manager";
 import { toJson } from "../service-utils";
@@ -42,7 +42,7 @@ export class PluginConnectors {
     );
     const normalized = input.connector.trim().toLowerCase().replaceAll("_", "-");
     const connections = await this.prisma.pluginConnection.findMany({
-      where: { installation: { status: "installed" } }, include: { installation: true },
+      where: { installation: { status: "installed" } }, include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     const match = connections.find(connection =>
       [connection.connectorKey, connection.installation.pluginKey]
@@ -101,7 +101,7 @@ export class PluginConnectors {
     const normalized = normalizedConnectorKey(platform);
     const connections = await this.prisma.pluginConnection.findMany({
       where: { status: "ready", installation: { status: "installed" } },
-      include: { installation: true }, orderBy: { createdAt: "asc" },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE }, orderBy: { createdAt: "asc" },
     });
     const matches = connections.filter(candidate =>
       [candidate.connectorKey, candidate.installation.pluginKey, candidate.id]

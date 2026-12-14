@@ -15,7 +15,7 @@ import { connectionNamespaces } from "@openteam/plugin-sdk";
 import type { ConfigurePluginConnectionInput, PluginTestInput, RunOrigin } from "@openteam/contracts";
 import { ApiError } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
-import type { AgentDataStore } from "@openteam/messaging";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifest, withPluginManifests, type AgentDataStore } from "@openteam/messaging";
 import { Effect, Either } from "effect";
 import { McpHttpClientManager } from "../plugins/mcp-client-manager";
 import { OAuthReauthorizationRequiredError } from "../plugins/packaged-oauth";
@@ -415,7 +415,7 @@ export class PluginService {
     }
     if (!args.server_id) return args;
     if (typeof args.server_id !== "string") throw new ApiError(400, "server_id_invalid", "server_id must be a string");
-    const connections = await this.prisma.pluginConnection.findMany({ include: { installation: true } });
+    const connections = await this.prisma.pluginConnection.findMany({ include: { installation: WITHOUT_PLUGIN_PACKAGE } });
     const namespaces = connectionNamespaces(connections);
     const matches = connections.filter(c => c.id === args.server_id || namespaces.get(c.id) === args.server_id || c.installation.pluginKey === args.server_id);
     if (!matches.length) throw new ApiError(404, "connection_not_found", `No installed MCP server "${args.server_id}". Run GetMcpServerStatus to list every server with its identifier.`);
@@ -1243,11 +1243,7 @@ export class PluginService {
           "Account alias must be 2–80 letters, numbers, spaces, dots, dashes, or underscores"
         );
       }
-      const source = await this.prisma.pluginConnection.findUnique({
-        where: { id: connectionId },
-        include: { installation: true },
-      });
-      if (!source) throw new ApiError(404, "connection_not_found", "Connection not found");
+      const source = await this.connectionOrThrow(connectionId);
       if (reviewedAccountId) {
         const prior = await this.prisma.pluginConnection.findUnique({ where: { id: reviewedAccountId } });
         if (prior) {
@@ -1485,10 +1481,10 @@ export class PluginService {
   private connectionOrThrow = async (connectionId: string) => {
     const connection = await this.prisma.pluginConnection.findUnique({
       where: { id: connectionId },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     if (!connection) throw new ApiError(404, "connection_not_found", "Connection not found");
-    return connection;
+    return withPluginManifest(this.prisma, connection);
   };
 
   private httpOptions(connection: {
@@ -1519,7 +1515,7 @@ export class PluginService {
       await tx.$queryRaw`SELECT id FROM "PluginConnection" WHERE id = ${connection.id}::uuid FOR UPDATE`;
       const current = await tx.pluginConnection.findUnique({
         where: { id: connection.id },
-        include: { installation: true },
+        include: { installation: WITHOUT_PLUGIN_PACKAGE },
       });
       if (!current || current.runtimeGeneration !== connection.runtimeGeneration ||
         (expectedUpdatedAt && current.updatedAt.getTime() !== expectedUpdatedAt.getTime())
@@ -1623,8 +1619,8 @@ export class PluginService {
         installation: { status: "installed" },
         OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: checkedBefore } }],
       },
-      include: { installation: true },
-    });
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
+    }).then((rows) => withPluginManifests(this.prisma, rows));
     await Promise.all(connections.map(async (connection) => {
       if (!connection.endpoint || deviceLinkDefinition(connection)) return;
       // Claim this account's check first, so concurrent refreshes list it once.
@@ -1682,8 +1678,8 @@ export class PluginService {
             },
           ],
         },
-        include: { installation: true },
-      });
+        include: { installation: WITHOUT_PLUGIN_PACKAGE },
+      }).then((rows) => withPluginManifests(this.prisma, rows));
       for (const connection of connections) {
         // Native discovery authenticates and may open a consent prompt. A background
         // health check must not request access after the user locks the provider.

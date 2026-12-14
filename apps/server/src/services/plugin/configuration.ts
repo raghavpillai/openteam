@@ -5,6 +5,7 @@ import {
   type PluginConfigurationView,
 } from "@openteam/contracts";
 import type { Prisma, PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifest } from "@openteam/messaging";
 import {
   applySecretEdits,
   assertComputerMcpRuntime,
@@ -60,11 +61,12 @@ export class PluginConfiguration {
   ) {}
 
   private async connection(id: string) {
-    const connection = await this.prisma.pluginConnection.findUnique({
+    const row = await this.prisma.pluginConnection.findUnique({
       where: { id },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
-    if (!connection) throw new ApiError(404, "connection_not_found", "Connection not found");
+    if (!row) throw new ApiError(404, "connection_not_found", "Connection not found");
+    const connection = await withPluginManifest(this.prisma, row);
     const plugin = definitionFromManifest(connection.installation.manifest);
     const connector = plugin?.connections.find((entry) => entry.key === connection.connectorKey);
     const declared = plugin ? fieldsForConnector(plugin, connection.connectorKey) : [];

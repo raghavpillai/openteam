@@ -36,7 +36,7 @@ function fixture() {
     id: crypto.randomUUID(), installationId: crypto.randomUUID(), connectorKey: "device", name: "Device", alias: "default",
     transport: "stdio", authType: "none", endpoint: null, runtimeGeneration: 0, configuration: { command: "synthetic-no-process" },
     credentials: {}, status: "disconnected", statusMessage: null, connectedAt: null, toolSnapshot: [],
-    updatedAt: new Date(), createdAt: new Date(), installation: { pluginKey: manifest.key, status: "installed", manifest },
+    updatedAt: new Date(), createdAt: new Date(), installation: { id: crypto.randomUUID(), updatedAt: new Date(), pluginKey: manifest.key, status: "installed", manifest },
   };
   const writes: any[] = [];
   const events: any[] = [];

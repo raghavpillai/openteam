@@ -9,7 +9,6 @@ import type {
   PluginInstallView,
   PluginSettingsView,
 } from "@openteam/contracts";
-import { createHash } from "node:crypto";
 import {
   ApiError,
   PLUGIN_BOT_ACCESS_PAGE_SIZE,
@@ -18,12 +17,12 @@ import {
   PLUGIN_CONNECTION_STATUS_MAX_IDS,
 } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifests, withPluginPackages } from "@openteam/messaging";
 import type { PluginDefinition } from "@openteam/plugin-sdk";
 import { loadConnectionNamespaces } from "./namespaces";
 import { serviceEffect } from "../service-utils";
 import {
   catalogView,
-  canonicalJson,
   connectionConfigured,
   connectionSetupPhase,
   connectionCallbackMode,
@@ -51,8 +50,9 @@ export class PluginQueries {
         this.catalog(),
         this.prisma.pluginInstallation.findMany({
           include: { connections: true },
+          ...WITHOUT_PLUGIN_PACKAGE,
           orderBy: { installedAt: "desc" },
-        }),
+        }).then((rows) => withPluginPackages(this.prisma, rows)),
         this.prisma.bot.count({ where: { status: { not: "archived" } } }),
         this.prisma.pluginActivity.findMany({
           include: { installation: { select: { pluginKey: true } } },
@@ -69,9 +69,7 @@ export class PluginQueries {
         catalog: catalog.map((plugin) => catalogView(plugin, installedKeys.has(plugin.key))),
         installs: installs.map(
           (install): PluginInstallView => ({
-            packageDigest: createHash("sha256")
-              .update(canonicalJson(install.manifest))
-              .digest("hex"),
+            packageDigest: install.digest,
             catalog: definitionFromManifest(install.manifest)
               ? catalogView(definitionFromManifest(install.manifest)!, true)
               : undefined,
@@ -308,16 +306,17 @@ export class PluginQueries {
         status: { in: ["ready", "needs_auth", "error"] },
         installation: { status: "installed" },
       },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
       orderBy: { createdAt: "asc" },
-    });
+    }).then((rows) => withPluginManifests(this.prisma, rows));
     return pluginDynamicNamespaces(connections, await loadConnectionNamespaces(this.prisma));
   };
 
   skillInstructions = async (botId: string): Promise<string> => {
     const installations = await this.prisma.pluginInstallation.findMany({
       where: { status: "installed" },
-    });
+      ...WITHOUT_PLUGIN_PACKAGE,
+    }).then((rows) => withPluginPackages(this.prisma, rows));
     const sections = installations.flatMap((installation) => {
       const plugin = definitionFromManifest(installation.manifest);
       return (plugin?.skills ?? []).map(
@@ -343,7 +342,8 @@ export class PluginQueries {
         this.dynamicNamespaces(botId),
         this.prisma.pluginInstallation.findMany({
           where: { status: "installed" },
-        }),
+          ...WITHOUT_PLUGIN_PACKAGE,
+        }).then((rows) => withPluginPackages(this.prisma, rows)),
         this.prisma.pluginPrivateSkill.findMany({
           where: { enabledBotIds: { array_contains: [botId] } },
         }),

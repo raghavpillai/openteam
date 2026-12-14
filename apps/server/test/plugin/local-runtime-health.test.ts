@@ -7,10 +7,10 @@ test("background MCP health observes processes and resumes stopped connections o
   const resumed: string[] = [], paths: string[] = [];
   let connection = {
     id: crypto.randomUUID(), transport: "stdio", status: "error", configuration: {}, statusMessage: "Local runtime unavailable: startup timed out",
-    updatedAt: new Date(), toolSnapshot: [] as unknown[], installation: { status: "installed" },
+    updatedAt: new Date(), toolSnapshot: [] as unknown[], installation: { id: crypto.randomUUID(), updatedAt: new Date(), status: "installed" },
   };
   const touch = (data: Partial<typeof connection>) => { connection = { ...connection, ...data, updatedAt: new Date(connection.updatedAt.getTime() + 1) }; };
-  const prisma = { pluginConnection: {
+  const prisma = { pluginInstallation: { findUnique: async () => ({ manifest: {} }) }, pluginConnection: {
     findMany: async () => [structuredClone(connection)],
     findUnique: async () => structuredClone(connection),
     updateMany: async ({ data }: { data: Partial<typeof connection> }) => { writes++; touch(data); return { count: 1 }; },

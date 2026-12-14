@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { createServer, type AddressInfo } from "node:net";
+import { createConnection, createServer, type AddressInfo, type Socket } from "node:net";
 import { randomBytes } from "node:crypto";
 import { Duplex } from "node:stream";
 import { BrowserNetworkService, type NetworkConnection, type NetworkStore } from "../src/services/browser-network-service";
 import type { MachineService } from "../src/services/machine-service";
 import { BrowserNetworkClient } from "@openteam/plugin-sdk/browser-network/client";
-import { encodeFrame, FrameType, NETWORK_PROTOCOL, type NetworkSettings } from "@openteam/plugin-sdk/browser-network/protocol";
+import { createBrowserProxy } from "@openteam/plugin-sdk/browser-network/socks";
+import { encodeFrame, FrameType, MAX_STREAMS, NETWORK_PROTOCOL, RESERVED_STREAMS, type NetworkSettings } from "@openteam/plugin-sdk/browser-network/protocol";
 import type { NetworkDiagnostic } from "@openteam/plugin-sdk/browser-network/diagnostics";
 
 const cleanup: Array<() => unknown> = [];
@@ -189,6 +190,29 @@ describe("ranked browser connections", () => {
 });
 
 describe("connected device browser network", () => {
+  test("applications filling the device tunnel leave room for DNS and health checks", async () => {
+    const f = await fixture();
+    f.device("home");
+    await f.select("home");
+    const proxy = createBrowserProxy((_host, _port, signal) => f.computer.open("desktop-only.example", 443, signal),
+      MAX_STREAMS - RESERVED_STREAMS, undefined, { waitMs: 50 });
+    const port = await proxy.listen(0);
+    const sockets: Socket[] = [];
+    cleanup.push(async () => { for (const socket of sockets) socket.destroy(); await proxy.close(); });
+    // Batches stay under the device's own limit on simultaneous dials.
+    const replies: number[] = [];
+    for (let batch = 0; batch < 8; batch++) replies.push(...await Promise.all(Array.from({ length: 8 }, () => new Promise<number>((resolve) => {
+      const socket = createConnection({ host: "127.0.0.1", port });
+      sockets.push(socket);
+      let bytes = Buffer.alloc(0);
+      socket.on("error", () => {});
+      socket.on("data", (chunk) => { bytes = Buffer.concat([bytes, chunk]); if (bytes.length >= 12) resolve(bytes[3]!); });
+      socket.write(Buffer.from([5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1, 1, 187]));
+    }))));
+    expect(replies.filter((code) => code === 0)).toHaveLength(MAX_STREAMS - RESERVED_STREAMS);
+    expect((await roundTrip(f.computer, Buffer.from("health check"))).toString()).toBe("health check");
+  });
+
   test("streams large binary uploads/downloads with half-close and concurrent connections through the device", async () => {
     const f = await fixture();
     f.device("home");

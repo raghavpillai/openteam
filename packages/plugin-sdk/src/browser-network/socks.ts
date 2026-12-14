@@ -4,21 +4,27 @@ import ipaddr from "ipaddr.js";
 import { networkErrorCode, type NetworkDiagnosticSink } from "./diagnostics";
 
 const CONNECT_TIMEOUT_MS = 30_000;
+// tun2socks drops a half-closed connection after 60 s without telling this side, because
+// its FIN was already sent. From then on nobody can read the response, but the socket
+// would keep its slot for as long as the remote server stays open.
+const HALF_CLOSED_TIMEOUT_MS = 60_000;
 
 /** Loopback-only SOCKS5 CONNECT gateway. It never chooses or falls back to a route. */
 export function createBrowserProxy(
   open: (host: string, port: number, signal: AbortSignal) => Promise<Duplex>,
-  limit = 80,
+  limit: number | (() => number) = 80,
   diagnostic?: NetworkDiagnosticSink,
-  { maxPending = 32, waitMs = 2_000 } = {}
+  { maxPending = 32, waitMs = 2_000, halfClosedMs = HALF_CLOSED_TIMEOUT_MS } = {}
 ) {
   const clients = new Set<Socket>();
   const active = new Set<Socket>();
   const waiting = new Map<Socket, () => void>();
+  const capacity = typeof limit === "number" ? () => limit : limit;
   let sequence = 0;
   let closing = false;
+  let heldBackAt = -Infinity;
   const startNext = () => {
-    if (closing || active.size >= limit) return;
+    if (closing || active.size >= capacity()) return;
     for (const [client, start] of waiting) {
       waiting.delete(client);
       if (client.destroyed) continue;
@@ -29,10 +35,11 @@ export function createBrowserProxy(
   const server = createServer({ allowHalfOpen: true }, (client) => {
     const connectionId = ++sequence;
     const atCapacity = () => diagnostic?.({
-      event: "proxy_capacity", connectionId, activeConnections: active.size, limit,
+      event: "proxy_capacity", connectionId, activeConnections: active.size, limit: capacity(),
     });
     // Include sockets that haven't finished their greeting in the total bound.
-    if (closing || clients.size >= limit + maxPending) {
+    if (closing || clients.size >= capacity() + maxPending) {
+      heldBackAt = performance.now();
       if (!closing) atCapacity();
       client.destroy();
       return;
@@ -62,6 +69,7 @@ export function createBrowserProxy(
     // valid request body has ended while its upstream is still being opened.
     client.once("end", () => {
       if (!upstream && !busy) client.destroy();
+      else deadline(halfClosedMs);
     });
     deadline(CONNECT_TIMEOUT_MS);
     const reject = (code = 1) => {
@@ -171,12 +179,13 @@ export function createBrowserProxy(
             }
           );
       };
-      if (active.size < limit) {
+      if (active.size < capacity()) {
         connect();
         return;
       }
       // A brief burst can clear without resetting a browser or inference connection.
       // Only complete CONNECT requests wait, and nothing is dialed until a slot opens.
+      heldBackAt = performance.now();
       waiting.set(client, connect);
       deadline(waitMs, () => {
         waiting.delete(client);
@@ -197,6 +206,8 @@ export function createBrowserProxy(
           resolve((server.address() as import("node:net").AddressInfo).port);
         });
       }),
+    /** Whether a connection had to wait or was refused since `time` because every slot was taken. */
+    heldBackSince: (time: number) => heldBackAt >= time,
     discardWaiting: () => {
       for (const client of waiting.keys()) client.destroy();
       waiting.clear();

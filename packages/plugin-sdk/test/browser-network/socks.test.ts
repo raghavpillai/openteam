@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { once } from "node:events";
 import { createConnection, type Socket } from "node:net";
-import { PassThrough } from "node:stream";
+import { Duplex, PassThrough } from "node:stream";
 import { createBrowserProxy } from "../../src/browser-network/socks";
 
 const greeting = Buffer.from([5, 1, 0]);
@@ -149,6 +149,68 @@ test("queued CONNECT requests are dropped when their route changes", async () =>
     const fresh = await request(port, clients);
     expect(await fresh.reply).toBe(0);
     expect(streams).toHaveLength(2);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("a connection its client closed gives up its slot when the server never closes", async () => {
+  const proxy = createBrowserProxy(async () => new Duplex({ read() {}, write(_chunk, _encoding, done) { done(); } }),
+    1, undefined, { halfClosedMs: 150 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const abandoned = await request(port, clients);
+    expect(await abandoned.reply).toBe(0);
+    abandoned.socket.end();
+    const started = performance.now();
+    const next = await request(port, clients);
+    expect(await next.reply).toBe(0);
+    expect(performance.now() - started).toBeGreaterThan(100);
+    // A connection that is still open is never timed out.
+    expect(await Promise.race([once(next.socket, "close").then(() => "closed"), Bun.sleep(400).then(() => "open")])).toBe("open");
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("a response still arriving after the client's last byte is delivered", async () => {
+  const proxy = createBrowserProxy(async () => {
+    const stream: Duplex = new Duplex({
+      read() {},
+      write(_chunk, _encoding, done) { done(); },
+      final(done) { done(); setTimeout(() => { stream.push("late response"); stream.push(null); }, 50); },
+    });
+    return stream;
+  }, 1, undefined, { halfClosedMs: 1_000 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const { socket, reply } = await request(port, clients);
+    expect(await reply).toBe(0);
+    const response = once(socket, "data");
+    socket.end("request");
+    expect(String((await response)[0])).toBe("late response");
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("reports when connections were held back for lack of a slot", async () => {
+  const proxy = createBrowserProxy(async () => new PassThrough(), 1, undefined, { waitMs: 30 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const started = performance.now();
+    expect(await (await request(port, clients)).reply).toBe(0);
+    expect(proxy.heldBackSince(started)).toBe(false);
+    expect(await (await request(port, clients)).reply).toBe(1);
+    expect(proxy.heldBackSince(started)).toBe(true);
+    await Bun.sleep(5);
+    expect(proxy.heldBackSince(performance.now())).toBe(false);
   } finally {
     for (const { socket } of clients) socket.destroy();
     await proxy.close();

@@ -101,4 +101,6 @@ COPY --from=build /app/apps/worker/dist/main.js ./main.js
 COPY --from=build /app/apps/worker/dist/healthcheck.js ./healthcheck.js
 ENV NODE_ENV=production
 USER 1000:1000
-CMD ["node", "main.js"]
+# Prisma's query compiler is wasm. V8's optimizing tier allocates 110-140 MB compiling it on the
+# first queries, which glibc keeps after V8 frees it; the baseline tier runs it as fast here.
+CMD ["node", "--liftoff-only", "main.js"]

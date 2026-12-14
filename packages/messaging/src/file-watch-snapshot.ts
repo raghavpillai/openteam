@@ -1,7 +1,13 @@
 import { lstat, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 
 const watchedRoots = ["agents", "workflows", "managed-skills", "plugin-skills"];
+
+/** The store itself, or a path in one of the folders whose edits are imported. */
+export const inWatchedRoot = (root: string, path: string): boolean => {
+  const [folder = ""] = relative(root, path).split(sep);
+  return !folder || watchedRoots.includes(folder);
+};
 
 /** Metadata only: never read memory contents or descend into runtime/attachment stores. */
 export async function snapshotWatchedFiles(

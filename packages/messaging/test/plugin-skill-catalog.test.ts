@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgentDataStore } from "../src/agent-data";
-import { pluginSkillsForAgent, renderPluginSkillCatalog, type PluginSkillCache } from "../src/plugin-skill-catalog";
+import { pluginPackageRevision, pluginSkillsForAgent, renderPluginSkillCatalog, type PluginSkillCache } from "../src/plugin-skill-catalog";
 
 const updatedAt = new Date("2026-10-14T12:00:00.000Z");
 const manifest = {
@@ -18,7 +18,7 @@ const manifest = {
     { name: "desktop-only", description: "Desktop", body: "Desktop workflow.", agents: ["computerUse"] },
   ],
 };
-const installation = { name: "Fixture", pluginKey: "fixture", version: "1", manifest };
+const installation = { name: "Fixture", pluginKey: "fixture", version: "1", manifest, revision: pluginPackageRevision(manifest) };
 const privateSkill = { id: "private", name: "Private", description: "Private", body: "Private workflow.", updatedAt };
 
 let root = "";
@@ -63,9 +63,10 @@ test("the main agent's catalog lists each plugin skill with the path of its SKIL
 
 test("only the files of the installed package revision are listed", async () => {
   const cache = await syncCache();
-  const changed = { ...installation, manifest: { ...manifest, files: { "skills/main-only/reference.md": "Newer notes." } } };
-  const upgraded = { ...installation, version: "2", manifest: { ...manifest, version: "2" } };
-  for (const candidate of [changed, upgraded]) {
+  const changed = { ...manifest, files: { "skills/main-only/reference.md": "Newer notes." } };
+  const upgraded = { ...manifest, version: "2" };
+  for (const newer of [changed, upgraded]) {
+    const candidate = { ...installation, version: newer.version, manifest: newer, revision: pluginPackageRevision(newer) };
     const entries = pluginSkillsForAgent(cache, [candidate], [], "main");
     expect(entries.map((entry) => entry.path)).toEqual([undefined, undefined]);
     expect(renderPluginSkillCatalog(entries)).toBe("");

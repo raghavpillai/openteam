@@ -410,33 +410,58 @@ export class PluginManagement {
       throw new ApiError(404, "plugin_not_installed", "Plugin not installed");
     return definition;
   }
+  private updates: { revision: string; view: Promise<PluginUpdatesView> } | null = null;
+
+  /**
+   * Comparing every package takes long enough to hold up other requests, and each desktop
+   * asks whenever its window becomes active. The answer only changes with these rows: the
+   * released catalog is fixed while the server runs.
+   */
   packageUpdates = () =>
     serviceEffect(async (): Promise<PluginUpdatesView> => {
-      const installations = await this.prisma.pluginInstallation.findMany({
-        select: { pluginKey: true, manifest: true },
-        orderBy: { pluginKey: "asc" },
+      const row = { select: { id: true, updatedAt: true }, orderBy: { id: "asc" } } as const;
+      const revision = JSON.stringify(
+        await Promise.all([
+          this.prisma.pluginInstallation.findMany(row),
+          this.prisma.pluginSource.findMany(row),
+          this.prisma.pluginDraft.findMany(row),
+        ])
+      );
+      if (this.updates?.revision === revision) return this.updates.view;
+      const current = { revision, view: this.findPackageUpdates() };
+      this.updates = current;
+      current.view.catch(() => {
+        if (this.updates === current) this.updates = null;
       });
-      const pluginKeys: string[] = [];
-      if (installations.length === 0) return { pluginKeys };
-
-      const catalog = new Map((await this.catalog()).map((plugin) => [plugin.key, plugin]));
-      for (const installation of installations) {
-        const installed = definitionFromManifest(installation.manifest);
-        const candidate = catalog.get(installation.pluginKey);
-        if (!installed || !candidate) continue;
-        try {
-          // Defer downloading newly required pinned assets until the user opens the review.
-          const { update } = await comparePackages(installed, candidate, async () => {
-            throw upstreamDownloadRequired;
-          });
-          if (update) pluginKeys.push(installation.pluginKey);
-        } catch (error) {
-          if (error === upstreamDownloadRequired) pluginKeys.push(installation.pluginKey);
-          // An invalid package should not hide updates for other installations.
-        }
-      }
-      return { pluginKeys };
+      return current.view;
     });
+
+  private findPackageUpdates = async (): Promise<PluginUpdatesView> => {
+    const installations = await this.prisma.pluginInstallation.findMany({
+      select: { pluginKey: true, manifest: true },
+      orderBy: { pluginKey: "asc" },
+    });
+    const pluginKeys: string[] = [];
+    if (installations.length === 0) return { pluginKeys };
+
+    const catalog = new Map((await this.catalog()).map((plugin) => [plugin.key, plugin]));
+    for (const installation of installations) {
+      const installed = definitionFromManifest(installation.manifest);
+      const candidate = catalog.get(installation.pluginKey);
+      if (!installed || !candidate) continue;
+      try {
+        // Defer downloading newly required pinned assets until the user opens the review.
+        const { update } = await comparePackages(installed, candidate, async () => {
+          throw upstreamDownloadRequired;
+        });
+        if (update) pluginKeys.push(installation.pluginKey);
+      } catch (error) {
+        if (error === upstreamDownloadRequired) pluginKeys.push(installation.pluginKey);
+        // An invalid package should not hide updates for other installations.
+      }
+    }
+    return { pluginKeys };
+  };
 
   package = (key: string) =>
     serviceEffect(async (): Promise<PluginPackageView> => {

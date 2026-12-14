@@ -1,6 +1,7 @@
 import { ApiError } from "@openteam/contracts";
 import { connectorHostTools } from "@openteam/plugin-sdk";
 import type { PrismaClient } from "@openteam/db";
+import { pluginPackageSummary, WITHOUT_PLUGIN_PACKAGE } from "@openteam/messaging";
 import { toJson } from "../service-utils";
 import { loadConnectionNamespaces } from "./namespaces";
 import type { PluginTransport } from "./transport";
@@ -33,7 +34,7 @@ export class PluginInvocations {
     const connection = await this.prisma.pluginConnection.findUnique({
       where: { id: request.connectionId },
       include: {
-        installation: true,
+        installation: WITHOUT_PLUGIN_PACKAGE,
       },
     });
     if (
@@ -54,7 +55,8 @@ export class PluginInvocations {
     if (connection.status !== "ready") {
       throw new ApiError(409, "plugin_connection_not_ready", "Plugin connection is not ready");
     }
-    const connector = definitionFromManifest(connection.installation.manifest)?.connections.find(
+    const { manifest } = await pluginPackageSummary(this.prisma, connection.installation);
+    const connector = definitionFromManifest(manifest)?.connections.find(
       (c) => c.key === connection.connectorKey
     );
     if (
@@ -77,11 +79,7 @@ export class PluginInvocations {
       // The agent repairs arguments against the schema; the connector judges them.
     } else if (
       connection.transport !== "stdio" ||
-      !connectorHostTools(
-        definitionFromManifest(connection.installation.manifest)?.connections.find(
-          (connector) => connector.key === connection.connectorKey
-        )
-      ).includes(request.toolName)
+      !connectorHostTools(connector).includes(request.toolName)
     ) {
       throw new ApiError(400, "plugin_host_tool_unsupported", "This connector declares no such host tool");
     }

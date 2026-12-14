@@ -17,6 +17,7 @@ import { managedSkillAgents } from "./managed-skill-agents";
 import { safePackagePath } from "@openteam/plugin-sdk";
 import { originalSkillMarkdown } from "@openteam/plugin-sdk/skill-markdown";
 import { pluginSkillsForAgent, renderPluginSkillCatalog, type PluginSkillCache } from "./plugin-skill-catalog";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginPackages } from "./plugin-packages";
 import { agentSkillItem, type CatalogItem, omittedSkillDirectories, omittedSkillsNotice, renderSkillCatalog } from "./skill-catalog";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
@@ -3011,7 +3012,9 @@ export class AgentDataStore {
       return "";
     }
     const [installations, privateSkills] = await Promise.all([
-      this.prisma.pluginInstallation.findMany({ where: { status: "installed" } }),
+      this.prisma.pluginInstallation
+        .findMany({ where: { status: "installed" }, ...WITHOUT_PLUGIN_PACKAGE })
+        .then((rows) => withPluginPackages(this.prisma, rows)),
       this.prisma.pluginPrivateSkill.findMany({
         where: { enabledBotIds: { array_contains: [botId] } },
       }),

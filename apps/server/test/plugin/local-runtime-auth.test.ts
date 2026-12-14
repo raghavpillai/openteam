@@ -12,13 +12,14 @@ test.each([
     transport: "stdio", authType: "none", endpoint: null,
     configuration: { command: "bun", args: ["connector/server.mjs"] }, credentials: {},
     status: "disconnected", statusMessage: "", toolSnapshot: [],
-    installation: { status: "installed", manifest: {} },
+    installation: { id: crypto.randomUUID(), updatedAt: new Date(), status: "installed" },
   };
   const prisma = {
     $transaction: async (run: (tx: unknown) => Promise<unknown>) => run({
       $queryRaw: async () => [],
       pluginConnection: { findUniqueOrThrow: async () => structuredClone(connection) },
     }),
+    pluginInstallation: { findUnique: async () => ({ manifest: {} }) },
     pluginConnection: {
       findUnique: async () => structuredClone(connection),
       updateMany: async ({ data }: { data: Partial<typeof connection> }) => {

@@ -49,9 +49,14 @@ RUN apt-get update \
 FROM --platform=$BUILDPLATFORM golang:1.25.4-bookworm@sha256:e17419604b6d1f9bc245694425f0ec9b1b53685c80850900a376fb10cb0f70cb AS network-tools
 ARG TARGETARCH
 # A pinned module and Go's checksum database verify the source and dependencies.
-RUN set -eu; CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go install -trimpath github.com/xjasonlyu/tun2socks/v2@v2.6.0; \
-  if [ -f /go/bin/tun2socks ]; then cp /go/bin/tun2socks /tun2socks; \
-  else cp /go/bin/linux_$TARGETARCH/tun2socks /tun2socks; fi
+RUN go mod download github.com/xjasonlyu/tun2socks/v2@v2.6.0 \
+  && cp -r /go/pkg/mod/github.com/xjasonlyu/tun2socks/v2@v2.6.0 /src \
+  && chmod -R u+w /src
+WORKDIR /src
+# Upstream ignores a new connection for 60 seconds when it reuses a recent one's port.
+COPY docker/tun2socks-port-reuse.patch /tmp/
+RUN git apply --verbose /tmp/tun2socks-port-reuse.patch \
+  && CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /tun2socks .
 
 FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS memory-tools
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*

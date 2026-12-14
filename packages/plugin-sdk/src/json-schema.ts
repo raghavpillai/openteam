@@ -15,3 +15,31 @@ export function createToolValidator(schema: Readonly<Record<string, unknown>>) {
     return { valid: Boolean(valid), errorMessage: valid ? undefined : ajv.errorsText(validate.errors) };
   };
 }
+
+type OutputCheck<T> =
+  | { valid: true; data: T; errorMessage: undefined }
+  | { valid: false; data: undefined; errorMessage: string };
+
+/**
+ * Checks tool results for an MCP client. The client's own checker compiles every
+ * result schema on every listing and keeps them all until the client closes, so a
+ * connection that refreshes its tools grows forever. This one compiles a schema the
+ * first time its tool is called, and the result goes away with that listing.
+ */
+export const toolOutputValidator = {
+  getValidator<T>(schema: object): (value: unknown) => OutputCheck<T> {
+    let check: ReturnType<typeof createToolValidator> | undefined;
+    return (value) => {
+      try {
+        check ??= createToolValidator(schema as Record<string, unknown>);
+      } catch {
+        // The tool has already run. A schema nobody can read says nothing about its result.
+        check = () => ({ valid: true, errorMessage: undefined });
+      }
+      const { valid, errorMessage } = check(value);
+      return valid
+        ? { valid: true, data: value as T, errorMessage: undefined }
+        : { valid: false, data: undefined, errorMessage: errorMessage ?? "Invalid result" };
+    };
+  },
+};

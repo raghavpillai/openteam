@@ -387,6 +387,33 @@ dbIt("an arbitrary request ID cannot cross agents or conversations", async h => 
   await expect(reportRequestProgress(h.db, context, { ...wait(), request_run_id: other.runId })).rejects.toThrow("conversation");
 });
 
+dbIt("a completion wake cannot update an older request in the same conversation", async h => {
+  const bot = await owner(h);
+  const older = await h.run(bot, { status: "completed" });
+  const worker = await h.bot("Parked worker", {}, { dm: false });
+  await h.db.subagent.create({ data: {
+    parentBotId: bot.id, childBotId: worker.id, parentRunId: older.id, requestRunId: older.id,
+    parentChannelId: bot.channelId!, launchCallId: crypto.randomUUID(), description: "Older check",
+    prompt: "Read the older case.", subagentType: "executor", status: "waiting", outputPath: h.dir,
+  } });
+  const { root, run } = await runningCompletion(h, bot);
+  const context = h.context(bot, { runId: run.id, origin: "background_revival" });
+  const input = wait();
+  await expect(reportRequestProgress(h.db, context, { ...input, request_run_id: older.id })).rejects.toMatchObject({
+    code: "request_context_mismatch",
+  });
+  expect((await h.db.run.findUniqueOrThrow({ where: { id: older.id } })).requestNextCheckAt).toBeNull();
+  expect((await h.db.run.findUniqueOrThrow({ where: { id: root.id } })).requestNextCheckAt).toBeNull();
+
+  const saved = await reportRequestProgress(h.db, context, input);
+  expect(saved).toMatchObject({ request_run_id: root.id });
+  expect(await reportRequestProgress(h.db, context, { ...input, request_run_id: root.id })).toEqual(saved);
+  expect(await dispatchRequestChecks(h.db, h.messaging, new Date(Date.parse(input.checkAt) + 1))).toBe(1);
+  const checks = await pendingChecks(h, bot.id);
+  expect(checks).toHaveLength(1);
+  expect(checks[0]?.payload).toMatchObject({ taskContextRunId: root.id });
+});
+
 // ---- Startup recovery of in-flight delegated work ----
 
 /** A user request whose delegated worker was mid-turn when the server stopped. */

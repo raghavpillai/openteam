@@ -53,25 +53,26 @@ test("a task a routine started reports back to the routine as quiet work nobody 
   );
 });
 
-test("results ready together in one channel are claimed as one revival, and late ones are marked", () => {
+test("results ready for the same request are claimed as one revival, and late ones are marked", () => {
   const now = Date.parse("2026-10-21T12:00:00Z");
   const wake = (id: string, secondsAgo: number, overrides: Record<string, unknown> = {}) => ({
     id,
     type: "subagent.completed",
     status: "pending",
     createdAt: new Date(now - secondsAgo * 1000),
-    payload: { content: `single ${id}`, revival: { block: `block ${id}`, subagentType: "executor" } },
+    payload: { content: `single ${id}`, taskContextRunId: "request-a", revival: { block: `block ${id}`, subagentType: "executor" } },
     run: { origin: "background_revival" as const, channelId: "dm" },
     ...overrides,
   });
   const first = wake("a", 5);
-  const shell = wake("b", 20, { type: "shell.completed", payload: { revival: { block: "block b", subagentType: "shell" } } });
+  const shell = wake("b", 20, { type: "shell.completed", payload: { taskContextRunId: "request-a", revival: { block: "block b", subagentType: "shell" } } });
   const others = [
     wake("user", 1, { type: "message.user" }),
     wake("room", 2, { run: { origin: "background_revival", channelId: "room" } }),
     wake("routine", 3, { run: { origin: "routine", channelId: "dm" } }),
     wake("old-format", 4, { payload: { content: "single" } }),
     wake("taken", 4, { status: "processing" }),
+    wake("other-request", 5, { payload: { taskContextRunId: "request-b", revival: { block: "other request" } } }),
   ];
   const batch = revivalBatch(first, [first, ...others, shell], now);
   expect(batch?.folded.map((folded) => folded.id)).toEqual(["b"]);

@@ -52,7 +52,13 @@ async function requestForRun(
   if (source.origin === "routine") return null;
   const context = (source.inboxEvents[0]?.payload as { taskContextRunId?: string } | undefined)
     ?.taskContextRunId;
-  const root = await tx.run.findUnique({ where: { id: requestedId ?? context ?? runId } });
+  if (context && requestedId && requestedId !== context)
+    throw new ApiError(
+      409,
+      "request_context_mismatch",
+      "This continuation is bound to a different request. If the update belongs to this continuation, omit request_run_id and retry. Confirm the update succeeded before announcing a scheduled check."
+    );
+  const root = await tx.run.findUnique({ where: { id: context ?? requestedId ?? runId } });
   if (!root || root.botId !== botId || root.channelId !== source.channelId)
     throw new ApiError(
       403,
@@ -283,7 +289,7 @@ async function enqueueCheck(
     clientId: `request-check:${root.id}:${progress.revision}`,
     priority: 250,
     taskContextRunId: root.id,
-    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress with this request_run_id.`,
+    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress without request_run_id to update this request.`,
   });
 }
 

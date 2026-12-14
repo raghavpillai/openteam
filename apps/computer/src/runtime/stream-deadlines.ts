@@ -38,21 +38,19 @@ const systemTimers: StreamTimers = {
 
 /**
  * One turn's model stream deadlines, as in the reference:
- * - An attempt (each Pi agent run, including a retry) must produce its first output within
- *   150 s, doubled per retry so far. The deadline clears at the first output and is armed
- *   again only for a later call of the attempt that still has none (after a compaction).
- *   On expiry the call fails with a stall error Pi retries.
+ * - Each model call must produce its first output within 150 s, doubled per retry up to 15 minutes.
+ *   A tool result can start another model call in the same attempt. Arm the deadline again
+ *   for that call so its silence cannot block queued work until the wall-clock limit.
  * - Each model call may run 15 minutes, counted again from its first output. The turn's
  *   first cut ends the call as an output-limit stop; the second fails the turn.
  */
 export function streamDeadlines(timers: StreamTimers = systemTimers) {
-  let outputProduced = false;
   let retries = 0;
   let cuts = 0;
   return {
     observe(event: { type: string }) {
-      if (event.type === "agent_start") outputProduced = false;
-      else if (event.type === "auto_retry_start") retries += 1;
+      if (event.type === "auto_retry_start") retries += 1;
+      else if (event.type === "auto_retry_end") retries = 0;
     },
     wrap(stream: StreamFunction): StreamFunction {
       return (model, context, options) => {
@@ -62,7 +60,7 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
         let partial: AssistantMessage | undefined;
         let settled = false;
         let streaming = false;
-        const deadlineMs = FIRST_OUTPUT_DEADLINE_MS * 2 ** retries;
+        const deadlineMs = Math.min(FIRST_OUTPUT_DEADLINE_MS * 2 ** retries, MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
         let stall: unknown;
         let wall: unknown;
         const clear = () => {
@@ -90,22 +88,17 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
         };
         // A stop ends the call through the provider's own abort; its deadlines go with it.
         options?.signal?.addEventListener("abort", clear, { once: true });
-        if (!outputProduced) stall = timers.set(() => fail(firstOutputStallMessage(deadlineMs)), deadlineMs);
-        wall = timers.set(cut, MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
+        stall = timers.set(() => fail(firstOutputStallMessage(deadlineMs)), deadlineMs);
         void (async () => {
           try {
             const inner = await stream(model, context, { ...options, signal });
             for await (const event of inner as AsyncIterable<AssistantMessageEvent>) {
               if (settled) return;
               if ("partial" in event) partial = event.partial;
-              if (OUTPUT_EVENTS.has(event.type)) {
-                outputProduced = true;
+              if (!streaming && OUTPUT_EVENTS.has(event.type)) {
+                streaming = true;
                 if (stall !== undefined) { timers.clear(stall); stall = undefined; }
-                if (!streaming) {
-                  streaming = true;
-                  if (wall !== undefined) timers.clear(wall);
-                  wall = timers.set(cut, MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
-                }
+                wall = timers.set(cut, MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
               }
               if (event.type === "done" || event.type === "error") {
                 settled = true;

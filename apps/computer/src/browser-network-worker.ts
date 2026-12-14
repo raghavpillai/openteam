@@ -63,6 +63,7 @@ const client: BrowserNetworkClient = new BrowserNetworkClient({
     const epoch = client.available() ? client.route?.epoch : undefined;
     if (epoch !== diagnosticEpoch) {
       diagnosticEpoch = epoch;
+      proxy.discardWaiting();
       for (const diagnostic of diagnostics) diagnostic.abort();
     }
     connectivity?.sync();
@@ -84,7 +85,8 @@ connectivity = startNetworkConnectivity({
   changed: () => { dnsExchange?.syncRoute(); console.log(JSON.stringify(statusView())); },
   failed: () => process.exit(1),
 });
-const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal), 80, diagnostic);
+// The local gateway serves the entire computer, including the browser and model runtime.
+const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal), 128, diagnostic);
 const port = await proxy.listen(config.port);
 dnsExchange = config.computerNetwork
   ? createDnsExchange(client, {

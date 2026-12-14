@@ -3,35 +3,58 @@ import type { Duplex } from "node:stream";
 import ipaddr from "ipaddr.js";
 import { networkErrorCode, type NetworkDiagnosticSink } from "./diagnostics";
 
+const CONNECT_TIMEOUT_MS = 30_000;
+
 /** Loopback-only SOCKS5 CONNECT gateway. It never chooses or falls back to a route. */
 export function createBrowserProxy(
   open: (host: string, port: number, signal: AbortSignal) => Promise<Duplex>,
   limit = 80,
-  diagnostic?: NetworkDiagnosticSink
+  diagnostic?: NetworkDiagnosticSink,
+  { maxPending = 32, waitMs = 2_000 } = {}
 ) {
   const clients = new Set<Socket>();
+  const active = new Set<Socket>();
+  const waiting = new Map<Socket, () => void>();
   let sequence = 0;
+  let closing = false;
+  const startNext = () => {
+    if (closing || active.size >= limit) return;
+    for (const [client, start] of waiting) {
+      waiting.delete(client);
+      if (client.destroyed) continue;
+      start();
+      return;
+    }
+  };
   const server = createServer({ allowHalfOpen: true }, (client) => {
     const connectionId = ++sequence;
+    const atCapacity = () => diagnostic?.({
+      event: "proxy_capacity", connectionId, activeConnections: active.size, limit,
+    });
+    // Include sockets that haven't finished their greeting in the total bound.
+    if (closing || clients.size >= limit + maxPending) {
+      if (!closing) atCapacity();
+      client.destroy();
+      return;
+    }
+    clients.add(client);
     client.setNoDelay(true);
     const life = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined, upstream: Duplex | undefined;
-    // Release capacity before admission: a rejected connection must not stay in the
-    // set, because this set is the only capacity measure and, under computer-wide
-    // routing, every container connection fails once it is exhausted.
+    const deadline = (ms: number, expire: () => void = () => client.destroy()) => {
+      clearTimeout(timer);
+      timer = setTimeout(expire, ms);
+      timer.unref();
+    };
     client.once("close", () => {
       clearTimeout(timer);
       life.abort();
       clients.delete(client);
+      waiting.delete(client);
       upstream?.destroy();
+      if (active.delete(client)) startNext();
     });
     client.on("error", () => {});
-    clients.add(client);
-    if (clients.size > limit) {
-      diagnostic?.({ event: "proxy_capacity", connectionId, activeConnections: clients.size - 1, limit });
-      client.destroy();
-      return;
-    }
     let stage = 0,
       bytes = Buffer.alloc(0),
       busy = false;
@@ -40,8 +63,7 @@ export function createBrowserProxy(
     client.once("end", () => {
       if (!upstream && !busy) client.destroy();
     });
-    timer = setTimeout(() => client.destroy(), 30_000);
-    timer.unref();
+    deadline(CONNECT_TIMEOUT_MS);
     const reject = (code = 1) => {
       client.end(Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]));
     };
@@ -113,38 +135,55 @@ export function createBrowserProxy(
       busy = true;
       client.pause();
       client.off("data", data);
-      void Promise.resolve()
-        .then(() => {
-          life.signal.throwIfAborted();
-          return open(host, port, life.signal);
-        })
-        .then(
-          (socket) => {
-            upstream = socket;
-            if (client.destroyed) {
-              socket.destroy();
-              return;
+      const connect = () => {
+        active.add(client);
+        deadline(CONNECT_TIMEOUT_MS);
+        void Promise.resolve()
+          .then(() => {
+            life.signal.throwIfAborted();
+            return open(host, port, life.signal);
+          })
+          .then(
+            (socket) => {
+              upstream = socket;
+              if (client.destroyed) {
+                socket.destroy();
+                return;
+              }
+              socket.on("error", (error) => {
+                diagnostic?.({ event: "proxy_socket_error", ...details, side: "upstream", code: networkErrorCode(error) });
+                client.destroy();
+              });
+              socket.once("close", () => client.destroy());
+              if (socket.destroyed) {
+                reject(1);
+                return;
+              }
+              clearTimeout(timer);
+              client.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
+              if (pending.length) socket.write(pending);
+              client.pipe(socket).pipe(client);
+              client.resume();
+            },
+            (error) => {
+              diagnostic?.({ event: "proxy_dial_failed", ...details, code: networkErrorCode(error) });
+              if (!client.destroyed) reject(1);
             }
-            socket.on("error", (error) => {
-              diagnostic?.({ event: "proxy_socket_error", ...details, side: "upstream", code: networkErrorCode(error) });
-              client.destroy();
-            });
-            socket.once("close", () => client.destroy());
-            if (socket.destroyed) {
-              reject(1);
-              return;
-            }
-            clearTimeout(timer);
-            client.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
-            if (pending.length) socket.write(pending);
-            client.pipe(socket).pipe(client);
-            client.resume();
-          },
-          (error) => {
-            diagnostic?.({ event: "proxy_dial_failed", ...details, code: networkErrorCode(error) });
-            if (!client.destroyed) reject(1);
-          }
-        );
+          );
+      };
+      if (active.size < limit) {
+        connect();
+        return;
+      }
+      // A brief burst can clear without resetting a browser or inference connection.
+      // Only complete CONNECT requests wait, and nothing is dialed until a slot opens.
+      waiting.set(client, connect);
+      deadline(waitMs, () => {
+        waiting.delete(client);
+        atCapacity();
+        deadline(waitMs);
+        reject();
+      });
     };
     client.on("data", data);
   });
@@ -158,7 +197,12 @@ export function createBrowserProxy(
           resolve((server.address() as import("node:net").AddressInfo).port);
         });
       }),
+    discardWaiting: () => {
+      for (const client of waiting.keys()) client.destroy();
+      waiting.clear();
+    },
     close: () => {
+      closing = true;
       for (const client of clients) client.destroy();
       return new Promise<void>((resolve) => server.close(() => resolve()));
     },

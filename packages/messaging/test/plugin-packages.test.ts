@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { pluginPackageSummary, withPluginManifests } from "../src/plugin-packages";
+import { pluginPackageSummary, withPluginManifest, withPluginManifests, withPluginPackages } from "../src/plugin-packages";
 import { pluginPackageRevision } from "../src/plugin-skill-catalog";
 
 const setup = () => {
@@ -74,4 +74,22 @@ test("a failed read is retried, and an unreadable package still has settings", a
   const summary = await pluginPackageSummary(prisma, row);
   expect(summary.manifest.key).toBe("fixture");
   expect(summary.runtime).toBeNull();
+});
+
+test("a plugin removed while a list is being read is left out, and other failures are not hidden", async () => {
+  const kept = setup();
+  const removed = { id: crypto.randomUUID(), updatedAt: new Date(1_000) };
+  const prisma = {
+    pluginInstallation: {
+      findUnique: async ({ where }: { where: { id: string } }) => (where.id === removed.id ? null : { manifest: kept.row.manifest }),
+    },
+  } as unknown as typeof kept.prisma;
+  expect((await withPluginPackages(prisma, [removed, kept.row])).map(({ id }) => id)).toEqual([kept.row.id]);
+  const accounts = [removed, kept.row].map(({ id, updatedAt }) => ({ installation: { id, updatedAt } }));
+  expect((await withPluginManifests(prisma, accounts)).map(({ installation }) => installation.id)).toEqual([kept.row.id]);
+  await expect(withPluginManifest(prisma, accounts[0]!)).rejects.toThrow("no longer installed");
+
+  const broken = setup();
+  broken.fail(new Error("database unavailable"));
+  await expect(withPluginPackages(broken.prisma, [broken.row])).rejects.toThrow("database unavailable");
 });

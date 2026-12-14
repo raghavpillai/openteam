@@ -1,3 +1,4 @@
+import { ApiError } from "@openteam/contracts";
 import type { Prisma, PrismaClient } from "@openteam/db";
 import {
   parsePluginRuntimeComponents,
@@ -47,9 +48,11 @@ export const pluginPackageSummary = (
   return entry.summary;
 };
 
+const REMOVED = "plugin_not_installed";
+
 const readSummary = async (prisma: PluginReader, id: string): Promise<PluginPackageSummary> => {
   const row = await prisma.pluginInstallation.findUnique({ where: { id }, select: { manifest: true } });
-  if (!row) throw new Error("This plugin is no longer installed");
+  if (!row) throw new ApiError(404, REMOVED, "This plugin is no longer installed");
   const { files, binaryFiles: _binaryFiles, ...manifest } = objectValue(row.manifest);
   return {
     manifest,
@@ -67,9 +70,25 @@ const packageRuntime = (files: Record<string, string>): PluginPackageSummary["ru
   }
 };
 
+/** A plugin can be removed between reading the list and reading its package; leave it out. */
+const eachInstalled = async <T, R>(rows: readonly T[], read: (row: T) => Promise<R>): Promise<R[]> =>
+  (
+    await Promise.all(
+      rows.map((row) =>
+        read(row).then(
+          (result) => [result],
+          (error) => {
+            if (error instanceof ApiError && error.code === REMOVED) return [];
+            throw error;
+          }
+        )
+      )
+    )
+  ).flat(1) as R[];
+
 /** Add each package summary to installations read WITHOUT_PLUGIN_PACKAGE. */
 export const withPluginPackages = <T extends InstalledPlugin>(prisma: PluginReader, installations: readonly T[]) =>
-  Promise.all(installations.map(async (row) => ({ ...row, ...(await pluginPackageSummary(prisma, row)) })));
+  eachInstalled(installations, async (row) => ({ ...row, ...(await pluginPackageSummary(prisma, row)) }));
 
 /** Give a connection read WITHOUT_PLUGIN_PACKAGE its plugin's declarations as `installation.manifest`. */
 export const withPluginManifest = async <T extends { installation: InstalledPlugin }>(
@@ -86,4 +105,4 @@ export const withPluginManifest = async <T extends { installation: InstalledPlug
 export const withPluginManifests = <T extends { installation: InstalledPlugin }>(
   prisma: PluginReader,
   connections: readonly T[]
-) => Promise.all(connections.map((connection) => withPluginManifest(prisma, connection)));
+) => eachInstalled(connections, (connection) => withPluginManifest(prisma, connection));

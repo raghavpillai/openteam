@@ -323,6 +323,20 @@ finally:
     assert.ok(events.some((event) => event.event === "computer_network.proxy_capacity" && event.limit === 80));
     assert.equal(await exec(...curl, `http://${targetIp}:8080`), "target-via-selected-route");
   });
+  await check("a connection that reuses a recently closed port completes", async () => {
+    // The target hangs up first, so only the tunnel still remembers the port.
+    assert.equal(await exec("python3", "-c", `import socket,time
+for family,ip in ((socket.AF_INET,'${targetIp}'),(socket.AF_INET6,'${targetV6}')):
+ for attempt in range(5):
+  s=socket.socket(family,socket.SOCK_STREAM);s.settimeout(3)
+  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('',21000))
+  s.connect((ip,8080));s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')
+  body=b''
+  while chunk:=s.recv(4096): body+=chunk
+  assert body.endswith(b'target-via-selected-route'),body
+  s.close();time.sleep(0.2)
+print('port-reused')`), "port-reused");
+  });
   await check("ordinary desktop user and sudo descendants use the same route", async () => {
     for (const command of [curl, ["sudo", ...curl]])
       assert.equal(

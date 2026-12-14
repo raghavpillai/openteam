@@ -52,13 +52,7 @@ async function requestForRun(
   if (source.origin === "routine") return null;
   const context = (source.inboxEvents[0]?.payload as { taskContextRunId?: string } | undefined)
     ?.taskContextRunId;
-  if (context && requestedId && requestedId !== context)
-    throw new ApiError(
-      409,
-      "request_context_mismatch",
-      "This continuation is bound to a different request. If the update belongs to this continuation, omit request_run_id and retry. Confirm the update succeeded before announcing a scheduled check."
-    );
-  const root = await tx.run.findUnique({ where: { id: context ?? requestedId ?? runId } });
+  const root = await tx.run.findUnique({ where: { id: requestedId ?? context ?? runId } });
   if (!root || root.botId !== botId || root.channelId !== source.channelId)
     throw new ApiError(
       403,
@@ -79,7 +73,13 @@ async function requestForRun(
       "request_channel_missing",
       "The request's agent and original delivery channel must still be active"
     );
-  return root;
+  // Naming another open request is allowed: one turn may resume or close earlier work.
+  // Say so, because a stale ID otherwise looks like an update to this continuation's request.
+  const mismatch =
+    context && root.id !== context
+      ? ` This is about request ${root.id}, but this continuation belongs to request ${context}. Omit request_run_id to update that one.`
+      : "";
+  return { root, mismatch };
 }
 
 export async function ensureRequestForTask(
@@ -89,7 +89,7 @@ export async function ensureRequestForTask(
   requestedId?: string
 ) {
   await lock(tx, botId);
-  const root = await requestForRun(tx, botId, runId, requestedId);
+  const root = (await requestForRun(tx, botId, runId, requestedId))?.root;
   if (!root) return null;
   const prior = taskProgress(root.requestProgress);
   if (prior?.state === "complete")
@@ -178,13 +178,16 @@ export async function reportRequestProgress(
         "request_context_inactive",
         "Only the active parent turn may update request progress"
       );
-    const root = await requestForRun(tx, context.botId, context.runId, input.request_run_id);
-    if (!root)
+    const target = await requestForRun(tx, context.botId, context.runId, input.request_run_id);
+    if (!target)
       throw new ApiError(
         403,
         "request_progress_unavailable",
         "Saved automations use their own durable task context"
       );
+    const { root, mismatch } = target;
+    const noted = (response: unknown) =>
+      mismatch ? { ...(response as Record<string, unknown>), note: mismatch.trim() } : response;
     const { request_run_id: _, ...milestone } = input;
     const scope = `request-progress:${root.id}`;
     const requestHash = createHash("sha256")
@@ -213,7 +216,7 @@ export async function reportRequestProgress(
           "request_progress_superseded",
           "This milestone was superseded. Preserve the current request state instead of replaying an old wait or approval block."
         );
-      return receipt.response;
+      return noted(receipt.response);
     }
     validateTaskProgress(milestone);
     if (input.state === "working" && !input.remaining.length)
@@ -223,7 +226,7 @@ export async function reportRequestProgress(
         "A working request must name its unfinished obligation; verified and delivered work is complete"
       );
     if (taskProgress(root.requestProgress)?.state === "complete")
-      throw new ApiError(409, "request_finished", "This request is already complete");
+      throw new ApiError(409, "request_finished", `This request is already complete.${mismatch}`);
     if (
       ["complete", "waiting"].includes(input.state) &&
       (await tx.subagent.count({
@@ -233,7 +236,7 @@ export async function reportRequestProgress(
       throw new ApiError(
         409,
         "request_has_unfinished_workers",
-        "This request has unfinished workers. Keep their existing ownership, or reconcile/stop them before completing or scheduling a separate parent check."
+        `This request has unfinished workers. Keep their existing ownership, or reconcile/stop them before completing or scheduling a separate parent check.${mismatch}`
       );
     const progress: TaskProgress = {
       ...milestone,
@@ -270,7 +273,7 @@ export async function reportRequestProgress(
       data: { topic: "request.progress", entityId: root.id,
         payload: { botId: context.botId, requestRunId: root.id, revision: progress.revision, state: input.state } },
     });
-    return response;
+    return noted(response);
   });
 }
 

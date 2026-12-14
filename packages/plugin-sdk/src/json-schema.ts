@@ -5,10 +5,13 @@ import addFormats from "ajv-formats";
 const isBase64 = (value: string): boolean =>
   value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
 
-export function createToolValidator(schema: Readonly<Record<string, unknown>>) {
+/** Encoders that follow MIME split base64 into lines. */
+const isWrappedBase64 = (value: string): boolean => isBase64(value.replace(/[\r\n]/g, ""));
+
+export function createToolValidator(schema: Readonly<Record<string, unknown>>, isByte = isBase64) {
   const ajv = new Ajv({ strict: false, validateFormats: true, validateSchema: false, allErrors: true });
   addFormats(ajv);
-  ajv.addFormat("byte", { type: "string", validate: isBase64 });
+  ajv.addFormat("byte", { type: "string", validate: isByte });
   const validate = ajv.compile(schema);
   return (value: unknown) => {
     const valid = validate(value);
@@ -31,7 +34,7 @@ export const toolOutputValidator = {
     let check: ReturnType<typeof createToolValidator> | undefined;
     return (value) => {
       try {
-        check ??= createToolValidator(schema as Record<string, unknown>);
+        check ??= createToolValidator(schema as Record<string, unknown>, isWrappedBase64);
       } catch {
         // The tool has already run. A schema nobody can read says nothing about its result.
         check = () => ({ valid: true, errorMessage: undefined });

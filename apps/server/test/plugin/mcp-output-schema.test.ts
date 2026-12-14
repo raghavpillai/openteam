@@ -66,3 +66,14 @@ test("a result schema that cannot be read neither blocks the connection nor lose
   expect(await connection.refresh()).toHaveLength(1);
   expect(await connection.call()).toMatchObject({ structuredContent: { id: "one" } });
 });
+
+test("a file result may be large or split into lines, but must be base64", async () => {
+  const connection = connect({ type: "object", properties: { data: { type: "string", format: "byte" } } });
+  await connection.refresh();
+  for (const data of [Buffer.alloc(9 * 1024 * 1024, 42).toString("base64"), `${"QUFB".repeat(19)}\r\n${"QUFB".repeat(3)}\n`]) {
+    connection.respond({ data });
+    expect(await connection.call()).toMatchObject({ structuredContent: { data } });
+  }
+  connection.respond({ data: "not base64" });
+  await expect(connection.call()).rejects.toThrow("output schema");
+});

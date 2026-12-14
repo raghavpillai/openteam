@@ -1,6 +1,6 @@
 import { PLUGIN_EVENT_POLL_DEFAULT_SECONDS } from "@openteam/plugin-sdk";
 import { Prisma, type PrismaClient } from "@openteam/db";
-import { parseAutomationEvent, type AutomationEvent } from "@openteam/messaging";
+import { parseAutomationEvent, withPluginManifests, type AutomationEvent } from "@openteam/messaging";
 import { toJson } from "../service-utils";
 import { definitionFromManifest, jsonObject } from "./values";
 
@@ -100,9 +100,9 @@ export class PluginEventPoller {
         credentials: true,
         runtimeGeneration: true,
         eventCursor: true,
-        installation: { select: { pluginKey: true, manifest: true } },
+        installation: { select: { id: true, updatedAt: true, pluginKey: true } },
       },
-    });
+    }).then((rows) => withPluginManifests(this.prisma, rows));
     for (const connection of connections) {
       const events = definitionFromManifest(connection.installation.manifest)?.connections.find(
         (connector) => connector.key === connection.connectorKey

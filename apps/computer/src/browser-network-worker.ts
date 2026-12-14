@@ -8,7 +8,7 @@ import { runOrdinaryProbe, probeComputerNetwork } from "./computer-network-probe
 import { startManagementDiscovery } from "./computer-network-management";
 import { startHostBridgeDiscovery } from "./computer-network-host-bridge";
 import { startNetworkConnectivity, probeNetworkFamily, applyNetworkFamilies } from "./network-connectivity";
-import type { NetworkFamilyHealth } from "@openteam/plugin-sdk/browser-network/protocol";
+import { MAX_STREAMS, RESERVED_STREAMS, type NetworkFamilyHealth } from "@openteam/plugin-sdk/browser-network/protocol";
 import { createNetworkDiagnostics } from "@openteam/plugin-sdk/browser-network/diagnostics";
 
 const lines = createInterface({ input: process.stdin });
@@ -63,6 +63,7 @@ const client: BrowserNetworkClient = new BrowserNetworkClient({
     const epoch = client.available() ? client.route?.epoch : undefined;
     if (epoch !== diagnosticEpoch) {
       diagnosticEpoch = epoch;
+      proxy.discardWaiting();
       for (const diagnostic of diagnostics) diagnostic.abort();
     }
     connectivity?.sync();
@@ -78,18 +79,22 @@ connectivity = startNetworkConnectivity({
   verify: config.computerNetwork ? async (family, signal) => {
     const route = client.route;
     if (!route || !client.available()) throw new Error("Route unavailable");
-    return await probeComputerNetwork(family, route, signal) as NetworkFamilyHealth;
+    const started = performance.now();
+    const health = await probeComputerNetwork(family, route, signal)
+      .catch((): NetworkFamilyHealth => ({ state: "unavailable", reason: "path_failed" })) as NetworkFamilyHealth;
+    // A full proxy turns the check away like any other connection. That says nothing about the path.
+    return health.state !== "working" && proxy.heldBackSince(started) ? { state: "checking" } : health;
   } : undefined,
   apply: config.computerNetwork ? applyNetworkFamilies : async () => {},
   changed: () => { dnsExchange?.syncRoute(); console.log(JSON.stringify(statusView())); },
   failed: () => process.exit(1),
 });
 // Every connection on the computer passes through this gateway under computer-wide routing: each
-// bot's browser, its commands and the model calls. With 80, six bots browsing real sites filled it
-// and the gateway refused the computer's own model connections ("Connection error"). When full, it
-// closes the connection idle the longest (browsers' keep-alive sockets) before refusing a new one.
-const PROXY_CONNECTIONS = 512;
-const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal), PROXY_CONNECTIONS, diagnostic);
+// bot's browser, its commands and the model calls. When full, it closes the connection idle the
+// longest (browsers' keep-alive sockets) before making a new one wait.
+// A connected computer's tunnel carries fewer streams, and DNS and health checks share them.
+const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal),
+  () => client.route?.mode === "device" ? MAX_STREAMS - RESERVED_STREAMS : 512, diagnostic);
 const port = await proxy.listen(config.port);
 dnsExchange = config.computerNetwork
   ? createDnsExchange(client, {

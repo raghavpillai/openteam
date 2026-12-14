@@ -42,7 +42,11 @@ test("installed WhatsApp adapter uses shared QR projection across cancellation, 
     const hidden = connectorHostTools(connector);
     expect(hidden).toHaveLength(5);
     for (const name of hidden) expect(inventory.find((t: any) => t.name === name)?._meta?.["openteam/hostOnly"]).toBe(true);
-    const transport: any = new PluginTransport({ pluginConnection: { findUnique: async () => ({ connectorKey: connector.key, installation: { manifest: definition } }) } } as any, {} as any, "", async () => Response.json({ tools: inventory }));
+    const installation = { id: crypto.randomUUID(), updatedAt: new Date() };
+    const transport: any = new PluginTransport({
+      pluginConnection: { findUnique: async () => ({ connectorKey: connector.key, installation }) },
+      pluginInstallation: { findUnique: async () => ({ manifest: definition }) },
+    } as any, {} as any, "", async () => Response.json({ tools: inventory }));
     transport.stdioRuntime = async () => ({});
     const visible = await transport.discoverStdio({ id: accountId, configuration: {} });
     for (const name of hidden) expect(visible.map((t: any) => t.name)).not.toContain(name);

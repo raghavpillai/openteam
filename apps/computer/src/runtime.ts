@@ -60,7 +60,7 @@ import { withAgentOutputBudget } from "./runtime/output-budget";
 import { inferenceMetricsExtension } from "./runtime/inference-metrics";
 import { IdleProviderConnections, InferenceProviderConnections } from "./runtime/provider-connections";
 import { untrustedResultsExtension } from "./runtime/untrusted-results";
-import { retryFirstOutputStalls, streamDeadlines } from "./runtime/stream-deadlines";
+import { extendModelRetries, streamDeadlines } from "./runtime/stream-deadlines";
 import { directDynamicToolsExtension } from "./runtime/direct-dynamic-tools";
 import { enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder } from "./runtime/prompt-context";
 import { endTurnHoldExtension } from "./runtime/end-turn-hold";
@@ -818,7 +818,7 @@ export class ComputerRuntime {
         fetch: providerIdleFetch(options?.fetch ?? fetch, settingsManager.getHttpIdleTimeoutMs()),
       } : options));
     session.subscribe((event) => deadlines.observe(event));
-    retryFirstOutputStalls(session);
+    extendModelRetries(session);
     return session;
   }
 

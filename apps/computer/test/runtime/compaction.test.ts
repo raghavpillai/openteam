@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { streamSimple } from "@earendil-works/pi-ai/api/openai-completions";
+import { streamSimple as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
 import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
 import { replaceTaskProgressContext } from "@openteam/contracts/task-progress";
 import { BotCompactionArchiveStore, BotCompactionCoordinator, type BotMessage, sha256 } from "../../src/bot-compaction";
@@ -221,6 +222,29 @@ test("summary serialization repairs an in-flight tool exchange and ignores retur
   expect(callIndex).toBeGreaterThan(0);
   expect(sent.messages[callIndex + 1]).toMatchObject({ role: "tool", tool_call_id: "pending-read" });
   expect(JSON.stringify(sent.messages.at(-1).content)).toContain("<summary_request>");
+});
+
+test.each(["aborted", "error"] as const)("a summary after a reply that ended with %s sends no result without its call", async (stopReason) => {
+  const codex: any = { ...model, provider: "openai-codex", api: "openai-codex-responses" };
+  const apiKey = `e30.${btoa(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } }))}.sig`;
+  let input: any[] = [];
+  const runtime = {
+    completeSimple: (_model: unknown, context: any, options: any) =>
+      streamCodex(codex, context, { ...options, apiKey, transport: "sse", maxRetries: 0,
+        onPayload: (body: any) => { input = body.input; throw Error("Request captured"); },
+      }).result(),
+  };
+  const call = (id: string) => [{ type: "toolCall", id: `${id}|fc_${id}`, name: "Read", arguments: {} }];
+  const reply = (id: string, stop: string) => ({ ...assistant(codex, ""), stopReason: stop, content: call(id) });
+  await expect(infer(runtime, [], [
+    request.messagesToSummarize[0]!,
+    reply("cut-off", stopReason),
+    { role: "user", content: "Carry on", timestamp: 1 },
+    reply("pending", "toolUse"),
+  ])).rejects.toThrow("Request captured");
+  const ids = (type: string) => input.filter((item) => item.type === type).map((item) => item.call_id);
+  expect(ids("function_call")).toEqual(["pending"]);
+  expect(ids("function_call_output")).toEqual(["pending"]);
 });
 
 test("streamed input usage starts a summary before assistant completion and every entry point captures durable state", async () => {

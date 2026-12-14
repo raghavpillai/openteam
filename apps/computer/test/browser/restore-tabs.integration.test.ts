@@ -292,7 +292,7 @@ for (const path of ["reconnect", "first connection"] as const)
       const reopened = path === "reconnect" ? await session.reconnect(second.endpoint)
         : await BrowserUseSession.open(second.endpoint, join(root, "artifacts"),
           { targets: new Map(), urls: new Map(saved.views), selected: saved.selected, nextId: saved.nextId });
-      console.log(`crashed restore recovered through ${path} in ${Date.now() - started} ms`);
+      expect(Date.now() - started).toBeLessThan(20_000);
       expect(views(reopened).tabs).toEqual(before.tabs);
       const listed = text(await reopened.execute("browser_tabs", { action: "list" }));
       expect(listed).toContain("crashed and was reloaded");
@@ -305,6 +305,49 @@ for (const path of ["reconnect", "first connection"] as const)
       await rm(root, { recursive: true, force: true });
     }
   }, 150_000);
+
+realBrowserTest("a first connection leaves restored tabs that are still loading alone", async () => {
+  const root = await mkdtemp(join(tmpdir(), "openteam-restore-"));
+  let delay = 0;
+  const loads: string[] = [];
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+    const { pathname } = new URL(request.url);
+    if (pathname === "/favicon.ico") return new Response(null, { status: 404 });
+    loads.push(pathname);
+    await sleep(delay);
+    return new Response(`<title>${pathname}</title><input id="note">`, { headers: { "content-type": "text/html", "cache-control": "no-store" } });
+  } });
+  const url = (path: string) => `http://127.0.0.1:${server.port}${path}`;
+  const paths = ["/1", "/2", "/3", "/4", "/5", "/6"];
+  let chrome: ChildProcess | undefined;
+  type Internal = { leasedPages(): Array<{ fill(selector: string, value: string): Promise<void>; evaluate(code: string): Promise<string> }> };
+  const pages = (session: BrowserUseSession) => (session as unknown as Internal).leasedPages();
+  try {
+    const first = await launch(join(root, "profile"), ["about:blank"]);
+    chrome = first.chrome;
+    const session = await BrowserUseSession.connect(first.endpoint, join(root, "artifacts"));
+    await session.execute("browser_navigate", { url: url(paths[0]!) });
+    for (const path of paths.slice(1)) await session.execute("browser_tabs", { action: "new", url: url(path) });
+    for (const page of pages(session)) await page.fill("#note", "typed before the close");
+    await sleep(10_000);
+    chrome.kill("SIGTERM");
+    await new Promise(resolve => chrome!.once("exit", resolve));
+
+    // Connecting takes longer than the check for crashed tabs waits. Reloading would lose the typed text.
+    delay = 5_000;
+    loads.length = 0;
+    const second = await launch(join(root, "profile"), ["--restore-last-session"]);
+    chrome = second.chrome;
+    const fresh = await BrowserUseSession.open(second.endpoint, join(root, "artifacts"));
+    expect(text(await fresh.execute("browser_tabs", { action: "list" }))).not.toContain("crashed");
+    for (const page of pages(fresh)) expect(await page.evaluate("document.querySelector('#note').value")).toBe("typed before the close");
+    expect(loads.sort()).toEqual(paths);
+  } finally {
+    chrome?.kill("SIGKILL");
+    server.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}, 150_000);
 
 realBrowserTest("a crashed tab showing a form submission is loaded again without sending the form", async () => {
   const root = await mkdtemp(join(tmpdir(), "openteam-restore-"));

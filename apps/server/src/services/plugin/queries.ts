@@ -17,6 +17,7 @@ import {
   PLUGIN_CONNECTION_STATUS_MAX_IDS,
 } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifests, withPluginPackages } from "@openteam/messaging";
 import type { PluginDefinition } from "@openteam/plugin-sdk";
 import { loadConnectionNamespaces } from "./namespaces";
 import { serviceEffect } from "../service-utils";
@@ -323,16 +324,17 @@ export class PluginQueries {
         status: { in: ["ready", "needs_auth", "error"] },
         installation: { status: "installed" },
       },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
       orderBy: { createdAt: "asc" },
-    });
+    }).then((rows) => withPluginManifests(this.prisma, rows));
     return pluginDynamicNamespaces(connections, await loadConnectionNamespaces(this.prisma));
   };
 
   skillInstructions = async (botId: string): Promise<string> => {
     const installations = await this.prisma.pluginInstallation.findMany({
       where: { status: "installed" },
-    });
+      ...WITHOUT_PLUGIN_PACKAGE,
+    }).then((rows) => withPluginPackages(this.prisma, rows));
     const sections = installations.flatMap((installation) => {
       const plugin = definitionFromManifest(installation.manifest);
       return (plugin?.skills ?? []).map(
@@ -358,7 +360,8 @@ export class PluginQueries {
         this.dynamicNamespaces(botId),
         this.prisma.pluginInstallation.findMany({
           where: { status: "installed" },
-        }),
+          ...WITHOUT_PLUGIN_PACKAGE,
+        }).then((rows) => withPluginPackages(this.prisma, rows)),
         this.prisma.pluginPrivateSkill.findMany({
           where: { enabledBotIds: { array_contains: [botId] } },
         }),

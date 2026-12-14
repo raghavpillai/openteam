@@ -35,11 +35,11 @@ test("a hanging or unreachable remote server cannot stall the refresh or other a
     id: crypto.randomUUID(), installationId: crypto.randomUUID(), name, alias: "default", connectorKey: name,
     transport: "http", status: "ready", authType: "none", endpoint, configuration: {}, credentials: {},
     runtimeGeneration: 1, lastCheckedAt: null as Date | null, updatedAt: new Date(),
-    toolSnapshot: [tool("read")] as unknown[], installation: { status: "installed", pluginKey: name, manifest: {} },
+    toolSnapshot: [tool("read")] as unknown[], installation: { id: crypto.randomUUID(), updatedAt: new Date(), status: "installed", pluginKey: name },
   });
   const rows = [row("hung", hung.url), row("healthy", healthy.url), row("down", downUrl)];
   const byId = (id: string) => rows.find((candidate) => candidate.id === id)!;
-  const prisma = { pluginConnection: {
+  const prisma = { pluginInstallation: { findUnique: async () => ({ manifest: {} }) }, pluginConnection: {
     findMany: async () => rows.filter((candidate) => !candidate.lastCheckedAt || candidate.lastCheckedAt.getTime() < Date.now() - 60_000).map((candidate) => structuredClone(candidate)),
     findUnique: async ({ where }: { where: { id: string } }) => structuredClone(byId(where.id)),
     updateMany: async ({ where, data }: { where: { id: string }; data: { lastCheckedAt: Date } }) => {

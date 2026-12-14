@@ -451,52 +451,69 @@ export class PluginManagement {
     return digests;
   }
 
-  /** Contents digests of installed packages by their exact digest, so each package is read for one once. */
-  private readonly installedContents = new Map<string, string>();
   private async changesInstalled(
     candidate: PackageDigests,
     digest: string,
     installed: () => Promise<PluginDefinition>
   ) {
-    if (candidate.digest === digest) return false;
-    let contents = this.installedContents.get(digest);
-    if (contents === undefined) {
-      contents = contentsDigest(await installed());
-      this.installedContents.set(digest, contents);
-    }
-    return candidate.contents !== contents;
+    return candidate.digest !== digest && candidate.contents !== contentsDigest(await installed());
   }
 
+  private updates: { revision: string; view: Promise<PluginUpdatesView> } | null = null;
+
+  /**
+   * Comparing every package takes long enough to hold up other requests, and each desktop
+   * asks whenever its window becomes active. The answer only changes with these rows: the
+   * released catalog is fixed while the server runs.
+   */
   packageUpdates = () =>
     serviceEffect(async (): Promise<PluginUpdatesView> => {
-      const installations = await this.prisma.pluginInstallation.findMany({
-        select: { id: true, pluginKey: true, sourceDigest: true },
-        orderBy: { pluginKey: "asc" },
+      const row = { select: { id: true, updatedAt: true }, orderBy: { id: "asc" } } as const;
+      const revision = JSON.stringify(
+        await Promise.all([
+          this.prisma.pluginInstallation.findMany(row),
+          this.prisma.pluginSource.findMany(row),
+          this.prisma.pluginDraft.findMany(row),
+        ])
+      );
+      if (this.updates?.revision === revision) return this.updates.view;
+      const current = { revision, view: this.findPackageUpdates() };
+      this.updates = current;
+      current.view.catch(() => {
+        if (this.updates === current) this.updates = null;
       });
-      const pluginKeys: string[] = [];
-      if (installations.length === 0) return { pluginKeys };
-
-      const entries = await this.entries();
-      // One installation at a time, and its complete package only when its digest does not settle it.
-      for (const { id, pluginKey, sourceDigest } of installations) {
-        const entry = entries.get(pluginKey);
-        if (!entry) continue;
-        let read: Promise<PluginDefinition> | undefined;
-        const installed = () => (read ??= this.installedDefinition(pluginKey));
-        try {
-          const digest = storedManifestDigest(sourceDigest) ?? (await backfillManifestDigest(this.prisma, id));
-          if (digest === undefined) continue;
-          const candidate = entry.bundled
-            ? await this.bundledPackageDigests(entry.plugin, installed, noDownloads)
-            : packageDigests(await resolveUpstreamPlugin(entry.plugin, noDownloads, await installed()));
-          if (candidate && (await this.changesInstalled(candidate, digest, installed))) pluginKeys.push(pluginKey);
-        } catch (error) {
-          if (error === upstreamDownloadRequired) pluginKeys.push(pluginKey);
-          // An invalid package should not hide updates for other installations.
-        }
-      }
-      return { pluginKeys };
+      return current.view;
     });
+
+  private findPackageUpdates = async (): Promise<PluginUpdatesView> => {
+    const installations = await this.prisma.pluginInstallation.findMany({
+      select: { id: true, pluginKey: true, sourceDigest: true },
+      orderBy: { pluginKey: "asc" },
+    });
+    const pluginKeys: string[] = [];
+    if (installations.length === 0) return { pluginKeys };
+
+    const entries = await this.entries();
+    // One installation at a time, and its complete package only when its digest does not settle it.
+    for (const { id, pluginKey, sourceDigest } of installations) {
+      const entry = entries.get(pluginKey);
+      if (!entry) continue;
+      let read: Promise<PluginDefinition> | undefined;
+      const installed = () => (read ??= this.installedDefinition(pluginKey));
+      try {
+        const digest = storedManifestDigest(sourceDigest) ?? (await backfillManifestDigest(this.prisma, id));
+        if (digest === undefined) continue;
+        const candidate = entry.bundled
+          ? await this.bundledPackageDigests(entry.plugin, installed, noDownloads)
+          : packageDigests(await resolveUpstreamPlugin(entry.plugin, noDownloads, await installed()));
+        if (candidate && (await this.changesInstalled(candidate, digest, installed))) pluginKeys.push(pluginKey);
+      } catch (error) {
+        if (error === upstreamDownloadRequired) pluginKeys.push(pluginKey);
+        // An invalid package should not hide updates for other installations.
+      }
+    }
+    return { pluginKeys };
+  };
 
   package = (key: string) =>
     serviceEffect(async (): Promise<PluginPackageView> => {

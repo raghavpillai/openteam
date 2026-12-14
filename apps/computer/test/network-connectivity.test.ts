@@ -78,6 +78,37 @@ test("upstream TLS success cannot hide a broken ordinary TUN path", async () => 
   }
 });
 
+test("a path too busy to measure keeps its route, and a broken one still loses it", async () => {
+  let path: NetworkFamilyHealth = { state: "checking" };
+  const f = fixture(async () => path);
+  const measured = async () => {
+    const before = f.applied.length;
+    await Bun.sleep(5);
+    f.monitor.sync();
+    await until(() => f.applied.length >= before + 2);
+  };
+  try {
+    // Never confirmed yet: the route stays open and the status stays honest.
+    await until(() => f.applied.filter((families) => families.ipv4).length >= 2);
+    expect(f.monitor.status()?.ipv4.state).toBe("checking");
+    path = working;
+    await measured();
+    await until(() => f.monitor.status()?.ipv4.state === "working");
+    path = { state: "checking" };
+    await measured();
+    await measured();
+    expect(f.applied.at(-1)).toEqual({ ipv4: true, ipv6: false });
+    expect(f.monitor.status()?.ipv4.state).toBe("working");
+    path = unavailable;
+    await measured();
+    await until(() => f.monitor.status()?.ipv4.reason === "path_failed");
+    expect(f.applied.at(-1)).toEqual({ ipv4: false, ipv6: false });
+    expect(f.errors()).toBe(0);
+  } finally {
+    await f.monitor.close();
+  }
+});
+
 test("route changes clear health and cancel obsolete measurements before enabling routes", async () => {
   let route: { epoch: string; sourceId: string } | null = { epoch: "old", sourceId: "a" };
   let release!: () => void;

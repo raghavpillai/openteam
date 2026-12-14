@@ -6,7 +6,7 @@ import { tempDirs } from "../temp";
 const tempDir = tempDirs();
 
 const origin = "https://example.com";
-type Cookie = { name: string; value: string; domain: string; path: string; expires: number };
+type Cookie = { name: string; value: string; domain: string; path: string; expires: number; secure?: boolean; sourceScheme?: string };
 type OriginState = { origin: string; capturedAt: string; localStorage: Array<[string, string]> };
 const stateWith = (localStorage: Array<[string, string]>): OriginState => ({ origin, capturedAt: new Date().toISOString(), localStorage });
 
@@ -37,6 +37,13 @@ const fakeBrowser = (options: { localStorage?: Array<[string, string]>; tab?: bo
         const message = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string; cookies?: Cookie[] }; sessionId?: string };
         const answer = () => {
           let result: unknown = {};
+          // Chromium refuses a __Secure- cookie that is not marked secure and a secure cookie
+          // with an http source, even one that only removes it.
+          const refused = (item: Cookie) => (item.secure ? item.sourceScheme === "NonSecure" : item.name.startsWith("__Secure-"));
+          if (message.method === "Storage.setCookies" && message.params?.cookies?.some(refused)) {
+            socket.send(JSON.stringify({ id: message.id, error: { code: -32602, message: "Invalid cookie fields" } }));
+            return;
+          }
           if (message.method === "Storage.getCookies") result = { cookies: [...jar.values()] };
           if (message.method === "Storage.setCookies")
             for (const cookie of message.params?.cookies ?? []) cookie.expires === 1 ? jar.delete(cookie.name) : jar.set(cookie.name, cookie);
@@ -179,6 +186,31 @@ test("a sign-out missed during a stall reaches the browser once it answers again
   await broker.reconcile();
   expect(first.jar.has("sid")).toBe(false);
 }, 15_000);
+
+test("removing a __Secure- cookie reaches the other browsers and keeps sign-ins shared", async () => {
+  const { broker, first, second } = await peersOf();
+  second.jar.set("__Secure-sid", { ...cookie("__Secure-sid", "signed-in"), secure: true });
+  await broker.reconcile();
+  expect(first.jar.get("__Secure-sid")?.value).toBe("signed-in");
+  second.jar.delete("__Secure-sid");
+  second.jar.set("other", cookie("other", "new"));
+  await broker.reconcile();
+  expect(first.jar.has("__Secure-sid")).toBe(false);
+  expect(first.jar.get("other")?.value).toBe("new");
+  expect(broker.peers.get("first").unresponsive).toBe(false);
+});
+
+test("removing a localhost app's secure cookie reaches the other browsers and keeps sign-ins shared", async () => {
+  const { broker, first, second } = await peersOf();
+  for (const { jar } of [first, second]) jar.set("dev", { ...cookie("dev", "signed-in"), secure: true, sourceScheme: "NonSecure" });
+  await broker.reconcile();
+  second.jar.delete("dev");
+  second.jar.set("other", cookie("other", "new"));
+  await broker.reconcile();
+  expect(first.jar.has("dev")).toBe(false);
+  expect(first.jar.get("other")?.value).toBe("new");
+  expect(broker.peers.get("first").unresponsive).toBe(false);
+});
 
 test("a browser whose DevTools socket closes is dropped", async () => {
   const { broker, first } = await peersOf();

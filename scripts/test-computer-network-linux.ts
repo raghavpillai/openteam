@@ -12,6 +12,7 @@ const prefix = `openteam-egress-${process.pid}`;
 const directory = await mkdtemp(join(tmpdir(), prefix));
 const containers: string[] = [];
 const network = `${prefix}-net`;
+const relayCapacity = 8;
 let networkCreated = false;
 const docker = (...args: string[]) => ["docker", "--context", context, ...args];
 async function run(args: string[], input?: string, required = true): Promise<string> {
@@ -246,6 +247,8 @@ for p in os.listdir('/proc'):
       "-d",
       "-e",
       "LD_PRELOAD=/fixture/network-mark.so",
+      "-e",
+      `RELAY_CAPACITY=${relayCapacity}`,
       `${prefix}-computer`,
       "node",
       "/fixture/fixture.mjs",
@@ -300,28 +303,46 @@ finally: s.close()`);
       event.side === "upstream" && event.code === "ECONNRESET" && event.address === targetIp && event.port === 8080));
     assert.equal(await exec(...curl, `http://${targetIp}:8080`), "target-via-selected-route");
   });
-  await check("local proxy capacity reproduces connection-reset-by-peer through the TUN and recovers", async () => {
-    const failure = await exec("python3", "-c", `import socket,select,errno
-sockets=[]
+  await check("a request waits for relay capacity and completes through the TUN", async () => {
+    const result = await exec("python3", "-c", `import http.client,select,socket
+held=[]
+waiting=None
 try:
- for _ in range(85):
-  s=socket.create_connection(('${targetIp}',8080),timeout=4);sockets.append(s)
-  try: s.sendall(b'GET / HTTP/1.1\\r\\nHost: fixture\\r\\n')
-  except ConnectionResetError: pass
- ready,_,_=select.select(sockets,[],[],4)
- resets=0
- for s in ready:
-  try: s.recv(1)
-  except ConnectionResetError as error:
-   assert error.errno==errno.ECONNRESET;resets+=1
- assert resets>0,'expected virtual TCP reset after local capacity rejection'
- print('connection-reset-by-peer')
+ for _ in range(${relayCapacity}):
+  connection=http.client.HTTPConnection('${targetIp}',8080,timeout=4)
+  held.append(connection)
+  connection.request('GET','/')
+  assert connection.getresponse().read()==b'target-via-selected-route'
+  assert connection.sock is not None
+ waiting=socket.create_connection(('${targetIp}',8080),timeout=4)
+ waiting.sendall(b'GET / HTTP/1.0\\r\\nHost: fixture\\r\\n\\r\\n')
+ ready,_,_=select.select([waiting],[],[],0.25)
+ assert not ready,'expected the request to wait for a free slot'
+ held.pop().close()
+ response=http.client.HTTPResponse(waiting)
+ response.begin()
+ assert response.status==200
+ assert response.read()==b'target-via-selected-route'
+ print('queued-request-completed')
 finally:
- for s in sockets: s.close()`);
-    assert.equal(failure, "connection-reset-by-peer");
-    const events = (await exec("cat", "/run/relay-events.jsonl")).split("\n").map((line) => JSON.parse(line));
-    assert.ok(events.some((event) => event.event === "computer_network.proxy_capacity" && event.limit === 80));
+ if waiting is not None: waiting.close()
+ for connection in held: connection.close()`);
+    assert.equal(result, "queued-request-completed");
     assert.equal(await exec(...curl, `http://${targetIp}:8080`), "target-via-selected-route");
+  });
+  await check("a connection that reuses a recently closed port completes", async () => {
+    // The target hangs up first, so only the tunnel still remembers the port.
+    assert.equal(await exec("python3", "-c", `import socket,time
+for family,ip in ((socket.AF_INET,'${targetIp}'),(socket.AF_INET6,'${targetV6}')):
+ for attempt in range(5):
+  s=socket.socket(family,socket.SOCK_STREAM);s.settimeout(3)
+  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('',21000))
+  s.connect((ip,8080));s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')
+  body=b''
+  while chunk:=s.recv(4096): body+=chunk
+  assert body.endswith(b'target-via-selected-route'),body
+  s.close();time.sleep(0.2)
+print('port-reused')`), "port-reused");
   });
   await check("ordinary desktop user and sudo descendants use the same route", async () => {
     for (const command of [curl, ["sudo", ...curl]])

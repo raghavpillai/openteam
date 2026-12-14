@@ -11,10 +11,10 @@ test("a catalog refresh lists ready remote accounts again, at most once a minute
     connectorKey: "t3-code", transport: "http", status: "ready", authType: "oauth",
     endpoint: "http://127.0.0.1:3791/mcp", configuration: {}, credentials: {}, runtimeGeneration: 3,
     lastCheckedAt: null as Date | null, updatedAt, toolSnapshot: [tool("t3_thread_read")] as unknown[],
-    installation: { status: "installed", pluginKey: "t3-code", manifest: {} },
+    installation: { id: crypto.randomUUID(), updatedAt: new Date(), status: "installed", pluginKey: "t3-code" },
   };
   const claims: unknown[] = [];
-  const prisma = { pluginConnection: {
+  const prisma = { pluginInstallation: { findUnique: async () => ({ manifest: {} }) }, pluginConnection: {
     findMany: async () => [structuredClone(connection)],
     updateMany: async ({ where, data }: { where: { OR: [unknown, { lastCheckedAt: { lt: Date } }] }; data: { lastCheckedAt: Date; updatedAt: Date } }) => {
       const due = !connection.lastCheckedAt || connection.lastCheckedAt < where.OR[1].lastCheckedAt.lt;

@@ -129,10 +129,19 @@ export function streamDeadlines(timers: StreamTimers = systemTimers) {
   };
 }
 
-/** Pi retries by error text; a first-output stall is retryable too, as in the reference. */
-export function retryFirstOutputStalls(session: AgentSession): void {
+/**
+ * Bun's own wording for a request that failed before any response: the connection was refused, or it
+ * was cut during the TLS handshake. Bun gives an untrusted chain the second message as well. Retrying
+ * never skips verification, so a server that really is untrusted fails again with the same message.
+ */
+const DROPPED_CONNECTION = /^(?:Unable to connect\. Is the computer able to access the url\?|unknown certificate verification error)$/;
+const isDroppedConnection = (message: { stopReason?: string; errorMessage?: string }) =>
+  message.stopReason === "error" && DROPPED_CONNECTION.test(message.errorMessage ?? "");
+
+/** Pi retries by error text. It doesn't know our first-output stall (retried by the reference too) or Bun's errors. */
+export function extendModelRetries(session: AgentSession): void {
   const target = session as unknown as { _isRetryableError?: (message: AssistantMessage) => boolean };
   const retryable = target._isRetryableError?.bind(session);
   if (!retryable) throw new Error("Pi no longer exposes its retry classifier");
-  target._isRetryableError = (message) => isFirstOutputStall(message) || retryable(message);
+  target._isRetryableError = (message) => isFirstOutputStall(message) || isDroppedConnection(message) || retryable(message);
 }

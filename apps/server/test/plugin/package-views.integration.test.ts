@@ -11,7 +11,6 @@ const run = <T>(effect: Effect.Effect<T, unknown>) => Effect.runPromise(effect);
 const joined = (value: unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
 
 dbIt("listings and package views keep their digests, update checks and rollback without reading package files", async ({ db: prisma, onClose }) => {
-  const service = new PluginService(prisma, undefined, { syncPluginSkillCache: async () => {}, writeConnectorSecret: async () => {} });
   const key = `views-${crypto.randomUUID()}`, scalarKey = `views-scalar-${crypto.randomUUID()}`;
   onClose(async () => {
     await service.close();
@@ -29,12 +28,23 @@ dbIt("listings and package views keep their digests, update checks and rollback 
   });
   let catalog = [release("QUJD")];
   let packageReads = 0;
-  (service as unknown as { marketplace: unknown }).marketplace = {
-    plugins: async () => catalog,
-    plugin: async (candidate: string) => {
-      packageReads++;
-      return catalog.find((plugin) => plugin.key === candidate);
-    },
+  const start = () => {
+    const started = new PluginService(prisma, undefined, { syncPluginSkillCache: async () => {}, writeConnectorSecret: async () => {} });
+    (started as unknown as { marketplace: unknown }).marketplace = {
+      plugins: async () => catalog,
+      plugin: async (candidate: string) => {
+        packageReads++;
+        return catalog.find((plugin) => plugin.key === candidate);
+      },
+    };
+    return started;
+  };
+  let service = start();
+  // A new catalog arrives with a new server version.
+  const upgrade = async (next: PluginDefinition) => {
+    await service.close();
+    catalog = [next];
+    service = start();
   };
   // As the app asks on every catalog change: whether this plugin has an update, and the package reads it took.
   const updateCheck = async () => {
@@ -65,13 +75,13 @@ dbIt("listings and package views keep their digests, update checks and rollback 
   expect(await updateCheck()).toEqual({ available: false, packageReads: 0 });
 
   // A new catalog revision with the same contents is not an update.
-  catalog = [{ ...release("QUJD"), sourceRevision: "next-revision" }];
+  await upgrade({ ...release("QUJD"), sourceRevision: "next-revision" });
   expect(await updateCheck()).toEqual({ available: false, packageReads: 1 });
   expect(await updateCheck()).toEqual({ available: false, packageReads: 0 });
   expect((await run(service.management.package(key))).update).toBeNull();
 
   // The same version with other files is still an update.
-  catalog = [release("REVG")];
+  await upgrade(release("REVG"));
   expect(await updateCheck()).toEqual({ available: true, packageReads: 1 });
   expect(await updateCheck()).toEqual({ available: true, packageReads: 0 });
   view = await run(service.management.package(key));

@@ -9,7 +9,8 @@ import { nodeBinary } from "./node-runtime";
 const browserProxyPort = Number(process.env.OPENTEAM_BROWSER_PROXY_PORT ?? 18791);
 if (!Number.isInteger(browserProxyPort) || browserProxyPort < 1024 || browserProxyPort > 65535)
   throw new Error("Invalid browser proxy port");
-export const managedBrowserNetworkArguments = (port = browserProxyPort) =>
+/** Chromium's network flags. `extensions` stay enabled when the proxy mode turns the rest off. */
+export const managedBrowserNetworkArguments = (extensions: readonly string[] = [], port = browserProxyPort) =>
   process.env.OPENTEAM_COMPUTER_NETWORK === "1"
     ? ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
     : [
@@ -19,7 +20,7 @@ export const managedBrowserNetworkArguments = (port = browserProxyPort) =>
         "--disable-quic",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
         "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-        "--disable-extensions",
+        extensions.length ? `--disable-extensions-except=${extensions.join(",")}` : "--disable-extensions",
       ];
 
 /** Start attempts, each with double the previous deadline, before the computer gives up. */

@@ -84,7 +84,12 @@ connectivity = startNetworkConnectivity({
   changed: () => { dnsExchange?.syncRoute(); console.log(JSON.stringify(statusView())); },
   failed: () => process.exit(1),
 });
-const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal), 80, diagnostic);
+// Every connection on the computer passes through this gateway under computer-wide routing: each
+// bot's browser, its commands and the model calls. With 80, six bots browsing real sites filled it
+// and the gateway refused the computer's own model connections ("Connection error"). When full, it
+// closes the connection idle the longest (browsers' keep-alive sockets) before refusing a new one.
+const PROXY_CONNECTIONS = 512;
+const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal), PROXY_CONNECTIONS, diagnostic);
 const port = await proxy.listen(config.port);
 dnsExchange = config.computerNetwork
   ? createDnsExchange(client, {

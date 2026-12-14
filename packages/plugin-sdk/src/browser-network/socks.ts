@@ -4,12 +4,34 @@ import ipaddr from "ipaddr.js";
 import { networkErrorCode, type NetworkDiagnosticSink } from "./diagnostics";
 
 /** Loopback-only SOCKS5 CONNECT gateway. It never chooses or falls back to a route. */
+/**
+ * Connections without traffic for this long may be closed to admit a new one when the proxy is
+ * full. Two minutes spares a model call still thinking before its first byte and most interactive
+ * sessions, while a browser's spare keep-alive sockets idle for up to five.
+ */
+export const PROXY_IDLE_EVICT_MS = 120_000;
+
 export function createBrowserProxy(
   open: (host: string, port: number, signal: AbortSignal) => Promise<Duplex>,
   limit = 80,
-  diagnostic?: NetworkDiagnosticSink
+  diagnostic?: NetworkDiagnosticSink,
+  idleEvictMs = PROXY_IDLE_EVICT_MS
 ) {
   const clients = new Set<Socket>();
+  // Open tunnels and when data last crossed them, oldest first is found by a scan when full.
+  const tunnels = new Map<Socket, number>();
+  // Browsers keep idle keep-alive sockets for minutes, and every connection on the computer shares
+  // this proxy. When it is full, close the tunnel idle the longest (they reconnect when next needed)
+  // rather than refuse a new connection that may be a model call.
+  const evictIdle = (now: number): boolean => {
+    let oldest: [Socket, number] | undefined;
+    for (const entry of tunnels) if (!oldest || entry[1] < oldest[1]) oldest = entry;
+    if (!oldest || now - oldest[1] < idleEvictMs) return false;
+    tunnels.delete(oldest[0]);
+    clients.delete(oldest[0]);
+    oldest[0].destroy();
+    return true;
+  };
   let sequence = 0;
   const server = createServer({ allowHalfOpen: true }, (client) => {
     const connectionId = ++sequence;
@@ -23,14 +45,19 @@ export function createBrowserProxy(
       clearTimeout(timer);
       life.abort();
       clients.delete(client);
+      tunnels.delete(client);
       upstream?.destroy();
     });
     client.on("error", () => {});
     clients.add(client);
     if (clients.size > limit) {
-      diagnostic?.({ event: "proxy_capacity", connectionId, activeConnections: clients.size - 1, limit });
-      client.destroy();
-      return;
+      if (evictIdle(Date.now())) {
+        diagnostic?.({ event: "proxy_idle_closed", connectionId, activeConnections: clients.size - 1, limit });
+      } else {
+        diagnostic?.({ event: "proxy_capacity", connectionId, activeConnections: clients.size - 1, limit });
+        client.destroy();
+        return;
+      }
     }
     let stage = 0,
       bytes = Buffer.alloc(0),
@@ -137,6 +164,12 @@ export function createBrowserProxy(
             clearTimeout(timer);
             client.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
             if (pending.length) socket.write(pending);
+            const active = () => {
+              if (tunnels.has(client)) tunnels.set(client, Date.now());
+            };
+            tunnels.set(client, Date.now());
+            client.on("data", active);
+            socket.on("data", active);
             client.pipe(socket).pipe(client);
             client.resume();
           },

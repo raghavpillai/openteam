@@ -97,7 +97,12 @@ export const REPORT_TASK_PROGRESS_TOOL = {
         items: { type: "string", minLength: 1, maxLength: 8000 },
         maxItems: 30,
       },
-      nextAction: { type: "string", minLength: 1, maxLength: 8000 },
+      nextAction: {
+        type: "string",
+        minLength: 1,
+        maxLength: 8000,
+        description: "Required whenever remaining is not empty.",
+      },
       checkAt: {
         type: "string",
         description:

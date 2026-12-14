@@ -9,7 +9,6 @@ import type {
   PluginInstallView,
   PluginSettingsView,
 } from "@openteam/contracts";
-import { createHash } from "node:crypto";
 import {
   ApiError,
   PLUGIN_BOT_ACCESS_PAGE_SIZE,
@@ -21,9 +20,9 @@ import { Prisma, type PrismaClient } from "@openteam/db";
 import type { PluginDefinition } from "@openteam/plugin-sdk";
 import { loadConnectionNamespaces } from "./namespaces";
 import { serviceEffect } from "../service-utils";
+import { backfillManifestDigest, listedManifests, storedManifestDigest } from "./manifests";
 import {
   catalogView,
-  canonicalJson,
   connectionConfigured,
   connectionSetupPhase,
   connectionCallbackMode,
@@ -45,14 +44,32 @@ export class PluginQueries {
     private readonly definition: (pluginKey: string) => Promise<PluginDefinition | undefined>,
     private readonly publicUrl: string
   ) {}
+  /** Installations as listings show them: package files stay in Postgres and the digest is the stored one. */
+  private listedInstalls = async () => {
+    const manifests = await listedManifests(this.prisma);
+    const installs = await this.prisma.pluginInstallation.findMany({
+      where: { id: { in: [...manifests.keys()] } },
+      omit: { manifest: true, previousManifest: true },
+      include: { connections: true },
+      orderBy: { installedAt: "desc" },
+    });
+    const listed = [];
+    for (const install of installs) {
+      const stored = manifests.get(install.id);
+      if (!stored) continue;
+      // Installed by an older server: one manifest at a time, so a first listing reads a single package at once.
+      const packageDigest =
+        storedManifestDigest(stored.sourceDigest) ?? (await backfillManifestDigest(this.prisma, install.id));
+      if (packageDigest !== undefined) listed.push({ ...install, manifest: stored.manifest, packageDigest });
+    }
+    return listed;
+  };
+
   settings = () =>
     serviceEffect(async (): Promise<PluginSettingsView> => {
       const [catalog, installs, botCount, activity, pluginSecrets] = await Promise.all([
         this.catalog(),
-        this.prisma.pluginInstallation.findMany({
-          include: { connections: true },
-          orderBy: { installedAt: "desc" },
-        }),
+        this.listedInstalls(),
         this.prisma.bot.count({ where: { status: { not: "archived" } } }),
         this.prisma.pluginActivity.findMany({
           include: { installation: { select: { pluginKey: true } } },
@@ -69,9 +86,7 @@ export class PluginQueries {
         catalog: catalog.map((plugin) => catalogView(plugin, installedKeys.has(plugin.key))),
         installs: installs.map(
           (install): PluginInstallView => ({
-            packageDigest: createHash("sha256")
-              .update(canonicalJson(install.manifest))
-              .digest("hex"),
+            packageDigest: install.packageDigest,
             catalog: definitionFromManifest(install.manifest)
               ? catalogView(definitionFromManifest(install.manifest)!, true)
               : undefined,

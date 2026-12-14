@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { connectorHostTools } from "@openteam/plugin-sdk";
-import { pluginCatalog } from "../../../src";
+import { readPluginPackage } from "../../../src";
 // Keep app dependencies outside the portable connector's compile boundary.
 const repository = new URL("../../../../../", import.meta.url);
 const { StdioMcpManager } = await import(new URL("apps/computer/src/mcp-manager.ts", repository).href);
@@ -20,7 +20,7 @@ const eventually = async (run: () => Promise<any>, predicate: (value: any) => bo
 test("installed WhatsApp adapter uses shared QR projection across cancellation, bootstrap, recovery, changed-package update and removal", async () => {
   const root = await mkdtemp("/tmp/wa-host-");
   const manager = new StdioMcpManager(join(root, "cache"), 5000);
-  const definition = pluginCatalog.find(p => p.key === "whatsapp")!;
+  const definition = (await readPluginPackage("whatsapp"))!;
   const connector = definition.connections[0]!;
   const accountId = "synthetic-host-account";
   const state = join(root, "cache", "accounts", createHash("sha256").update(accountId).digest("hex").slice(0, 32));

@@ -1,5 +1,5 @@
 import { clonePluginDefinition, type PluginDefinition, validatePluginCatalog } from "@openteam/plugin-sdk";
-import { pluginCatalog } from "@openteam/plugins";
+import { pluginCatalog, readPluginPackage } from "@openteam/plugins";
 
 type JsonObject = Record<string, unknown>;
 
@@ -28,11 +28,17 @@ const isPluginDefinition = (value: unknown): value is PluginDefinition => {
   );
 };
 
+/** Bundled listings omit package files; `OpenTeamMarketplaceSource.plugin` reads a complete package. */
 export const bundledOpenTeamMarketplace: OpenTeamMarketplaceManifest = {
   schemaVersion: 1,
   revision: "2026.10.28.1",
   plugins: pluginCatalog,
 };
+
+const withRevision = (plugin: PluginDefinition, revision: string): PluginDefinition => ({
+  ...clonePluginDefinition(plugin),
+  sourceRevision: plugin.sourceRevision ?? revision,
+});
 
 /**
  * Parse the deployment-owned OpenTeam marketplace format.
@@ -66,7 +72,9 @@ export class OpenTeamMarketplaceSource {
 
   constructor(
     private readonly manifestPath = process.env.OPENTEAM_MARKETPLACE_FILE?.trim() || null,
-    private readonly bundledManifest: OpenTeamMarketplaceManifest = bundledOpenTeamMarketplace
+    private readonly bundledManifest: OpenTeamMarketplaceManifest = bundledOpenTeamMarketplace,
+    /** Complete packages behind the bundled manifest's listings. */
+    private readonly readBundledPackage: (key: string) => Promise<PluginDefinition | undefined> = readPluginPackage
   ) {}
 
   async manifest(): Promise<OpenTeamMarketplaceManifest> {
@@ -75,12 +83,18 @@ export class OpenTeamMarketplaceSource {
     return this.snapshot;
   }
 
+  /** Listings: bundled ones carry no package files. */
   async plugins(): Promise<PluginDefinition[]> {
     const manifest = await this.manifest();
-    return manifest.plugins.map((plugin) => ({
-      ...clonePluginDefinition(plugin),
-      sourceRevision: plugin.sourceRevision ?? manifest.revision,
-    }));
+    return manifest.plugins.map((plugin) => withRevision(plugin, manifest.revision));
+  }
+
+  /** One complete package. A mounted manifest is complete already; a bundled package is read from disk each time. */
+  async plugin(key: string): Promise<PluginDefinition | undefined> {
+    const manifest = await this.manifest();
+    const listed = manifest.plugins.find((plugin) => plugin.key === key);
+    const plugin = listed && !this.manifestPath ? await this.readBundledPackage(key) : listed;
+    return plugin && withRevision(plugin, manifest.revision);
   }
 
   private async load(): Promise<OpenTeamMarketplaceManifest> {

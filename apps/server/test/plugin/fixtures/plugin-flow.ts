@@ -90,6 +90,7 @@ export async function createPluginFlowFixture(databaseUrl: string, options: { ca
   Object.assign(service, {
     catalog: async () => definitions,
     definition: async (key: string) => definitions.find((row) => row.key === key),
+    catalogPackage: async (key: string) => definitions.find((row) => row.key === key),
   });
   app = {
     plugins: service,

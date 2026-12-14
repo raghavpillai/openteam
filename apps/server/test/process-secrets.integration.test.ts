@@ -1,6 +1,6 @@
 import { expect } from "bun:test";
 import { Effect } from "effect";
-import { pluginCatalog } from "@openteam/plugins";
+import { readPluginPackage } from "@openteam/plugins";
 import { PluginInstallations } from "../src/services/plugin/installations";
 import { processEnvironment, retainPluginEnvironment, storeProcessSecret } from "../src/services/process-secrets";
 import { dbIt } from "./harness";
@@ -20,7 +20,7 @@ dbIt("named process secrets require owner DM, inherit personal values, and bot o
 });
 
 dbIt("plugin setup secrets reach every Bot's processes, rotate, and leave with the plugin", async ({ db, bot: seed, onClose }) => {
-  const plugin = pluginCatalog.find(candidate => candidate.key === "1password")!;
+  const plugin = (await readPluginPackage("1password"))!;
   const duplicate = { ...plugin, key: "1password-duplicate-fixture", name: "Duplicate fixture" };
   const keys = [plugin.key, duplicate.key], name = "OP_SERVICE_ACCOUNT_TOKEN";
   const installations = new PluginInstallations(db, async key => [plugin, duplicate].find(candidate => candidate.key === key), async () => {}, async () => {});

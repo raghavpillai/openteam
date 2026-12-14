@@ -5,8 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createPluginTemplate } from "@openteam/plugin-sdk";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
-import { discoverPackages } from "../scripts/generate";
-import { pluginCatalog } from "../src";
+import { catalogEntry, discoverPackages } from "../scripts/generate";
+import { missingPluginPackages, pluginCatalog, readPluginPackage } from "../src";
 
 test("contributions discover without imports and folder names do not change package identity", async () => {
   const root = await mkdtemp(join(tmpdir(), "plugin-catalog-"));
@@ -33,8 +33,21 @@ test("contributions discover without imports and folder names do not change pack
   }
 });
 
+test("listings are their complete packages without package files, keeping the icon", async () => {
+  expect(pluginCatalog.length).toBeGreaterThan(0);
+  for (const listed of pluginCatalog) {
+    const plugin = (await readPluginPackage(listed.key))!;
+    expect(listed).toEqual(catalogEntry(plugin));
+    expect(listed.files).toBeUndefined();
+    if (plugin.icon && plugin.binaryFiles?.[plugin.icon])
+      expect(Object.keys(listed.binaryFiles ?? {})).toEqual([plugin.icon]);
+  }
+  expect(await readPluginPackage("missing-plugin")).toBeUndefined();
+});
+
 test("every registry package declares its origin and shipped provider files survive export byte for byte", async () => {
-  for (const plugin of pluginCatalog) {
+  for (const listed of pluginCatalog) {
+    const plugin = (await readPluginPackage(listed.key))!;
     const audit = await Bun.file(new URL(`../${plugin.key}/upstream.json`, import.meta.url)).json();
     if (audit.origin === "openteam") {
       expect(plugin.upstream).toBeUndefined();
@@ -62,3 +75,8 @@ test("every registry package declares its origin and shipped provider files surv
     expect(plugin.files?.["OPENTEAM.md"]).toBeUndefined();
   }
 }, 30_000);
+
+test("every listed plugin has its package file beside the catalog", () => {
+  expect(missingPluginPackages()).toEqual([]);
+  expect(pluginCatalog.length).toBeGreaterThan(0);
+});

@@ -207,7 +207,8 @@ dbIt("plugins shipped with a release update with it and reconnect", async ({ db:
   const release = (version: string, extra: Partial<PluginDefinition> = {}): PluginDefinition => ({ ...utility.definition(key), version, description: `Release ${version}`, ...extra });
   let catalog: PluginDefinition[] = [release("1.0.0")];
   // The bundled catalog is the release's package list.
-  (service as unknown as { marketplace: { plugins: () => Promise<PluginDefinition[]> } }).marketplace = { plugins: async () => catalog };
+  (service as unknown as { marketplace: { plugins: () => Promise<PluginDefinition[]>; plugin: (key: string) => Promise<PluginDefinition | undefined> } }).marketplace =
+    { plugins: async () => catalog, plugin: async (key) => catalog.find((plugin) => plugin.key === key) };
   const version = async () => (await prisma.pluginInstallation.findUniqueOrThrow({ where: { pluginKey: key } })).version;
   await run(service.install(key));
   const [connection] = await prisma.pluginConnection.findMany({ where: { installation: { pluginKey: key } } });

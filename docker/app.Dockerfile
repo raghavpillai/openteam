@@ -85,7 +85,8 @@ RUN cpu="$TARGETARCH"; if [ "$cpu" = amd64 ]; then cpu=x64; fi; \
 
 FROM oven/bun:1.4.2-slim@sha256:cb3bbbb08e13a4a2ff400f24c7a2a1d5efa83f6ef8544d52d95a519631e2fc61 AS server
 WORKDIR /app
-COPY --from=build /app/apps/server/dist/main.js ./main.js
+# The bundle reads plugin package files beside it on install, instead of holding them in memory.
+COPY --from=build /app/apps/server/dist/ ./
 COPY --from=image-preview-deps /preview/node_modules ./node_modules
 ENV NODE_ENV=production
 ENV HOME=/tmp

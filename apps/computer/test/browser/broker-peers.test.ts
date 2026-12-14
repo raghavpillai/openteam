@@ -6,7 +6,7 @@ import { tempDirs } from "../temp";
 const tempDir = tempDirs();
 
 const origin = "https://example.com";
-type Cookie = { name: string; value: string; domain: string; path: string; expires: number; secure?: boolean };
+type Cookie = { name: string; value: string; domain: string; path: string; expires: number; secure?: boolean; sourceScheme?: string };
 type OriginState = { origin: string; capturedAt: string; localStorage: Array<[string, string]> };
 const stateWith = (localStorage: Array<[string, string]>): OriginState => ({ origin, capturedAt: new Date().toISOString(), localStorage });
 
@@ -37,8 +37,10 @@ const fakeBrowser = (options: { localStorage?: Array<[string, string]>; tab?: bo
         const message = JSON.parse(String(raw)) as { id: number; method: string; params?: { expression?: string; cookies?: Cookie[] }; sessionId?: string };
         const answer = () => {
           let result: unknown = {};
-          // Chromium refuses a __Secure- cookie that is not marked secure, even one that only removes it.
-          if (message.method === "Storage.setCookies" && message.params?.cookies?.some((item) => item.name.startsWith("__Secure-") && !item.secure)) {
+          // Chromium refuses a __Secure- cookie that is not marked secure and a secure cookie
+          // with an http source, even one that only removes it.
+          const refused = (item: Cookie) => (item.secure ? item.sourceScheme === "NonSecure" : item.name.startsWith("__Secure-"));
+          if (message.method === "Storage.setCookies" && message.params?.cookies?.some(refused)) {
             socket.send(JSON.stringify({ id: message.id, error: { code: -32602, message: "Invalid cookie fields" } }));
             return;
           }
@@ -194,6 +196,18 @@ test("removing a __Secure- cookie reaches the other browsers and keeps sign-ins 
   second.jar.set("other", cookie("other", "new"));
   await broker.reconcile();
   expect(first.jar.has("__Secure-sid")).toBe(false);
+  expect(first.jar.get("other")?.value).toBe("new");
+  expect(broker.peers.get("first").unresponsive).toBe(false);
+});
+
+test("removing a localhost app's secure cookie reaches the other browsers and keeps sign-ins shared", async () => {
+  const { broker, first, second } = await peersOf();
+  for (const { jar } of [first, second]) jar.set("dev", { ...cookie("dev", "signed-in"), secure: true, sourceScheme: "NonSecure" });
+  await broker.reconcile();
+  second.jar.delete("dev");
+  second.jar.set("other", cookie("other", "new"));
+  await broker.reconcile();
+  expect(first.jar.has("dev")).toBe(false);
   expect(first.jar.get("other")?.value).toBe("new");
   expect(broker.peers.get("first").unresponsive).toBe(false);
 });

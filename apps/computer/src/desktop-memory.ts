@@ -49,6 +49,16 @@ function configure(group: string, bytes: number): string {
   return group;
 }
 
+/** Every process in a desktop's memory group, or null when per-desktop groups are off. */
+export function desktopProcessIds(botId: string): number[] | null {
+  if (!desktopMemoryEnabled()) return null;
+  try {
+    return readFileSync(join(desktopGroup(botId), "cgroup.procs"), "utf8").split(/\s+/).filter(Boolean).map(Number);
+  } catch {
+    return null;
+  }
+}
+
 export async function removeDesktopMemory(botId: string): Promise<void> {
   if (!desktopMemoryEnabled()) return;
   const group = desktopGroup(botId);

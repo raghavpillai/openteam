@@ -4,7 +4,7 @@ import { posix } from "node:path";
 import { parseSkillMarkdown } from "@openteam/plugin-sdk/skill-markdown";
 import { parsePluginRuntimeComponents } from "@openteam/plugin-sdk";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
-import { pluginCatalog } from "../../../../packages/plugins/src";
+import { readPluginPackage } from "../../../../packages/plugins/src";
 
 for (const [key, skillCount, commands] of [
   [
@@ -14,7 +14,7 @@ for (const [key, skillCount, commands] of [
   ],
 ] as const) {
   test(`${key} workflows survive export with their commands and supporting files`, async () => {
-    const source = pluginCatalog.find((plugin) => plugin.key === key)!;
+    const source = (await readPluginPackage(key))!;
     const { definition, warnings } = importPackageArchive(exportPackageArchive(source));
     expect(warnings).toEqual([]);
     expect(definition.skills).toHaveLength(skillCount);

@@ -21,5 +21,8 @@ export async function prepareDownloadPreferences(
     default_directory: join(home, "Downloads"),
     prompt_for_download: false,
   };
+  // A profile marked as crashed (or the shared copy taken from one) makes Chromium save no session,
+  // so a browser the idle sweep closes could never reopen its tabs.
+  preferences.profile = { ...preferences.profile, exit_type: "Normal", exited_cleanly: true };
   await writeFile(path, JSON.stringify(preferences), { mode: 0o660 });
 }

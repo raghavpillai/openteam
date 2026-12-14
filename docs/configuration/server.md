@@ -66,4 +66,12 @@ To change the limits, set these in the install directory's `.env`:
 
 Sizes use binary units: `10g` is 10 × 1024³ bytes. Apply a change with `openteam stop` and then `openteam start`; this recreates the computer and interrupts running work.
 
+### Idle desktops
+
+A bot's browser closes after **30 minutes** without use, which frees most of its memory. The bot's next browser or computer action opens it again with the same profile (sign-ins, cookies, history and saved passwords) and the tabs it had open. The tabs reload with their recent history and any text typed into forms. If nothing else is running on that desktop (no app or command a bot or you started), the desktop stops too and starts again on next use.
+
+Nothing closes while the bot or one of its helpers is working, a page is still receiving data (a support chat, a call or a playing video, for example), a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
+
+To change the time, set `OPENTEAM_DESKTOP_IDLE_MINUTES` in `.env` (for example `60`), or `0` to keep browsers and desktops open. Apply it with `openteam stop` and then `openteam start`.
+
 The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.

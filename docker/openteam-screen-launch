@@ -20,7 +20,59 @@ case "${1:-}" in
           ;;
       esac
     done
-    if [ "$#" -eq 0 ]; then set -- about:blank; fi
+    # A browser the idle sweep closed reopens its tabs (RESTORE_TABS_MARKER in
+    # apps/computer/src/browser/profile-authority.ts; a desktop start removes a
+    # marker another bot left in this profile); otherwise open a new window.
+    restore_marker="$browser_profile/.openteam-restore-tabs"
+    # A profile marked as crashed makes Chromium save no session (markCleanExit in
+    # apps/computer/src/screen/restore-tabs.ts). Only when no browser runs on it yet.
+    if ! curl -s -m 1 -o /dev/null "http://127.0.0.1:$browser_debug_port/json/version"; then
+      /usr/bin/python3 -I -S -c 'import json, sys
+path = sys.argv[1]
+try:
+    prefs = json.load(open(path))
+except Exception:
+    sys.exit(0)
+profile = prefs.get("profile") if isinstance(prefs.get("profile"), dict) else {}
+if profile.get("exit_type") != "Normal" or profile.get("exited_cleanly") is not True:
+    prefs["profile"] = {**profile, "exit_type": "Normal", "exited_cleanly": True}
+    json.dump(prefs, open(path, "w"))' "$browser_profile/Default/Preferences" || true
+    fi
+    if [ -e "$restore_marker" ] && ls "$browser_profile"/Default/Sessions*/Session_* >/dev/null 2>&1; then
+      rm -f "$restore_marker"
+      set -- --restore-last-session "$@"
+    else
+      # Chromium saved no session to reopen: open the pages the marker recorded, as the agent's
+      # launch does (ensureRestoredTabs in apps/computer/src/screen/restore-tabs.ts).
+      if [ "$#" -eq 0 ] && [ -e "$restore_marker" ]; then
+        recorded=$(/usr/bin/python3 -I -S -c 'import json, re, sys
+try:
+    tabs = json.load(open(sys.argv[1])).get("tabs", [])
+except Exception:
+    tabs = []
+for tab in tabs if isinstance(tabs, list) else []:
+    if isinstance(tab, str) and re.match(r"(https?|file):", tab) and not re.search(r"\s", tab):
+        print(tab)' "$restore_marker" || true)
+        if [ -n "$recorded" ]; then
+          saved_ifs=$IFS
+          IFS='
+'
+          set -f
+          # shellcheck disable=SC2086 # one URL per line, without globbing
+          set -- $recorded
+          set +f
+          IFS=$saved_ifs
+        fi
+      fi
+      rm -f "$restore_marker"
+      if [ "$#" -eq 0 ]; then set -- about:blank; fi
+      set -- --new-window "$@"
+    fi
+    # The ad and tracker blocker the agent's launch loads (browserExtensions in the screen session).
+    if [ -n "${OPENTEAM_BROWSER_EXTENSIONS:-}" ]; then
+      set -- --load-extension="$OPENTEAM_BROWSER_EXTENSIONS" "$@"
+    fi
+    # Same features off as BROWSER_DISABLED_FEATURES in apps/computer/src/screen-broker.ts.
     exec "$tools/google-chrome" \
       --no-sandbox \
       --test-type \
@@ -28,12 +80,12 @@ case "${1:-}" in
       --no-first-run \
       --disable-default-apps \
       --hide-crash-restore-bubble \
-      --disable-features=Translate \
+      --disable-features=Translate,BackForwardCache \
       --user-data-dir="$browser_profile" \
       --remote-debugging-address=127.0.0.1 \
       --remote-allow-origins='*' \
       --remote-debugging-port="$browser_debug_port" \
-      --new-window "$@"
+      "$@"
     ;;
   thunar)
     exec thunar "$screen_cwd"

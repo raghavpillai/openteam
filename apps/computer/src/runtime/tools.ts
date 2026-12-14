@@ -386,6 +386,13 @@ export class RuntimeTools {
     this.userForms = new UserFormHost(join(agentDir, "private-user-forms"), (botId) =>
       this.formBrowser(botId)
     );
+    // The idle close saves the agent's tabs with the browser's restore marker (see connectBrowser).
+    screens.setAgentTabsSource?.((screenBotId) => {
+      const onScreen = [...this.browserUseSessions.entries()]
+        .filter(([id]) => this.browserSessionScreens.get(id) === screenBotId).map(([, session]) => session);
+      const session = onScreen.find((candidate) => candidate.connected) ?? this.lastUsedBrowserSession(onScreen);
+      return session && { lease: session.savedLease(), committed: session.committedUrls() };
+    });
     const deliverShellCompletion = async (
       completion: import("@openteam/contracts").ShellCompletionInput
     ) => {
@@ -511,6 +518,8 @@ export class RuntimeTools {
 
   private readonly privateBrowserValues = new Map<string, Set<string>>();
   private readonly browserUseSessions = new Map<string, BrowserUseSession>();
+  /** When each session last served a browser call; the latest one reconnects after an idle close. */
+  private readonly browserSessionUsedAt = new WeakMap<BrowserUseSession, number>();
   private readonly browserConnects = new Map<string, Promise<BrowserUseSession>>();
 
   customTools(active: ActiveTurn) {
@@ -926,21 +935,45 @@ export class RuntimeTools {
       if (!browser?.connected) {
         // Reuse only the trusted parent desktop, never a process-wide endpoint.
         // Sequential workers retain tab state and bounded console history.
-        browser = [...this.browserUseSessions.entries()].find(([id, session]) =>
-          session.connected && this.browserSessionScreens.get(id) === active.screenBotId)?.[1] ?? browser;
+        const onScreen = [...this.browserUseSessions.entries()].filter(([id]) =>
+          this.browserSessionScreens.get(id) === active.screenBotId).map(([, session]) => session);
+        // After the browser closed (idle) and reopened its tabs, the session last used on this
+        // desktop reconnects, so the next worker keeps its tab IDs, order and selected tab.
+        browser = onScreen.find((session) => session.connected) ?? browser ?? this.lastUsedBrowserSession(onScreen);
       }
       if (!browser?.connected) {
-        browser = browser ? await browser.reconnect(endpoint) : await BrowserUseSession.connect(
-          endpoint,
-          join(this.workspaceRoot, "shared", "screenshots")
-        );
+        const stale = browser;
+        browser = await this.connectBrowser(endpoint, active.screenBotId, stale);
+        // Every worker that shared the closed connection moves to the new one.
+        for (const [id, session] of this.browserUseSessions) if (stale && session === stale) this.browserUseSessions.set(id, browser);
         this.browserUseSessions.set(active.botId, browser);
         this.browserSessionScreens.set(active.botId, active.screenBotId);
       }
+      this.browserSessionUsedAt.set(browser, Date.now());
       return browser;
     })().finally(() => this.browserConnects.delete(active.botId));
     this.browserConnects.set(active.botId, connect);
     return connect;
+  }
+
+  /**
+   * Connects to a bot's browser: through the stale session when there is one, which keeps its tab
+   * IDs. A first connection to a browser that reopened after an idle close (the computer restarted
+   * since) keeps them through the tabs saved with the restore marker.
+   */
+  private connectBrowser(endpoint: string, screenBotId: string, stale?: BrowserUseSession): Promise<BrowserUseSession> {
+    const saved = this.screens.takeSavedTabLease?.(screenBotId);
+    if (stale) return stale.reconnect(endpoint);
+    return BrowserUseSession.open(endpoint, join(this.workspaceRoot, "shared", "screenshots"),
+      saved && { targets: new Map(), urls: new Map(saved.views), selected: saved.selected, nextId: saved.nextId });
+  }
+
+  /** The session that served a browser call most recently; on a tie the earliest entry (usually the desktop owner's). */
+  private lastUsedBrowserSession(sessions: readonly BrowserUseSession[]): BrowserUseSession | undefined {
+    let latest: BrowserUseSession | undefined;
+    for (const session of sessions)
+      if (!latest || (this.browserSessionUsedAt.get(session) ?? 0) > (this.browserSessionUsedAt.get(latest) ?? 0)) latest = session;
+    return latest;
   }
 
   /** A computerUse worker almost always starts in the browser, so connect while its first model call runs:
@@ -1013,14 +1046,14 @@ export class RuntimeTools {
       const endpoint = existingEndpoint ?? await this.screens.browserEndpointForAgent(botId, this.workspaceRoot);
       // A session that lost a tab's page process, or was given up on, is replaced through
       // reconnect(): it reloads crashed tabs first, and no new connection can be made while one is open.
-      const stale = [...this.browserUseSessions.entries()]
-        .filter(([id]) => id === botId || this.browserSessionScreens.get(id) === botId).at(-1)?.[1];
-      const fresh = stale
-        ? await stale.reconnect(endpoint)
-        : await BrowserUseSession.connect(endpoint, join(this.workspaceRoot, "shared", "screenshots"));
+      // The session last used on this desktop keeps its tab IDs and selection (as browser calls do).
+      const stale = this.lastUsedBrowserSession([...this.browserUseSessions.entries()]
+        .filter(([id]) => id === botId || this.browserSessionScreens.get(id) === botId).map(([, session]) => session));
+      const fresh = await this.connectBrowser(endpoint, botId, stale);
       for (const [id, session] of this.browserUseSessions) if (session === stale) this.browserUseSessions.set(id, fresh);
       this.browserUseSessions.set(botId, fresh);
       this.browserSessionScreens.set(botId, botId);
+      this.browserSessionUsedAt.set(fresh, Date.now());
     }
     const resolveSession = async (binding: FormPageBinding) => {
       const ordered = sessions().sort(

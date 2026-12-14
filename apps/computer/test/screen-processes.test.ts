@@ -21,13 +21,14 @@ describe("screen endpoint health", () => {
     }
   });
 
-  test("transient endpoint failures recover; two separate failures mark the desktop failed", async () => {
+  test("transient endpoint failures recover; two separate failures restart only the viewer", async () => {
     let status = 503;
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
       fetch: () => new Response("viewer", { status }),
     });
+    const viewer = [spawn("/bin/sleep", ["30"], { stdio: "ignore" }), spawn("/bin/sleep", ["30"], { stdio: "ignore" })];
     try {
       const session = {
         state: "ready",
@@ -37,7 +38,8 @@ describe("screen endpoint health", () => {
         destroyed: false,
         stopping: false,
         error: null,
-      } as ScreenSession;
+        viewerProcesses: viewer,
+      } as unknown as ScreenSession;
       await Promise.all([refreshSessionHealth(session), refreshSessionHealth(session)]);
       expect(session.state).toBe("ready");
       status = 200;
@@ -47,14 +49,40 @@ describe("screen endpoint health", () => {
       status = 503;
       session.lastHealthCheckAt = 0;
       await refreshSessionHealth(session);
-      expect(session.state).toBe("ready");
+      expect(session.viewerProcesses).toHaveLength(2);
       session.lastHealthCheckAt = 0;
       await refreshSessionHealth(session);
-      expect(session.state).toBe("failed");
-      expect(session.error).toBe("The VNC or noVNC endpoint stopped responding");
+      // The bot's desktop keeps running; the next VNC connection starts a fresh viewer.
+      expect(session.state).toBe("ready");
+      expect(session.error).toBeNull();
+      expect(session.viewerProcesses).toEqual([]);
+      await waitForProcessExit(viewer, 3_000);
+      expect(viewer.every((child) => child.signalCode !== null)).toBe(true);
     } finally {
+      for (const child of viewer) child.kill("SIGKILL");
       server.stop(true);
     }
+  });
+});
+
+describe("screen health without a viewer", () => {
+  test("a desktop nobody is watching has no viewer endpoints to probe", async () => {
+    const session = {
+      state: "ready",
+      lastHealthCheckAt: 0,
+      rfbPort: 1,
+      viewerPort: 1,
+      destroyed: false,
+      stopping: false,
+      error: null,
+      viewerProcesses: [],
+    } as unknown as ScreenSession;
+    for (let i = 0; i < 3; i++) {
+      session.lastHealthCheckAt = 0;
+      await refreshSessionHealth(session);
+    }
+    expect(session.state).toBe("ready");
+    expect(session.lastHealthCheckAt).toBe(0);
   });
 });
 

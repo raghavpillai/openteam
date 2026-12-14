@@ -95,6 +95,11 @@ const isDeliveryOwed = (
 export class ComputerRuntime {
   private readonly tools: RuntimeTools;
   get userForms() { return this.tools.userForms; }
+  /** A turn or helper is using this bot's desktop, or a form waits on its browser page. */
+  async screenBusy(botId: string): Promise<boolean> {
+    for (const active of this.activeByRun.values()) if (active.botId === botId || active.screenBotId === botId) return true;
+    return this.tools.userForms.waitsOnBrowser(botId).catch(() => true);
+  }
   stopBackgroundShells(botId: string) { return this.tools.stopBackgroundShells(botId); }
 
   private readonly activeByRun = new Map<string, ActiveTurn>();

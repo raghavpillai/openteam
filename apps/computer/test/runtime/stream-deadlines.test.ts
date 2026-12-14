@@ -73,14 +73,9 @@ test("a model call that never starts responding fails with the reference's stall
   expect(provider.signals[1]!.aborted).toBe(false);
   await clock.advance(FIRST_OUTPUT_DEADLINE_MS);
   expect((await retry).result.errorMessage).toBe("The model provider did not start responding within 300s.");
-
-  deadlines.observe({ type: "auto_retry_end" });
-  const later = drain(wrapped(model, {} as any, {}) as any);
-  await clock.advance(FIRST_OUTPUT_DEADLINE_MS);
-  expect((await later).result.errorMessage).toBe("The model provider did not start responding within 150s.");
 });
 
-test("first output clears only its own call's deadline and a later call can time out", async () => {
+test("the first output clears the deadline for the rest of the attempt, and a new attempt arms it again", async () => {
   const clock = manualClock();
   const deadlines = streamDeadlines(clock.timers);
   const provider = scripted();
@@ -95,15 +90,17 @@ test("first output clears only its own call's deadline and a later call can time
   provider.streams[0]!.push({ type: "done", reason: "stop", message: done });
   expect((await first).result).toEqual(done);
 
-  // Two earlier calls can succeed before a later call stalls after tool use.
-  const second = drain(wrapped(model, {} as any, {}) as any);
-  provider.streams[1]!.push({ type: "done", reason: "stop", message: done });
-  await second;
+  // A later step of the same attempt has no first-output deadline.
   const later = drain(wrapped(model, {} as any, {}) as any);
-  await clock.advance(FIRST_OUTPUT_DEADLINE_MS - 1);
-  expect(provider.signals[2]!.aborted).toBe(false);
-  await clock.advance(1);
-  expect((await later).result.errorMessage).toBe("The model provider did not start responding within 150s.");
+  await clock.advance(FIRST_OUTPUT_DEADLINE_MS * 2);
+  expect(provider.signals[1]!.aborted).toBe(false);
+  provider.streams[1]!.push({ type: "done", reason: "stop", message: done });
+  await later;
+
+  deadlines.observe({ type: "agent_start" });
+  const next = drain(wrapped(model, {} as any, {}) as any);
+  await clock.advance(FIRST_OUTPUT_DEADLINE_MS);
+  expect((await next).result.errorMessage).toBe("The model provider did not start responding within 150s.");
 });
 
 test("a call past the 15-minute wall clock is cut once as an output-limit stop, then fails the turn", async () => {
@@ -127,10 +124,8 @@ test("a call past the 15-minute wall clock is cut once as an output-limit stop, 
   expect(owesOutputLimitReminder([cut] as any, {})).toBe(true);
   expect(owesOutputLimitReminder([cut] as any, { outputLimitReminded: true })).toBe(false);
 
-  // A second call that continues after the first wall-clock cut gets its own wall-clock limit.
+  // A call that never outputs anything is cut by the same clock once its stall deadline is gone.
   const second = drain(wrapped(model, {} as any, {}) as any);
-  provider.streams[1]!.push({ type: "text_delta", contentIndex: 0, delta: "Writing", partial });
-  await Bun.sleep(0);
   await clock.advance(MODEL_STREAM_WALL_CLOCK_LIMIT_MS);
   const failed = (await second).result;
   expect(failed.errorMessage).toBe("Model stream exceeded the 900000 ms wall-clock limit again after one retry");

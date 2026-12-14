@@ -105,7 +105,8 @@ test("SOCKS reports capacity rejection and an upstream reset without replaying a
       return upstream;
     },
     1,
-    (event) => events.push(event)
+    (event) => events.push(event),
+    { maxPending: 0 }
   );
   const port = await proxy.listen(0);
   const first = createConnection({ host: "127.0.0.1", port });
@@ -113,16 +114,6 @@ test("SOCKS reports capacity rejection and an upstream reset without replaying a
   first.on("error", () => {});
   try {
     await new Promise<void>((resolve) => first.once("connect", resolve));
-    const second = createConnection({ host: "127.0.0.1", port });
-    sockets.push(second);
-    second.on("error", () => {});
-    await new Promise<void>((resolve) => second.once("close", resolve));
-    expect(events).toContainEqual({
-      event: "proxy_capacity",
-      connectionId: 2,
-      activeConnections: 1,
-      limit: 1,
-    });
     // Greeting and CONNECT for a pinned public IP, in a single TCP write.
     const accepted = new Promise<void>((resolve) => {
       let size = 0;
@@ -133,6 +124,16 @@ test("SOCKS reports capacity rejection and an upstream reset without replaying a
     });
     first.write(Buffer.from([5, 1, 0, 5, 1, 0, 1, 44, 209, 157, 185, 1, 187]));
     await accepted;
+    const second = createConnection({ host: "127.0.0.1", port });
+    sockets.push(second);
+    second.on("error", () => {});
+    await new Promise<void>((resolve) => second.once("close", resolve));
+    expect(events).toContainEqual({
+      event: "proxy_capacity",
+      connectionId: 2,
+      activeConnections: 1,
+      limit: 1,
+    });
     const closed = new Promise<void>((resolve) => first.once("close", resolve));
     upstream.destroy(Object.assign(new Error("fixture-secret"), { code: "ECONNRESET" }));
     await closed;

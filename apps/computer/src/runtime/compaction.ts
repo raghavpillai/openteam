@@ -480,7 +480,9 @@ export async function inferCompaction(
 }
 
 /** Close only unanswered snapshot calls before Pi can invent error results.
- * This projection never changes the durable tape or the real continuation tail. */
+ * This projection never changes the durable tape or the real continuation tail.
+ * Pi leaves a stopped or failed reply out of the request, so its calls get no result:
+ * providers reject a result whose call is missing. */
 function withPendingSummaryResults(messages: readonly BotMessage[]): BotMessage[] {
   const answered = new Set(
     messages.flatMap((message) =>
@@ -491,6 +493,7 @@ function withPendingSummaryResults(messages: readonly BotMessage[]): BotMessage[
   );
   return messages.flatMap((message) => {
     if (message.role !== "assistant" || !Array.isArray(message.content)) return [message];
+    if (message.stopReason === "aborted" || message.stopReason === "error") return [message];
     const missing = message.content.filter(
       (part) => part?.type === "toolCall" && typeof part.id === "string" && !answered.has(part.id)
     );

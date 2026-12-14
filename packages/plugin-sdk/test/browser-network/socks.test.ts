@@ -176,6 +176,28 @@ test("a connection its client closed gives up its slot when the server never clo
   }
 });
 
+test("a connection its client closed while it was opening gives up its slot too", async () => {
+  let opened = 0;
+  const proxy = createBrowserProxy(async () => {
+    await Bun.sleep(100);
+    opened += 1;
+    return new Duplex({ read() {}, write(_chunk, _encoding, done) { done(); } });
+  }, 1, undefined, { halfClosedMs: 150 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const abandoned = await request(port, clients);
+    await Bun.sleep(20);
+    abandoned.socket.end();
+    expect(await abandoned.reply).toBe(0);
+    expect(await (await request(port, clients)).reply).toBe(0);
+    expect(opened).toBe(2);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
 test("a response still arriving after the client's last byte is delivered", async () => {
   const proxy = createBrowserProxy(async () => {
     const stream: Duplex = new Duplex({

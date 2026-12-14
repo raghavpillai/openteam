@@ -76,8 +76,8 @@ export function createBrowserProxy(
     // Release abandoned handshakes. After a complete CONNECT, FIN may mean a
     // valid request body has ended while its upstream is still being opened.
     client.once("end", () => {
-      if (!upstream && !busy) client.destroy();
-      else deadline(halfClosedMs, finish);
+      if (upstream) deadline(halfClosedMs, finish);
+      else if (!busy) client.destroy();
     });
     deadline(CONNECT_TIMEOUT_MS);
     const reject = (code = 1) => {
@@ -175,7 +175,9 @@ export function createBrowserProxy(
                 reject(1);
                 return;
               }
-              clearTimeout(timer);
+              // The client may have closed while this was opening.
+              if (client.readableEnded) deadline(halfClosedMs, finish);
+              else clearTimeout(timer);
               client.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
               if (pending.length) socket.write(pending);
               client.pipe(socket).pipe(client);

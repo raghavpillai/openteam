@@ -199,6 +199,62 @@ test("a response still arriving after the client's last byte is delivered", asyn
   }
 });
 
+test("an upload is delivered whole when the server finished sending before reading it", async () => {
+  const size = 64 * 1024 * 8;
+  let received = 0;
+  let release = () => {};
+  const reading = new Promise<void>((resolve) => { release = resolve; });
+  const opened: Duplex[] = [];
+  const proxy = createBrowserProxy(async () => {
+    const stream = new Duplex({
+      read() {},
+      write(chunk, _encoding, done) { void reading.then(() => Bun.sleep(1)).then(() => { received += chunk.length; done(); }); },
+    });
+    stream.push(null);
+    opened.push(stream);
+    return stream;
+  }, 1, undefined, { halfClosedMs: 2_000 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const { socket, reply } = await request(port, clients);
+    expect(await reply).toBe(0);
+    socket.end(Buffer.alloc(size));
+    await once(socket, "close");
+    const next = await request(port, clients);
+    release();
+    // The slot frees once the upload is through, well before the deadline.
+    expect(await next.reply).toBe(0);
+    expect(received).toBe(size);
+    expect(opened[0]!.destroyed).toBe(true);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("a server that stops reading an upload still gives up its slot", async () => {
+  const opened: Duplex[] = [];
+  const proxy = createBrowserProxy(async () => {
+    const stream = new Duplex({ read() {}, write() {} });
+    stream.push(null);
+    opened.push(stream);
+    return stream;
+  }, 1, undefined, { halfClosedMs: 150 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const { socket, reply } = await request(port, clients);
+    expect(await reply).toBe(0);
+    socket.end("upload");
+    expect(await (await request(port, clients)).reply).toBe(0);
+    expect(opened[0]!.destroyed).toBe(true);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
 test("reports when connections were held back for lack of a slot", async () => {
   const proxy = createBrowserProxy(async () => new PassThrough(), 1, undefined, { waitMs: 30 });
   const port = await proxy.listen(0);

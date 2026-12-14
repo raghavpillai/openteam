@@ -16,7 +16,7 @@ export function createBrowserProxy(
   diagnostic?: NetworkDiagnosticSink,
   { maxPending = 32, waitMs = 2_000, halfClosedMs = HALF_CLOSED_TIMEOUT_MS } = {}
 ) {
-  const clients = new Set<Socket>();
+  const clients = new Map<Socket, () => void>();
   const active = new Set<Socket>();
   const waiting = new Map<Socket, () => void>();
   const capacity = typeof limit === "number" ? () => limit : limit;
@@ -44,7 +44,6 @@ export function createBrowserProxy(
       client.destroy();
       return;
     }
-    clients.add(client);
     client.setNoDelay(true);
     const life = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined, upstream: Duplex | undefined;
@@ -53,13 +52,22 @@ export function createBrowserProxy(
       timer = setTimeout(expire, ms);
       timer.unref();
     };
-    client.once("close", () => {
+    const finish = () => {
       clearTimeout(timer);
       life.abort();
       clients.delete(client);
       waiting.delete(client);
+      client.destroy();
       upstream?.destroy();
       if (active.delete(client)) startNext();
+    };
+    clients.set(client, finish);
+    client.once("close", () => {
+      // After a server's last byte, tun2socks closes this side as soon as it has sent the
+      // whole upload. The server may still be reading, so let the rest go out: the stream
+      // closes itself after that, and the half-closed deadline still applies.
+      if (client.readableEnded && upstream?.readableEnded && !upstream.destroyed) return;
+      finish();
     });
     client.on("error", () => {});
     let stage = 0,
@@ -69,7 +77,7 @@ export function createBrowserProxy(
     // valid request body has ended while its upstream is still being opened.
     client.once("end", () => {
       if (!upstream && !busy) client.destroy();
-      else deadline(halfClosedMs);
+      else deadline(halfClosedMs, finish);
     });
     deadline(CONNECT_TIMEOUT_MS);
     const reject = (code = 1) => {
@@ -162,7 +170,7 @@ export function createBrowserProxy(
                 diagnostic?.({ event: "proxy_socket_error", ...details, side: "upstream", code: networkErrorCode(error) });
                 client.destroy();
               });
-              socket.once("close", () => client.destroy());
+              socket.once("close", finish);
               if (socket.destroyed) {
                 reject(1);
                 return;
@@ -214,7 +222,7 @@ export function createBrowserProxy(
     },
     close: () => {
       closing = true;
-      for (const client of clients) client.destroy();
+      for (const finish of clients.values()) finish();
       return new Promise<void>((resolve) => server.close(() => resolve()));
     },
     server,

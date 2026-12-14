@@ -58,6 +58,11 @@ test("an updated plugin is read again, with the revision of its new files", asyn
   expect(after.digest).not.toBe(before.digest);
   expect(after.runtime?.components.commands).toEqual([]);
   expect(reads()).toBe(2);
+
+  // The machine's clock can step back between two updates.
+  row.manifest = { ...row.manifest, version: "3" };
+  row.updatedAt = new Date(1_500);
+  expect((await pluginPackageSummary(prisma, row)).manifest.version).toBe("3");
 });
 
 test("a failed read is retried, and an unreadable package still has settings", async () => {

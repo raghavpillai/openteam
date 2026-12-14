@@ -38,7 +38,7 @@ export const pluginPackageSummary = (
   { id, updatedAt }: InstalledPlugin
 ): Promise<PluginPackageSummary> => {
   const known = summaries.get(id);
-  if (known && known.updatedAt >= updatedAt.getTime()) return known.summary;
+  if (known?.updatedAt === updatedAt.getTime()) return known.summary;
   const entry = { updatedAt: updatedAt.getTime(), summary: readSummary(prisma, id) };
   summaries.set(id, entry);
   entry.summary.catch(() => {

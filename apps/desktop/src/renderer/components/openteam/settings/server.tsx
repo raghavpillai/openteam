@@ -27,9 +27,7 @@ import {
 } from "./ui";
 
 const BrowserNetworkSettings = preloadable(() => import("./browser-network")).Component;
-const WebhookTunnelSettings = preloadable(() =>
-  import("./webhook-tunnels").then((module) => ({ default: module.WebhookTunnelSettings }))
-).Component;
+const WebhookTunnelSettings = preloadable(() => import("./webhook-tunnels")).Component;
 
 const pages = {
   server: { title: "Server" },

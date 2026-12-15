@@ -55,7 +55,7 @@ function cloudflareToken(value: string) {
   );
 }
 
-export function WebhookTunnelSettings({
+export default function WebhookTunnelSettings({
   canManage,
   checkingAccess,
   sshHost,

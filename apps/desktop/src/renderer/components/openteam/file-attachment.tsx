@@ -7,12 +7,21 @@ import {
 } from "@openteam/product-core/attachments";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { ChevronLeft, ChevronRight, Download, FileText, ZoomIn, ZoomOut } from "lucide-react";
-import type { PDFDocumentLoadingTask, PDFDocumentProxy, PDFPageProxy } from "pdfjs-dist";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy, PDFPageProxy, TextLayer } from "pdfjs-dist";
+import {
+  type CSSProperties,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 import { authHeaders } from "../../client/auth";
 import { api } from "../../client/openteam-api";
 import { useAuthenticatedResource } from "../../hooks/use-authenticated-resource";
+import { usePreviewZoom } from "../../hooks/use-preview-zoom";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
 import { type AttachmentPreviewKind, attachmentPreviewKind } from "../../lib/attachment-preview";
 import { MessageResponse } from "../ai-elements/message";
@@ -146,68 +155,168 @@ function PreviewStatus({
   );
 }
 
+type PageSize = { width: number; height: number };
+
 function PdfPage({
   document: pdf,
   pageNumber,
   scale,
+  rasterZoom,
+  selectable,
+  onPageSize,
 }: {
   document: PDFDocumentProxy;
   pageNumber: number;
   scale: number;
+  rasterZoom: number;
+  selectable: boolean;
+  onPageSize: (pageNumber: number, size: PageSize) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const textRef = useRef<HTMLDivElement>(null);
+  const [page, setPage] = useState<PDFPageProxy | null>(null);
 
   useEffect(() => {
     let active = true;
-    let renderTask: { cancel: () => void; promise: Promise<unknown> } | null = null;
     void pdf
       .getPage(pageNumber)
-      .then((page: PDFPageProxy) => {
-        if (!active || !canvasRef.current) return;
-        const viewport = page.getViewport({ scale });
-        const ratio = Math.min(window.devicePixelRatio || 1, 2);
-        const canvas = canvasRef.current;
-        canvas.width = Math.floor(viewport.width * ratio);
-        canvas.height = Math.floor(viewport.height * ratio);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
-        const context = canvas.getContext("2d");
-        if (!context) return;
-        const currentTask = page.render({
-          canvas,
-          canvasContext: context,
-          transform: ratio === 1 ? undefined : [ratio, 0, 0, ratio, 0, 0],
-          viewport,
-        });
-        renderTask = currentTask;
-        void currentTask.promise.catch(() => undefined);
+      .then((loaded) => {
+        if (!active) return;
+        const { width, height } = loaded.getViewport({ scale: 1 });
+        onPageSize(pageNumber, { width, height });
+        setPage(loaded);
       })
       .catch(() => undefined);
     return () => {
       active = false;
-      renderTask?.cancel();
     };
-  }, [pageNumber, pdf, scale]);
+  }, [onPageSize, pageNumber, pdf]);
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!page || !canvas) return;
+    let active = true;
+    const viewport = page.getViewport({ scale: scale * rasterZoom });
+    const ratio = Math.min(
+      window.devicePixelRatio || 1,
+      2,
+      4096 / Math.max(viewport.width, viewport.height)
+    );
+    // Keep the previous pixels visible until the sharper render is ready.
+    const buffer = window.document.createElement("canvas");
+    buffer.width = Math.max(1, Math.floor(viewport.width * ratio));
+    buffer.height = Math.max(1, Math.floor(viewport.height * ratio));
+    const task = page.render({
+      canvas: buffer,
+      transform: [ratio, 0, 0, ratio, 0, 0],
+      viewport,
+    });
+    void task.promise
+      .then(() => {
+        if (!active) return;
+        canvas.width = buffer.width;
+        canvas.height = buffer.height;
+        canvas.getContext("2d")?.drawImage(buffer, 0, 0);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        buffer.width = buffer.height = 0;
+      });
+    return () => {
+      active = false;
+      task.cancel();
+    };
+  }, [page, rasterZoom, scale]);
+
+  useEffect(() => {
+    const container = textRef.current;
+    if (!page || !container) return;
+    let active = true;
+    let layer: TextLayer | undefined;
+    void import("pdfjs-dist")
+      .then(({ TextLayer }) => {
+        if (!active) return;
+        layer = new TextLayer({
+          container,
+          textContentSource: page.streamTextContent(),
+          viewport: page.getViewport({ scale }),
+        });
+        return layer.render();
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      layer?.cancel();
+      container.replaceChildren();
+    };
+  }, [page, scale, selectable]);
+
+  const viewport = page?.getViewport({ scale });
+  if (!viewport) return null;
   return (
-    <canvas
-      className="block max-w-full bg-white shadow-[0_2px_12px_rgba(0,0,0,0.12)]"
-      ref={canvasRef}
-    />
+    <div className="relative">
+      <canvas
+        aria-hidden="true"
+        className="block bg-white shadow-[0_2px_12px_rgba(0,0,0,0.12)]"
+        ref={canvasRef}
+        style={{ width: viewport.width, height: viewport.height }}
+      />
+      {selectable && (
+        <div
+          className="pdf-text-layer"
+          ref={textRef}
+          style={{ "--total-scale-factor": viewport.scale * viewport.userUnit } as CSSProperties}
+        />
+      )}
+    </div>
   );
 }
 
+const PDF_MIN_ZOOM = 0.5;
+const PDF_MAX_ZOOM = 4;
+const PDF_PAGE_GUTTERS = 40;
+// The page number takes 28px and the row has 8px of padding above and below.
+const PDF_PAGE_CHROME_HEIGHT = 44;
+
 function PdfPreview({ url }: { url: string }) {
-  const [document, setDocument] = useState<PDFDocumentProxy | null>(null);
+  const [pdf, setPdf] = useState<{ document: PDFDocumentProxy; selectable: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [zoom, setZoom] = useState(1);
-  const [baseScale, setBaseScale] = useState(1.19);
+  const loaded = pdf?.document;
+  const selectable = pdf?.selectable ?? false;
+  const { zoom, changeZoom, scrollRef, contentRef } = usePreviewZoom(
+    PDF_MIN_ZOOM,
+    PDF_MAX_ZOOM,
+    !!loaded
+  );
+  const [rasterZoom, setRasterZoom] = useState(1);
+  const [fitWidth, setFitWidth] = useState(728);
+  const [pageSizes, setPageSizes] = useState<{
+    pages: ReadonlyMap<number, PageSize>;
+    widest: number;
+  }>({
+    pages: new Map(),
+    widest: 0,
+  });
   const [currentPage, setCurrentPage] = useState(1);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const estimatePageSize = useCallback(() => 944 * zoom, [zoom]);
+  const firstPage = pageSizes.pages.get(1);
+  const baseScale = fitWidth / (firstPage?.width || 612);
+  const onPageSize = useCallback((pageNumber: number, size: PageSize) => {
+    setPageSizes((current) => {
+      if (current.pages.has(pageNumber)) return current;
+      const pages = new Map(current.pages).set(pageNumber, size);
+      return { pages, widest: Math.max(current.widest, size.width) };
+    });
+  }, []);
+  const estimatePageSize = useCallback(
+    (index: number) =>
+      ((pageSizes.pages.get(index + 1)?.height ?? firstPage?.height ?? 792) * baseScale +
+        PDF_PAGE_CHROME_HEIGHT) *
+      zoom,
+    [baseScale, firstPage, pageSizes, zoom]
+  );
   const pageKey = useCallback((index: number) => `pdf-page:${index + 1}`, []);
-  const { measureElement, totalSize, virtualItems } = useVirtualWindow({
-    count: document?.numPages ?? 0,
+  const { syncViewport, totalSize, virtualItems } = useVirtualWindow({
+    count: loaded?.numPages ?? 0,
     estimateSize: estimatePageSize,
     getKey: pageKey,
     initialViewportSize: 720,
@@ -215,12 +324,16 @@ function PdfPreview({ url }: { url: string }) {
     overscan: 1_120,
     scrollRef,
   });
+  useLayoutEffect(syncViewport, [syncViewport, zoom]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setRasterZoom(zoom), 140);
+    return () => window.clearTimeout(timer);
+  }, [zoom]);
 
   useEffect(() => {
     let active = true;
     let task: PDFDocumentLoadingTask | null = null;
-    setDocument(null);
-    setError(null);
     void Promise.all([import("pdfjs-dist"), import("pdfjs-dist/build/pdf.worker.min.mjs?url")])
       .then(async ([pdfjs, worker]) => {
         // An immediate close can happen before either lazy import resolves.
@@ -234,36 +347,62 @@ function PdfPreview({ url }: { url: string }) {
         });
         task = currentTask;
         const loaded = await currentTask.promise;
-        if (active) setDocument(loaded);
+        const [first, permissions] = await Promise.all([
+          loaded.getPage(1),
+          loaded.getPermissions().catch((): number[] => []),
+        ]);
+        if (!active) return;
+        const { width, height } = first.getViewport({ scale: 1 });
+        onPageSize(1, { width, height });
+        setPdf({
+          document: loaded,
+          selectable: permissions === null || permissions.includes(pdfjs.PermissionFlag.COPY),
+        });
       })
       .catch((cause) => active && setError(clientErrorMessage(cause, "Preview unavailable")));
     return () => {
       active = false;
       void task?.destroy();
     };
-  }, [url]);
+  }, [onPageSize, url]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = scrollRef.current;
-    if (!element || !document) return;
-    let active = true;
-    const resize = () => {
-      void document.getPage(1).then((page) => {
-        if (!active) return;
-        const width = page.getViewport({ scale: 1 }).width;
-        setBaseScale(Math.max(0.2, Math.min(728, element.clientWidth - 32) / width));
-      });
-    };
+    if (!element || !loaded) return;
+    const resize = () =>
+      setFitWidth(Math.max(1, Math.min(728, element.clientWidth - PDF_PAGE_GUTTERS)));
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(element);
-    return () => {
-      active = false;
-      observer.disconnect();
-    };
-  }, [document]);
+    return () => observer.disconnect();
+  }, [loaded, scrollRef]);
 
-  const loaded = document && !error ? document : null;
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (!selectable || !scroll) return;
+    const doc = scroll.ownerDocument;
+    const copy = (event: ClipboardEvent) => {
+      const selection = doc.getSelection();
+      if (event.defaultPrevented || !event.clipboardData || !selection || selection.isCollapsed)
+        return;
+      if (!scroll.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      // Copy the words without the transparent glyph styling used over the canvas.
+      const text = selection.toString().replaceAll("\0", "");
+      if (!text) return;
+      event.clipboardData.setData("text/plain", text);
+      event.preventDefault();
+    };
+    doc.addEventListener("copy", copy);
+    return () => doc.removeEventListener("copy", copy);
+  }, [scrollRef, selectable]);
+
+  const updateCurrentPage = useCallback(() => {
+    const top = scrollRef.current?.scrollTop ?? 0;
+    const item = virtualItems.find((item) => item.start + item.size > top);
+    if (item) setCurrentPage(item.index + 1);
+  }, [scrollRef, virtualItems]);
+  useLayoutEffect(updateCurrentPage, [updateCurrentPage]);
+
   return (
     <>
       {loaded && (
@@ -275,8 +414,8 @@ function PdfPreview({ url }: { url: string }) {
             <button
               aria-label="Zoom out"
               className="preview-icon-button"
-              disabled={zoom <= 0.5}
-              onClick={() => setZoom((value) => Math.max(0.5, value - 0.15))}
+              disabled={zoom <= PDF_MIN_ZOOM}
+              onClick={() => changeZoom(1 / 1.2)}
               type="button"
             >
               <ZoomOut size={15} />
@@ -287,8 +426,8 @@ function PdfPreview({ url }: { url: string }) {
             <button
               aria-label="Zoom in"
               className="preview-icon-button"
-              disabled={zoom >= 2}
-              onClick={() => setZoom((value) => Math.min(2, value + 0.15))}
+              disabled={zoom >= PDF_MAX_ZOOM}
+              onClick={() => changeZoom(1.2)}
               type="button"
             >
               <ZoomIn size={15} />
@@ -298,12 +437,8 @@ function PdfPreview({ url }: { url: string }) {
       )}
       <div
         aria-label={loaded ? `${loaded.numPages} page PDF preview` : "PDF preview"}
-        className={loaded ? "pdf-preview-scroll bot-scrollbar" : "h-full"}
-        onScroll={() => {
-          const top = scrollRef.current?.scrollTop ?? 0;
-          const item = virtualItems.find((item) => item.start + item.size > top + 60);
-          if (item) setCurrentPage(item.index + 1);
-        }}
+        className={loaded ? "pdf-preview-scroll preview-zoom-scroll bot-scrollbar" : "h-full"}
+        onScroll={updateCurrentPage}
         ref={scrollRef}
       >
         {/* Keep the scrollport mounted while loading so the virtualizer can bind
@@ -313,16 +448,30 @@ function PdfPreview({ url }: { url: string }) {
         ) : !loaded ? (
           <PreviewStatus loading title="Loading PDF…" />
         ) : (
-          <div className="relative w-full" style={{ height: totalSize }}>
+          <div
+            className="pdf-preview-layout"
+            ref={contentRef}
+            style={{
+              height: totalSize / zoom,
+              width: pageSizes.widest * baseScale + PDF_PAGE_GUTTERS,
+              zoom,
+            }}
+          >
             {virtualItems.map((item) => (
               <div
                 className="absolute inset-x-0 top-0 flex justify-center px-5 py-2"
                 key={item.key}
-                ref={(node) => measureElement(item.index, item.key, node)}
-                style={{ transform: `translateY(${item.start}px)` }}
+                style={{ transform: `translateY(${item.start / zoom}px)` }}
               >
                 <div className="pdf-preview-page">
-                  <PdfPage document={loaded} pageNumber={item.index + 1} scale={baseScale * zoom} />
+                  <PdfPage
+                    document={loaded}
+                    onPageSize={onPageSize}
+                    pageNumber={item.index + 1}
+                    rasterZoom={rasterZoom}
+                    scale={baseScale}
+                    selectable={selectable}
+                  />
                   <span className="pdf-page-number">{item.index + 1}</span>
                 </div>
               </div>
@@ -446,7 +595,7 @@ function LoadedDocumentPreview({
     return () => controller.abort();
   }, [kind, open, url]);
 
-  if (kind === "pdf") return <PdfPreview url={url} />;
+  if (kind === "pdf") return <PdfPreview key={url} url={url} />;
   if (kind === "video") {
     return <VideoFilePreview source={mediaSource} fileName={attachment.fileName} />;
   }

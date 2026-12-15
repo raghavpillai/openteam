@@ -17,6 +17,8 @@ import {
   useStickToBottomContext,
 } from "use-stick-to-bottom";
 import { ScrollArea } from "radix-ui";
+import { arrivedMessageIds, type WatchedTranscript } from "../../lib/message-arrivals";
+import { sendScrollMotion } from "../../lib/send-scroll-motion";
 import { cn } from "../../lib/cn";
 import { recordPerformance } from "../../lib/performance";
 import { Button } from "../ui/button";
@@ -87,7 +89,7 @@ export const registerConversationViewportSync = (state: StickToBottomState, sync
  */
 export const glideConversationToBottom = (
   context: StickToBottomContext,
-  { awaitGrowth = 0, durationMs }: { awaitGrowth?: number; durationMs?: number } = {}
+  { awaitGrowth = 0, sending = false }: { awaitGrowth?: number; sending?: boolean } = {}
 ): Promise<boolean> => {
   const { scrollRef, state } = context;
   activeGlides.get(state)?.();
@@ -106,17 +108,13 @@ export const glideConversationToBottom = (
     let velocity = 0;
     let lastFrameAt = startedAt;
     let frame = 0;
-    let segmentFrom = position;
-    let segmentTarget = startBottom;
-    let segmentStartedAt = startedAt;
-    let initializedSendTarget = false;
-    let followingSpring = durationMs === undefined;
     if (startBottom - position > viewport.clientHeight * GLIDE_MAX_VIEWPORTS) {
       position = startBottom - viewport.clientHeight * GLIDE_LEAD_VIEWPORTS;
       viewport.scrollTop = position;
       viewportSyncs.get(state)?.();
-      segmentFrom = position;
     }
+    let motion = sending ? sendScrollMotion(position, startBottom) : null;
+    let waitingForRow = sending;
     // While gliding, the library's notion of "bottom" is the glide position:
     // its resize-follow then cannot jump ahead, and it reports the reader as
     // being at the bottom so the newest-message controls stay hidden.
@@ -137,31 +135,24 @@ export const glideConversationToBottom = (
     notifyGlide(state);
     const step = (now: number) => {
       if (!viewport.isConnected) return finish(false);
-      const seconds = Math.min(0.05, Math.max(0, now - lastFrameAt) / 1000);
+      let seconds = Math.min(0.05, Math.max(0, now - lastFrameAt) / 1000);
       lastFrameAt = now;
       const target = bottom();
-      if (!followingSpring) {
-        if (target !== segmentTarget) {
-          if (!initializedSendTarget) {
-            // The optimistic row initializes the send's 350ms ease-in-out.
-            segmentFrom = position;
-            segmentTarget = target;
-            segmentStartedAt = now;
-            initializedSendTarget = true;
-          } else {
-            // Further measurement, media or incoming rows must not restart the
-            // easing at zero speed. Retarget the spring from the last position
-            // and the smoothstep's derivative, then keep following continuously.
-            followingSpring = true;
-          }
-        }
+      if (waitingForRow && target !== startBottom) {
+        // The outgoing row mounts asynchronously. Begin at its first layout.
+        // The frame timestamp can predate the keypress when React mounted
+        // the row in this frame. Include layout time on that first sample.
+        // sendScrollMotion still caps progress to one 60 Hz frame.
+        seconds = (performance.now() - startedAt) / 1000;
+        waitingForRow = false;
+        motion = sendScrollMotion(position, target);
       }
-      if (!followingSpring && durationMs !== undefined) {
-        const t = Math.min(1, Math.max(0, (now - segmentStartedAt) / durationMs));
-        const eased = t * t * (3 - 2 * t);
-        position = segmentFrom + (segmentTarget - segmentFrom) * eased;
-        velocity = ((segmentTarget - segmentFrom) * 6 * t * (1 - t)) / (durationMs / 1000);
+      const sample = motion?.(seconds, target);
+      if (sample) {
+        position = sample.offset;
+        velocity = sample.velocity;
       } else {
+        motion = null;
         // Exact critically damped step, independent of refresh rate.
         const offset = position - target;
         const decay = Math.exp(-GLIDE_OMEGA * seconds);
@@ -169,7 +160,7 @@ export const glideConversationToBottom = (
         velocity = (velocity - GLIDE_OMEGA * impulse) * decay;
         position = target + (offset + impulse) * decay;
       }
-      const settled = Math.abs(position - target) < 0.5 && Math.abs(velocity) < 30;
+      const settled = sample?.settled ?? (Math.abs(position - target) < 0.5 && Math.abs(velocity) < 30);
       if (settled) {
         position = target;
         velocity = 0;
@@ -339,69 +330,6 @@ const CloseIcon = () => (
   </svg>
 );
 
-const appendedTimelineEntryCount = ({
-  previousCount,
-  nextCount,
-  previousLatestKey,
-  nextLatestKey,
-  previousLatestMessageKey = previousLatestKey,
-  nextLatestMessageKey = nextLatestKey,
-}: {
-  previousCount: number;
-  nextCount: number;
-  previousLatestKey: string | null;
-  nextLatestKey: string | null;
-  previousLatestMessageKey?: string | null;
-  nextLatestMessageKey?: string | null;
-}) => {
-  if (
-    !previousLatestMessageKey ||
-    !nextLatestMessageKey ||
-    nextCount <= previousCount ||
-    nextLatestMessageKey === previousLatestMessageKey
-  )
-    return 0;
-  return nextCount - previousCount;
-};
-
-type ConversationNoticeSnapshot = {
-  conversationId: string;
-  messageCount: number;
-  latestEntryKey: string | null;
-  latestMessageKey: string | null;
-  trackNewMessages: boolean;
-};
-
-const conversationNoticeTransition = ({
-  previous,
-  next,
-  trackNewMessages,
-}: {
-  previous: ConversationNoticeSnapshot;
-  next: ConversationNoticeSnapshot;
-  trackNewMessages: boolean;
-}) => {
-  if (
-    !trackNewMessages ||
-    !previous.trackNewMessages ||
-    previous.conversationId !== next.conversationId
-  ) {
-    return { appendedCount: 0, reset: true };
-  }
-
-  return {
-    appendedCount: appendedTimelineEntryCount({
-      previousCount: previous.messageCount,
-      nextCount: next.messageCount,
-      previousLatestKey: previous.latestEntryKey,
-      nextLatestKey: next.latestEntryKey,
-      previousLatestMessageKey: previous.latestMessageKey,
-      nextLatestMessageKey: next.latestMessageKey,
-    }),
-    reset: next.messageCount < previous.messageCount,
-  };
-};
-
 type ConversationViewportFocusTarget = {
   focus: (options?: FocusOptions) => void;
   hasAttribute: (name: string) => boolean;
@@ -419,20 +347,16 @@ const focusConversationViewport = (
 
 export const ConversationScrollButton = ({
   conversationId,
-  messageCount,
-  latestEntryKey,
-  authoritativeMessageCount,
-  latestMessageKey,
+  messages,
+  localEchoIds,
   forceLatest = false,
   trackNewMessages = true,
   onAtBottomChange,
   onScrollToNewest,
 }: {
   conversationId: string;
-  messageCount: number;
-  latestEntryKey: string | null;
-  authoritativeMessageCount?: number;
-  latestMessageKey?: string | null;
+  messages: readonly { id: string }[];
+  localEchoIds: ReadonlySet<string>;
   forceLatest?: boolean;
   trackNewMessages?: boolean;
   onAtBottomChange?: (atBottom: boolean) => void;
@@ -466,40 +390,33 @@ export const ConversationScrollButton = ({
     viewport.addEventListener("scroll", update, { passive: true });
     return () => viewport.removeEventListener("scroll", update);
   }, [scrollRef]);
-  const trackedMessageCount = authoritativeMessageCount ?? messageCount;
-  const trackedLatestMessageKey = latestMessageKey ?? latestEntryKey;
-  const previousMessagesRef = useRef({
-    conversationId,
-    messageCount: trackedMessageCount,
-    latestEntryKey,
-    latestMessageKey: trackedLatestMessageKey,
-    trackNewMessages,
-  });
+  const previousMessagesRef = useRef<WatchedTranscript | null>(null);
   const visible = forceLatest || (!isAtBottom && !scrolling && !gliding);
 
   useEffect(() => {
     const previous = previousMessagesRef.current;
-    const next = {
-      conversationId,
-      messageCount: trackedMessageCount,
-      latestEntryKey,
-      latestMessageKey: trackedLatestMessageKey,
-      trackNewMessages,
-    };
-    previousMessagesRef.current = next;
-
-    const transition = conversationNoticeTransition({
-      previous,
-      next,
-      trackNewMessages,
-    });
-    if (transition.reset) {
+    const latestMessageId = messages.at(-1)?.id ?? null;
+    previousMessagesRef.current = trackNewMessages ? { channelId: conversationId, latestMessageId } : null;
+    if (!trackNewMessages || previous?.channelId !== conversationId || !previous.latestMessageId || !latestMessageId) {
       setNewMessageCount(0);
       setNoticeDismissed(false);
       return;
     }
+    if (previous.latestMessageId === latestMessageId) return;
 
-    if (transition.appendedCount === 0) return;
+    // A page can prepend or evict rows in the same commit as a reply.
+    // Only messages below the old tail arrived. A replaced page has no common tail.
+    const arrivals = arrivedMessageIds(messages, conversationId, previous);
+    if (!arrivals.size) {
+      setNewMessageCount(0);
+      setNoticeDismissed(false);
+      return;
+    }
+    let appendedCount = 0;
+    for (const id of arrivals) {
+      if (!localEchoIds.has(id)) appendedCount++;
+    }
+    if (!appendedCount) return;
 
     const current = contextRef.current;
     if (
@@ -516,16 +433,10 @@ export const ConversationScrollButton = ({
     }
 
     if (!wasAtBottomRef.current) {
-      setNewMessageCount((count) => count + transition.appendedCount);
+      setNewMessageCount((count) => count + appendedCount);
       setNoticeDismissed(false);
     }
-  }, [
-    conversationId,
-    latestEntryKey,
-    trackNewMessages,
-    trackedLatestMessageKey,
-    trackedMessageCount,
-  ]);
+  }, [conversationId, localEchoIds, messages, trackNewMessages]);
 
   useEffect(() => {
     // A glide is already heading to the newest message, including one that was

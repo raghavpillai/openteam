@@ -1,13 +1,21 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { Download, ImageOff, X } from "lucide-react";
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Download, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { getAuthCredentialGeneration, subscribeAuthSnapshot } from "../../client/auth";
 import { API_BASE } from "../../client/http";
 import { useAuthenticatedResource } from "../../hooks/use-authenticated-resource";
+import { usePreviewZoom } from "../../hooks/use-preview-zoom";
 import { useResourceActive } from "../../hooks/resource-activity";
 import { cn } from "../../lib/cn";
 import { LoadingOrb } from "../ui/loading-orb";
-import { AttachmentStage } from "./attachment-stage";
+import { AttachmentStage, AttachmentStageTools } from "./attachment-stage";
 import { imageRowWidth, planImageRow } from "./attachment-visuals";
 import { protectedResourceUrl } from "../../lib/resource-url";
 
@@ -481,14 +489,11 @@ export function ImageAttachmentPreview({
         <div className="media-stage-viewer" data-media-viewer="">
           <div className="media-stage-cell">
             {activeSource && failedImage !== activeRawSource ? (
-              <img
+              <ZoomableImage
                 alt={activeImage.alt || activeLabel}
-                decoding="async"
-                width={activeImage.width}
-                height={activeImage.height}
+                key={`${activeIndex}:${activeRawSource}`}
                 onError={() => setFailedImage(activeRawSource)}
-                onContextMenu={(event) => event.stopPropagation()}
-                src={activeSource}
+                source={activeSource}
               />
             ) : (
               <div className="media-stage-status" role="status">
@@ -527,5 +532,99 @@ export function ImageAttachmentPreview({
         </div>
       )}
     </AttachmentStage>
+  );
+}
+
+const IMAGE_MAX_ZOOM = 5;
+
+function ZoomableImage({
+  alt,
+  onError,
+  source,
+}: {
+  alt: string;
+  onError: () => void;
+  source: string;
+}) {
+  const { zoom, changeZoom, scrollRef, contentRef } = usePreviewZoom(1, IMAGE_MAX_ZOOM);
+  const [naturalSize, setNaturalSize] = useState<PreviewSize>();
+  const [fit, setFit] = useState<PreviewSize>();
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!naturalSize || !scroll) return;
+    const resize = () => {
+      // Measure the whole scrollport so newly visible scrollbars don't change the fit.
+      const ratio = Math.min(
+        1,
+        scroll.offsetWidth / naturalSize.width,
+        scroll.offsetHeight / naturalSize.height
+      );
+      setFit({ width: naturalSize.width * ratio, height: naturalSize.height * ratio });
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(scroll);
+    return () => observer.disconnect();
+  }, [naturalSize, scrollRef]);
+
+  return (
+    <>
+      {fit && (
+        <AttachmentStageTools>
+          <div className="preview-zoom-controls">
+            <button
+              aria-label="Zoom out"
+              className="preview-icon-button"
+              disabled={zoom <= 1}
+              onClick={() => changeZoom(1 / 1.25)}
+              type="button"
+            >
+              <ZoomOut size={15} />
+            </button>
+            <button
+              aria-label="Fit image"
+              className="preview-icon-button image-zoom-reset"
+              disabled={zoom === 1}
+              onClick={() => changeZoom(1 / zoom)}
+              type="button"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              aria-label="Zoom in"
+              className="preview-icon-button"
+              disabled={zoom >= IMAGE_MAX_ZOOM}
+              onClick={() => changeZoom(1.25)}
+              type="button"
+            >
+              <ZoomIn size={15} />
+            </button>
+          </div>
+        </AttachmentStageTools>
+      )}
+      <div className="image-zoom-scroll preview-zoom-scroll" ref={scrollRef}>
+        <div className="image-zoom-layout">
+          <div ref={contentRef} style={{ zoom }}>
+            <img
+              alt={alt}
+              decoding="async"
+              draggable={false}
+              onContextMenu={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => {
+                changeZoom(zoom > 1 ? 1 / zoom : 2, { x: event.clientX, y: event.clientY });
+              }}
+              onError={onError}
+              onLoad={({ currentTarget }) => {
+                const { naturalWidth: width, naturalHeight: height } = currentTarget;
+                if (width > 0 && height > 0) setNaturalSize({ width, height });
+              }}
+              src={source}
+              style={fit ?? { width: 0, height: 0 }}
+            />
+          </div>
+        </div>
+      </div>
+    </>
   );
 }

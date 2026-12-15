@@ -180,9 +180,27 @@ module.exports = async (fixture) => {
       );
       await js(`document.querySelector('[data-image-tile] button').click()`);
       await until(
-        `!!document.querySelector('[data-media-viewer] img')?.naturalWidth`,
+        `!!document.querySelector('[data-media-viewer] img')?.getBoundingClientRect().width`,
         "Full-size viewer did not load the original image"
       );
+      await js(`(() => {
+        const image = document.querySelector('[data-media-viewer] img');
+        const { x, y, width, height } = image.getBoundingClientRect();
+        const touch = (type, distance) => {
+          const touches = [-1, 1].map((side, identifier) => new Touch({
+            identifier, target: image, clientX: x + width / 2 + side * distance / 2, clientY: y + height / 2,
+          }));
+          image.dispatchEvent(new TouchEvent(type, {
+            bubbles: true, cancelable: true, touches: type === 'touchend' ? [] : touches, changedTouches: touches,
+          }));
+        };
+        touch('touchstart', 40);
+        touch('touchmove', 80);
+        if (image.getBoundingClientRect().width < width * 1.9) throw new Error('Touch pinch did not enlarge the image');
+        touch('touchmove', 40);
+        if (Math.abs(image.getBoundingClientRect().width - width) > 1) throw new Error('Touch pinch did not restore the image size');
+        touch('touchend', 40);
+      })()`);
       await js(`document.querySelector('[aria-label="Close media preview"]').click()`);
     }
     return [
@@ -192,7 +210,7 @@ module.exports = async (fixture) => {
       offline && "offline then reconnected",
       thread && "thread reply",
       missingStage && "missing staged preview",
-      fallback && "original fallback and full-size viewer",
+      fallback && "original fallback and two-finger zoom in the full-size viewer",
       missingUpload && "missing upload shows an error",
     ]
       .filter(Boolean)

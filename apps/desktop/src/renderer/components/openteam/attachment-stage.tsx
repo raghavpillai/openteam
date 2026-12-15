@@ -94,6 +94,8 @@ export function AttachmentStage({
             openingControl.current.focus({ preventScroll: true });
           }
         }}
+        // The preview can be portaled from a chat message with its own context menu.
+        onContextMenu={(event) => event.stopPropagation()}
         onPointerDownOutside={(event) => {
           const pointer = event.detail.originalEvent;
           if (pointer.button !== 0 || pointer.ctrlKey) event.preventDefault();

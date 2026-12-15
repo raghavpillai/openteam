@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @MainActor
@@ -86,6 +87,61 @@ final class NativeSmokeTests: XCTestCase {
       XCTAssertGreaterThanOrEqual(middle.count, 3, "Offsets: \(offsets)")
     }
   }
+
+  func testPDFPinchZoomsInAndOut() async throws {
+    continueAfterFailure = false
+    try await fixture.post("/__qa/scene", ["scene": "bot-reply"])
+    let bounds = CGRect(x: 0, y: 0, width: 612, height: 792)
+    let pdf = UIGraphicsPDFRenderer(bounds: bounds).pdfData { renderer in
+      renderer.beginPage()
+      UIColor.red.setFill()
+      renderer.cgContext.fill(CGRect(x: 252, y: 0, width: 108, height: bounds.height))
+    }
+    var upload = URLRequest(url: URL(string: fixture.base + "/api/v0/assets")!)
+    upload.httpMethod = "POST"
+    upload.setValue("application/pdf", forHTTPHeaderField: "Content-Type")
+    upload.setValue("Pinch.pdf", forHTTPHeaderField: "X-File-Name")
+    let (data, _) = try await URLSession.shared.upload(for: upload, from: pdf)
+    let asset = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let id = try XCTUnwrap(asset["assetId"] as? String)
+    try await fixture.post("/__qa/update-message", ["id": "content-fixture",
+      "metadata": ["attachments": [asset]]])
+
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--server", fixture.base, "--open-channel", "channel-research"]
+    let attachment = app.buttons["attachment-" + id]
+    app.launch()
+    XCTAssertTrue(attachment.waitForExistence(timeout: 15))
+    attachment.tap()
+    let preview = app.descendants(matching: .any).matching(identifier: "file-preview-pdf").firstMatch
+    XCTAssertTrue(preview.waitForExistence(timeout: 12))
+    waitForArrival(preview)
+
+    // Measure the stripe on the rendered page so the assertions cover what the reader sees.
+    func stripeWidth() throws -> Int {
+      let image = try XCTUnwrap(app.screenshot().image.cgImage)
+      var pixels = [UInt8](repeating: 0, count: 120 * 4)
+      return try pixels.withUnsafeMutableBytes { buffer in
+        let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: 120, height: 1,
+          bitsPerComponent: 8, bytesPerRow: 120 * 4, space: CGColorSpaceCreateDeviceRGB(),
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let scanline = try XCTUnwrap(image.cropping(to: CGRect(x: 0, y: image.height / 2,
+          width: image.width, height: 1)))
+        context.draw(scanline, in: CGRect(x: 0, y: 0, width: 120, height: 1))
+        return stride(from: 0, to: buffer.count, by: 4).filter {
+          buffer[$0] > 200 && buffer[$0 + 1] < 70 && buffer[$0 + 2] < 70
+        }.count
+      }
+    }
+    let fitted = try stripeWidth()
+    XCTAssertGreaterThan(fitted, 0)
+    preview.pinch(withScale: 2, velocity: 1)
+    let enlarged = try stripeWidth()
+    XCTAssertGreaterThan(enlarged, fitted)
+    preview.pinch(withScale: 0.5, velocity: -1)
+    XCTAssertLessThan(try stripeWidth(), enlarged)
+  }
+
   func testChatKeyboardSendAndLostAcknowledgment() async throws {
     let app = try await launch()
     capture("native-home-light", app)

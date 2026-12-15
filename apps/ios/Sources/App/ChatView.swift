@@ -204,12 +204,12 @@ struct ChatView: View {
       if !store.busy.contains("history-" + channel.id) { historyAvailable = true }
       if store.focusedRoutine != nil { details = true }
     }
-    .onAppear {
+    .background(ComposerFocusLifecycle {
       if focusRoutineDraftOnReturn {
         focusRoutineDraftOnReturn = false
         replyFocusRequest = UUID()
       }
-    }
+    }.frame(width: 0, height: 0))
     .onDisappear {
       store.flushPersistence()
       // Both destinations continue reading this channel. Clearing it on an

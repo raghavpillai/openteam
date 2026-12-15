@@ -5,6 +5,76 @@ import XCTest
 @MainActor
 final class ActionFailureTests: SystemIntentFixture {
 
+  func testRestartOfflineAfterServerAcceptedBeforeLocalConfirmation() async throws {
+    let store = try await connectedStore()
+    let channel = try XCTUnwrap(store.channels.first)
+    let bot = try XCTUnwrap(store.bot(for: channel))
+    let path = "/api/v0/conversations/\(bot.conversationId)/messages"
+    try await control(.object(["failures": .object([
+      "POST " + path: .object(["delayMs": .number(3000), "count": .number(1)])
+    ])]))
+    var draft = Draft()
+    draft.text = "Accepted during restart"
+    store.saveDraft(draft, channel: channel.id)
+    let sending = Task { await store.enqueue(channel) }
+    defer { sending.cancel() }
+    let deadline = ContinuousClock.now + .seconds(8)
+    while try await !requests().contains(where: { $0["path"].string == path && $0["method"].string == "POST" }) {
+      guard ContinuousClock.now < deadline else { return XCTFail("Submission never reached fixture") }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    // Capture the exact disk image a terminated process would leave during POST.
+    let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+      .appendingPathComponent("OpenTeam")
+    let saved = try DiskStore(directory: root, scope: scope).load()
+    let pending = try XCTUnwrap(saved.outbox.first)
+    XCTAssertEqual(pending.deliveryUnconfirmed, true)
+    await sending.value
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    store.beginReauthentication()
+    try SecureSession.save(session)
+    try DiskStore(directory: root, scope: scope).save(saved)
+    try await control(.object(["offline": .bool(true)]))
+    let restored = AppStore()
+    defer { restored.beginReauthentication() }
+    await restored.start()
+    XCTAssertEqual(restored.state.outbox.map(\.id), [pending.id])
+    XCTAssertTrue(restored.draft(channel.id).text.isEmpty)
+    await restored.flush()
+    try await control(.object(["offline": .bool(false)]))
+    await restored.retry(pending.id)
+    await restored.retry(pending.id)
+    XCTAssertTrue(restored.state.outbox.isEmpty)
+    let state = try await fixtureState()
+    XCTAssertEqual(state["messages"].array.filter { $0["clientId"].string == pending.id }.count, 1)
+    XCTAssertEqual(state["requests"].array.filter {
+      $0["method"].string == "POST" && $0["clientId"].string == pending.id
+    }.count, 1)
+  }
+
+  func testDiscardDuringDeliveryCheckCannotSubmitLater() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    try await control(.object(["deliveryDelayMs": .number(3000)]))
+    var draft = Draft()
+    draft.text = "Discard before submission"
+    store.saveDraft(draft, channel: channel.id)
+    let sending = Task { await store.enqueue(channel) }
+    defer { sending.cancel() }
+    let deadline = ContinuousClock.now + .seconds(8)
+    while try await !requests().contains(where: { $0["path"].string.contains("/message-deliveries/") }) {
+      guard ContinuousClock.now < deadline else { return XCTFail("No delivery check") }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    store.discard(id)
+    await sending.value
+    await store.flush()
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    try await assertNoSubmission()
+  }
+
   func testFailedSendIsSavedAndOnlyRetrySendsItAfterRecovery() async throws {
     let store = try await connectedStore()
     let channel = try XCTUnwrap(store.channels.first)

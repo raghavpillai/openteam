@@ -87,6 +87,7 @@ import {
   routineChangedEventFor,
   turnInterruptedEventFor,
 } from "../../lib/channel-events";
+import { channelSendSnapshot } from "../../lib/channel-send-snapshot";
 import { cn } from "../../lib/cn";
 import { messageSelectionCopyAction, trimTrailingMessageBlankLines } from "../../lib/message-clipboard";
 import { botMessageColorStyle, readBotMessageColors, subscribeBotMessageColors } from "../../lib/message-colors";
@@ -1051,16 +1052,16 @@ export const ChatPane = memo(function ChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const fileDropTargetRef = useRef<HTMLDivElement>(null);
   const [sendController] = useState(desktopDurableSendController);
-  const durableSends = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getSnapshot,
-    sendController.getSnapshot
+  const readSends = useMemo(
+    () => channelSendSnapshot(sendController.getSnapshot, channel.id),
+    [channel.id, sendController]
   );
-  const durableRecoveries = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getRecoverySnapshot,
-    sendController.getRecoverySnapshot
+  const readRecoveries = useMemo(
+    () => channelSendSnapshot(sendController.getRecoverySnapshot, channel.id),
+    [channel.id, sendController]
   );
+  const channelSends = useSyncExternalStore(sendController.subscribe, readSends, readSends);
+  const channelRecoveries = useSyncExternalStore(sendController.subscribe, readRecoveries, readRecoveries);
   const [composerRecovery, setComposerRecovery] = useState<{
     id: string;
     payload: DurableSendPayload;
@@ -1106,14 +1107,6 @@ export const ChatPane = memo(function ChatPane({
   useEffect(() => {
     void sendController.reconcile(messages);
   }, [messages, sendController]);
-  const channelSends = useMemo(
-    () => durableSends.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableSends]
-  );
-  const channelRecoveries = useMemo(
-    () => durableRecoveries.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableRecoveries]
-  );
   const outgoingKeyAliases = useRef(new Map<string, string>());
   const outgoingMessages = useMemo(
     () =>
@@ -1126,6 +1119,17 @@ export const ChatPane = memo(function ChatPane({
       })),
     [channelSends, enteringMessageIds, messages]
   );
+  // Use the delivery projection's nonce matching, including retries. A user
+  // message from another device has no local delivery and still counts.
+  const localEchoIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (channelSends.length) {
+      for (const { delivery, message } of outgoingMessages) {
+        if (delivery) ids.add(message.id);
+      }
+    }
+    return ids;
+  }, [channelSends, outgoingMessages]);
   const questionMessages = useMemo(() => projectQuestionLifecycle(outgoingMessages
     .filter((entry) => entry.delivery?.phase !== "failed" || entry.delivery.failure?.uncertain)
     .map((entry) => entry.message)), [outgoingMessages]);
@@ -1387,7 +1391,7 @@ export const ChatPane = memo(function ChatPane({
     const loadingLatest = Promise.resolve(onScrollToNewest?.());
     const glide = () => {
       const conversation = conversationRef.current;
-      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, durationMs: 350 });
+      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, sending: true });
     };
     if (historyMode === "latest" && !hasNewerGap) {
       glide();
@@ -1747,16 +1751,10 @@ export const ChatPane = memo(function ChatPane({
             active={composerExpanded || pendingAttachmentCount > 0}
           />
           <ConversationScrollButton
-            authoritativeMessageCount={messages.length}
             conversationId={channel.id}
             forceLatest={historyMode !== "latest" || hasNewerGap}
-            latestEntryKey={
-              renderedTimeline.length > 0
-                ? `${renderedTimeline[renderedTimeline.length - 1]?.type}:${renderedTimeline[renderedTimeline.length - 1]?.id}`
-                : null
-            }
-            latestMessageKey={messages.at(-1)?.id ?? null}
-            messageCount={renderedTimeline.length}
+            localEchoIds={localEchoIds}
+            messages={messages}
             onAtBottomChange={onViewportAtBottomChange}
             onScrollToNewest={onScrollToNewest}
             trackNewMessages={historyMode === "latest"}

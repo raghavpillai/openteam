@@ -48,6 +48,7 @@ export function useVirtualWindow({
   suspendOutsideViewport = false,
   initialScroll,
   followEnd,
+  preserveReadingPosition = false,
   measurementCache,
   getMeasurementVersion = getKey,
 }: {
@@ -70,6 +71,8 @@ export function useVirtualWindow({
   initialScroll?: InitialVirtualScroll;
   /** Keep logical end alignment through measurements while the reader follows latest. */
   followEnd?: () => boolean;
+  /** Retain the visible row when a live update shifts its index. */
+  preserveReadingPosition?: boolean;
   measurementCache?: VirtualMeasurements;
   getMeasurementVersion?: (index: number) => string | number;
 }) {
@@ -220,12 +223,18 @@ export function useVirtualWindow({
       if (!currentKeys.has(key)) measurements.rows.delete(key);
     }
   }, [count, getKey, measurements]);
-  const retainedResizeAnchor = resizeAnchor.current;
-  const resizeIndex = retainedResizeAnchor
-    ? getKey(retainedResizeAnchor.index) === retainedResizeAnchor.key
-      ? retainedResizeAnchor.index
-      : Array.from({ length: count }, (_, index) => getKey(index)).indexOf(retainedResizeAnchor.key)
-    : -1;
+  // Server snapshots can prepend or evict rows without a local page request.
+  // Reuse the resize path so we mount and measure the right window before paint.
+  const reading = readingAnchor.current;
+  const movedRow = preserveReadingPosition && reading &&
+    (reading.index >= count || getKey(reading.index) !== reading.key) ? reading : null;
+  const retainedResizeAnchor = resizeAnchor.current ?? movedRow;
+  let resizeIndex = retainedResizeAnchor?.index ?? -1;
+  if (retainedResizeAnchor && (resizeIndex >= count || getKey(resizeIndex) !== retainedResizeAnchor.key)) {
+    resizeIndex = 0;
+    while (resizeIndex < count && getKey(resizeIndex) !== retainedResizeAnchor.key) resizeIndex++;
+    if (resizeIndex === count) resizeIndex = -1;
+  }
   const resizeTarget =
     resizeIndex >= 0 && retainedResizeAnchor
       ? { index: resizeIndex, viewportOffset: retainedResizeAnchor.viewportOffset }

@@ -118,6 +118,7 @@ export class PluginService {
     this.management = new PluginManagement(
       prisma,
       () => this.marketplace.plugins(),
+      (key) => this.marketplace.plugin(key),
       (key) => Effect.runPromise(this.install(key)),
       () => this.syncFileCaches(),
       (id, transport) => this.stopRuntime(id, transport)
@@ -134,7 +135,7 @@ export class PluginService {
 
     this.installations = new PluginInstallations(
       prisma,
-      (key) => this.definition(key),
+      (key) => this.catalogPackage(key),
       () => this.syncFileCaches(),
       (id, transport) => this.stopRuntime(id, transport),
       (id) => this.removePersistentAccount(id)
@@ -237,8 +238,12 @@ export class PluginService {
     return this.management.catalog();
   };
 
+  /** A listing; installs read the complete package through `catalogPackage`. */
   private definition = async (pluginKey: string): Promise<PluginDefinition | undefined> =>
     (await this.catalog()).find((plugin) => plugin.key === pluginKey);
+
+  private catalogPackage = async (pluginKey: string): Promise<PluginDefinition | undefined> =>
+    this.management.catalogPackage(pluginKey);
 
   settings = forwardServiceMethod(() => this.queries.settings);
   composer = forwardServiceMethod(() => this.queries.composer);

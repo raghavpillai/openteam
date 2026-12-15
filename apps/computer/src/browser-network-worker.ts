@@ -89,10 +89,12 @@ connectivity = startNetworkConnectivity({
   changed: () => { dnsExchange?.syncRoute(); console.log(JSON.stringify(statusView())); },
   failed: () => process.exit(1),
 });
-// The local gateway serves the entire computer, including the browser and model runtime.
+// Every connection on the computer passes through this gateway under computer-wide routing: each
+// bot's browser, its commands and the model calls. When full, it closes the connection idle the
+// longest (browsers' keep-alive sockets) before making a new one wait.
 // A connected computer's tunnel carries fewer streams, and DNS and health checks share them.
 const proxy = createBrowserProxy((host, port, signal) => client.open(host, port, signal),
-  () => client.route?.mode === "device" ? MAX_STREAMS - RESERVED_STREAMS : 128, diagnostic);
+  () => client.route?.mode === "device" ? MAX_STREAMS - RESERVED_STREAMS : 512, diagnostic);
 const port = await proxy.listen(config.port);
 dnsExchange = config.computerNetwork
   ? createDnsExchange(client, {

@@ -9,6 +9,6 @@
     <property name="placement_mode" type="string" value="center"/>
     <property name="placement_ratio" type="int" value="20"/>
     <property name="workspace_count" type="int" value="1"/>
-    <property name="use_compositing" type="bool" value="true"/>
+    <property name="use_compositing" type="bool" value="false"/>
   </property>
 </channel>

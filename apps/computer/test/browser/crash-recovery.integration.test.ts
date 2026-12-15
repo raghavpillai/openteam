@@ -190,6 +190,9 @@ realBrowserTest("a tab that crashes again soon after its reload is closed instea
     expect(snapshot).toContain("crashed again within 5 minutes of being reloaded, so it was closed instead");
     const targets = await (await fetch(`${endpoint}/json/list`)).json() as Array<{ id: string }>;
     expect(targets.some(entry => entry.id === target)).toBeFalse();
+    // It was the only tab, and the browser is still open for the bot to keep browsing.
+    await third.execute("browser_navigate", { url: url("/") });
+    expect(text(await third.execute("browser_snapshot", {}))).toContain("Main content");
   });
 }, 120_000);
 

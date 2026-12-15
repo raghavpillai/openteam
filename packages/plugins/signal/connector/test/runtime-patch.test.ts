@@ -6,7 +6,7 @@ import { unzipSync } from "fflate";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
-import { pluginCatalog } from "../../../src";
+import { readPluginPackage } from "../../../src";
 
 const patch = new URL("../../runtime-patch", import.meta.url).pathname;
 const jar = join(patch, "signal-cli-0.14.10-ot.1.jar");
@@ -49,7 +49,7 @@ test.skipIf(!executable || !javaHome)("exported package launches the patched rea
   const temporary = await mkdtemp(join(tmpdir(), "signal-packaged-patch-"));
   let client: Client | undefined;
   try {
-    const imported = importPackageArchive(exportPackageArchive(pluginCatalog.find((entry) => entry.key === "signal")!)).definition;
+    const imported = importPackageArchive(exportPackageArchive((await readPluginPackage("signal"))!)).definition;
     const directory = join(temporary, "package");
     for (const [path, value] of [...Object.entries(imported.files ?? {}), ...Object.entries(imported.binaryFiles ?? {}).map(([path, value]) => [path, Buffer.from(value, "base64")] as const)]) {
       await mkdir(dirname(join(directory, path)), { recursive: true });

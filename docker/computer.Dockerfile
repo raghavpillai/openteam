@@ -46,6 +46,42 @@ RUN apt-get update \
     /tmp/openteam-wallpaper-base.png \
     /openteam-wallpaper.png
 
+# Ad and tracker blocking for the bots' browsers: uBlock Origin Lite (GPLv3; source at
+# https://github.com/gorhill/uBlock/tree/master/platform/mv3), modified in two ways: a manifest
+# "key" so every bot's copy has the same extension ID (fccnfaneagejafpdcgcockbiejkbikab), strict
+# blocking off by default, and no URL-rewriting rules.
+# The extension is the same on every CPU, so this stage runs natively on the build machine.
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171 AS browser-extensions
+ARG UBOL_VERSION=2026.1204.2038
+ARG UBOL_SHA256=d50802f5ebbcd4b3a7d346f1e062e000db2bcf0557d9a314594383419d6038d4
+# A public key (not a secret): it fixes the extension ID across every bot's copy.
+ARG UBOL_IDENTITY=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4y3u4BMMh4lT76OfXCDiYMUWC1uGlZa3+ga5Jpv4ozSmL//K18oPTUyL0LKS13QLmk1NSrmZ49Wkx63sTN50zbqmAXJHXcJyamh0dXtmptk0A9FXHZcdUqZWidNealkBH7cId5ojVOohkJkHhPEqcuy3Y2H7FmeY6+4JxRa0Sg9jT0kUSWymDHQegEGGGsaeBJKPcmfj2kXxYHYh/ZcCadE+szFUi3cV46fNhcIbU3Mq1YASBXNyT2E/Y27XMX1Mp5uALZMw9c5vpoRPVEMylX/edYmionKXax099AeUvDCZBjr+2Y8Zg4UtpBYuePGiaD4PdYHxUtbeh7rXg1IJIQIDAQAB
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates curl jq unzip \
+  && rm -rf /var/lib/apt/lists/* \
+  && curl -fsSL -o /tmp/ubol.zip "https://github.com/uBlockOrigin/uBOL-home/releases/download/$UBOL_VERSION/uBOLite_$UBOL_VERSION.chromium.zip" \
+  && echo "$UBOL_SHA256  /tmp/ubol.zip" | sha256sum -c - \
+  && mkdir -p /extensions/ubol \
+  && unzip -q /tmp/ubol.zip -d /extensions/ubol \
+  && jq --arg key "$UBOL_IDENTITY" '.key = $key' /extensions/ubol/manifest.json > /tmp/manifest.json \
+  && mv /tmp/manifest.json /extensions/ubol/manifest.json \
+  # No "Page blocked" stop for top-level pages: bots follow tracked links (email click tracking,
+  # affiliate redirects) that strict blocking would interrupt. Ads and trackers in pages stay blocked.
+  && sed -i "s/strictBlockMode: webextFlavor !== 'safari',/strictBlockMode: false,/" /extensions/ubol/js/config.js \
+  && grep -q "strictBlockMode: false," /extensions/ubol/js/config.js \
+  # Nor URL rewriting: rules that strip parameters (utm, _hsenc, mc_eid…) would change where a link
+  # lands and what the site sees. Blocking rules, which save the memory, all stay.
+  && for rules in /extensions/ubol/rulesets/main/*.json; do \
+       jq -c '[.[] | select(.action.type != "redirect" or .action.redirect.transform == null)]' "$rules" > /tmp/rules.json \
+       && mv /tmp/rules.json "$rules"; \
+     done \
+  && test "$(jq '[.[] | select(.action.redirect.transform != null)] | length' /extensions/ubol/rulesets/main/ublock-filters.json)" = 0 \
+  && test "$(jq 'length' /extensions/ubol/rulesets/main/ublock-filters.json)" -gt 1000 \
+  && test "$(jq -r .version /extensions/ubol/manifest.json)" = "$UBOL_VERSION" \
+  # A fingerprint of the final files: each bot's copy is replaced when it changes.
+  && (cd /extensions/ubol && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1) > /extensions/ubol/.openteam-stamp \
+  && chmod -R a+rX,go-w /extensions
+
 FROM --platform=$BUILDPLATFORM golang:1.25.4-bookworm@sha256:e17419604b6d1f9bc245694425f0ec9b1b53685c80850900a376fb10cb0f70cb AS network-tools
 ARG TARGETARCH
 # A pinned module and Go's checksum database verify the source and dependencies.
@@ -183,6 +219,9 @@ COPY --chown=box:box docker/openteam-screen-launch /usr/lib/openteam/bin/opentea
 COPY --chown=box:box docker/openteam-browser /usr/bin/chromium
 COPY --chown=box:box docker/openteam-vnc.html /usr/share/novnc/openteam.html
 COPY --from=desktop-assets /openteam-wallpaper.png /usr/share/openteam-desktop/wallpaper.png
+# Read-only; each bot's browser loads its own writable copy (apps/computer/src/screen/browser-extensions.ts).
+# Never under /usr/share/chromium/extensions, which Debian's launcher loads into every Chromium.
+COPY --from=browser-extensions /extensions /usr/lib/openteam/browser-extensions
 RUN chmod 0755 \
     /usr/bin/chromium \
     /usr/lib/openteam/bin/openteam-computer-entrypoint \

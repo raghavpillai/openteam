@@ -68,6 +68,8 @@ const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId 
     ...(profile ? { chromeProfiles: [profile] } : {}),
   });
 });
+// Close browsers and desktops nobody has used for a while (OPENTEAM_DESKTOP_IDLE_MINUTES).
+screens.startIdleClose((botId) => runtime.screenBusy(botId));
 const stdioMcp = new McpRuntimeRouter(new StdioMcpManager());
 
 const json = (value: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -511,7 +513,7 @@ const server = Bun.serve({
       const screenMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)$/);
       if (request.method === "GET" && screenMatch?.[1]) {
         const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot);
-        return json(await screens.status(screenMatch[1], cwd));
+        return json(await screens.status(screenMatch[1], cwd, url.searchParams.get("viewer") === "1"));
       }
       if (request.method === "DELETE" && screenMatch?.[1]) {
         await screens.destroy(screenMatch[1]);

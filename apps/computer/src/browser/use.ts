@@ -18,6 +18,7 @@ import { outOfProcessPlaywright } from "./playwright-driver";
 import { CdpConnection } from "./cdp-connection";
 import { normalizeFormDomain, formFieldIsSecret, type UserForm, type UserFormField } from "@openteam/contracts";
 import type { FormPageBinding } from "../user-form-host";
+import type { SavedTabLease } from "../screen/restore-tabs";
 import { onSite, webHost, type BoxHelpPage } from "../box-help-page";
 import { redactSecrets } from "@openteam/shell-jobs";
 
@@ -46,6 +47,14 @@ const driverArguments = (toolName: string, args: JsonObject): JsonObject => {
   }
   return args;
 };
+
+/** The tabs of an earlier connection: target IDs and last URLs by view ID, which a new one takes over. */
+interface TabLease {
+  targets: Map<string, string>;
+  urls?: Map<string, string>;
+  selected: string | null;
+  nextId: number;
+}
 
 interface SnapshotElement {
   tag: string;
@@ -97,6 +106,30 @@ const withinFormFrameRead = async <T>(read: Promise<T>): Promise<T> => {
   finally { clearTimeout(timer); }
 };
 
+/**
+ * Pair the agent's open tabs (view ID -> last URL) with the tabs a reopened browser restored:
+ * exact URL first, then the same page ignoring query and fragment. Each tab is used once.
+ * A tab whose page changed as it loaded (a sign-in redirect, say) matches neither; when it is the
+ * only one left on both sides it is the same tab. Restored tabs come in no particular order, so
+ * two or more left over are not guessed.
+ */
+export function adoptRestoredTabs<T extends { url: string }>(views: ReadonlyMap<string, string>, restored: readonly T[]): Map<string, T> {
+  const page = (url: string) => { try { const parsed = new URL(url); return parsed.origin + parsed.pathname; } catch { return url; } };
+  const adopted = new Map<string, T>();
+  const taken = new Set<T>();
+  for (const same of [(a: string, b: string) => a === b, (a: string, b: string) => page(a) === page(b)])
+    for (const [viewId, url] of views) {
+      if (adopted.has(viewId)) continue;
+      const tab = restored.find((candidate) => !taken.has(candidate) && same(candidate.url, url));
+      if (tab) { adopted.set(viewId, tab); taken.add(tab); }
+    }
+  const viewsLeft = [...views.keys()].filter((viewId) => !adopted.has(viewId));
+  const tabsLeft = restored.filter((tab) => !taken.has(tab) && /^(https?|file):/.test(tab.url));
+  const [viewId, ...otherViews] = viewsLeft, [tab, ...otherTabs] = tabsLeft;
+  if (viewId && tab && !otherViews.length && !otherTabs.length) adopted.set(viewId, tab);
+  return adopted;
+}
+
 export class BrowserUseSession {
   private endpoint?: string;
   private readonly uploads = new BrowserUploads();
@@ -130,6 +163,9 @@ export class BrowserUseSession {
   private readonly ownedPages = new Set<Page>();
   private readonly openers = new WeakMap<Page, Page>();
   private readonly targetIds = new Map<string, string>();
+  // View ID -> its last main-frame URL, for tabs still open. A browser reopened after an idle
+  // close restores its tabs under new target IDs; this maps them back to the agent's view IDs.
+  private readonly viewUrls = new Map<string, string>();
   // Playwright never revives a crashed Page, even after Chrome reloads the same
   // tab, so a crash makes this connection unusable: view ID -> Chrome target ID.
   private readonly crashedViews = new Map<string, Promise<string | null>>();
@@ -245,13 +281,13 @@ export class BrowserUseSession {
   // The runtime endpoint belongs to one bot desktop. Native Chrome and its
   // managed workers must see the same tabs; explicit false retains an isolated
   // lease for callers that intentionally share an endpoint with unrelated work.
-  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }, connectTimeoutMs?: number): Promise<BrowserUseSession> {
+  static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: TabLease, connectTimeoutMs?: number, revived = false): Promise<BrowserUseSession> {
     const driver = await outOfProcessPlaywright();
     const attach = () => attachAfterReloads(() =>
       driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined), endpoint);
-    // reconnect() has already revived crashed tabs and passes a lease.
+    // `revived`: reconnect() has already reloaded crashed tabs.
     const crashReloads = new Map<string, number>();
-    const { browser, notice } = lease ? { browser: await attach(), notice: null } : await firstAttach(attach, endpoint, crashReloads);
+    const { browser, notice } = revived ? { browser: await attach(), notice: null } : await firstAttach(attach, endpoint, crashReloads);
     const context = browser.contexts()[0];
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
@@ -262,7 +298,9 @@ export class BrowserUseSession {
     if (lease) {
       session.nextViewId = lease.nextId;
       session.currentViewId = lease.selected;
-      for (const page of context.pages()) {
+      const unmatched: Array<{ page: Page; targetId: string; url: string }> = [];
+      const pages = context.pages();
+      for (const page of pages) {
         const cdp = await context.newCDPSession(page);
         try {
           const { targetInfo } = await cdp.send("Target.getTargetInfo");
@@ -271,8 +309,21 @@ export class BrowserUseSession {
             session.ids.set(page, match[0]);
             session.targetIds.set(match[0], targetInfo.targetId);
             session.trackPage(page);
-          }
+          } else unmatched.push({ page, targetId: targetInfo.targetId, url: targetInfo.url });
         } finally { await cdp.detach(); }
+      }
+      // No tab kept its target: the browser was reopened (after an idle close) with its tabs restored.
+      if (unmatched.length && unmatched.length === pages.length && lease.urls?.size) {
+        const restored = adoptRestoredTabs(lease.urls, unmatched);
+        // In the agent's tab order, so the open-tabs list keeps its indices.
+        for (const viewId of lease.urls.keys()) {
+          const tab = restored.get(viewId);
+          if (!tab) continue;
+          session.ids.set(tab.page, viewId);
+          session.targetIds.set(viewId, tab.targetId);
+          session.trackPage(tab.page);
+        }
+        if (restored.size) session.recoveryNotice ??= `The browser was reopened after being idle and its tabs were restored with the same IDs (${[...restored.keys()].join(", ")}). They reloaded, so element refs from before no longer work: take a new snapshot.`;
       }
     }
     if (adoptExisting) {
@@ -287,6 +338,11 @@ export class BrowserUseSession {
     return session;
   }
 
+  /** A first connection to a bot's browser, with none to reconnect through. `lease` holds the tabs an idle close saved. */
+  static open(endpoint: string, artifactDirectory: string, lease?: TabLease): Promise<BrowserUseSession> {
+    return connectWithRetry(timeout => BrowserUseSession.connect(endpoint, artifactDirectory, true, undefined, lease, timeout));
+  }
+
   async reconnect(endpoint: string): Promise<BrowserUseSession> {
     // A crashed tab blocks every new connection until it is reloaded, so revive
     // crashed tabs over raw CDP first, then drop this connection's dead Page
@@ -294,31 +350,19 @@ export class BrowserUseSession {
     // when the old connection dropped at the same time.
     const crashReloads = new Map(this.crashReloads);
     const known = (await Promise.all(this.crashedViews.values())).filter((id): id is string => !!id);
-    const notice = await reviveCrashedTabs(endpoint, known, crashReloads).catch(error =>
-      `A browser tab crashed and could not be reloaded (${error instanceof Error ? error.message : String(error)}).`);
+    const { notice, reopened } = await reviveCrashedTabs(endpoint, known, crashReloads, [...this.targetIds.values()]).catch(error => ({ reopened: false,
+      notice: `A browser tab crashed and could not be reloaded (${error instanceof Error ? error.message : String(error)}).` }));
     if (this.crashedViews.size || notice) await Promise.race([this.browser.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 5_000))]);
     // Retain exact IDs and selection. Desktop sessions also adopt new native
     // tabs from their same scoped endpoint; isolated leases never do so.
     // The failed action is not replayed. Element refs must be observed again.
-    // Right after a crash, Chrome can leave a new DevTools socket unanswered for
-    // a minute while a fresh one connects at once, so a stuck attempt gets one
-    // more try. Each keeps the usual 30 s: on a busy box a healthy connect can
-    // take 20 s or more, and cutting it short only starts it over.
-    let session: BrowserUseSession | undefined;
-    for (const [attempt, timeout] of RECONNECT_ATTEMPT_MS.entries()) {
-      try {
-        session = await BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages, this.downloadDirectory,
-          { targets: this.targetIds, selected: this.currentViewId, nextId: this.nextViewId }, timeout);
-        break;
-      } catch (error) {
-        if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
-      }
-    }
-    if (!session) throw new Error("Could not reconnect to the browser");
+    // A reopened browser's restored tabs were left to load on their own; connect() reloads one that crashed since.
+    const session = await connectWithRetry(timeout => BrowserUseSession.connect(endpoint, this.artifactDirectory, this.adoptDesktopPages,
+      this.downloadDirectory, { targets: this.targetIds, urls: this.viewUrls, selected: this.currentViewId, nextId: this.nextViewId }, timeout, !reopened));
     session.registerPrivateValues([...this.privateValues]);
     session.configureObservationMode(this.observationMode);
-    session.crashReloads = crashReloads;
-    session.recoveryNotice = notice;
+    if (!reopened) session.crashReloads = crashReloads;
+    session.recoveryNotice = notice ?? session.recoveryNotice;
     return session;
   }
 
@@ -334,6 +378,22 @@ export class BrowserUseSession {
 
   get connected(): boolean {
     return !this.retired && this.browser.isConnected() && this.crashedViews.size === 0;
+  }
+
+  /** Each open tab's committed URL, by Chrome target ID. */
+  committedUrls(): Map<string, string> {
+    const urls = new Map<string, string>();
+    for (const page of this.leasedPages()) {
+      const viewId = this.idFor(page), target = this.targetIds.get(viewId), url = this.viewUrls.get(viewId);
+      if (target && url) urls.set(target, url);
+    }
+    return urls;
+  }
+
+  /** The agent's tabs (IDs, last URLs, order, selection), kept with an idle-closed browser's restore marker. */
+  savedLease(): SavedTabLease {
+    const views = this.leasedPages().map((page): [string, string] => [this.idFor(page), this.viewUrls.get(this.idFor(page)) ?? page.url()]);
+    return { views, selected: this.currentViewId, nextId: this.nextViewId };
   }
 
   private retired = false;
@@ -576,7 +636,10 @@ export class BrowserUseSession {
       // run_code has its own 256 KB JSON contract; do not replace it with a text-file preview.
       return toolName === "browser_run_code" ? redacted : await saveLargeBrowserOutput(redacted, this.artifactDirectory);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const notice = this.recoveryNotice;
+      this.recoveryNotice = null;
+      // The reconnect notice explains a failure here too (a file chooser or refs from before the restart).
+      const message = `${notice ? `${notice}\n` : ""}${error instanceof Error ? error.message : String(error)}`;
       if (/Target crashed|Page crashed/i.test(message)) {
         const page = this.leasedPages().find(candidate => this.idFor(candidate) === this.currentViewId);
         if (page) this.markCrashed(page);
@@ -905,9 +968,11 @@ export class BrowserUseSession {
       this.trackPage(popup);
       this.currentViewId = this.idFor(popup);
     });
+    this.viewUrls.set(this.idFor(page), page.url());
     page.on("framenavigated", frame => {
       this.uploads.clear(page);
       if (frame === page.mainFrame()) {
+        this.viewUrls.set(this.idFor(page), frame.url());
         history.navigationStart = history.next;
         frameRefsByPage.delete(page);
         void this.clearRefs(page);
@@ -922,7 +987,14 @@ export class BrowserUseSession {
       // Keep exact target IDs across transport loss (which also closes these
       // Page objects). A closed Chrome target cannot match on reconnection.
       this.refs.delete(this.idFor(page));
-      if (this.connected && this.currentViewId === this.idFor(page)) this.currentViewId = null;
+      // Pages also close, just before the disconnect is seen, when the browser exits. Only a tab
+      // closed while the browser stays up is gone; one lost with the browser can be restored.
+      const viewId = this.idFor(page);
+      setTimeout(() => {
+        if (!this.connected) return;
+        this.viewUrls.delete(viewId);
+        if (this.currentViewId === viewId) this.currentViewId = null;
+      }, 1_000).unref?.();
     });
     void this.observeDialogs(page).catch(() => {});
   }
@@ -1666,6 +1738,22 @@ const CRASH_LOOP_MS = 5 * 60_000;
 
 const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
 
+/**
+ * Right after a crash, Chrome can leave a new DevTools socket unanswered for a minute while a fresh
+ * one connects at once, so a stuck attempt gets one more try. Each keeps the usual 30 s: on a busy
+ * box a healthy connect can take 20 s or more, and cutting it short only starts it over.
+ */
+async function connectWithRetry(connect: (timeoutMs: number) => Promise<BrowserUseSession>): Promise<BrowserUseSession> {
+  for (const [attempt, timeout] of RECONNECT_ATTEMPT_MS.entries()) {
+    try {
+      return await connect(timeout);
+    } catch (error) {
+      if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
+    }
+  }
+  throw new Error("Could not connect to the browser");
+}
+
 /** A healthy attach takes well under a second; a crashed tab holds it until it times out. */
 const ATTACH_STALL_MS = 3_000;
 
@@ -1683,13 +1771,16 @@ async function attachAfterReloads(connect: () => Promise<Browser>, endpoint: str
   }
 }
 
-/** The first attach has no earlier session to report a crash, so look for one only once it stalls. */
+/**
+ * The first attach has no earlier session to report a crash, so look for one only once it stalls. The
+ * attach also starts restored tabs loading, so by then only a tab that did crash reads as crashed.
+ */
 async function firstAttach(attach: () => Promise<Browser>, endpoint: string, crashReloads: Map<string, number>): Promise<{ browser: Browser; notice: string | null }> {
   const first = attach();
   const quick = await Promise.race([first, new Promise<null>(resolve => setTimeout(() => resolve(null), ATTACH_STALL_MS))]);
   if (quick) return { browser: quick, notice: null };
   first.catch(() => {}); // Awaited below, after the check.
-  const notice = await reviveCrashedTabs(endpoint, [], crashReloads).catch(() => null);
+  const { notice } = await reviveCrashedTabs(endpoint, [], crashReloads).catch(() => ({ notice: null }));
   if (notice) return { browser: await first.catch(() => attach()), notice };
   const browser = await first;
   // Usually the browser was only slow. Someone may also have reloaded a crashed tab by hand.
@@ -1699,8 +1790,37 @@ async function firstAttach(attach: () => Promise<Browser>, endpoint: string, cra
   return { browser: await attach(), notice };
 }
 
-/** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
-async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>): Promise<string | null> {
+/**
+ * Reloads a crashed tab without sending a form again. A tab showing a submitted form's result (a
+ * POST, restored or not) would post it again on reload, so that request is refused and the tab shows
+ * Chromium's "blocked" page instead; any other page reloads as usual. Returns whether a form was held back.
+ */
+async function reloadCrashedTab(cdp: CdpConnection, sessionId: string, settled: () => Promise<void>): Promise<boolean> {
+  let blocked = false;
+  const off = cdp.on("Fetch.requestPaused", (event, eventSession) => {
+    if (eventSession !== sessionId) return;
+    const { requestId, request } = event as { requestId: string; request: { method: string } };
+    blocked ||= request.method !== "GET";
+    void (request.method === "GET"
+      ? cdp.call("Fetch.continueRequest", { requestId }, sessionId)
+      : cdp.call("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sessionId)).catch(() => {});
+  });
+  try {
+    await cdp.call("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] }, sessionId);
+    await cdp.call("Page.reload", {}, sessionId);
+    await settled();
+  } finally {
+    off();
+    await cdp.call("Fetch.disable", {}, sessionId).catch(() => {});
+  }
+  return blocked;
+}
+
+/**
+ * Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead.
+ * A browser reopened with its tabs restored is left alone (`reopened`).
+ */
+async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>, leased: string[] = []): Promise<{ notice: string | null; reopened: boolean }> {
   const http = endpoint.replace(/^ws(s?):/, "http$1:").replace(/\/devtools\/browser\/.*$/, "");
   const version = await (await fetch(`${http}/json/version`, { signal: AbortSignal.timeout(2_000) })).json() as { webSocketDebuggerUrl?: string };
   if (!version.webSocketDebuggerUrl) throw new Error("Chrome did not report a CDP endpoint");
@@ -1710,16 +1830,25 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
     try { cdp = await CdpConnection.connect(version.webSocketDebuggerUrl, 5_000); }
     catch (error) { if (attempt >= 3) throw error; }
   }
-  const reloaded: string[] = [], closed: string[] = [];
+  const reloaded: string[] = [], closed: string[] = [], heldBack: string[] = [];
   try {
     const { targetInfos } = await cdp.call<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets");
     const pages = targetInfos.filter(target => target.type === "page");
+    // None of the session's tabs is left: the browser itself was reopened (after an idle close).
+    // Its restored tabs load on their own, as Chromium restores them: typed text comes back and a
+    // POST result is not sent again. One still waiting to load reads as crashed just like a crashed
+    // one, and a reload would lose both, so none is reloaded here (see firstAttach).
+    if (leased.length > 0 && !pages.some(target => leased.includes(target.targetId))) return { notice: null, reopened: true };
     const crashed = (await Promise.all(pages.map(async target =>
       known.includes(target.targetId) || await reportsCrashed(cdp!, target.targetId) ? target : null))).filter(target => target !== null);
+    let open = pages.length;
     for (const { targetId, url } of crashed) {
       const targetInfo = { url };
       const last = crashReloads.get(targetId);
       if (last !== undefined && Date.now() - last < CRASH_LOOP_MS) {
+        // Closing its last tab quits a browser with a window, so leave a blank one open.
+        if (open === 1) await cdp.call("Target.createTarget", { url: "about:blank" });
+        else open--;
         await cdp.call("Target.closeTarget", { targetId });
         crashReloads.delete(targetId);
         closed.push(targetInfo.url);
@@ -1727,31 +1856,34 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
       }
       const reload = (async () => {
         const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-        await cdp.call("Page.reload", {}, sessionId);
-        // Like browser_navigate, wait (bounded) until the new document is parsed, so
-        // the next call attaches to a page rather than one still building its frames.
-        // The crashed renderer never answers Page.enable, so poll the new one instead.
-        for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
-          const state = await Promise.race([
-            cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
-              .then(reply => reply.result?.value, () => undefined),
-            new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
-          ]);
-          if (state === "interactive" || state === "complete") break;
-          await new Promise(resolve => setTimeout(resolve, 200));
-        }
+        const blocked = await reloadCrashedTab(cdp, sessionId, async () => {
+          // Like browser_navigate, wait (bounded) until the new document is parsed, so
+          // the next call attaches to a page rather than one still building its frames.
+          // The crashed renderer never answers Page.enable, so poll the new one instead.
+          for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
+            const state = await Promise.race([
+              cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
+                .then(reply => reply.result?.value, () => undefined),
+              new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
+            ]);
+            if (state === "interactive" || state === "complete") break;
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+        });
         await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+        return blocked;
       })();
       tabReloads.set(endpoint, reload.then(() => performance.now(), () => performance.now()));
-      await reload;
+      if (await reload) heldBack.push(targetInfo.url);
       crashReloads.set(targetId, Date.now());
       reloaded.push(targetInfo.url);
     }
   } finally { cdp.close(); }
   const parts: string[] = [];
   if (reloaded.length) parts.push(`A browser tab crashed and was reloaded (${reloaded.join(", ")}). Take a new snapshot; element refs from before the crash no longer work.`);
+  if (heldBack.length) parts.push(`The form whose result ${heldBack.length === 1 ? "that tab" : "those tabs"} showed was not sent again, so ${heldBack.length === 1 ? "it shows" : "they show"} a "blocked" page (${heldBack.join(", ")}).`);
   if (closed.length) parts.push(`A browser tab crashed again within 5 minutes of being reloaded, so it was closed instead (${closed.join(", ")}). Reopening the same page may crash it again; try a lighter page or a different approach.`);
-  return parts.join(" ") || (known.length ? "A browser tab crashed and has since closed." : null);
+  return { notice: parts.join(" ") || (known.length ? "A browser tab crashed and has since closed." : null), reopened: false };
 }
 
 /** A crashed tab answers Inspector.enable and then reports Inspector.targetCrashed, while page commands never answer. */

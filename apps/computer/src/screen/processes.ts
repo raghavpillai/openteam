@@ -129,16 +129,35 @@ export function processHasExited(process: ChildProcess): boolean {
   return process.exitCode !== null || process.signalCode !== null;
 }
 
+/** The viewer (x11vnc + noVNC) starts only when someone connects over VNC. */
+export function viewerRunning(session: Pick<ScreenSession, "viewerProcesses">): boolean {
+  const processes = session.viewerProcesses ?? [];
+  return processes.length > 0 && processes.every((process) => !processHasExited(process));
+}
+
+/** Stop the viewer pair. TERM first: novnc_proxy is a shell script that stops websockify from its TERM trap. */
+export async function stopViewer(session: Pick<ScreenSession, "viewerProcesses">): Promise<void> {
+  const processes = session.viewerProcesses ?? [];
+  session.viewerProcesses = [];
+  for (const process of processes) process.kill("SIGTERM");
+  await waitForProcessExit(processes, 2_000);
+  const survivors = processes.filter((process) => !processHasExited(process));
+  for (const process of survivors) process.kill("SIGKILL");
+  await waitForProcessExit(survivors, 1_000);
+}
+
 export async function refreshSessionHealth(session: ScreenSession): Promise<void> {
+  // Only the viewer has endpoints to probe; Xvfb and the window manager are watched by their exit listeners.
+  if (!viewerRunning(session)) return;
   if (Date.now() - session.lastHealthCheckAt < SCREEN_HEALTH_CHECK_INTERVAL_MS) return;
   if (!session.healthCheckPromise) {
     session.lastHealthCheckAt = Date.now();
     const probe = sessionEndpointsReady(session).then((healthy) => {
       const failures = healthy ? 0 : (endpointFailures.get(session) ?? 0) + 1;
-      // A single slow HEAD request must not destroy the user's desktop/browser.
-      // Process exits still fail immediately through the process listeners.
+      // A single slow HEAD request must not drop the viewer. Two in a row restart only the
+      // viewer, on the next VNC connection; the bot's desktop and browser keep running.
       endpointFailures.set(session, failures >= 2 ? 0 : failures);
-      if (failures >= 2) failSession(session, "The VNC or noVNC endpoint stopped responding");
+      if (failures >= 2) void stopViewer(session);
       return healthy;
     });
     session.healthCheckPromise = probe;
@@ -211,5 +230,6 @@ export function environment(home: string, session: ScreenSession): NodeJS.Proces
     OPENTEAM_SCREEN_CWD: session.cwd,
     OPENTEAM_BROWSER_PROFILE: session.profileDirectory,
     OPENTEAM_BROWSER_DEBUG_PORT: String(session.browserDebugPort),
+    OPENTEAM_BROWSER_EXTENSIONS: (session.browserExtensions ?? []).join(","),
   };
 }

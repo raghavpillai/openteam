@@ -25,6 +25,7 @@ import { routineRoutes } from "./routes/routine";
 import { settingsRoutes } from "./routes/settings";
 import { transcriptionRoutes } from "./routes/transcription";
 import { systemVersion } from "./system-version";
+import { missingPluginPackages } from "@openteam/plugins";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
 
@@ -48,6 +49,10 @@ if (process.argv[2] === "owner-credentials") {
   }
   process.exit(0);
 }
+
+// Installs read plugin packages from files beside the bundle; an image without them must not start.
+const missingPackages = missingPluginPackages();
+if (missingPackages.length) throw new Error(`Plugin package files are missing beside the server: ${missingPackages.join(", ")}`);
 
 const app = new AppService(authMode);
 const serverUpdates = new ServerUpdates(app.agentData.assetRoot, release.releaseVersion);

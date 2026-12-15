@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fieldsForConnector, validateValues } from "@openteam/plugin-sdk";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
-import { pluginCatalog } from "../../../src";
+import { readPluginPackage } from "../../../src";
 
 const repository = new URL("../../../../../", import.meta.url);
 // Load app adapters at runtime so the portable connector's typecheck remains independent of app internals.
@@ -20,7 +20,7 @@ let input: any;
 
 beforeAll(async () => {
   // Install what an exported package carries, from a path with spaces, like a user's machine.
-  const definition = importPackageArchive(exportPackageArchive(pluginCatalog.find((plugin) => plugin.key === "signal")!)).definition;
+  const definition = importPackageArchive(exportPackageArchive((await readPluginPackage("signal"))!)).definition;
   const peer = join(temporary, "signal fixture with spaces.ts");
   writeFileSync(peer, `#!${process.execPath}\n${await Bun.file(join(import.meta.dir, "fixture.ts")).text()}`);
   chmodSync(peer, 0o700);

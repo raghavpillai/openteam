@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { publicDeviceLink } from "./device-link";
 import { oauthCallbackMode, MANUAL_OAUTH_REDIRECT } from "../../plugins/oauth-callback";
 import { createToolValidator } from "@openteam/plugin-sdk/json-schema";
@@ -221,6 +222,59 @@ export const canonicalJson = (value: unknown): string => {
       .join(",")}}`;
   }
   return JSON.stringify(value) ?? "null";
+};
+
+const DIGEST_SLICE = 1 << 20;
+
+/**
+ * SHA-256 (hex) of `canonicalJson(value)`, hashed as it is written: a package's files (tens of MB of
+ * base64) are never copied into one canonical string.
+ */
+export const canonicalDigest = (value: unknown): string => {
+  const hash = createHash("sha256");
+  let pending = "";
+  const write = (text: string) => {
+    pending += text;
+    if (pending.length >= 1 << 16) {
+      hash.update(pending);
+      pending = "";
+    }
+  };
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      write("[");
+      for (let index = 0; index < node.length; index++) {
+        if (index) write(",");
+        // `map` skips holes and `join` writes them as nothing.
+        if (index in node) visit(node[index]);
+      }
+      write("]");
+    } else if (node && typeof node === "object") {
+      write("{");
+      Object.entries(node as JsonObject)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .forEach(([key, nested], index) => {
+          write(`${index ? "," : ""}${JSON.stringify(key)}:`);
+          visit(nested);
+        });
+      write("}");
+    } else if (typeof node === "string" && node.length > DIGEST_SLICE) {
+      // JSON.stringify escapes each code point on its own, so a long string is escaped in slices
+      // that never split a surrogate pair.
+      write('"');
+      for (let start = 0; start < node.length; ) {
+        let end = Math.min(start + DIGEST_SLICE, node.length);
+        const last = node.charCodeAt(end - 1);
+        if (end < node.length && last >= 0xd800 && last <= 0xdbff) end--;
+        write(JSON.stringify(node.slice(start, end)).slice(1, -1));
+        start = end;
+      }
+      write('"');
+    } else write(JSON.stringify(node) ?? "null");
+  };
+  visit(value);
+  hash.update(pending);
+  return hash.digest("hex");
 };
 
 const MAX_PLUGIN_IMAGE_BASE64 = 2 * 1024 * 1024;

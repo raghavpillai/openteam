@@ -7,6 +7,7 @@ const events = [
   "transport_error",
   "lease_expired",
   "proxy_capacity",
+  "proxy_idle_closed",
   "proxy_dial_failed",
   "proxy_socket_error",
   "worker_started",

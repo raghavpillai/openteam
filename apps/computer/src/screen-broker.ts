@@ -1,7 +1,7 @@
 import { ComputerControlStore, type ComputerControl } from "./screen/control-store";
-import { removeDesktopMemory } from "./desktop-memory";
+import { desktopProcessIds, removeDesktopMemory } from "./desktop-memory";
 import { type ChildProcess } from "node:child_process";
-import { closeSync, openSync, renameSync, statSync, writeSync } from "node:fs";
+import { closeSync, openSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { managedBrowserNetworkArguments } from "./browser-network";
 import { randomBytes } from "node:crypto";
@@ -12,9 +12,11 @@ import { performClipboardOperation } from "./screen/clipboard";
 import { spawnAgentProcess as spawn, agentProcessIdentity, AGENT_SEARCH_PATHS, assignAgentOwnership } from "./agent-process";
 import { clearStoppedBrowserCaches } from "./browser/cache-maintenance";
 import { BrowserBroker } from "./browser/broker";
-import { BrowserProfileAuthority } from "./browser/profile-authority";
+import { BrowserProfileAuthority, RESTORE_TABS_MARKER } from "./browser/profile-authority";
+import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
 import { prepareDownloadPreferences } from "./browser/download-preferences";
 import { prepareOfficeProfile } from "./screen/office-profile";
+import { prepareBrowserExtensions } from "./screen/browser-extensions";
 import { performComputerUseAction, performComputerUseBatch } from "./screen/actions";
 import {
   environment,
@@ -27,10 +29,13 @@ import {
   stopProcesses,
   tcpPortAccepts,
   viewerHttpResponds,
+  stopViewer,
+  viewerRunning,
   waitForProcessExit,
 } from "./screen/processes";
 import type { ScreenSession, ScreenStatus } from "./screen/types";
-import { streamScreenFrames } from "./screen/frame-stream";
+import { activeFrameViewers, streamScreenFrames } from "./screen/frame-stream";
+import { desktopIdleCloseMs, downloadOpen, drivenBy, establishedSockets, ownedByDesktop, processTree, receivedRecently, tcpClientsConnected } from "./screen/idle";
 import { captureDesktop } from "./screen/capture";
 
 const WIDTH = 1280;
@@ -62,8 +67,21 @@ const humanHoldsLease = (session: Pick<ScreenSession, "humanTakeoverUntil" | "hu
 const COMPUTER_SETTLE_MS = 500;
 
 const ENDPOINT_STARTUP_TIMEOUT_MS = 10_000;
+// The desktop paints while its renderer wait runs. Before the viewer started on demand, that
+// wait began only after x11vnc and noVNC were up (10 s each), which gave a slow desktop more time.
+const DESKTOP_RENDER_TIMEOUT_MS = 30_000;
+/** How long a restored browser's pages get to load before the next bot's restore starts. */
+const RESTORE_SETTLE_MS = 10_000;
 
 const DESKTOP_CONFIG_ROOT = "/usr/share/openteam-desktop/config";
+
+/**
+ * Chromium features bots' browsers run without; docker/openteam-screen-launch passes the same list.
+ * Agents navigate one tab many times, and the back/forward cache kept up to six earlier pages of
+ * each tab alive for ten minutes: about 17% of a browser's memory after six sites. Going back now
+ * reloads the page.
+ */
+export const BROWSER_DISABLED_FEATURES = ["Translate", "BackForwardCache"];
 
 // Classic VNC authentication uses only the first eight password characters.
 // Six random bytes encode to eight base64url characters, preserving all 48 bits.
@@ -73,6 +91,8 @@ export class ScreenBroker {
   private readonly sessions = new Map<string, ScreenSession>();
   // Persisted IDs select durable profile directories, not live display capacity.
   private readonly slotByBot = new Map<string, number>();
+  private restoreTail: Promise<void> = Promise.resolve();
+  private agentTabsSource?: (botId: string) => AgentTabs | undefined;
   private readonly liveSlotByBot = new Map<string, number>();
   private readonly destroyedBotIds = new Set<string>();
   private readonly stateRoot: string;
@@ -92,6 +112,7 @@ export class ScreenBroker {
   private readonly profilePublishes = new Set<Promise<void>>();
   /** Bots whose screen was driven since their profile was last requested for a snapshot. */
   private readonly browserUse = new Set<string>();
+  private idleCloseTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     private readonly home = process.env.HOME ?? "/home/box",
@@ -154,12 +175,16 @@ export class ScreenBroker {
           startPromise: null,
           lastHealthCheckAt: 0,
           healthCheckPromise: null,
+          // Whatever asked for this desktop counts as a use, so a fresh one is never "idle since 1970".
+          lastUsedAt: Date.now(),
         };
         this.sessions.set(botId, session);
       }
     } else {
       session.cwd = cwd;
     }
+    // An idle close of this browser or desktop finishes first; then it starts again below or on use.
+    while (session.closing) await session.closing.catch(() => undefined);
     if (session.state === "ready") await refreshSessionHealth(session);
     if (!session.startPromise && session.state !== "ready") {
       session.startPromise = this.startSession(session).finally(() => {
@@ -170,8 +195,245 @@ export class ScreenBroker {
     return this.statusFor(session);
   }
 
-  async status(botId: string, cwd: string): Promise<ScreenStatus> {
-    return this.ensure(botId, cwd);
+  /**
+   * The desktop's status. `viewer` also starts its VNC viewer (x11vnc + noVNC), which only
+   * a person's VNC connection needs; bots drive the desktop directly.
+   */
+  async status(botId: string, cwd: string, viewer = false): Promise<ScreenStatus> {
+    this.markUsed(botId);
+    const status = await this.ensure(botId, cwd);
+    const session = this.sessions.get(botId);
+    if (!viewer || !session || session.state !== "ready") return status;
+    session.lastUsedAt = Date.now();
+    await this.ensureViewer(session);
+    return this.statusFor(session);
+  }
+
+  private markUsed(botId: string): void {
+    const session = this.sessions.get(botId);
+    if (session) session.lastUsedAt = Date.now();
+  }
+
+  /**
+   * Close bot browsers, then whole desktops, that nobody has used for `idleMs`. A bot's next
+   * browser or desktop action starts them again with the same profile (cookies, sign-ins,
+   * history) and the browser's open tabs. `isBusy` reports bots with a running turn or helper,
+   * or a form waiting on their browser page. A browser whose pages still receive data stays open.
+   */
+  /** Where the idle close reads the agent's tabs (their IDs and committed pages) for the restore marker. */
+  setAgentTabsSource(source: (botId: string) => AgentTabs | undefined): void {
+    this.agentTabsSource = source;
+  }
+
+  /**
+   * The agent's tabs saved with the marker its browser reopened from, once: a connection that
+   * starts without them (the computer restarted since the close) takes them to keep its tab IDs.
+   */
+  takeSavedTabLease(botId: string): SavedTabLease | undefined {
+    const session = this.sessions.get(botId);
+    const lease = session?.savedTabLease;
+    if (session) session.savedTabLease = undefined;
+    return lease;
+  }
+
+  startIdleClose(isBusy: (botId: string) => boolean | Promise<boolean>, idleMs = desktopIdleCloseMs(), everyMs = 60_000): void {
+    if (!idleMs || this.idleCloseTimer) return;
+    let running = false;
+    this.idleCloseTimer = setInterval(() => {
+      if (running) return;
+      running = true;
+      void this.closeIdle(isBusy, idleMs)
+        .catch((error) => console.warn("idle desktop close failed", error))
+        .finally(() => { running = false; });
+    }, everyMs);
+    this.idleCloseTimer.unref?.();
+  }
+
+  /** One idle sweep; returns what it closed. */
+  async closeIdle(
+    isBusy: (botId: string) => boolean | Promise<boolean>,
+    idleMs: number
+  ): Promise<{ browsers: string[]; desktops: string[] }> {
+    const closed = { browsers: [] as string[], desktops: [] as string[] };
+    for (const session of [...this.sessions.values()]) {
+      if (!this.idleCandidate(session, idleMs)) continue;
+      if (await isBusy(session.botId)) continue;
+      // A tab still receiving data (a support chat waiting for an agent, live updates, a call), a
+      // download, or a bot's script driving the browser keeps it open. Checked every sweep.
+      if (await this.browserInUse(session)) continue;
+      // Serialize with agent and human input. Everything after the busy check runs without
+      // awaiting, so a use that arrives first wins, and one that arrives later waits in
+      // ensure() for `closing` and then starts the browser or desktop again.
+      const outcome = await this.withInput(session, "agent", async () => {
+        if (await isBusy(session.botId) || !this.idleCandidate(session, idleMs, true)) return null;
+        const browser = session.browserProcess;
+        const closing = browser && !processHasExited(browser)
+          ? this.closeBrowser(session, browser).then(() => "browser" as const)
+          : this.stopDesktop(session).then(() => "desktop" as const);
+        session.closing = closing.then(() => undefined);
+        try { return await closing; }
+        finally { session.closing = undefined; }
+      }).catch(() => null);
+      if (outcome === "browser") closed.browsers.push(session.botId);
+      if (outcome === "desktop") closed.desktops.push(session.botId);
+    }
+    return closed;
+  }
+
+  /**
+   * Unused for `idleMs` and nobody driving or watching it. The desktop itself also needs nothing a
+   * bot or person started still running on it; a job doesn't hold the browser unless it drives it.
+   */
+  private idleCandidate(session: ScreenSession, idleMs: number, insideInputQueue = false): boolean {
+    if (session.state !== "ready" || session.destroyed || session.stopping || session.startPromise || session.closing) return false;
+    if (this.screenInUse(session, insideInputQueue)) {
+      // Watching or holding control counts as use, so the idle period restarts when it ends.
+      session.lastUsedAt = Date.now();
+      return false;
+    }
+    if (Date.now() - (session.lastUsedAt ?? 0) < idleMs) return false;
+    const browser = session.browserProcess;
+    return Boolean(browser && !processHasExited(browser)) || this.onlyDesktopRunning(session);
+  }
+
+  private async closeBrowser(session: ScreenSession, browser: ChildProcess): Promise<void> {
+    // Share the latest sign-in state first, as at shutdown; the exit listener saves the profile.
+    // A stuck attach must not hold the close (and so the bot's next use): stopping the browser ends it.
+    await Promise.race([this.browserBroker.detach(session.botId), new Promise((resolve) => setTimeout(resolve, 10_000).unref?.())]);
+    // Its next launch, by this bot or from the desktop panel, reopens the tabs Chromium saves as it
+    // exits; the marker names the bot and its pages, so a stale session can be told apart.
+    let agentTabs: AgentTabs | undefined;
+    try { agentTabs = this.agentTabsSource?.(session.botId); } catch { /* the tabs still reopen */ }
+    const tabs = await openTabs(session.browserDebugPort, agentTabs?.committed);
+    await writeRestoreMarker(session.profileDirectory, { botId: session.botId, tabs, ...(agentTabs ? { lease: agentTabs.lease } : {}) }).catch(() => undefined);
+    browser.kill("SIGTERM");
+    await waitForProcessExit([browser], 5_000);
+    if (!processHasExited(browser)) {
+      browser.kill("SIGKILL");
+      await waitForProcessExit([browser], 1_000);
+    }
+  }
+
+  private async stopDesktop(session: ScreenSession): Promise<void> {
+    // ensure() sees the closing promise, waits, and then starts a fresh desktop.
+    session.state = "failed";
+    session.error = null;
+    await stopProcesses(session);
+    await removeDesktopMemory(session.botId);
+    session.viewerProcesses = [];
+    session.coreProcesses = [];
+  }
+
+  /** Someone is driving, controlling or watching this desktop. */
+  private screenInUse(session: ScreenSession, insideInputQueue = false): boolean {
+    return (
+      (!insideInputQueue && this.activeAgentInput.has(session)) ||
+      humanHoldsLease(session) ||
+      Boolean(session.controlPending || session.controlSession) ||
+      activeFrameViewers(session) > 0 ||
+      Boolean(session.viewerStartPromise) ||
+      (viewerRunning(session) && tcpClientsConnected(session.viewerPort))
+    );
+  }
+
+  /**
+   * Whether the bot's open browser is still doing something: a page received network data in the
+   * last two minutes, a download is open (even stalled), or a bot's process on this desktop drives
+   * it through its DevTools port. Tests replace it.
+   */
+  protected async browserInUse(session: ScreenSession): Promise<boolean> {
+    const browser = session.browserProcess;
+    if (!browser?.pid || processHasExited(browser)) return false;
+    const tree = processTree(browser.pid);
+    if (downloadOpen(tree)) return true;
+    const sockets = await establishedSockets();
+    if (receivedRecently(sockets, tree, session.browserDebugPort)) return true;
+    const desktop = (this.desktopProcesses(session.botId) ?? []).filter((pid) => !tree.has(pid));
+    return drivenBy(sockets, new Set(desktop), session.browserDebugPort);
+  }
+
+  /** The desktop's processes, by memory group; null when per-desktop groups are off. Tests replace it. */
+  protected desktopProcesses(botId: string): number[] | null {
+    return desktopProcessIds(botId);
+  }
+
+  /**
+   * True when the desktop's memory group holds only the desktop itself, its viewer, the bot
+   * browser this broker started and their helpers: no app, shell or job a bot or person started
+   * (apps opened from the panel are the panel's children, so they do not count as the desktop's).
+   */
+  private onlyDesktopRunning(session: ScreenSession): boolean {
+    const pids = this.desktopProcesses(session.botId);
+    if (!pids) return false;
+    const live = (child: ChildProcess | null | undefined) => child?.pid && !processHasExited(child) ? [child.pid] : [];
+    const exact = new Set([...(session.coreProcesses ?? []), ...(session.viewerProcesses ?? []), session.browserProcess].flatMap(live));
+    // Descendants of these are the desktop's own: D-Bus activated services, websockify, the browser's processes.
+    const dbus = session.coreProcesses?.[1];
+    const parents = new Set([...live(dbus), ...live(session.viewerProcesses?.[1]), ...live(session.browserProcess)]);
+    return pids.every((pid) => exact.has(pid) || ownedByDesktop(pid, parents));
+  }
+
+  private async ensureViewer(session: ScreenSession): Promise<void> {
+    while (session.viewerStartPromise) await session.viewerStartPromise.catch(() => undefined);
+    if (viewerRunning(session)) return;
+    session.viewerStartPromise = this.startViewer(session).finally(() => {
+      session.viewerStartPromise = null;
+    });
+    await session.viewerStartPromise;
+  }
+
+  private async startViewer(session: ScreenSession): Promise<void> {
+    this.assertNotDestroyed(session);
+    // If one half of the pair exited, restart both.
+    await stopViewer(session);
+    const env = environment(this.home, session);
+    // x11vnc deletes the password file once it has read it ("rm:"), so write it for every start.
+    const viewerPasswordPath = join(session.runtimeDirectory, "viewer-password");
+    await writeFile(viewerPasswordPath, `${session.viewerPassword}\n`, { mode: 0o600 });
+    await assignAgentOwnership([viewerPasswordPath]);
+    this.assertNotDestroyed(session);
+    const vnc = this.spawnLongLived(
+      "x11vnc",
+      [
+        "-display",
+        `:${session.display}`,
+        "-rfbport",
+        String(session.rfbPort),
+        "-localhost",
+        "-forever",
+        "-shared",
+        "-passwdfile",
+        `rm:${viewerPasswordPath}`,
+        "-noxdamage",
+        "-repeat",
+        "-quiet",
+      ],
+      session,
+      env
+    );
+    const viewer = this.spawnLongLived(
+      "/usr/share/novnc/utils/novnc_proxy",
+      ["--listen", `0.0.0.0:${session.viewerPort}`, "--vnc", `127.0.0.1:${session.rfbPort}`],
+      session,
+      env
+    );
+    try {
+      await Promise.all([
+        this.waitForEndpoint(() => tcpPortAccepts(session.rfbPort), "VNC server", session, vnc),
+        this.waitForEndpoint(
+          () => viewerHttpResponds(session.viewerPort),
+          "noVNC viewer",
+          session,
+          viewer
+        ),
+      ]);
+    } catch (error) {
+      await stopViewer({ viewerProcesses: [vnc, viewer] });
+      throw error;
+    }
+    // Published only once both answer, so health checks never probe a viewer that is still starting.
+    session.viewerProcesses = [vnc, viewer];
+    session.lastHealthCheckAt = Date.now();
   }
 
   async screenshot(botId: string, cwd: string, signal?: AbortSignal): Promise<Buffer> {
@@ -213,6 +475,7 @@ export class ScreenBroker {
     this.noteBrowserUse(botId);
     return this.withInput(session, actor, async (signal) => {
       if (actor === "human") this.assertViewerControl(session, control);
+      if (actor === "agent") await session.browserWindow;
       if (actor === "human" && humanHoldsLease(session)) session.humanActiveAt = Date.now();
       const env = environment(this.home, session);
       switch (input.action) {
@@ -291,6 +554,8 @@ export class ScreenBroker {
     return this.withInput(session, "agent", async (controlSignal) => {
       const signal = externalSignal && controlSignal ? AbortSignal.any([externalSignal, controlSignal]) : externalSignal ?? controlSignal;
       signal?.throwIfAborted();
+      // A browser window still opening would take focus from the app these actions use.
+      await session.browserWindow;
       const env = environment(this.home, session);
       await performComputerUseBatch(actions, async action => {
         signal?.throwIfAborted();
@@ -337,10 +602,23 @@ export class ScreenBroker {
     const endpoint = `http://127.0.0.1:${session.browserDebugPort}`;
     const browserReady = await this.browserIsReady(endpoint);
     this.assertAgentControl(session);
-    if (!browserReady) this.openApp(session, "chromium");
+    if (!browserReady) {
+      // A restore loads every tab at once. When several bots come back together (routines, a
+      // busy hour), restoring one browser at a time keeps that burst inside the memory budget.
+      const restoring = readRestoreMarker(session.profileDirectory)?.botId === session.botId;
+      const release = restoring ? await this.takeRestoreSlot() : undefined;
+      try {
+        this.assertAgentControl(session);
+        if (!(await this.browserIsReady(endpoint))) this.openApp(session, "chromium");
+      } finally {
+        release?.(session.restoreCheck ?? Promise.resolve());
+      }
+    }
     for (let attempt = 0; attempt < 60; attempt += 1) {
       this.assertAgentControl(session);
       if (await this.browserIsReady(endpoint)) {
+        this.assertAgentControl(session);
+        await session.restoreCheck;
         this.assertAgentControl(session);
         await this.browserBroker.attach(
           session.botId,
@@ -357,6 +635,7 @@ export class ScreenBroker {
 
   /** Records that a bot's browser or desktop was used, for the next turn-end snapshot. */
   noteBrowserUse(botId: string): void {
+    this.markUsed(botId);
     this.browserUse.add(botId);
   }
 
@@ -433,6 +712,7 @@ export class ScreenBroker {
    * profile, so its next launch would restore an older copy.
    */
   async shutdown(): Promise<void> {
+    clearInterval(this.idleCloseTimer);
     const browsers = [...this.sessions.values()].flatMap(({ botId, browserProcess }) =>
       browserProcess && !processHasExited(browserProcess) ? [{ botId, browserProcess }] : []
     );
@@ -472,6 +752,7 @@ export class ScreenBroker {
   }
 
   private readySession(botId: string, cwd: string): Promise<ScreenSession> {
+    this.markUsed(botId);
     // Concurrent inputs must cross the same readiness barrier in arrival order.
     // Separate health probes can finish out of order before withInput queues them.
     const existing = this.readySessions.get(botId);
@@ -481,6 +762,7 @@ export class ScreenBroker {
       if (!session || session.state !== "ready") {
         throw new Error(session?.error ?? "Graphical screen is unavailable");
       }
+      session.lastUsedAt = Date.now();
       return session;
     });
     this.readySessions.set(botId, pending);
@@ -551,6 +833,50 @@ export class ScreenBroker {
     }
   }
 
+  /**
+   * Waits until the previous restoring launch has settled, then holds the slot: the returned
+   * release frees it once `settled` resolves and the restored pages have had time to load.
+   */
+  private async takeRestoreSlot(): Promise<(settled: Promise<unknown>) => void> {
+    const previous = this.restoreTail;
+    let release!: () => void;
+    this.restoreTail = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    return (settled) => {
+      void settled.catch(() => undefined)
+        .then(() => new Promise((resolve) => setTimeout(resolve, RESTORE_SETTLE_MS).unref?.()))
+        .finally(release);
+    };
+  }
+
+  /** Whether a just-launched browser's DevTools endpoint came up (false if it exited or took over 30 s). */
+  private async waitForBrowser(port: number, child: ChildProcess): Promise<boolean> {
+    for (const deadline = Date.now() + 30_000; Date.now() < deadline && !processHasExited(child);) {
+      if (await this.browserIsReady(`http://127.0.0.1:${port}`)) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  /**
+   * Resolves once a just-launched browser's window is on screen (or after 10 s). A window that
+   * maps later takes keyboard focus from whatever the agent opened meanwhile, so agent desktop
+   * input waits for it.
+   */
+  private async waitForBrowserWindow(session: ScreenSession, child: ChildProcess): Promise<void> {
+    const env = environment(this.home, session);
+    for (const deadline = Date.now() + 10_000; Date.now() < deadline && !processHasExited(child) && !session.destroyed;) {
+      try {
+        // Each bot's display shows only its own browser; launch wrappers may not keep the pid.
+        await run("xdotool", ["search", "--onlyvisible", "--class", "chromium"], { env, signal: AbortSignal.timeout(1_000) });
+        // Let the window manager hand it focus before the next input arrives.
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return;
+      } catch { /* not mapped yet */ }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+
   private async browserIsReady(endpoint: string): Promise<boolean> {
     try {
       const response = await fetch(`${endpoint}/json/version`, {
@@ -560,6 +886,26 @@ export class ScreenBroker {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * A desktop the idle sweep stopped resumes its own profile, as if its browser had kept running,
+   * and reopens its own tabs: the shared copy would replace the bot's history, saved passwords and
+   * bookmarks with those of whichever bot's browser closed last. Any other start takes the shared copy.
+   */
+  private async prepareProfileForStart(session: ScreenSession): Promise<void> {
+    const marker = readRestoreMarker(session.profileDirectory);
+    if (marker?.botId === session.botId) {
+      // Kept here too: a launch from the panel removes the marker before the agent connects.
+      session.savedTabLease = marker.lease;
+      return;
+    }
+    // A marker the folder's previous bot left must not reopen its tabs for this one (from the panel
+    // either, whose launcher only checks that a marker exists), nor may saved sessions (its own, or
+    // other bots' from the shared copy) that a later restore by the agent or the panel could pick up.
+    await rm(join(session.profileDirectory, RESTORE_TABS_MARKER), { force: true });
+    await this.profileAuthority.prepare(session.profileDirectory);
+    clearOldSessions(session.profileDirectory);
   }
 
   private async startSession(session: ScreenSession): Promise<void> {
@@ -579,12 +925,13 @@ export class ScreenBroker {
       await this.prepareAgentDirectory(session.profileDirectory, 0o770);
       if (stoppedOwnedBrowser) await this.profileAuthority.publish(session.profileDirectory);
       else await this.profileAuthority.seedIfEmpty(session.profileDirectory);
-      await this.profileAuthority.prepare(session.profileDirectory);
+      await this.prepareProfileForStart(session);
       await prepareDownloadPreferences(session.profileDirectory, this.home);
       // The supervisor writes copied profile files, and the home volume's init
       // container re-owns everything, so hand the profile back to the runner.
       await assignAgentOwnership([session.profileDirectory], true);
       await prepareOfficeProfile(session.profileDirectory);
+      session.browserExtensions = await prepareBrowserExtensions(session.profileDirectory);
       // Chromium's profile survives container restarts, but its process-singleton
       // markers do not. Clear only those ephemeral locks before recreating the
       // bot's desktop; history, cookies, and the rest of the profile stay durable.
@@ -597,8 +944,7 @@ export class ScreenBroker {
       await rm(session.runtimeDirectory, { recursive: true, force: true });
       await this.prepareAgentDirectory(session.runtimeDirectory, 0o700);
       session.viewerPassword = createViewerPassword();
-      const viewerPasswordPath = join(session.runtimeDirectory, "viewer-password");
-      await writeFile(viewerPasswordPath, `${session.viewerPassword}\n`, { mode: 0o600 });
+      session.viewerProcesses = [];
       await cp(DESKTOP_CONFIG_ROOT, join(session.runtimeDirectory, "config"), {
         recursive: true,
       });
@@ -668,68 +1014,36 @@ export class ScreenBroker {
       );
       this.assertNotDestroyed(session);
       await run("xsetroot", ["-solid", "#242629"], { env });
+      const core = [xvfb, dbus];
       // xfconf is D-Bus activated on Debian; xfconfd intentionally lives outside PATH.
-      this.spawnLongLived("xfsettingsd", ["--replace"], session, env, "/workspace", true);
-      this.spawnLongLived(
+      core.push(this.spawnLongLived("xfsettingsd", ["--replace"], session, env, "/workspace", true));
+      // No compositor: it held about 20 MB per desktop in xfwm4 and 15 MB in Xvfb for
+      // window shadows nobody needs on a virtual screen.
+      core.push(this.spawnLongLived(
         "xfwm4",
-        ["--replace", "--compositor=on"],
+        ["--replace", "--compositor=off"],
         session,
         env,
         "/workspace",
         true
-      );
+      ));
       await new Promise((resolve) => setTimeout(resolve, 350));
       this.assertNotDestroyed(session);
-      this.spawnLongLived("xfdesktop", ["--disable-wm-check"], session, env, "/workspace", true);
-      this.spawnLongLived("xfce4-panel", ["--disable-wm-check"], session, env, "/workspace", true);
-      const vnc = this.spawnLongLived(
-        "x11vnc",
-        [
-          "-display",
-          display,
-          "-rfbport",
-          String(session.rfbPort),
-          "-localhost",
-          "-forever",
-          "-shared",
-          "-passwdfile",
-          `rm:${viewerPasswordPath}`,
-          "-noxdamage",
-          "-repeat",
-          "-quiet",
-        ],
-        session,
-        env,
-        "/workspace",
-        true
-      );
-      const viewer = this.spawnLongLived(
-        "/usr/share/novnc/utils/novnc_proxy",
-        ["--listen", `0.0.0.0:${session.viewerPort}`, "--vnc", `127.0.0.1:${session.rfbPort}`],
-        session,
-        env,
-        "/workspace",
-        true
-      );
-      await Promise.all([
-        this.waitForEndpoint(() => tcpPortAccepts(session.rfbPort), "VNC server", session, vnc),
-        this.waitForEndpoint(
-          () => viewerHttpResponds(session.viewerPort),
-          "noVNC viewer",
-          session,
-          viewer
-        ),
-      ]);
+      core.push(this.spawnLongLived("xfdesktop", ["--disable-wm-check"], session, env, "/workspace", true));
+      core.push(this.spawnLongLived("xfce4-panel", ["--disable-wm-check"], session, env, "/workspace", true));
+      session.coreProcesses = core;
       this.assertSessionStarting(session);
-      // A listening VNC endpoint can precede XFCE's first painted frame. Do
-      // not hand a native-only worker a black screen without its launchers.
+      // The VNC viewer starts only when someone opens the screen (status()).
+      // Do not hand a native-only worker a black screen without its launchers. A busy computer
+      // can take far longer to paint a cold desktop than to start a server, and idle desktops
+      // are stopped and started again on next use, so this wait gets its own, longer deadline.
       await this.waitForEndpoint(async () => {
         try {
           await run("xdotool", ["search", "--onlyvisible", "--class", "xfce4-panel"], { env, signal: AbortSignal.timeout(1_000) });
           const mean = Number((await run("import", ["-display", display, "-window", "root", "-format", "%[fx:mean]", "info:"], { env, captureStdout: true, signal: AbortSignal.timeout(2_000) })).toString().trim());
           return Number.isFinite(mean) && mean > 0;
         } catch { return false; }
-      }, "Desktop renderer", session, vnc);
+      }, "Desktop renderer", session, xvfb, DESKTOP_RENDER_TIMEOUT_MS);
       session.lastHealthCheckAt = Date.now();
       session.state = "ready";
     } catch (error) {
@@ -761,6 +1075,15 @@ export class ScreenBroker {
       }
       clearStoppedBrowserCaches(session.profileDirectory, this.exitedBrowsers.get(session));
       this.exitedBrowsers.delete(session);
+      const extensions = session.browserExtensions ?? [];
+      // Only this bot's own idle close reopens tabs; a marker left by the profile's previous bot doesn't.
+      const marker = readRestoreMarker(session.profileDirectory);
+      const ownTabs = marker?.botId === session.botId ? marker.tabs : undefined;
+      const restoreTabs = Boolean(ownTabs) && hasSavedSession(session.profileDirectory);
+      if (ownTabs) session.savedTabLease = marker?.lease;
+      rmSync(join(session.profileDirectory, RESTORE_TABS_MARKER), { force: true });
+      if (!restoreTabs) clearOldSessions(session.profileDirectory);
+      markCleanExit(session.profileDirectory);
       const child = this.spawnLongLived(
         "google-chrome",
         [
@@ -772,14 +1095,15 @@ export class ScreenBroker {
           "--disable-default-apps",
           "--password-store=basic",
           "--hide-crash-restore-bubble",
-          "--disable-features=Translate",
-          ...managedBrowserNetworkArguments(),
+          `--disable-features=${BROWSER_DISABLED_FEATURES.join(",")}`,
+          ...managedBrowserNetworkArguments(extensions),
+          ...(extensions.length ? [`--load-extension=${extensions.join(",")}`] : []),
           `--user-data-dir=${session.profileDirectory}`,
           "--remote-debugging-address=127.0.0.1",
           "--remote-allow-origins=*",
           `--remote-debugging-port=${session.browserDebugPort}`,
-          "--new-window",
-          "about:blank",
+          // After an idle close, reopen the tabs (with their history, form values and scroll) the bot left.
+          ...(restoreTabs ? ["--restore-last-session"] : ["--new-window", "about:blank"]),
         ],
         session,
         env,
@@ -789,6 +1113,14 @@ export class ScreenBroker {
         join(session.runtimeDirectory, "chrome.log")
       );
       session.browserProcess = child;
+      session.browserWindow = this.waitForBrowserWindow(session, child).catch(() => undefined);
+      if (ownTabs) {
+        // The agent's next connection waits for this check (browserEndpointForAgent). Without a
+        // saved session (Chromium didn't save one) it reopens the recorded pages straight away.
+        session.restoreCheck = this.waitForBrowser(session.browserDebugPort, child)
+          .then((ready) => ready ? ensureRestoredTabs(session.browserDebugPort, ownTabs, undefined, restoreTabs) : undefined)
+          .then(() => undefined, () => undefined);
+      }
       child.once("exit", () => {
         if (session.browserProcess === child) {
           this.exitedBrowsers.set(session, child);
@@ -856,9 +1188,10 @@ export class ScreenBroker {
     probe: () => Promise<boolean>,
     label: string,
     session: ScreenSession,
-    process: ChildProcess
+    process: ChildProcess,
+    timeoutMs = ENDPOINT_STARTUP_TIMEOUT_MS
   ): Promise<void> {
-    const deadline = Date.now() + ENDPOINT_STARTUP_TIMEOUT_MS;
+    const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       this.assertNotDestroyed(session);
       if (session.state === "failed") throw new Error(session.error ?? `${label} failed to start`);

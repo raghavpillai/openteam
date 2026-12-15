@@ -6,7 +6,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
 import { fieldsForConnector, substituteConfiguration, validatePackageFiles, validateValues } from "@openteam/plugin-sdk";
-import { pluginCatalog } from "../../../src";
+import { pluginCatalog, readPluginPackage } from "../../../src";
 import { WhatsAppAccount } from "../account";
 import { installExecutable, prepareStore, settings, WacliProcess } from "../process";
 import { whatsappTools } from "../tools";
@@ -49,7 +49,7 @@ test.skipIf(!executable)("pinned native CLI initializes a store and serves real 
 test.skipIf(process.platform !== "linux")("the packaged Linux entry point discovers tools, reads native history, and restarts over stdio", async () => {
   const home = await mkdtemp("/tmp/wa-package-");
   const packageRoot = join(home, "plugin");
-  const plugin = pluginCatalog.find((entry) => entry.key === "whatsapp")!;
+  const plugin = (await readPluginPackage("whatsapp"))!;
   for (const [path, content] of [...Object.entries(plugin.files ?? {}), ...Object.entries(plugin.binaryFiles ?? {}).map(([path, value]) => [path, Buffer.from(value, "base64")] as const)]) {
     await mkdir(join(packageRoot, path, ".."), { recursive: true });
     await writeFile(join(packageRoot, path), content);
@@ -97,8 +97,8 @@ test.skipIf(process.platform !== "linux")("the packaged Linux entry point discov
   } finally { await rm(home, { recursive: true, force: true }); }
 }, 30000);
 
-test("WhatsApp exports below the package limit with both binaries and skills, without account state or test fixtures", () => {
-  const plugin = pluginCatalog.find((entry) => entry.key === "whatsapp")!;
+test("WhatsApp exports below the package limit with both binaries and skills, without account state or test fixtures", async () => {
+  const plugin = (await readPluginPackage("whatsapp"))!;
   expect(plugin).toBeDefined();
   expect(plugin.skills.map((skill) => skill.name)).toEqual(["whatsapp", "whatsapp-setup"]);
   expect(plugin.files?.["connector/server.mjs"]).toContain("openteam-whatsapp");

@@ -8,17 +8,25 @@ const CONNECT_TIMEOUT_MS = 30_000;
 // its FIN was already sent. From then on nobody can read the response, but the socket
 // would keep its slot for as long as the remote server stays open.
 const HALF_CLOSED_TIMEOUT_MS = 60_000;
+/**
+ * Connections without traffic for this long may be closed to admit a new one when the proxy is
+ * full. Two minutes spares a model call still thinking before its first byte and most interactive
+ * sessions, while a browser's spare keep-alive sockets idle for up to five.
+ */
+const IDLE_CLOSE_MS = 120_000;
 
 /** Loopback-only SOCKS5 CONNECT gateway. It never chooses or falls back to a route. */
 export function createBrowserProxy(
   open: (host: string, port: number, signal: AbortSignal) => Promise<Duplex>,
   limit: number | (() => number) = 80,
   diagnostic?: NetworkDiagnosticSink,
-  { maxPending = 32, waitMs = 2_000, halfClosedMs = HALF_CLOSED_TIMEOUT_MS } = {}
+  { maxPending = 32, waitMs = 2_000, halfClosedMs = HALF_CLOSED_TIMEOUT_MS, idleCloseMs = IDLE_CLOSE_MS } = {}
 ) {
   const clients = new Map<Socket, () => void>();
   const active = new Set<Socket>();
   const waiting = new Map<Socket, () => void>();
+  // Open tunnels and when data last crossed them.
+  const tunnels = new Map<Socket, number>();
   const capacity = typeof limit === "number" ? () => limit : limit;
   let sequence = 0;
   let closing = false;
@@ -32,13 +40,30 @@ export function createBrowserProxy(
       return;
     }
   };
+  // Browsers keep idle keep-alive sockets for minutes, and every connection on the computer shares
+  // this proxy. When it is full, close the tunnel idle the longest (its owner reconnects when next
+  // needed), which hands its slot to the connection waiting the longest.
+  const closeIdle = (): boolean => {
+    let oldest: Socket | undefined;
+    let usedAt = performance.now() - idleCloseMs;
+    for (const [client, at] of tunnels) if (at < usedAt) [oldest, usedAt] = [client, at];
+    if (!oldest) return false;
+    clients.get(oldest)?.();
+    return true;
+  };
   const server = createServer({ allowHalfOpen: true }, (client) => {
     const connectionId = ++sequence;
-    const atCapacity = () => diagnostic?.({
-      event: "proxy_capacity", connectionId, activeConnections: active.size, limit: capacity(),
+    const report = (event: "proxy_capacity" | "proxy_idle_closed") => diagnostic?.({
+      event, connectionId, activeConnections: active.size, limit: capacity(),
     });
+    const atCapacity = () => report("proxy_capacity");
+    const madeRoom = () => {
+      if (!closeIdle()) return false;
+      report("proxy_idle_closed");
+      return true;
+    };
     // Include sockets that haven't finished their greeting in the total bound.
-    if (closing || clients.size >= capacity() + maxPending) {
+    if (closing || (clients.size >= capacity() + maxPending && !madeRoom())) {
       heldBackAt = performance.now();
       if (!closing) atCapacity();
       client.destroy();
@@ -57,6 +82,7 @@ export function createBrowserProxy(
       life.abort();
       clients.delete(client);
       waiting.delete(client);
+      tunnels.delete(client);
       client.destroy();
       upstream?.destroy();
       if (active.delete(client)) startNext();
@@ -180,6 +206,12 @@ export function createBrowserProxy(
               else clearTimeout(timer);
               client.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]));
               if (pending.length) socket.write(pending);
+              const used = () => {
+                if (tunnels.has(client)) tunnels.set(client, performance.now());
+              };
+              tunnels.set(client, performance.now());
+              client.on("data", used);
+              socket.on("data", used);
               client.pipe(socket).pipe(client);
               client.resume();
             },
@@ -193,10 +225,12 @@ export function createBrowserProxy(
         connect();
         return;
       }
+      waiting.set(client, connect);
+      madeRoom();
+      if (!waiting.has(client)) return;
       // A brief burst can clear without resetting a browser or inference connection.
       // Only complete CONNECT requests wait, and nothing is dialed until a slot opens.
       heldBackAt = performance.now();
-      waiting.set(client, connect);
       deadline(waitMs, () => {
         waiting.delete(client);
         atCapacity();

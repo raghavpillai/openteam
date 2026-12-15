@@ -104,6 +104,14 @@ test("computer status cannot select an arbitrary upstream port", async () => {
 });
 
 
+test("a VNC connection asks the computer to start the desktop's viewer", async () => {
+  const paths: string[] = [];
+  const service = new ScreenService({ bot: { findUnique: async () => ({ id: "bot", status: "active", defaultDirectory: "/workspace" }) } } as unknown as PrismaClient,
+    "/data", "advertised-host", async (path) => { paths.push(String(path)); return Response.json({ state: "ready", viewerPort: 6201, viewerPassword: "fixture-only" }); }, "http://computer:8790");
+  expect(await service.vncEndpoint("bot")).toEqual({ url: "ws://computer:6201/websockify", password: "fixture-only" });
+  expect(paths).toEqual(["/v1/screens/bot?cwd=%2Fworkspace&viewer=1"]);
+});
+
 test("VNC enforces the owning viewer generation across reconnects and transfers", async () => {
   let generation = 1;
   const f = fixture(async identity => identity.controlId === "desktop" && identity.generation === generation);

@@ -2,7 +2,7 @@
 
 This directory holds the plugins that ship with OpenTeam. See [Build a plugin](../../docs/development/plugins.md) to create, test and export a plugin in the app, and [Plugins](../../docs/usage/plugins.md) to install one and connect accounts. This page covers the package format and how to contribute a package to this repository.
 
-Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure applies to every author. Most contributions change one directory. `scripts/generate.ts` discovers the directories, runs the shared validator, and builds `_generated/registry.json` automatically during the server build. The generated registry is ignored by Git. Run `bun run prepare:plugins` from the repository root before invoking individual test files directly; normal build, dev, typecheck, and test scripts generate it automatically. Do not edit the registry or add provider imports to the server.
+Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure applies to every author. Most contributions change one directory. `scripts/generate.ts` discovers the directories, runs the shared validator, and builds `_generated/` automatically during the server build: a listing of every plugin without its package files, which the server keeps in memory, and one complete package file per plugin, which it reads from disk only to install a plugin or to review or apply an update. The generated files are ignored by Git. Run `bun run prepare:plugins` from the repository root before invoking individual test files directly; normal build, dev, typecheck, and test scripts generate it automatically. Do not edit the registry or add provider imports to the server.
 
 ## Bundled plugins
 

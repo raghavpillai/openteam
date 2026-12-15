@@ -7,7 +7,7 @@
   "scripts": {
     "build": "bun build src/main.ts src/healthcheck.ts --outdir dist --target node --format esm --external pg-native",
     "dev": "bun --watch src/main.ts",
-    "start": "node dist/main.js",
+    "start": "node --liftoff-only dist/main.js",
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test --pass-with-no-tests"
   },

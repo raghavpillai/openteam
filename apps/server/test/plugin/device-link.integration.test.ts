@@ -162,7 +162,7 @@ integration("compatible updates preserve private state and subsequent removal st
     await f.connect();
     const marker = await readFile(f.marker, "utf8");
     const next = parsePluginDefinition({ ...parsePluginDefinition(f.installation.manifest), version: "1.1.0" });
-    const management = new PluginManagement(f.db, async () => [next], async () => {}, async () => {},
+    const management = new PluginManagement(f.db, async () => [next], async () => next, async () => {}, async () => {},
       async id => f.manager.close(id));
     expect(await Effect.runPromise(management.update(f.pluginKey, pluginDigest(next)))).toMatchObject({ updated: true });
     expect(await readFile(f.marker, "utf8")).toBe(marker);

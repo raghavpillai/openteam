@@ -294,3 +294,84 @@ test("reports when connections were held back for lack of a slot", async () => {
     await proxy.close();
   }
 });
+
+/** A server that accepts everything, and answers when told to. */
+const quietStream = (streams: Duplex[]) => async () => {
+  const stream = new Duplex({ read() {}, write(_chunk, _encoding, done) { done(); } });
+  streams.push(stream);
+  return stream;
+};
+
+test("a full proxy closes the tunnel idle the longest to admit a new connection", async () => {
+  const streams: Duplex[] = [];
+  const events: string[] = [];
+  const proxy = createBrowserProxy(quietStream(streams), 2, (event) => events.push(event.event), { idleCloseMs: 200 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const started = performance.now();
+    const busy = await request(port, clients);
+    expect(await busy.reply).toBe(0);
+    const idle = await request(port, clients);
+    expect(await idle.reply).toBe(0);
+    // Both pass the idle threshold; then the older one receives data again.
+    await Bun.sleep(300);
+    const received = once(busy.socket, "data");
+    streams[0]!.push("still here");
+    expect(String((await received)[0])).toBe("still here");
+
+    const closed = once(idle.socket, "close");
+    const fresh = await request(port, clients);
+    expect(await fresh.reply).toBe(0);
+    await closed;
+    expect(busy.socket.destroyed).toBe(false);
+    expect(streams[1]!.destroyed).toBe(true);
+    expect(events).toEqual(["proxy_idle_closed"]);
+    // It was admitted at once, so a failed health check can still be trusted.
+    expect(proxy.heldBackSince(started)).toBe(false);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("a full proxy whose tunnels are all in use closes none of them", async () => {
+  const streams: Duplex[] = [];
+  const events: string[] = [];
+  const proxy = createBrowserProxy(quietStream(streams), 2, (event) => events.push(event.event), { waitMs: 50 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const open = [await request(port, clients), await request(port, clients)];
+    for (const { reply } of open) expect(await reply).toBe(0);
+    expect(await (await request(port, clients)).reply).toBe(1);
+    for (const { socket } of open) expect(socket.destroyed).toBe(false);
+    expect(events).toEqual(["proxy_capacity"]);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});
+
+test("a burst larger than the queue is admitted by closing one idle tunnel each", async () => {
+  const streams: Duplex[] = [];
+  const events: string[] = [];
+  const proxy = createBrowserProxy(quietStream(streams), 4, (event) => events.push(event.event), { maxPending: 1, idleCloseMs: 100 });
+  const port = await proxy.listen(0);
+  const clients: Client[] = [];
+  try {
+    const idle = await Promise.all(Array.from({ length: 4 }, () => request(port, clients)));
+    for (const { reply } of idle) expect(await reply).toBe(0);
+    await Bun.sleep(150);
+    const burst = await Promise.all(Array.from({ length: 4 }, () => request(port, clients)));
+    for (const { reply } of burst) expect(await reply).toBe(0);
+    expect(events).toEqual(Array.from({ length: 4 }, () => "proxy_idle_closed"));
+    // The new ones are all in use now, so the next waits rather than closing one.
+    const waiting = await request(port, clients);
+    expect(await Promise.race([waiting.reply, Bun.sleep(30).then(() => "waiting")])).toBe("waiting");
+    for (const { socket } of burst) expect(socket.destroyed).toBe(false);
+  } finally {
+    for (const { socket } of clients) socket.destroy();
+    await proxy.close();
+  }
+});

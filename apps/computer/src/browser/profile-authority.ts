@@ -30,6 +30,18 @@ export const PORTABLE_PROFILE_ENTRIES = [
   "Default/Sessions",
 ] as const;
 
+/**
+ * Where Chromium saves a browser's open tabs: it writes both a plain and an encrypted copy, and
+ * either can be what it restores.
+ */
+export const SESSION_DIRECTORIES = ["Default/Sessions", "Default/Sessions_Encrypted"] as const;
+
+/**
+ * Left in a profile whose browser the idle sweep closed: its next launch reopens the tabs it had.
+ * docker/openteam-screen-launch reads the same name.
+ */
+export const RESTORE_TABS_MARKER = ".openteam-restore-tabs";
+
 interface ProfileAuthorityManifest {
   version: 1;
   publishedAt: string;

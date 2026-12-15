@@ -132,7 +132,8 @@ export class UserFormHost {
   }
 
   private async state<T>(
-    action: (state: FormState, checkpoint: () => Promise<void>) => Promise<T>
+    action: (state: FormState, checkpoint: () => Promise<void>) => Promise<T>,
+    write = true
   ): Promise<T> {
     const operation = this.chain
       .catch(() => {})
@@ -199,11 +200,19 @@ export class UserFormHost {
           }
         };
         const result = await action(state, checkpoint);
-        await checkpoint();
+        if (write) await checkpoint();
         return result;
       });
     this.chain = operation;
     return operation;
+  }
+
+  /** A form is still waiting for the user, bound to a page in this bot's browser. */
+  async waitsOnBrowser(botId: string): Promise<boolean> {
+    return this.state(
+      async (state) => Object.values(state.forms).some((saved) => saved.botId === botId && saved.binding !== undefined && !saved.receipt),
+      false
+    );
   }
 
   async beginTurn(botId: string, runId: string) {

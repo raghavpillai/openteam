@@ -38,6 +38,8 @@ On a Mac, a bot can also import your Chrome sign-ins; see [use your own computer
 
 Some sites block automated browsers or ask for extra verification. If that happens, take over to finish the step, or ask the bot to find another way.
 
+Bots' browsers block ads and trackers with [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), so pages load faster and use less memory. Ads and sponsored results are hidden from bots. Links through tracking or affiliate redirects, such as links in emails, open as they would without it.
+
 ## Administrator commands
 
 Bots can use `sudo` without a password to install software and change their Linux computer. That also lets them read every file in the computer's container, including your provider credentials. The computer is a Docker container that shares the host's kernel, not a separate virtual machine. VPN apps can run there but may need extra setup.

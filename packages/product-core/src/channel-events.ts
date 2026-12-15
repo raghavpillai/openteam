@@ -15,6 +15,7 @@ interface RoutineChangedEvent {
   action: RoutineChangedAction;
   automationId: string;
   automationName: string;
+  webhook?: boolean;
 }
 
 /** A reply cut off by a stack restart; the notice text is the message content. */
@@ -55,6 +56,7 @@ export const routineChangedEventFor = (message: ChannelMessageView): RoutineChan
         action: action as RoutineChangedAction,
         automationId: value.automationId,
         automationName: value.automationName,
+        ...(value.webhook === true ? { webhook: true } : {}),
       }
     : null;
 };

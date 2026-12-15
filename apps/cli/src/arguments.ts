@@ -4,6 +4,9 @@ type CommandName =
   | "tailscale-enable"
   | "tailscale-status"
   | "tailscale-disable"
+  | "webhooks-enable"
+  | "webhooks-status"
+  | "webhooks-disable"
   | "install"
   | "setup"
   | "doctor"
@@ -32,7 +35,8 @@ export type HelpTopic =
   | "model"
   | "account"
   | "notifications"
-  | "tailscale";
+  | "tailscale"
+  | "webhooks";
 
 export interface CliOptions {
   command: CommandName | "help" | "version";
@@ -73,6 +77,9 @@ export interface CliOptions {
   noAuth?: boolean;
   json?: boolean;
   httpsPort?: string;
+  webhookProvider?: "funnel" | "cloudflare";
+  webhookHostname?: string;
+  tokenStdin?: boolean;
   apnsConfig?: string;
   apnsKeyFile?: string;
   apnsKeyId?: string;
@@ -84,6 +91,9 @@ const commands = new Set<CommandName>([
   "tailscale-enable",
   "tailscale-status",
   "tailscale-disable",
+  "webhooks-enable",
+  "webhooks-status",
+  "webhooks-disable",
   "install",
   "setup",
   "doctor",
@@ -110,6 +120,15 @@ const commandFlags: Record<CommandName, ReadonlySet<string>> = {
   "tailscale-enable": new Set(["--https-port", "--json"]),
   "tailscale-status": new Set(["--json"]),
   "tailscale-disable": new Set(["--json"]),
+  "webhooks-enable": new Set([
+    "--provider",
+    "--https-port",
+    "--hostname",
+    "--token-stdin",
+    "--json",
+  ]),
+  "webhooks-status": new Set(["--json"]),
+  "webhooks-disable": new Set(["--provider", "--json"]),
   install: new Set([
     "--version",
     "--repository",
@@ -225,6 +244,9 @@ const helpTopicFromArguments = (parts: readonly string[]): HelpTopic => {
   if (topic === "tailscale") {
     if (!action) return "tailscale";
     if (["enable", "status", "disable"].includes(action)) return `tailscale-${action}` as HelpTopic;
+  } else if (topic === "webhooks") {
+    if (!action) return "webhooks";
+    if (["enable", "status", "disable"].includes(action)) return `webhooks-${action}` as HelpTopic;
   } else if (topic === "notifications") {
     if (!action) return "notifications";
     if (["configure", "status"].includes(action)) return `notifications-${action}` as HelpTopic;
@@ -267,6 +289,7 @@ const valueFlags = new Map<
   | "contextWindow"
   | "maxTokens"
   | "httpsPort"
+  | "webhookHostname"
   | "apnsConfig"
   | "apnsKeyFile"
   | "apnsKeyId"
@@ -274,6 +297,7 @@ const valueFlags = new Map<
   | "apnsTopic"
 >([
   ["--https-port", "httpsPort"],
+  ["--hostname", "webhookHostname"],
   ["--config", "apnsConfig"],
   ["--key-file", "apnsKeyFile"],
   ["--key-id", "apnsKeyId"],
@@ -313,6 +337,11 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
   if (rawCommand === "tailscale" && !["enable", "status", "disable"].includes(tailscaleAction!))
     throw new CliError("Unknown tailscale command; use enable, status, or disable.");
   const nestedTailscale = rawCommand === "tailscale";
+  const webhookAction = rawCommand === "webhooks" ? rawRest[0] : undefined;
+  if (rawCommand === "webhooks" && (!webhookAction || ["--help", "-h"].includes(webhookAction)))
+    return emptyOptions("help", "webhooks");
+  if (rawCommand === "webhooks" && !["enable", "status", "disable"].includes(webhookAction!))
+    throw new CliError("Unknown webhook command; use enable, status, or disable.");
   const notificationAction = rawCommand === "notifications" ? rawRest[0] : undefined;
   if (rawCommand === "notifications" && (!notificationAction || notificationAction.startsWith("-")))
     return emptyOptions("help", "notifications");
@@ -342,30 +371,33 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
       `Unknown model command: ${modelAction}.${suggestion ? ` Did you mean "${suggestion}"?` : ""}`
     );
   }
-  const command = nestedTailscale
-    ? `tailscale-${tailscaleAction}`
-    : nestedNotifications
-      ? `notifications-${notificationAction}`
-      : nestedAccountUpdate
-        ? "account-update"
-        : nestedProviderList
-          ? "provider-list"
-          : nestedProviderLogin
-            ? "provider-login"
-            : nestedProviderLogout
-              ? "provider-logout"
-              : nestedProviderAdd
-                ? "provider-add"
-                : nestedProviderRemove
-                  ? "provider-remove"
-                  : nestedModelList
-                    ? "model-list"
-                    : nestedModelUse
-                      ? "model-use"
-                      : rawCommand === "health"
-                        ? "status"
-                        : rawCommand;
+  const command = webhookAction
+    ? `webhooks-${webhookAction}`
+    : nestedTailscale
+      ? `tailscale-${tailscaleAction}`
+      : nestedNotifications
+        ? `notifications-${notificationAction}`
+        : nestedAccountUpdate
+          ? "account-update"
+          : nestedProviderList
+            ? "provider-list"
+            : nestedProviderLogin
+              ? "provider-login"
+              : nestedProviderLogout
+                ? "provider-logout"
+                : nestedProviderAdd
+                  ? "provider-add"
+                  : nestedProviderRemove
+                    ? "provider-remove"
+                    : nestedModelList
+                      ? "model-list"
+                      : nestedModelUse
+                        ? "model-use"
+                        : rawCommand === "health"
+                          ? "status"
+                          : rawCommand;
   let rest =
+    webhookAction ||
     nestedTailscale ||
     nestedNotifications ||
     nestedAccountUpdate ||
@@ -508,6 +540,17 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
       options.json = true;
       continue;
     }
+    if (flag === "--provider") {
+      const value = rest[++index];
+      if (value !== "funnel" && value !== "cloudflare")
+        throw new CliError("--provider must be funnel or cloudflare");
+      options.webhookProvider = value;
+      continue;
+    }
+    if (flag === "--token-stdin") {
+      options.tokenStdin = true;
+      continue;
+    }
     if (flag === "--json-progress") {
       options.jsonProgress = true;
       continue;
@@ -613,6 +656,13 @@ export const parseArguments = (argv: readonly string[]): CliOptions => {
     !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(options.service)
   ) {
     throw new CliError("--service must be a Compose service name");
+  }
+  if (options.command === "webhooks-enable" || options.command === "webhooks-disable") {
+    if (!options.webhookProvider) throw new CliError("Specify --provider funnel or cloudflare");
+    if (options.webhookProvider === "funnel" && (options.webhookHostname || options.tokenStdin))
+      throw new CliError("Cloudflare Tunnel uses --hostname and --token-stdin");
+    if (options.webhookProvider === "cloudflare" && options.httpsPort)
+      throw new CliError("--https-port applies to Tailscale Funnel");
   }
   return options;
 };

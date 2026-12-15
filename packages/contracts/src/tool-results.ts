@@ -140,6 +140,10 @@ export function renderControlResult(
       return `Disconnected ${result.platform}. The connector closes the live connection within a few seconds.`;
     if (result.target === "avatar" && result.updated)
       return `Updated your picture (${result.resolved_path?.split("/").pop()}). Source ${result.path?.split("/").pop()} can be deleted if you no longer need it.`;
+    if (result.target === "routine" && args.action === "mailboxes")
+      return result.mailboxes?.length
+        ? `Connected mailboxes for email routines:\n${JSON.stringify(result.mailboxes)}`
+        : "No connected Gmail or agent inbox is available for email routines.";
     if (result.target === "routine" && args.action === "get")
       return [
         `Routine "${result.name}" (folder ${result.folder}), ${result.enabled ? "enabled" : "paused"}.`,

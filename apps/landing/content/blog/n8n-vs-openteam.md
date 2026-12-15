@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Comparisons
 image: /blog/images/n8n-openteam-job-results.png
 imageAlt: A results table comparing n8n and OpenTeam on building and running a Hacker News digest, cost per run, a JavaScript page with a login, and the bridges between them
-related: self-host-ai-agents, ai-agent-own-computer, best-self-hosted-ai-agents
+related: reliable-scheduled-ai-agents, self-hosted-claude-managed-agents-vs-openteam, self-host-ai-agents
 ---
 
 **n8n is a workflow builder: you wire the steps, and an AI node can fill one of them in. OpenTeam is an open-source, self-hosted AI agent team: you tell a bot the job, and it works out the steps on its own Linux computer. Pick n8n when you know the steps and a bot when you don't. They connect over MCP and webhooks.**
@@ -115,9 +115,7 @@ We tried to build one, but with our OpenRouter credential the builder's model li
 
 ## When to use both
 
-The split that worked for us: n8n owns the fixed steps and delivery, and a bot handles judgment and browsing. We tested two bridges end to end and read the third in code.
-
-![Three bridges: OpenTeam's custom MCP plugin calls an n8n MCP Server Trigger (tested), a bot posts to an n8n Webhook node (tested), and n8n sends a signed webhook to an OpenTeam event subscription (checked in code)](/blog/images/n8n-openteam-bridges-tested.png "Two links tested end to end, one checked in code. Diagram: OpenTeam.")
+The split that worked for us: n8n owns the fixed steps and delivery, and a bot handles judgment and browsing. We tested the first two bridges end to end.
 
 **An n8n workflow as a bot's tool.** n8n's [MCP Server Trigger](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-langchain.mcptrigger) exposes workflows as MCP tools over SSE or streamable HTTP, with bearer or header auth. We published a sub-workflow that returns the HN front page as the tool `get_hn_front_page`.
 
@@ -127,7 +125,7 @@ In OpenTeam, **Marketplace → Manage → Add custom MCP** takes the URL and an 
 
 **A bot posting to an n8n webhook.** We asked Scout to POST its latest digest as JSON to an n8n [Webhook node](https://docs.n8n.io/integrations/builtin/core-nodes/n8n-nodes-base.webhook) with curl from its terminal. n8n answered HTTP 200 and stored the digest, ready for its Slack, Gmail or Sheets nodes. Outside a test, add header auth.
 
-**n8n starting a bot's routine.** Routines can also run on signed webhooks from any service. That needs a public HTTPS address and a subscription created through the server's API. OpenTeam's code expects JSON with `id`, `kind` and `text`, signed in an `x-openteam-signature-256` header as `sha256=` plus the hex HMAC-SHA256 of the raw body. n8n's Crypto node can compute that. We confirmed this in code and didn't run it.
+**n8n starting a bot's routine.** Ask the bot to create a webhook routine and connect Tailscale Funnel or Cloudflare Tunnel once in Server settings. In n8n, configure an HTTP Request node to POST to the routine’s private URL. The request can carry JSON for the bot to use. For signed requests, enable HMAC verification on the routine and use n8n’s Crypto node to sign the exact body. [Webhook routine setup](/docs/usage/routines#run-a-routine-from-a-webhook).
 
 ## Which should you use?
 
@@ -155,7 +153,7 @@ Yes. The AI Agent node runs a model with tools inside a workflow, and n8n Agents
 
 ### Can I use n8n and OpenTeam together?
 
-Yes. In our test, an n8n MCP Server Trigger worked as an OpenTeam custom MCP plugin, and a bot posted results to an n8n webhook. Signed webhooks from n8n can also start routines, given a public HTTPS address and a subscription set up through the server's API.
+Yes. In our test, an n8n MCP Server Trigger worked as an OpenTeam custom MCP plugin, and a bot posted results to an n8n webhook. An n8n HTTP Request node can also start a routine by posting to that routine’s webhook URL.
 
 ### Is it safe to self-host n8n?
 

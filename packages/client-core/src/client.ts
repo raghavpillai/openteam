@@ -2,7 +2,6 @@ import type { ServerUpdateView } from "@openteam/contracts";
 import type { DeviceLocation } from "@openteam/contracts/user-location";
 import type { NotificationPresenceInput, NotificationRouting } from "@openteam/contracts/notification-presence";
 import type { BrowserNetworkView, NetworkSettingsUpdate, NetworkEgress, NetworkQuality } from "@openteam/contracts/browser-network";
-import type {AutomationWebhookInput,AutomationWebhookView} from "@openteam/contracts/automation-webhooks";
 import type { WebProviderCheckInput, WebProvidersInput, WebProvidersView } from "@openteam/contracts/web-search";
 import type {
   PluginComposerView,
@@ -41,7 +40,6 @@ import type {
   ConfigurePluginConnectionInput,
   CreateBotInput,
   CreateGroupInput,
-  CreateRoutineInput,
   InferenceProviderAuthSessionView,
   InferenceTestResult,
   MessageDeliveryStatusView,
@@ -70,7 +68,6 @@ import type {
   SystemActivityView,
   UpdateBotInput,
   UpdateChannelProfileInput,
-  UpdateRoutineInput,
   UploadAssetInput,
 } from "@openteam/contracts";
 import { PLUGIN_CONNECTION_STATUS_MAX_IDS } from "@openteam/contracts/plugin-settings";
@@ -80,6 +77,7 @@ import type {
   TranscriptionCheck,
   TranscriptionResult,
 } from "@openteam/contracts/transcription";
+import type { RoutineWebhookAddress, RoutineWebhookMode, RoutineWebhookView } from "@openteam/contracts";
 import {
   consumeProductEventStream,
   type ProductEventHandlers,
@@ -226,10 +224,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     registerMachine: (bridgeUrl:string) => transport.request("/api/v0/server-settings/machines",{method:"POST",body:JSON.stringify({bridgeUrl})}),
     setMachineEnabled: (machineId:string, enabled:boolean) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({enabled})}),
     removeMachine: (machineId:string) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"DELETE"}),
-    automationWebhooks: () => transport.request<AutomationWebhookView[]>("/api/v0/server-settings/automation-webhooks"),
-    saveAutomationWebhook: (input: AutomationWebhookInput) => transport.request<AutomationWebhookView>("/api/v0/server-settings/automation-webhooks",{method:"POST",body:JSON.stringify(input)}),
-    removeAutomationWebhook: (id: string) => transport.request<{removed:boolean;notice:string|null}>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}`,{method:"DELETE"}),
-    connectAutomationWebhook: (id: string) => transport.request<AutomationWebhookView>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}/connect`,{method:"POST"}),
+    routineWebhookAddress: () => transport.request<RoutineWebhookAddress | null>("/api/v0/server-settings/routine-webhook-address"),
+    setRoutineWebhookAddress: (input: { origin: string | null; provider: RoutineWebhookAddress["provider"] }) =>
+      transport.request<RoutineWebhookAddress | null>("/api/v0/server-settings/routine-webhook-address", {
+        method: "PATCH", body: JSON.stringify(input),
+      }),
     webProviders: () => transport.request<WebProvidersView>("/api/v0/server-settings/web-providers"),
     updateWebProviders: (input: WebProvidersInput) =>
       transport.request<WebProvidersView>("/api/v0/server-settings/web-providers", {
@@ -826,20 +825,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       ),
     routine: (routineId: string) =>
       transport.request<RoutineView>(`/api/v0/routines/${encodeURIComponent(routineId)}`),
-    createRoutine: (ownerId: string, ownerKind: "bot" | "group", input: CreateRoutineInput, clientId?: string) =>
-      transport.request<RoutineView>(
-        ownerKind === "bot"
-          ? `/api/v0/bots/${encodeURIComponent(ownerId)}/routines`
-          : `/api/v0/channels/${encodeURIComponent(ownerId)}/routines`,
-        {
-          method: "POST",
-          body: JSON.stringify({ ...input, clientId: clientId ?? createId() }),
-        }
-      ),
-    updateRoutine: (routineId: string, input: UpdateRoutineInput) =>
-      transport.request<RoutineView>(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ ...input, clientId: createId() }),
+    routineWebhook: (routineId: string) =>
+      transport.request<RoutineWebhookView | null>(`/api/v0/routines/${encodeURIComponent(routineId)}/webhook`),
+    rotateRoutineWebhook: (routineId: string, mode: RoutineWebhookMode) =>
+      transport.request<RoutineWebhookView>(`/api/v0/routines/${encodeURIComponent(routineId)}/webhook`, {
+        method: "POST", body: JSON.stringify({ mode }),
       }),
     setRoutineEnabled: (routine: RoutineView, enabled: boolean) =>
       transport.request<RoutineView>(

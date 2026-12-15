@@ -21,6 +21,8 @@ Each bot also has its own settings. Open the bot and select its name at the top 
 
 On desktop, **Settings → General → Use bot colors for messages** colors your sent messages with the bot's color. It is off by default.
 
+On desktop, **Settings → Server** shows the server address, version, and live CPU, RAM, and disk usage, with a link to **View updates**. Open **Webhooks** for public delivery, **Remote access** for private Tailscale access, or **Connected computers** to manage devices. **Advanced** contains manual bridge connections and the bot display size.
+
 If you can't open Settings to sign out, choose **OpenTeam → Force Log Out** on macOS or **File → Force Log Out** on Windows or Linux. This clears the saved sign-in on that desktop and returns you to the sign-in screen.
 
 ## Keyboard shortcuts and ScreenBot

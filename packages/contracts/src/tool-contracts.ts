@@ -342,9 +342,11 @@ adaptDescription("UpdateRoutine", [
   // There are no meeting tools.
   [", except joining a meeting or saving what to do in one (JoinMeeting or UpdateMeeting).", "."],
   ["Read the Cursor-managed `routines` skill", "Read the managed `routines` skill"],
-  // There is no timing field; get returns the saved schedule with the trigger.
-  ["returns the saved prompt, trigger, and timing.", "returns the saved prompt and trigger."],
-  // Routine triggers are OpenTeam's own event adapters, not the reference's server-kept listeners.
+  [
+    "returns the saved prompt, trigger, and timing.",
+    "returns the saved definition, up to 20 recent runs, and up to 20 recorded webhook deliveries when applicable. Use get to diagnose a missed run. The webhook provider is saved configuration, not a reachability check. Use recentDeliveries to distinguish a filter miss, a paused routine, a duplicate retry, and a failed run. lastDelivery is the latest receipt for the current credentials. If a receipt is missing, check the sending app for its HTTP response or connection error. Never ask for webhook secrets in chat.",
+  ],
+  // Remove reference-specific routine limitations.
   [
     "\nYour routines are kept on the server: they can't listen to Slack DMs, and an Origin listener fires only for pr-opened, pr-pushed, pr-merged, and pr-comment across a whole repo (no pr or userAllowlist).",
     "",
@@ -355,13 +357,79 @@ adaptDescription("UpdateRoutine", [
     'at least 5 minutes apart. A clock time the user names is saved as named ("8am" is "0 8 * * *"); only an ask that names no time takes the minute from the latest <timestamp>.',
   ],
 ]);
-// The runtime checks arguments against the advertised schema, so the bare-array group
-// shorthand the parser accepts is advertised beside the compact listener object.
 {
-  const { description, ...listener } = contracts.UpdateRoutine!.inputSchema.properties.trigger;
-  contracts.UpdateRoutine!.inputSchema.properties.trigger = {
-    anyOf: [listener, { type: "array", items: listener, minItems: 1 }],
-    description,
+  const cron = {
+    type: "object",
+    properties: { type: { const: "cron" }, schedule: { type: "string" } },
+    required: ["type", "schedule"],
+  };
+  const webhook = {
+    type: "object",
+    properties: {
+      type: { const: "webhook" },
+      where: {
+        type: "object",
+        description: "Optional exact match on a field in the JSON body. Use [\"status\"] for a top-level status field.",
+        properties: {
+          path: { type: "array", items: { type: "string", minLength: 1, maxLength: 128 }, minItems: 1, maxItems: 8 },
+          equals: { type: ["string", "number", "boolean", "null"] },
+        },
+        required: ["path", "equals"],
+      },
+    },
+    required: ["type"],
+  };
+  const email = {
+    type: "object",
+    properties: {
+      type: { const: "email" },
+      mailboxId: { type: "string", format: "uuid" },
+      inbox: { type: "string", format: "email" },
+      from: { type: "array", items: { type: "string" }, maxItems: 50 },
+    },
+    required: ["type", "mailboxId", "inbox"],
+  };
+  const gmail = {
+    ...email,
+    properties: {
+      ...email.properties,
+      type: { const: "gmail" },
+      subjectContains: { type: "string", minLength: 1, maxLength: 512 },
+    },
+    description: "New mail in a connected Gmail account. Must be the only trigger.",
+  };
+  const agentEmail = {
+    ...gmail,
+    properties: {
+      ...gmail.properties,
+      type: { const: "agent-email" },
+      to: { type: "string", format: "email", description: "Match an exact recipient or plus alias." },
+      requireAuthPass: { type: "boolean", default: true },
+      isReply: { type: "boolean" },
+      hasAttachments: { type: "boolean" },
+    },
+    description: "New mail in a dedicated inbox from the Email connector. Sender authentication is required by default.",
+  };
+  const legacyEmail = { ...email, description: "Compatibility shape for existing email routines. For new routines choose gmail or agent-email." };
+  const listeners = { type: "array", items: { anyOf: [cron, webhook, agentEmail, legacyEmail] }, minItems: 1, maxItems: 8 };
+  const routine = contracts.UpdateRoutine!;
+  routine.description += "\nUse action mailboxes to find the exact connected mailbox. Use trigger type gmail for a Gmail connection or agent-email for a dedicated Email connection.";
+  routine.inputSchema.properties.action.enum.push("mailboxes");
+  routine.inputSchema.properties.trigger = {
+    anyOf: [
+      cron,
+      webhook,
+      gmail,
+      agentEmail,
+      legacyEmail,
+      {
+        type: "object",
+        properties: { type: { const: "group" }, listeners },
+        required: ["type", "listeners"],
+      },
+      listeners,
+    ],
+    description: "A schedule, webhook, connected mailbox, or group of triggers. Supply either trigger or schedule.",
   };
 }
 

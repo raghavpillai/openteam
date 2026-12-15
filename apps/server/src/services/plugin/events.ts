@@ -1,10 +1,20 @@
+import { routineEmailAddress } from "@openteam/contracts";
 import { PLUGIN_EVENT_POLL_DEFAULT_SECONDS } from "@openteam/plugin-sdk";
 import { Prisma, type PrismaClient } from "@openteam/db";
-import { parseAutomationEvent, withPluginManifests, type AutomationEvent } from "@openteam/messaging";
+import {
+  parseAutomationEvent,
+  withPluginManifests,
+  type AutomationEvent,
+  type RoutineService,
+} from "@openteam/messaging";
 import { toJson } from "../service-utils";
 import { definitionFromManifest, jsonObject } from "./values";
 
-/** The fields a packaged connector call needs; see PluginTransport.callHostTool. */
+export const emailPluginKeys = ["gmail", "email"] as const;
+const MAX_EVENTS_PER_POLL = 50;
+const TICK_MS = 15_000;
+const FAILURE_LOG_INTERVAL_MS = 10 * 60_000;
+
 export type PollableConnection = {
   id: string;
   configuration: Prisma.JsonValue;
@@ -16,42 +26,25 @@ type CallHostTool = (
   toolName: string,
   args: Record<string, unknown>
 ) => Promise<unknown>;
-type DispatchEvent = (event: AutomationEvent) => Promise<unknown>;
 
-const MAX_EVENTS_PER_POLL = 50;
-const TICK_MS = 15_000;
-const FAILURE_LOG_INTERVAL_MS = 10 * 60_000;
-
-/** A connector tool result is MCP content: JSON text, or structuredContent. */
+/** Host tools can return MCP JSON text or structured content. */
 const parsePollResult = (raw: unknown): { events: unknown[]; cursor: unknown } => {
   const result = jsonObject(raw);
   const text = Array.isArray(result.content)
     ? result.content
-        .map((part) => jsonObject(part))
+        .map(jsonObject)
         .filter((part) => part.type === "text" && typeof part.text === "string")
         .map((part) => String(part.text))
         .join("\n")
     : "";
   if (result.isError === true) throw new Error(text.slice(0, 500) || "The event poll failed");
-  let value: unknown = result.structuredContent;
-  if (value === undefined) {
-    try {
-      value = JSON.parse(text);
-    } catch {
-      throw new Error("The event poll returned unreadable output");
-    }
-  }
-  const body = jsonObject(value);
-  if (!Array.isArray(body.events)) throw new Error("The event poll returned no events list");
+  const body = jsonObject(result.structuredContent ?? JSON.parse(text));
+  if (!Array.isArray(body.events) || body.events.length > MAX_EVENTS_PER_POLL)
+    throw new Error("The email poll returned an invalid event batch");
   return { events: body.events, cursor: body.cursor ?? null };
 };
 
-/**
- * Deployment-wide plugin event sources. A packaged connector that declares
- * `events.pollTool` is called on its interval with the last cursor it returned.
- * Each returned event runs every matching routine once (delivery IDs dedupe
- * repeats), and only then is the new cursor saved.
- */
+/** Polls only connected mailboxes with enabled routines and checkpoints after dispatch. */
 export class PluginEventPoller {
   private timer: ReturnType<typeof setInterval> | null = null;
   private running: Promise<void> | null = null;
@@ -60,7 +53,7 @@ export class PluginEventPoller {
   constructor(
     private readonly prisma: PrismaClient,
     private readonly callHostTool: CallHostTool,
-    private readonly dispatch: DispatchEvent,
+    private readonly routines: Pick<RoutineService, "watchedEmailMailboxes" | "dispatchEmailEvent">,
     private readonly now: () => Date = () => new Date()
   ) {}
 
@@ -68,6 +61,7 @@ export class PluginEventPoller {
     if (this.timer) return;
     this.timer = setInterval(() => void this.pollDue(), TICK_MS);
     this.timer.unref?.();
+    void this.pollDue();
   }
 
   async stop() {
@@ -77,12 +71,8 @@ export class PluginEventPoller {
   }
 
   pollDue(): Promise<void> {
-    // One pass at a time in this process; the claim below covers other processes.
-    // A database outage skips this pass; the next tick retries.
     this.running ??= this.pollAll()
-      .catch((error) => {
-        console.warn(`Plugin event poll failed: ${error instanceof Error ? error.message : String(error)}`);
-      })
+      .catch((error) => console.warn("Email event poll failed", error))
       .finally(() => {
         this.running = null;
       });
@@ -90,81 +80,103 @@ export class PluginEventPoller {
   }
 
   private async pollAll() {
+    const watches = await this.routines.watchedEmailMailboxes();
+    if (!watches.size) return;
     const connections = await this.prisma.pluginConnection.findMany({
-      where: { status: "ready", transport: "stdio", installation: { status: "installed" } },
+      where: {
+        id: { in: [...watches.keys()] },
+        status: "ready",
+        transport: "stdio",
+        installation: { status: "installed", pluginKey: { in: [...emailPluginKeys] } },
+      },
       select: {
         id: true,
         alias: true,
         connectorKey: true,
-        configuration: true,
-        credentials: true,
         runtimeGeneration: true,
-        eventCursor: true,
         installation: { select: { id: true, updatedAt: true, pluginKey: true } },
       },
     }).then((rows) => withPluginManifests(this.prisma, rows));
     for (const connection of connections) {
-      const events = definitionFromManifest(connection.installation.manifest)?.connections.find(
+      const poll = definitionFromManifest(connection.installation.manifest)?.connections.find(
         (connector) => connector.key === connection.connectorKey
       )?.events;
-      if (!events) continue;
-      const label = `${connection.installation.pluginKey}/${connection.alias}`;
+      if (poll?.source !== "email") continue;
+      const mailboxes = watches.get(connection.id)!;
+      const now = this.now();
+      const interval = (poll.intervalSeconds ?? PLUGIN_EVENT_POLL_DEFAULT_SECONDS) * 1000;
+      const current = {
+        id: connection.id,
+        runtimeGeneration: connection.runtimeGeneration,
+        status: "ready" as const,
+        installation: { status: "installed" as const },
+      };
       try {
-        await this.pollConnection(connection, events, label);
+        // Claim and read the cursor together so two server processes cannot replay
+        // an older cursor selected before the previous process saved it.
+        const [claimed] = await this.prisma.pluginConnection.updateManyAndReturn({
+          where: {
+            ...current,
+            OR: [
+              { eventsPolledAt: null },
+              { eventsPolledAt: { lte: new Date(now.getTime() - interval + TICK_MS / 2) } },
+            ],
+          },
+          data: { eventsPolledAt: now },
+          select: {
+            id: true,
+            configuration: true,
+            credentials: true,
+            runtimeGeneration: true,
+            eventCursor: true,
+          },
+        });
+        if (!claimed) continue;
+        const lease = { ...current, eventsPolledAt: now };
+        const result = parsePollResult(
+          await this.callHostTool(claimed, poll.pollTool, {
+            cursor: claimed.eventCursor,
+            mailboxes: Object.fromEntries(mailboxes),
+          })
+        );
+        for (const raw of result.events) {
+          const data = jsonObject(raw);
+          const inbox = routineEmailAddress(data.channel);
+          if (!inbox || !mailboxes.has(inbox)) continue;
+          let event: AutomationEvent;
+          try {
+            event = parseAutomationEvent({
+              ...data,
+              source: "email",
+              mailProvider: connection.installation.pluginKey,
+              mailboxId: claimed.id,
+              channel: inbox,
+            });
+          } catch (error) {
+            console.warn(
+              "Email event was rejected",
+              error instanceof Error ? error.message : String(error)
+            );
+            continue;
+          }
+          // A new authentication or a newer poll may supersede this one while the provider is slow.
+          if (!(await this.prisma.pluginConnection.count({ where: lease }))) break;
+          await this.routines.dispatchEmailEvent(event);
+        }
+        await this.prisma.pluginConnection.updateMany({
+          where: lease,
+          data: { eventCursor: result.cursor === null ? Prisma.DbNull : toJson(result.cursor) },
+        });
         this.failureLoggedAt.delete(connection.id);
       } catch (error) {
         const last = this.failureLoggedAt.get(connection.id) ?? 0;
-        if (this.now().getTime() - last >= FAILURE_LOG_INTERVAL_MS) {
-          this.failureLoggedAt.set(connection.id, this.now().getTime());
+        if (now.getTime() - last >= FAILURE_LOG_INTERVAL_MS) {
+          this.failureLoggedAt.set(connection.id, now.getTime());
           console.warn(
-            `Plugin event poll failed for ${label}: ${error instanceof Error ? error.message : String(error)}`
+            `Email event poll failed for ${connection.installation.pluginKey}/${connection.alias}: ${error instanceof Error ? error.message : String(error)}`
           );
         }
       }
     }
-  }
-
-  private async pollConnection(
-    connection: PollableConnection & { eventCursor: Prisma.JsonValue | null },
-    events: { pollTool: string; source: string; intervalSeconds?: number },
-    label: string
-  ) {
-    const now = this.now();
-    const interval = (events.intervalSeconds ?? PLUGIN_EVENT_POLL_DEFAULT_SECONDS) * 1000;
-    // A conditional claim keeps concurrent server processes from polling one account twice.
-    const claimed = await this.prisma.pluginConnection.updateMany({
-      where: {
-        id: connection.id,
-        OR: [
-          { eventsPolledAt: null },
-          { eventsPolledAt: { lte: new Date(now.getTime() - interval + TICK_MS / 2) } },
-        ],
-      },
-      data: { eventsPolledAt: now },
-    });
-    if (!claimed.count) return;
-    const result = parsePollResult(
-      await this.callHostTool(connection, events.pollTool, {
-        cursor: connection.eventCursor ?? null,
-      })
-    );
-    for (const raw of result.events.slice(0, MAX_EVENTS_PER_POLL)) {
-      let event: AutomationEvent;
-      try {
-        // The manifest, not the connector's output, decides which trigger type an event can fire.
-        event = parseAutomationEvent({ ...jsonObject(raw), source: events.source });
-      } catch (error) {
-        console.warn(
-          `Plugin event from ${label} was rejected: ${error instanceof Error ? error.message : String(error)}`
-        );
-        continue;
-      }
-      // A dispatch failure leaves the cursor in place, so the poll is retried.
-      await this.dispatch(event);
-    }
-    await this.prisma.pluginConnection.updateMany({
-      where: { id: connection.id, runtimeGeneration: connection.runtimeGeneration },
-      data: { eventCursor: result.cursor === null ? Prisma.DbNull : toJson(result.cursor) },
-    });
   }
 }

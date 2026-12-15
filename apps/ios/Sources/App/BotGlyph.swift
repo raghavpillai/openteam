@@ -442,7 +442,7 @@ struct BotActivityRow: View {
   let bot: Bot
   let mode: RobotAvatarMode
   let visible: Bool
-  var text: String?
+  let text: String
   var body: some View {
     HStack {
       // Keep the row geometry while giving the desktop artwork the reference's
@@ -455,16 +455,16 @@ struct BotActivityRow: View {
         .opacity(visible ? 1 : 0)
         .animation(
           reduceMotion ? nil : .easeOut(duration: visible ? 0.18 : 0.12), value: visible)
-      if let text {
-        Text(text).font(.body).foregroundStyle(NativePalette.muted)
-          .opacity(visible ? 1 : 0)
-      }
+      Text(text).font(.body).foregroundStyle(NativePalette.muted)
+        .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+        .contentTransition(.opacity)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: text)
+        .opacity(visible ? 1 : 0)
       Spacer(minLength: 0)
-    }.frame(height: visible ? 50 : 0).padding(.top, visible ? 2 : 0)
-      .padding(.bottom, visible ? 12 : 0)
+    }.frame(minHeight: visible ? 40 : 0, maxHeight: visible ? nil : 0)
       .clipped()
       .accessibilityElement(children: .ignore)
-      .accessibilityLabel(text ?? (bot.name + (mode == .idle || mode == .waiting ? " needs input" : " is working")))
+      .accessibilityLabel("\(bot.name), \(text)")
       .accessibilityIdentifier("bot-activity").accessibilityHidden(!visible)
   }
 }

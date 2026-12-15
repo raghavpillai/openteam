@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import type { RoutineView } from "@openteam/contracts";
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
 import { attachmentLimitForName, attachmentSizeRejection } from "@openteam/contracts/media-input";
 import {
@@ -9,8 +8,6 @@ import {
   firstOversizedAttachment,
   formatAttachmentBytes,
   projectRichMessage,
-  routineScheduleEditMode,
-  routineSchedulePatch,
 } from "../src";
 import { selectAttachments } from "../src/attachments";
 import { pluginAuthorization } from "../src/plugin-authorization";
@@ -64,16 +61,6 @@ test("partial and uncertain forms show actionable status without values, snapsho
   expect(JSON.stringify(outcome)).not.toContain("private");
   expect(userFormOutcome(form, { cardState: "submitted", formReceipt: { interrupted: true } }).summary).toContain("interrupted");
   expect(userFormOutcome(form, { cardState: "submitted", formReceipt: { submitAttempted: true, submitSucceeded: false } }).summary).toContain("pressing Enter failed");
-});
-
-test("simple clients never flatten event or composite routine schedules", () => {
-  const routine = (overrides: Partial<RoutineView> = {}) => ({ scheduleKind: "cron", schedule: "0 9 * * *", schedules: ["0 9 * * *"], ...overrides }) as RoutineView;
-  const event = routine({ scheduleKind: "event", schedule: "event:github", schedules: [] });
-  const composite = routine({ schedules: ["0 9 * * *", "0 17 * * *"], trigger: { type: "group", operator: "any", children: [] } } as Partial<RoutineView>);
-  expect([routineScheduleEditMode(null), routineScheduleEditMode(event), routineScheduleEditMode(composite)]).toEqual(["editable", "event", "composite"]);
-  expect(routineSchedulePatch(event, "0 8 * * *")).toEqual({});
-  expect(routineSchedulePatch(composite, "0 8 * * *")).toEqual({});
-  expect(routineSchedulePatch(routine(), " 0 8 * * * ")).toEqual({ schedule: "0 8 * * *" });
 });
 
 test("OAuth handoff distinguishes waiting, expired, settled and unsafe destinations", () => {

@@ -36,7 +36,18 @@ function execute(runner: CommandRunner, args: string[]): string {
   if (result.status === 0) return result.stdout;
   const detail = `${result.error?.message ?? ""} ${result.stderr} ${result.stdout}`;
   // Only return known diagnostics, never arbitrary CLI output (which may contain secrets).
-  const enableLink = detail.match(/https:\/\/login\.tailscale\.com\/f\/serve\b[\w/?=&%.-]*/)?.[0];
+  const enablingFunnel = args[0] === "funnel";
+  const enableLink = detail.match(
+    /https:\/\/login\.tailscale\.com\/f\/(?:serve|funnel)\b[\w/?=&%.-]*/
+  )?.[0];
+  if (
+    enablingFunnel &&
+    (enableLink?.includes("/f/funnel") ||
+      /not allowed to.*funnel|funnel.*not (?:enabled|allowed)/i.test(detail))
+  )
+    throw new CliError(
+      `Enable Funnel for this node in your tailnet policy, then retry. ${enableLink ?? "https://login.tailscale.com/admin/acls"}`
+    );
   if (enableLink || /HTTPS.*(?:not enabled|disabled)|Serve is not enabled/i.test(detail))
     throw new CliError(
       `Enable HTTPS certificates for your tailnet, then retry. ${enableLink ?? "https://login.tailscale.com/admin/dns"}`
@@ -81,23 +92,28 @@ export function tailscaleRoute(
   config: Json,
   host: string,
   port: string,
-  httpsPort = "443"
+  httpsPort = "443",
+  funnel = false
 ): "free" | "matching" | "occupied" {
   if (Object.keys(object(config.Foreground)).length) return "occupied";
-  if (
-    Object.entries(object(config.AllowFunnel)).some(
-      ([key, enabled]) => key.endsWith(`:${httpsPort}`) && enabled
-    )
-  )
-    return "occupied";
+  const publicListeners = Object.entries(object(config.AllowFunnel)).filter(
+    ([key, enabled]) => key.endsWith(`:${httpsPort}`) && enabled
+  );
+  const authority = `${host}:${httpsPort}`;
   const tcp = object(config.TCP)[httpsPort];
   const webs = Object.entries(object(config.Web)).filter(([key]) => key.endsWith(`:${httpsPort}`));
-  if (!tcp && !webs.length) return "free";
+  if (!tcp && !webs.length) return publicListeners.length ? "occupied" : "free";
+  if (
+    funnel
+      ? publicListeners.length !== 1 || publicListeners[0]?.[0] !== authority
+      : publicListeners.length > 0
+  )
+    return "occupied";
   if (
     object(tcp).HTTPS !== true ||
     Object.keys(object(tcp)).some((key) => key !== "HTTPS") ||
     webs.length !== 1 ||
-    webs[0]![0] !== `${host}:${httpsPort}`
+    webs[0]![0] !== authority
   )
     return "occupied";
   const handlers = object(object(webs[0]![1]).Handlers);
@@ -220,20 +236,32 @@ export function assertTailscaleRouteAvailable(
 export function configureTailscaleRoute(
   runner: CommandRunner,
   node: TailscaleHttps,
-  backendPort: string
+  backendPort: string,
+  funnel = false
 ): boolean {
+  const mode = funnel ? "funnel" : "serve";
+  const name = funnel ? "Funnel" : "Serve";
   const httpsPort = validateTailscalePort(node.port || "443");
   validateTailscalePort(backendPort);
-  const route = tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, httpsPort);
+  const route = tailscaleRoute(
+    readTailscaleServe(runner),
+    node.host,
+    backendPort,
+    httpsPort,
+    funnel
+  );
   if (route === "matching") return false;
   if (route !== "free")
     throw new CliError(
-      `Tailscale Serve port ${httpsPort} is occupied or a foreground session is active. Existing routes were preserved. Choose another HTTPS port.`
+      `Tailscale ${name} port ${httpsPort} is occupied or a foreground session is active. Choose another HTTPS port.`
     );
-  execute(runner, ["serve", "--bg", `--https=${httpsPort}`, `http://127.0.0.1:${backendPort}`]);
-  if (tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, httpsPort) !== "matching")
+  execute(runner, [mode, "--bg", `--https=${httpsPort}`, `http://127.0.0.1:${backendPort}`]);
+  if (
+    tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, httpsPort, funnel) !==
+    "matching"
+  )
     throw new CliError(
-      "Tailscale Serve did not install the expected private route. Inspect tailscale serve status and retry."
+      `Tailscale ${name} did not install the expected route. Inspect tailscale ${mode} status and retry.`
     );
   return true;
 }
@@ -241,18 +269,21 @@ export function configureTailscaleRoute(
 export function removeTailscaleRoute(
   runner: CommandRunner,
   node: TailscaleHttps,
-  backendPort: string
+  backendPort: string,
+  funnel = false
 ): void {
+  const mode = funnel ? "funnel" : "serve";
+  const name = funnel ? "Funnel" : "Serve";
   const port = validateTailscalePort(node.port || "443");
-  const route = tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, port);
+  const route = tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, port, funnel);
   if (route === "free") return;
   if (route !== "matching")
     throw new CliError(
-      `Tailscale Serve port ${port} changed since OpenTeam created it. It was preserved; inspect tailscale serve status before removing it manually.`
+      `Tailscale ${name} port ${port} changed since OpenTeam created it. Inspect tailscale ${mode} status before removing it manually.`
     );
-  execute(runner, ["serve", `--https=${port}`, "off"]);
-  if (tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, port) !== "free")
+  execute(runner, [mode, `--https=${port}`, "off"]);
+  if (tailscaleRoute(readTailscaleServe(runner), node.host, backendPort, port, funnel) !== "free")
     throw new CliError(
-      `Tailscale Serve port ${port} could not be removed. Inspect tailscale serve status.`
+      `Tailscale ${name} port ${port} could not be removed. Inspect tailscale ${mode} status.`
     );
 }

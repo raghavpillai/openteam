@@ -19,6 +19,7 @@ struct ChatView: View {
   private var usesNativeInboxChrome: Bool { leadingControl == nil && sideChrome == nil }
   @State private var details = false
   @State private var replyFocusRequest = UUID()
+  @State private var focusRoutineDraftOnReturn = false
   @State private var computerBot: Bot?
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -163,8 +164,8 @@ struct ChatView: View {
     .onChange(of: store.online) { _, online in
       if online && showsLoadError { Task { await store.loadHistory(channel.id) } }
     }
-    .onChange(of: store.state.outbox.count) { old, new in
-      if new > old { Task { await jumpToLatest() } }
+    .onChange(of: pendingMessages.map(\.id)) { old, new in
+      if let last = new.last, !old.contains(last) { Task { await jumpToLatest() } }
     }
     .task(id: "\(channel.id):\(positioningNotification)") {
       store.activeChannel = channel.id
@@ -203,6 +204,12 @@ struct ChatView: View {
       if !store.busy.contains("history-" + channel.id) { historyAvailable = true }
       if store.focusedRoutine != nil { details = true }
     }
+    .background(ComposerFocusLifecycle {
+      if focusRoutineDraftOnReturn {
+        focusRoutineDraftOnReturn = false
+        replyFocusRequest = UUID()
+      }
+    }.frame(width: 0, height: 0))
     .onDisappear {
       store.flushPersistence()
       // Both destinations continue reading this channel. Clearing it on an
@@ -238,13 +245,14 @@ struct ChatView: View {
       }
     }
     .navigationDestination(isPresented: $details) {
-      ConversationDetails(channelID: channel.id)
+      ConversationDetails(channelID: channel.id, onRoutinePrompt: draftRoutinePrompt)
     }
     .navigationDestination(item: $exchange) { peer in BotExchangeView(channel: channel, peer: peer) }
     .messageModalHost(modals)
     .fullScreenCover(item: $computerBot) { bot in ComputerView(bot: bot) }
     .navigationDestination(item: $thread) { message in
-      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies)
+      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies,
+        onRoutinePrompt: draftRoutinePrompt)
         .onDisappear { threadFocus = nil }
     }
   }
@@ -407,7 +415,7 @@ struct ChatView: View {
   /// page's offsets but starts the glide a screen above the end of the new one.
   private func jumpToLatest() async {
     if hasLater, !(await store.loadLatest(channel.id)) { return }
-    followsLatest = true
+    // A drag can cancel the request. Only onScroll knows if the list resumed following.
     scrollRequest = HistoryScrollRequest(id: "bottom")
   }
   private func focusIfVisible(_ id: String) {
@@ -545,6 +553,15 @@ struct ChatView: View {
         ? "Yesterday" : date.formatted(.dateTime.month(.abbreviated).day())
     return day + " " + formatter.string(from: date)
   }
+  private func draftRoutinePrompt(_ prompt: String) {
+    var draft = store.draft(channel.id)
+    draft.text = [draft.text, prompt].filter { !$0.isEmpty }.joined(separator: "\n")
+    store.saveDraft(draft, channel: channel.id)
+    focusRoutineDraftOnReturn = true
+    details = false
+    thread = nil
+  }
+
   func reply(_ message: Message) {
     var draft = store.draft(channel.id)
     draft.replyTo = message.id
@@ -644,14 +661,12 @@ struct MessageArrival<Content: View>: View {
       .environment(\.messageArrivesLive, arrivesLive)
       .opacity(visible ? 1 : 0)
       .animation(.easeOut(duration: reduceMotion ? 0.12 : isUser ? 0.20 : 0.132), value: visible)
-      .offset(y: visible || reduceMotion ? 0 : isUser ? 8 : 12)
+      .offset(y: visible || reduceMotion || isUser ? 0 : 12)
       .scaleEffect(visible || reduceMotion || isUser ? 1 : 0.94, anchor: .bottomLeading)
       .animation(
         reduceMotion
           ? nil
-          : isUser
-            ? .easeInOut(duration: 0.35)
-            : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
+          : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
       )
       .onAppear { visible = true }
       // The arrival owns its fade; SwiftUI's implicit insertion fade otherwise
@@ -1053,8 +1068,11 @@ struct MarkdownText: View {
         RichMarkdownView(source: source)
       } else if IdentifierMessageText.requiresNativeWrapping(source) {
         IdentifierMessageText(source: source, color: textColor)
-      } else {
+      } else if source.contains("```") {
         blocks.tint(textColor)
+      } else {
+        // The common single-block case needs no split, ForEach or code layout.
+        LinkedText(text: inline(source)).tint(textColor)
       }
     }.environment(\.openURL, InAppBrowser.action)
   }
@@ -1270,16 +1288,18 @@ struct ThreadView: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   @State private var child: Message?
   @State private var childBranches = true
   var body: some View {
     ThreadPage(
-      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies
+      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies,
+      onRoutinePrompt: onRoutinePrompt
     ) {
       message, branches in
       childBranches = branches; child = message
     }.navigationDestination(item: $child) { message in
-      ThreadView(root: message, channel: channel, branchesReplies: childBranches)
+      ThreadView(root: message, channel: channel, branchesReplies: childBranches, onRoutinePrompt: onRoutinePrompt)
     }
   }
 }
@@ -1292,6 +1312,7 @@ struct ThreadPage: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   let onThread: (Message, Bool) -> Void
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -1358,7 +1379,9 @@ struct ThreadPage: View {
       .modifier(SideChromeBar(top: EmptyView?.none, side: sideControls))
       .preference(key: ContextualSideControlsKey.self, value: sideChrome != nil)
       .navigationDestination(item: $exchange) { BotExchangeView(channel: channel, peer: $0) }
-      .navigationDestination(isPresented: $details) { ConversationDetails(channelID: channel.id) }
+      .navigationDestination(isPresented: $details) {
+        ConversationDetails(channelID: channel.id, onRoutinePrompt: onRoutinePrompt)
+      }
       .background(NativeBackGesture().frame(width: 0, height: 0))
       .onAppear {
         visible = true
@@ -1373,8 +1396,8 @@ struct ThreadPage: View {
         store.flushPersistence()
       }
       // As in the main chat, sending a reply glides to it from any position.
-      .onChange(of: pendingCount) { old, new in
-        if new > old { scrollRequest = HistoryScrollRequest(id: "bottom") }
+      .onChange(of: pending.map(\.id)) { old, new in
+        if let last = new.last, !old.contains(last) { scrollRequest = HistoryScrollRequest(id: "bottom") }
       }
       .onChange(of: store.focusedMessage) { _, id in
         if let id { focus(id) }
@@ -1402,7 +1425,6 @@ struct ThreadPage: View {
   private var pending: [PendingSend] {
     store.state.outbox.filter { $0.channelId == channel.id && $0.draftKey == draftKey }
   }
-  private var pendingCount: Int { pending.count }
   private var rows: [NativeHistoryItem] {
     let projected = timelineCache.project(messages, includeBranched: true)
     let presented = timelineCache.present(projected, pending: pending, animateNew: ready)

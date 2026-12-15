@@ -4,15 +4,20 @@ import XCTest
 final class NativeSmokeTests: XCTestCase {
   let fixture = QAFixture(
     base: ProcessInfo.processInfo.environment["NATIVE_SMOKE_SERVER"] ?? "http://127.0.0.1:19997")
-  func launch() async throws -> XCUIApplication {
+  func launch(opening channel: String? = nil) async throws -> XCUIApplication {
     continueAfterFailure = false
     try await fixture.post("/__qa/reset")
     let app = XCUIApplication()
     app.launchArguments = [
       "--ui-testing", "--server", fixture.base, "--appearance", "light",
     ]
+    if let channel { app.launchArguments += ["--open-channel", channel] }
     app.launch()
-    XCTAssertTrue(app.buttons["channel-channel-research"].waitForExistence(timeout: 15))
+    if channel == nil {
+      XCTAssertTrue(app.buttons["channel-channel-research"].waitForExistence(timeout: 15))
+    } else {
+      XCTAssertTrue(input(app).waitForExistence(timeout: 15))
+    }
     return app
   }
   func capture(_ name: String, _ app: XCUIApplication) {
@@ -23,6 +28,63 @@ final class NativeSmokeTests: XCTestCase {
   }
   func input(_ app: XCUIApplication) -> XCUIElement {
     app.descendants(matching: .any).matching(identifier: "message-input").firstMatch
+  }
+  func testAcknowledgementDoesNotSnapConsecutiveSendsToBottom() async throws {
+    continueAfterFailure = false
+    try await fixture.post("/__qa/reset")
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--server", fixture.base,
+      "--open-channel", "channel-research", "--trace-scroll-frames", "--ui-testing-scroll-geometry"]
+    app.launch()
+    let field = input(app)
+    XCTAssertTrue(field.waitForExistence(timeout: 15))
+    field.tap()
+    let history = app.tables["chat-history"]
+    func geometry() throws -> [String: Any] {
+      let value = try XCTUnwrap(history.value as? String)
+      return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+    }
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    let screen = app.frame
+    let send = app.buttons["send-button"]
+    for text in ["First message", "Second message"] {
+      field.typeText(text)
+      // XCTest can briefly report both the keyboard and composer below their
+      // final positions after typing. Require both to be on screen together.
+      func readyToTap() -> Bool {
+        guard keyboard.exists, send.exists else { return false }
+        let keys = keyboard.frame
+        return keys.midY < screen.maxY && send.frame.maxY <= keys.minY + 1 && send.isHittable
+      }
+      let readyBy = ContinuousClock.now + .seconds(8)
+      while !readyToTap() && ContinuousClock.now < readyBy {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertTrue(readyToTap())
+      XCTAssertEqual(field.value as? String, text)
+      let before = try geometry()
+      let start = try XCTUnwrap(before["offset"] as? Double)
+      send.tap()
+      XCTAssertTrue(send.waitForNonExistence(timeout: 8))
+      // The composer clears before the list finishes following the new row.
+      var after = try geometry()
+      let deadline = ContinuousClock.now + .seconds(5)
+      while after["moving"] as? Bool == true && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+        after = try geometry()
+      }
+      if text == "First message" { continue }
+      let end = try XCTUnwrap(after["offset"] as? Double)
+      XCTAssertGreaterThan(end - start, 20)
+      let previous = try XCTUnwrap((before["motion"] as? [[String: Any]])?.last?["t"] as? Double)
+      let frames = try XCTUnwrap(after["motion"] as? [[String: Any]])
+      let offsets = frames.filter { ($0["t"] as? Double ?? 0) > previous }.compactMap { $0["off"] as? Double }
+      // Allow different refresh rates. A single jump followed by a stationary
+      // display link has no intermediate positions in the middle of the move.
+      let middle = offsets.filter { $0 > start + 4 && $0 < end - 4 }
+      XCTAssertGreaterThanOrEqual(middle.count, 3, "Offsets: \(offsets)")
+    }
   }
   func testChatKeyboardSendAndLostAcknowledgment() async throws {
     let app = try await launch()
@@ -52,6 +114,122 @@ final class NativeSmokeTests: XCTestCase {
         .count, 1)
     capture("native-message-accepted", app)
   }
+  func testRoutineAuthoringDraftsEditableChatText() async throws {
+    let app = try await launch(opening: "channel-research")
+    let details = app.buttons["conversation-details"]
+    waitForArrival(details)
+    details.tap()
+    XCTAssertTrue(app.buttons["profile-back"].waitForExistence(timeout: 10))
+    let create = app.buttons["routine-create-in-chat"]
+    for _ in 0..<4 where !create.isHittable { app.swipeUp() }
+    waitForArrival(create)
+    capture("native-routines-profile", app)
+    create.tap()
+
+    let question = "What's a routine and how do I set one up?"
+    let draftOpened = expectation(
+      for: NSPredicate(format: "value == %@", question), evaluatedWith: input(app))
+    await fulfillment(of: [draftOpened], timeout: 10)
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    XCTAssertTrue(app.buttons["send-button"].isEnabled)
+    let keyboardIntroduction = app.buttons["Continue"].firstMatch
+    if keyboardIntroduction.exists, keyboardIntroduction.isHittable { keyboardIntroduction.tap() }
+    let keyboardDeadline = ContinuousClock.now + .seconds(8)
+    while ContinuousClock.now < keyboardDeadline {
+      if keyboard.exists && input(app).frame.maxY <= keyboard.frame.minY + 1 { break }
+      try await Task.sleep(for: .milliseconds(150))
+    }
+    capture("native-routine-create-draft", app)
+    XCTAssertTrue(keyboard.exists)
+    XCTAssertLessThanOrEqual(input(app).frame.maxY, keyboard.frame.minY + 1)
+
+    waitForArrival(details)
+    details.tap()
+    XCTAssertTrue(app.buttons["profile-back"].waitForExistence(timeout: 10))
+    let webhook = app.buttons["routine-open-routine-webhook-fixture"]
+    for _ in 0..<4 where !webhook.isHittable { app.swipeUp() }
+    waitForArrival(webhook)
+    webhook.tap()
+    let copyWebhook = app.buttons["routine-copy-webhook-url"]
+    for _ in 0..<4 where !copyWebhook.isHittable { app.swipeUp() }
+    waitForArrival(copyWebhook)
+    XCTAssertTrue(app.staticTexts["Waiting for first delivery"].exists)
+    copyWebhook.tap()
+    let copiedWebhook = expectation(
+      for: NSPredicate(format: "label == %@", "Webhook URL copied"), evaluatedWith: copyWebhook)
+    await fulfillment(of: [copiedWebhook], timeout: 5)
+    capture("native-routine-webhook", app)
+    app.buttons["routine-detail-done"].tap()
+    let savedRoutine = app.buttons["routine-open-routine-fixture"]
+    for _ in 0..<4 where !savedRoutine.isHittable { app.swipeUp() }
+    waitForArrival(savedRoutine)
+    savedRoutine.tap()
+    let edit = app.buttons["routine-edit-in-chat"]
+    waitForArrival(edit)
+    capture("native-routine-details", app)
+    edit.tap()
+
+    let editedDraft = expectation(for: NSPredicate(
+      format: "value CONTAINS %@ AND value CONTAINS %@", question, "Vendor replies"
+    ), evaluatedWith: input(app))
+    await fulfillment(of: [editedDraft], timeout: 10)
+    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+    let requests = try await fixture.state()["requests"] as? [[String: Any]] ?? []
+    XCTAssertFalse(requests.contains { request in
+      let method = request["method"] as? String
+      let path = request["path"] as? String ?? ""
+      return (method == "PATCH" || method == "POST") && (path.contains("/routines") || path.hasSuffix("/messages"))
+    })
+  }
+
+  func testWebhookDeliveryExplainsRejectionAndRecovers() async throws {
+    let app = try await launch(opening: "channel-research")
+    let details = app.buttons["conversation-details"]
+    waitForArrival(details)
+    details.tap()
+    XCTAssertTrue(app.buttons["profile-back"].waitForExistence(timeout: 10))
+    let webhook = app.buttons["routine-open-routine-webhook-fixture"]
+    for _ in 0..<4 where !webhook.isHittable { app.swipeUp() }
+    waitForArrival(webhook)
+    webhook.tap()
+    let copy = app.buttons["routine-copy-webhook-url"]
+    waitForArrival(copy)
+    XCTAssertTrue(app.staticTexts["Waiting for first delivery"].exists)
+    XCTAssertTrue(app.staticTexts["Send a POST from your sending app to verify delivery."].exists)
+
+    let path = "GET /api/v0/routines/routine-webhook-fixture/webhook"
+    func respond(_ delivery: [String: Any], history: [[String: Any]]) async throws {
+      try await fixture.post("/__qa/control", ["failures": [
+        path: ["status": 200, "count": 20, "body": [
+          "url": "https://hooks.example.test/api/v0/automation-hooks/fixture-private-url",
+          "mode": "url", "signingKey": NSNull(), "lastDelivery": delivery, "recentDeliveries": history,
+          "filterDescriptions": ["\"status\" equals \"failed\""],
+        ]],
+      ]])
+    }
+    let rejected: [String: Any] = [
+      "id": "receipt-rejected", "status": "failed", "failure": "invalid_json",
+      "runStatus": NSNull(), "at": "2026-12-09T13:00:03Z"]
+    try await respond(rejected, history: [rejected])
+    XCTAssertTrue(app.staticTexts["Last delivery · Invalid JSON"].waitForExistence(timeout: 10))
+    XCTAssertTrue(app.staticTexts["Run only when"].exists)
+    XCTAssertTrue(app.staticTexts["\"status\" equals \"failed\""].exists)
+    XCTAssertTrue(app.staticTexts["Send a valid JSON body or leave it empty."].exists)
+    capture("native-webhook-delivery-rejected", app)
+
+    let recovered: [String: Any] = [
+      "id": "receipt-recovered", "status": "queued", "runStatus": "completed", "at": "2026-12-09T13:00:04Z"]
+    try await respond(recovered, history: [recovered, rejected])
+    XCTAssertTrue(app.staticTexts["Last delivery · Completed"].waitForExistence(timeout: 10))
+    let history = app.staticTexts["Delivery history"].firstMatch
+    for _ in 0..<4 where !history.isHittable { app.swipeUp() }
+    waitForArrival(history)
+    history.tap()
+    XCTAssertTrue(app.staticTexts["Invalid JSON"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts["Send a valid JSON body or leave it empty."].exists)
+  }
+
   /// MapKit builds a pin's view outside the message row while the map grows to full
   /// screen; a pin with a photo once crashed there for want of the app's store.
   func testFullScreenMapWithPlacePhotosStaysOpen() async throws {

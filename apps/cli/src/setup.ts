@@ -8,6 +8,7 @@ import {
   ensureAuthenticationSecret,
   installationExists,
   parseEnvironment,
+  preserveWebhookProfiles,
   readManifest,
   replaceEnvironmentValue,
   writeFileAtomic,
@@ -548,7 +549,10 @@ const updateEnvironment = (contents: string, configuration: SetupConfiguration):
     OPENTEAM_PUBLIC_HOST: configuration.publicHost,
     OPENTEAM_PUBLIC_URL: configuration.publicUrl,
     OPENTEAM_AUTH_URL: configuration.publicUrl,
-    COMPOSE_PROFILES: configuration.composeProfiles,
+    COMPOSE_PROFILES: preserveWebhookProfiles(
+      configuration.composeProfiles,
+      parseEnvironment(contents).get("COMPOSE_PROFILES")
+    ),
   };
   let updated = contents;
   for (const key of SETUP_KEYS) updated = replaceEnvironmentValue(updated, key, values[key]);

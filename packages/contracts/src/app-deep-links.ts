@@ -10,6 +10,7 @@ export const APP_SETTINGS_ANCHORS = [
   "update-status",
   "server-update",
   "tailscale-https",
+  "webhook-delivery",
   "automatic-updates",
   "web-search-provider",
   "web-fetch-provider",

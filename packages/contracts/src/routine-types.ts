@@ -1,3 +1,5 @@
+import type { WebhookTunnelProvider } from "./tailscale";
+
 /** Public routine owner represented by the API. */
 export type RoutineOwnerKind = "bot" | "group";
 
@@ -6,14 +8,7 @@ export interface RoutineExecutionView {
   routineId: string;
   runId: string | null;
   kind: "scheduled" | "test";
-  status:
-    | "queued"
-    | "running"
-
-    | "completed"
-    | "failed"
-    | "cancelled"
-    | "skipped";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled" | "skipped";
   scheduledFor: string;
   enqueuedAt: string | null;
   startedAt: string | null;
@@ -52,21 +47,127 @@ export interface RoutineView {
   triggerPresentation: unknown;
 }
 
-export interface CreateRoutineInput {
-  name: string;
-  prompt: string;
-  schedule?: string;
-  trigger?: unknown;
-  presentation?: unknown;
-  enabled: boolean;
+export interface RoutineEmailMailbox {
+  id: string;
+  inbox: string;
+  label: string;
+  provider: "gmail" | "email";
 }
 
-export interface UpdateRoutineInput {
-  name?: string;
-  prompt?: string;
-  schedule?: string;
-  trigger?: unknown;
-  presentation?: unknown;
-  enabled?: boolean;
-  expectedRevision: number;
+export type RoutineWebhookMode = "url" | "signed";
+export type RoutineWebhookProvider = WebhookTunnelProvider;
+
+export interface RoutineWebhookAddress {
+  origin: string;
+  provider: RoutineWebhookProvider;
+}
+
+export type RoutineWebhookFailure = "invalid_json" | "body_too_large" | "routine_unavailable" | "retry_delivery";
+export type RoutineWebhookFilterReason = "field_missing" | "value_mismatch" | "no_match";
+export const ROUTINE_WEBHOOK_HISTORY_LIMIT = 20;
+
+export interface RoutineWebhookDelivery {
+  at: string;
+  status: "queued" | "duplicate" | "filtered" | "paused" | "failed";
+  runStatus: RoutineExecutionView["status"] | null;
+  failure?: RoutineWebhookFailure;
+  filterReason?: RoutineWebhookFilterReason;
+}
+
+export interface RoutineWebhookReceipt extends RoutineWebhookDelivery {
+  id: string;
+  previousCredentials: boolean;
+  executionId?: string;
+}
+
+export interface RoutineWebhookStatus {
+  provider: RoutineWebhookProvider | null;
+  mode: RoutineWebhookMode;
+  lastDelivery: RoutineWebhookDelivery | null;
+  recentDeliveries: RoutineWebhookReceipt[];
+}
+
+export interface RoutineWebhookView extends Omit<RoutineWebhookStatus, "provider"> {
+  url: string | null;
+  signingKey: string | null;
+  filterDescriptions: string[];
+}
+
+export function routineWebhookTriggers(trigger: unknown): Array<{ type: "webhook"; where?: unknown }> {
+  if (!trigger || typeof trigger !== "object") return [];
+  const value = trigger as { type?: unknown; listeners?: unknown; triggers?: unknown };
+  const listeners = Array.isArray(trigger) ? trigger :
+    value.type === "group" ? value.listeners ?? value.triggers : [trigger];
+  return Array.isArray(listeners) ? listeners.filter((item) => item?.type === "webhook") : [];
+}
+
+export const routineEmailTriggerTypes = ["email", "gmail", "agent-email"] as const;
+
+export type RoutineEmailTrigger = {
+  mailboxId: string;
+  inbox: string;
+  from?: string[];
+} & (
+  | { type: "email" }
+  | { type: "gmail"; subjectContains?: string }
+  | {
+      type: "agent-email";
+      subjectContains?: string;
+      requireAuthPass?: boolean;
+      to?: string;
+      isReply?: boolean;
+      hasAttachments?: boolean;
+    }
+);
+
+const mailboxIdPattern = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
+const emailAddressPattern = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/;
+
+export function routineEmailAddress(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const address = value.trim().toLowerCase();
+  if (address.length <= 254 && emailAddressPattern.test(address)) return address;
+}
+
+export function routineEmailSender(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const sender = value.trim().toLowerCase().replace(/^\*@/, "@");
+  if (sender.startsWith("@")) {
+    if (routineEmailAddress(`mail${sender}`)) return sender;
+    return;
+  }
+  return routineEmailAddress(sender);
+}
+
+export function isRoutineEmailTrigger(value: unknown): value is RoutineEmailTrigger {
+  if (!value || typeof value !== "object") return false;
+  const trigger = value as Partial<RoutineEmailTrigger>;
+  const validMailbox =
+    typeof trigger.mailboxId === "string" &&
+    mailboxIdPattern.test(trigger.mailboxId) &&
+    Boolean(routineEmailAddress(trigger.inbox)) &&
+    (trigger.from === undefined ||
+      (Array.isArray(trigger.from) &&
+        trigger.from.length <= 50 &&
+        trigger.from.every((sender) => Boolean(routineEmailSender(sender)))));
+  if (!validMailbox) return false;
+  if (trigger.type === "email") return true;
+  if (trigger.type !== "gmail" && trigger.type !== "agent-email") return false;
+  if (trigger.subjectContains !== undefined &&
+      (typeof trigger.subjectContains !== "string" || !trigger.subjectContains.trim() || trigger.subjectContains.length > 512)) return false;
+  if (trigger.type !== "agent-email") return true;
+  return (
+    (trigger.to === undefined || Boolean(routineEmailAddress(trigger.to))) &&
+    [trigger.requireAuthPass, trigger.isReply, trigger.hasAttachments].every((field) => field === undefined || typeof field === "boolean")
+  );
+}
+
+export function routineEmailTriggers(trigger: unknown): RoutineEmailTrigger[] {
+  if (isRoutineEmailTrigger(trigger)) return [trigger];
+  if (Array.isArray(trigger)) return trigger.filter(isRoutineEmailTrigger);
+  if (!trigger || typeof trigger !== "object") return [];
+  const value = trigger as { type?: unknown; listeners?: unknown };
+  return value.type === "group" && Array.isArray(value.listeners)
+    ? value.listeners.filter(isRoutineEmailTrigger)
+    : [];
 }

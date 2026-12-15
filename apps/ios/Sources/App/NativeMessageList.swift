@@ -116,7 +116,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
   private var lastFooterHeight: CGFloat?
   private var layoutRows: [String: CGRect] = [:]
   private var layoutStart: (offset: CGFloat, rows: [String: CGRect])?
-  private var prefetched = Set<String>()
+  private var prefetchedVersions: [String: Int] = [:]
   private var prefetchedRange: ClosedRange<Int>?
   private var followingResize = false
   private var resizePinnedOffset: CGPoint?
@@ -137,10 +137,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
   private var glideApplied: CGFloat = 0
   private var glideTime: CFTimeInterval = 0
   private var outgoingArrival = false
-  private var glideDuration: CFTimeInterval?
-  private var glideElapsed: CFTimeInterval = 0
-  private var glideOrigin: CGFloat = 0
-  private var glidePreviousTarget: CGFloat?
+  private var sendMotion: SendScrollMotion?
   #if DEBUG
   private var glideStartTime: CFTimeInterval = 0
   private let recordsMotion = ProcessInfo.processInfo.arguments.contains("--trace-chat-layout")
@@ -281,7 +278,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
     let old = items
     let changed = Set(values.filter { old[$0.id]?.version != $0.version }.map(\.id))
     let oldVisible = displayedIDs
-    let visibleAnchorID = positioned ? captureAnchor()?.id : nil
+    let visibleAnchorID = positioned && !following ? captureAnchor()?.id : nil
     items = Dictionary(uniqueKeysWithValues: values.map { ($0.id, $0) })
     if let request, request.token != lastRequest {
       lastRequest = request.token
@@ -301,7 +298,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
       pendingRequest = resolved
     }
     let previousIDs = orderedIDs
-    if positioned, values.contains(where: { $0.outgoingArrival && !previousIDs.contains($0.id) }) {
+    if positioned, values.contains(where: { $0.outgoingArrival && old[$0.id] == nil }) {
       outgoingArrival = true
     }
     // Any drag stops following, including one that ends a few points above
@@ -310,14 +307,14 @@ struct NativeMessageList: UIViewControllerRepresentable {
     if positioned, pendingRequest == nil, !following, !table.isDragging, !table.isDecelerating,
       !scrollingToTarget, items["later"] == nil,
       windowStart + displayedIDs.count == previousIDs.count,
-      let latest = Self.latestMessageID(ids), !previousIDs.contains(latest),
+      let latest = Self.latestMessageID(ids), old[latest] == nil,
       bottomOffset.y - table.contentOffset.y <= Self.arrivalFollowDistance
     {
       following = true
       readingAnchor = nil
     }
     orderedIDs = ids
-    prefetchedRange = nil
+    if !changed.isEmpty || previousIDs != ids { prefetchedRange = nil }
     if !positioned {
       centerWindow(on: initialTarget)
     } else if let request = pendingRequest {
@@ -413,8 +410,11 @@ struct NativeMessageList: UIViewControllerRepresentable {
     let preservesScrollingAnchor = next != displayedIDs && !following
       && anchor.map { next.contains($0.id) } == true
     let arrival = pendingArrival
-    let resize = pendingResize && next == displayedIDs && !UIAccessibility.isReduceMotionEnabled
-      && !table.isDragging && !table.isDecelerating
+    // A fast acknowledgement reconfigures the just-inserted user cell. The
+    // resize animation pins the table at its final bottom, so never let it
+    // take over a live glide. The glide already follows changes in height.
+    let resize = pendingResize && glideLink == nil && next == displayedIDs
+      && !UIAccessibility.isReduceMotionEnabled && !table.isDragging && !table.isDecelerating
     pendingArrival = false
     pendingResize = false
     displayedIDs = next
@@ -541,9 +541,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // Only advance in the user's direction. A short-message viewport can span
     // both overlap thresholds after a shift; reacting to both would oscillate
     // between windows and prevent the user reaching older messages.
-    if dragDirection > 0, (paths.map(\.row).min() ?? 0) < 16, windowStart > 0 {
+    if dragDirection > 0, (paths.lazy.map(\.row).min() ?? 0) < 16, windowStart > 0 {
       windowStart = max(0, windowStart - windowSize / 2)
-    } else if dragDirection < 0, (paths.map(\.row).max() ?? 0) > displayedIDs.count - 17,
+    } else if dragDirection < 0, (paths.lazy.map(\.row).max() ?? 0) > displayedIDs.count - 17,
       windowStart + displayedIDs.count < orderedIDs.count {
       windowStart = min(max(0, orderedIDs.count - windowSize), windowStart + windowSize / 2)
     }
@@ -575,7 +575,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
     }
     if let start, positioned, !following, !scrollingToTarget { preserveVisibleRows(from: start) }
     absorbMeasurementAbove()
-    prefetchNearbyRows()
+    let visiblePaths = table.indexPathsForVisibleRows ?? []
+    prefetchNearbyRows(visiblePaths)
     let previousBottom = max(-table.adjustedContentInset.top,
       lastContent.height - lastBounds.height + table.adjustedContentInset.bottom)
     let footerHeight = source.indexPath(for: "bottom")
@@ -587,11 +588,6 @@ struct NativeMessageList: UIViewControllerRepresentable {
     lastFooterHeight = footerHeight
     let viewportResized = table.bounds.size != lastBounds
     let viewportChange = table.bounds.height - lastBounds.height
-    for path in table.indexPathsForVisibleRows ?? [] {
-      if let id = source.itemIdentifier(for: path), let cell = table.cellForRow(at: path) {
-        measuredHeights[id] = cell.bounds.height
-      }
-    }
     let resized = table.bounds.size != lastBounds || table.contentSize != lastContent
     let previousContentHeight = lastContent.height
     let contentGrew = table.contentSize.height > lastContent.height + 0.5
@@ -708,22 +704,26 @@ struct NativeMessageList: UIViewControllerRepresentable {
     if positioned { reportScroll() }
   }
 
-  private func prefetchNearbyRows() {
-    guard let paths = table.indexPathsForVisibleRows, let first = paths.map(\.row).min(),
-      let last = paths.map(\.row).max(), !orderedIDs.isEmpty else { return }
+  private func prefetchNearbyRows(_ paths: [IndexPath]) {
+    guard let first = paths.lazy.map(\.row).min(), let last = paths.lazy.map(\.row).max(),
+      !orderedIDs.isEmpty else { return }
     let lower = max(0, windowStart + first - 12)
     let upper = min(orderedIDs.count - 1, windowStart + last + 12)
     guard lower <= upper, prefetchedRange != lower...upper else { return }
+    // During a swipe only the entering edge needs work. An item or ordering
+    // change clears the range in update(), so changed versions are revisited.
+    let previous = prefetchedRange
     prefetchedRange = lower...upper
-    // Farthest first: the most recent requests are measured first.
     let visible = (windowStart + first)...(windowStart + last)
-    let indices = (lower...upper).sorted {
+    // Farthest first: the most recent requests are measured first.
+    let indices = (lower...upper).filter { previous?.contains($0) != true }.sorted {
       max(visible.lowerBound - $0, $0 - visible.upperBound) > max(visible.lowerBound - $1, $1 - visible.upperBound)
     }
     for index in indices {
       let id = orderedIDs[index]
       guard let item = items[id], let prefetch = item.prefetch,
-        prefetched.insert(id + ":" + String(item.version)).inserted else { continue }
+        prefetchedVersions[id] != item.version else { continue }
+      prefetchedVersions[id] = item.version
       prefetch()
     }
   }
@@ -732,7 +732,10 @@ struct NativeMessageList: UIViewControllerRepresentable {
   private func recordLayoutRows() {
     var rows: [String: CGRect] = [:]
     for path in table.indexPathsForVisibleRows ?? [] {
-      if let id = source.itemIdentifier(for: path) { rows[id] = table.rectForRow(at: path) }
+      guard let id = source.itemIdentifier(for: path) else { continue }
+      let frame = table.rectForRow(at: path)
+      rows[id] = frame
+      measuredHeights[id] = frame.height
     }
     layoutRows = rows
   }
@@ -818,6 +821,13 @@ struct NativeMessageList: UIViewControllerRepresentable {
     guard let item = items.values.first(where: { $0.scrollID == request.id }),
       source.indexPath(for: item.id) != nil, !updating else { return }
     pendingRequest = nil
+    // The send snapshot can finish after the reader has started dragging.
+    // Starting a glide here would cancel on its first frame but leave following
+    // enabled, so a later delivery update would pull the reader back down.
+    if request.id == "bottom", table.isDragging {
+      outgoingArrival = false
+      return
+    }
     following = request.id == "bottom"
     highlightTarget = request.id == "bottom" ? nil : request.id
     if highlightTarget == nil { clearHighlight() }
@@ -890,9 +900,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
     }
   }
   private func glideToBottom() {
-    let duration: CFTimeInterval? = outgoingArrival ? 0.35 : nil
+    let sending = outgoingArrival
     outgoingArrival = false
-    glide(to: { [weak self] in self?.bottomOffset.y }, duration: duration)
+    glide(to: { [weak self] in self?.bottomOffset.y }, sending: sending)
   }
   private enum Glide {
     /// Critically damped (no overshoot), like iMessage's scroll to the latest
@@ -910,14 +920,15 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// of stopped short of. Unlike animating the layer, UITableView mounts the
   /// rows passed on the way. A running glide keeps its position and velocity
   /// and only adopts the new target. A drag cancels it immediately.
-  private func glide(to target: @escaping () -> CGFloat?, duration: CFTimeInterval? = nil) {
+  private func glide(to target: @escaping () -> CGFloat?, sending: Bool = false) {
     glideTarget = target
     if glideLink != nil {
-      if let duration {
-        glideDuration = duration
-        glideElapsed = 0
-        glideOrigin = table.contentOffset.y
-        glidePreviousTarget = target()
+      if sending, let destination = target() {
+        // A new send starts at the restored anchor, including any correction
+        // made by the last snapshot.
+        glideApplied = table.contentOffset.y
+        glideOffset = glideApplied
+        sendMotion = SendScrollMotion(from: glideApplied, to: destination)
       }
       return
     }
@@ -925,7 +936,11 @@ struct NativeMessageList: UIViewControllerRepresentable {
     stopFooterFollow()
     guard var destination = target() else { return }
     var start = table.contentOffset.y
-    let reach = visibleHeight * Glide.reach
+    // A multiline draft may still cover most of the history on the first
+    // layout. Allow for the space the composer will release before treating
+    // an ordinary send as a distant jump.
+    let sendHeight = sending ? (table.window?.bounds.height ?? 0) / 2 : 0
+    let reach = max(visibleHeight, sendHeight) * Glide.reach
     if abs(destination - start) > reach {
       // A distant destination: start a screen away from it instead of racing
       // through (or rendering) everything in between. Telegram and Messages
@@ -937,10 +952,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
       positioning = false
       destination = target() ?? destination
     }
-    glideDuration = duration
-    glideElapsed = 0
-    glideOrigin = start
-    glidePreviousTarget = destination
+    sendMotion = sending ? SendScrollMotion(from: start, to: destination) : nil
     glideOffset = start
     glideApplied = table.contentOffset.y
     glideVelocity = Glide.launch * Glide.omega * (destination - start)
@@ -958,6 +970,12 @@ struct NativeMessageList: UIViewControllerRepresentable {
   }
   @objc private func stepGlide(_ link: CADisplayLink) {
     guard !table.isDragging, let target = glideTarget() else { stopGlide(); return }
+    // Snapshot completion restores the captured anchor. Advancing between
+    // capture and restoration would play that movement backwards on completion.
+    if updating && following {
+      glideTime = link.targetTimestamp
+      return
+    }
     // Advance at most one 60 Hz frame per displayed frame. After a stall (the
     // first frame often follows mounting a new history window) the curve
     // resumes where it was instead of covering the stall's distance at once.
@@ -969,26 +987,14 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // reconfigured mid-glide (a delivery acknowledgement).
     let shift = table.contentOffset.y - glideApplied
     if abs(shift) > 0.01 { glideOffset += shift }
-    if glideDuration != nil, let previous = glidePreviousTarget, abs(target - previous) > 0.5 {
-      // Incoming content or a media resize changes the destination mid-send.
-      // Continue with the retargetable spring at the current position/velocity;
-      // applying the old elapsed percentage to the added height would jump.
-      glideDuration = nil
-    }
-    glidePreviousTarget = target
     var next: CGFloat
     let settled: Bool
-    if let duration = glideDuration {
-      // GrokBot's outgoing rows follow a 300 ms ease-in/out. Keep advancing the
-      // real offset so cells mount during motion, and re-read the target as they size.
-      glideOrigin += shift
-      glideElapsed += Double(dt)
-      let t = CGFloat(min(1, glideElapsed / duration))
-      let eased = t * t * (3 - 2 * t)
-      next = glideOrigin + (target - glideOrigin) * eased
-      glideVelocity = (target - glideOrigin) * 6 * t * (1 - t) / CGFloat(duration)
-      settled = t >= 1
+    if let sample = sendMotion?.step(dt: dt, target: target, shift: shift) {
+      next = sample.offset
+      glideVelocity = sample.velocity
+      settled = sample.settled
     } else {
+      sendMotion = nil
       let error = glideOffset - target
       let omega = Glide.omega
       let decay = exp(-omega * dt)
@@ -1018,7 +1024,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
     link.invalidate()
     glideLink = nil
     glideVelocity = 0
-    glideDuration = nil
+    sendMotion = nil
     glideTarget = { nil }
     scrollingToTarget = false
     #if DEBUG
@@ -1108,6 +1114,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // onDrag dismissal can post keyboardWillHide before this callback, so the
     // dismissal flag is consumed when the scroll ends rather than reset here.
     highlightTarget = nil
+    if pendingRequest?.id == "bottom" { pendingRequest = nil }
+    outgoingArrival = false
     followingAtDragStart = following
     following = false
     scrollingToTarget = false
@@ -1204,8 +1212,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
   }
   private func loadAdjacentPageIfNeeded() {
     guard positioned, !updating, !positioning, !scrollingToTarget,
-      let paths = table.indexPathsForVisibleRows,
-      let first = paths.map(\.row).min(), let last = paths.map(\.row).max() else { return }
+      earlierPage != nil || laterPage != nil, let paths = table.indexPathsForVisibleRows,
+      let first = paths.lazy.map(\.row).min(), let last = paths.lazy.map(\.row).max() else { return }
     let direction = pageTrigger.update(firstVisible: windowStart + first,
       lastVisible: windowStart + last, count: orderedIDs.count,
       direction: Double(dragDirection), earlier: earlierPage, later: laterPage)

@@ -24,11 +24,17 @@ export type MailEvent = {
   channel: string;
   actor: string;
   authenticatedUser: boolean;
+  recipients: string[];
+  isReply: boolean;
+  hasAttachments: boolean;
+  messageId: string;
+  threadId: string;
+  subject: string;
 };
 export type SearchMode = "hybrid" | "keyword" | "semantic";
 
 const EVENT_LIMIT = 50;
-const EVENT_HEADERS = ["authentication-results", "auto-submitted", "list-id"];
+const EVENT_HEADERS = ["authentication-results", "auto-submitted", "list-id", "delivered-to", "x-original-to"];
 const THREAD_HEADERS = ["message-id", "in-reply-to", "references"];
 const TEXT_ATTACHMENT = /^(text\/|application\/(json|xml|csv|ics|x-yaml|yaml))|\+json$|\+xml$/i;
 const ATTACHMENT_TEXT_LIMIT = 32 * 1024;
@@ -575,11 +581,8 @@ export class Mailbox {
     throw new Error("No writable folder for saving attachments on this computer");
   }
 
-  /**
-   * New INBOX arrivals since the cursor. The first poll, a different mailbox, or a
-   * UIDVALIDITY change only records the current position: existing mail never fires.
-   */
-  poll(cursor: Partial<Cursor> | null): Promise<{ events: MailEvent[]; cursor: Cursor }> {
+  /** New INBOX arrivals since the cursor, with a bounded fetch per poll. */
+  poll(cursor: Partial<Cursor> | null, since?: string): Promise<{ events: MailEvent[]; cursor: Cursor }> {
     return this.session(async (client) => {
       const status = await client.status("INBOX", { uidNext: true, uidValidity: true });
       if (!status) throw new Error("The mailbox has no INBOX");
@@ -588,39 +591,44 @@ export class Mailbox {
         uidValidity: String(status.uidValidity),
         uidNext: Number(status.uidNext),
       };
-      if (
-        !cursor ||
-        cursor.mailbox !== current.mailbox ||
-        cursor.uidValidity !== current.uidValidity ||
-        typeof cursor.uidNext !== "number"
-      )
-        return { events: [], cursor: current };
-      if (current.uidNext <= cursor.uidNext)
-        return { events: [], cursor: { ...current, uidNext: cursor.uidNext } };
-      const start = cursor.uidNext;
+      const cutoff = Date.parse(since ?? "");
+      const start = cursor?.mailbox === current.mailbox && cursor.uidValidity === current.uidValidity &&
+        typeof cursor.uidNext === "number" && Number.isSafeInteger(cursor.uidNext) && cursor.uidNext > 0
+        ? cursor.uidNext : undefined;
+      if (start === undefined && !Number.isFinite(cutoff)) return { events: [], cursor: current };
+      if (start !== undefined && current.uidNext <= start)
+        return { events: [], cursor: { ...current, uidNext: start } };
+
       const messages: FetchMessageObject[] = [];
       await this.inFolder(client, "INBOX", async () => {
-        for await (const message of client.fetch(
-          `${start}:*`,
-          {
-            uid: true,
-            envelope: true,
-            internalDate: true,
-            threadId: true,
-            headers: [...EVENT_HEADERS, ...THREAD_HEADERS],
-            bodyStructure: true,
-          },
-          { uid: true }
-        ))
-          if (message.uid >= start) messages.push(message);
+        // IMAP SINCE compares calendar dates, so include a day of overlap and
+        // enforce the precise INTERNALDATE threshold before emitting.
+        const search = start === undefined
+          ? { since: new Date(cutoff - 86_400_000) }
+          : { uid: `${start}:${current.uidNext - 1}` };
+        const matched = await client.search(search, { uid: true });
+        const uids = (matched || []).filter((uid) => uid < current.uidNext && uid >= (start ?? 1))
+          .sort((left, right) => left - right);
+        const more = uids.length > EVENT_LIMIT;
+        const selected = uids.slice(0, EVENT_LIMIT);
+        if (!selected.length) return;
+        for await (const message of client.fetch(selected, {
+          uid: true,
+          envelope: true,
+          internalDate: true,
+          threadId: true,
+          headers: [...EVENT_HEADERS, ...THREAD_HEADERS],
+          bodyStructure: true,
+        }, { uid: true })) messages.push(message);
+        // A UID can vanish after SEARCH. Advance past the selected IDs even
+        // when FETCH returns fewer messages.
+        current.uidNext = more ? selected[selected.length - 1]! + 1 : current.uidNext;
       });
       messages.sort((a, b) => a.uid - b.uid);
       const events: MailEvent[] = [];
-      let next = start;
-      for (const message of messages.slice(0, EVENT_LIMIT)) {
-        next = message.uid + 1;
+      for (const message of messages) {
+        if (Number.isFinite(cutoff) && !(new Date(message.internalDate ?? 0).getTime() >= cutoff)) continue;
         const from = address(message.envelope?.from)[0] ?? "";
-        // The Bot's own sends to itself never wake routines (mail loops).
         if (from === this.settings.address) continue;
         const members = await this.threadMembers(client, {
           ref: { key: "INBOX", uid: message.uid },
@@ -628,8 +636,7 @@ export class Mailbox {
         });
         events.push(this.event(message, current.uidValidity, from, this.threadId(members)));
       }
-      if (messages.length <= EVENT_LIMIT) next = Math.max(next, current.uidNext);
-      return { events, cursor: { ...current, uidNext: next } };
+      return { events, cursor: current };
     });
   }
 
@@ -672,6 +679,17 @@ export class Mailbox {
       channel: this.settings.address,
       actor: from,
       authenticatedUser: authenticated,
+      recipients: [...new Set([
+        ...headerValues(headers, "Delivered-To"),
+        ...headerValues(headers, "X-Original-To"),
+        ...address(envelope?.to),
+        ...address(envelope?.cc),
+      ].map((recipient) => recipient.trim().replace(/^<|>$/g, "").toLowerCase()))].slice(0, 100),
+      isReply: Boolean(envelope?.inReplyTo || headerValues(headers, "In-Reply-To").length),
+      hasAttachments: attachments > 0,
+      messageId: `INBOX:${message.uid}`,
+      threadId,
+      subject: (envelope?.subject ?? "").replace(/\s+/g, " ").slice(0, 512),
     };
   }
 

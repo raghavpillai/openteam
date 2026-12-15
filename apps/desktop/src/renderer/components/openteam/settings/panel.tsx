@@ -131,12 +131,16 @@ export function SettingsPanel({
   onOpenChange,
   open,
   target,
+  onWebhookReady,
 }: {
   onOpenChange: (open: boolean) => void;
   open: boolean;
   target?: { anchor: SettingsAnchor; nonce: number } | null;
+  onWebhookReady?: () => void;
 }) {
   const [view, setView] = useState<SettingsView>("general");
+  const [serverTarget, setServerTarget] = useState<typeof target>(null);
+  const [serverHomeRequest, setServerHomeRequest] = useState(0);
   const scrollRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -147,6 +151,7 @@ export function SettingsPanel({
     if (!open || !target) return;
     const nextView = settingsViewForAnchor(target.anchor);
     setView(nextView);
+    setServerTarget(nextView === "server" ? target : null);
     void sections[nextView].preload();
 
     let frame = 0;
@@ -155,13 +160,17 @@ export function SettingsPanel({
     const revealTarget = () => {
       const row = Array.from(
         scrollRef.current?.querySelectorAll<HTMLElement>("[data-settings-anchor]") ?? []
-      ).find((candidate) => candidate.dataset.settingsAnchor?.split(" ").includes(target.anchor));
+      ).find(
+        (candidate) =>
+          !candidate.closest("[inert]") &&
+          candidate.dataset.settingsAnchor?.split(" ").includes(target.anchor)
+      );
       if (!row) {
         attempts += 1;
         if (attempts < 120) frame = window.requestAnimationFrame(revealTarget);
         return;
       }
-      row.scrollIntoView({ block: "center" });
+      if (!row.closest("[data-server-page]")) row.scrollIntoView({ block: "center" });
       row.classList.remove("settings-anchor-target");
       frame = window.requestAnimationFrame(() => row.classList.add("settings-anchor-target"));
       highlightTimer = window.setTimeout(
@@ -243,6 +252,10 @@ export function SettingsPanel({
                   key={item.id}
                   onClick={() => {
                     if (!item.available) return;
+                    if (item.id === "server") {
+                      setServerTarget(null);
+                      setServerHomeRequest((request) => request + 1);
+                    }
                     setView(item.id);
                     scrollRef.current?.scrollTo({ top: 0 });
                   }}
@@ -271,19 +284,30 @@ export function SettingsPanel({
             </Button>
           </DialogClose>
           <div
-            className="bot-scrollbar h-full overflow-y-auto px-8 pb-8 pt-8 max-[512px]:px-6"
+            className={cn(
+              "h-full",
+              view !== "server" && "bot-scrollbar overflow-y-auto px-8 pb-8 pt-8 max-[512px]:px-6"
+            )}
             ref={scrollRef}
           >
             {/* Each section enters with a short fade and rise; keyed so a switch replays it. */}
-            <div className="settings-view-enter" key={view}>
+            <div className={cn("settings-view-enter", view === "server" && "h-full")} key={view}>
               {/* Providers renders its own heading, with a breadcrumb on its Search and Fetch pages. */}
-              {view === "providers" ? null : (
+              {view === "providers" || view === "server" ? null : (
                 <SettingsHeading>
                   {navigation.find((item) => item.id === view)?.label ?? "General"}
                 </SettingsHeading>
               )}
               <Suspense fallback={<SectionSkeleton />}>
-                <ActiveSection />
+                {view === "server" ? (
+                  <sections.server.Component
+                    target={serverTarget}
+                    homeRequest={serverHomeRequest}
+                    onWebhookReady={onWebhookReady}
+                  />
+                ) : (
+                  <ActiveSection />
+                )}
               </Suspense>
             </div>
           </div>

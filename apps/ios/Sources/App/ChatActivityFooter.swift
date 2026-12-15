@@ -27,7 +27,18 @@ struct ChatActivityFooter: View {
     return mode.isBusy ? mode : .working
   }
   @State private var lastMode = RobotAvatarMode.working
-  @State private var activityText: String?
+  @State private var background = false
+  private func activityText(_ mode: RobotAvatarMode) -> String {
+    if background { return "Working in the background" }
+    switch mode {
+    case .thinking: return "Thinking…"
+    case .searching: return "Searching…"
+    case .writing, .typing: return "Writing…"
+    case .generating: return "Generating…"
+    case .sending: return "Sending…"
+    default: return "Working…"
+    }
+  }
   private var activity: ConversationActivity? {
     guard showsActivity else { return nil }
     return ConversationActivity.resolve(
@@ -39,12 +50,12 @@ struct ChatActivityFooter: View {
       let runs = store.activeRuns(channel.id)
       if let bot = store.bots.first(where: { $0.id == runs.first?.botId }) ?? store.bot(for: channel) {
         let shown = mode(bot)
-        BotActivityRow(bot: bot, mode: shown, visible: visible, text: activityText)
+        BotActivityRow(bot: bot, mode: shown, visible: visible, text: activityText(shown))
           .onChange(of: shown, initial: true) { _, value in
             if activity != nil, value.isBusy, value != .spawning { lastMode = value }
           }
       } else if activity != nil {
-        ProgressView().frame(height: 54).padding(.bottom, 12)
+        ProgressView().frame(height: 40)
       }
       Color.clear.frame(height: 11)
     }.padding(.horizontal, 16).padding(.top, 12)
@@ -53,13 +64,13 @@ struct ChatActivityFooter: View {
       // Fill the table row from its top. When the robot collapses, SwiftUI lays
       // out the animated change while the hosting cell still has the expanded
       // height and centers the shorter content in it; the cell's resize a
-      // moment later is not animated, so the robot snapped 32 points up onto
+      // moment later is not animated, so the robot snapped up onto
       // the message above. Without a minimum this never measures shorter than
       // the content, so the row's self-sized height is unchanged.
       .frame(maxHeight: .infinity, alignment: .top)
       .task(id: activity) {
         if let activity {
-          activityText = activity == .background ? "Working in the background" : nil
+          background = activity == .background
           if !visible {
             // A Bot arriving in the activity row gathers itself out of specks first.
             let arrival = Date()

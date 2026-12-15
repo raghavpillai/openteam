@@ -246,11 +246,18 @@ export const tools = (accountId: string): Tool[] => [
       type: "object",
       properties: {
         cursor: { type: ["object", "null"], description: "Cursor from the previous poll" },
+        mailboxes: { type: "object", additionalProperties: { type: "string" } },
       },
     },
     annotations: { readOnlyHint: true, destructiveHint: false },
     _meta: HOST_ONLY,
-    run: ({ mailbox }, args) => mailbox.poll((args.cursor ?? null) as Partial<Cursor> | null),
+    run: ({ mailbox, settings }, args) => {
+      const cursor = (args.cursor ?? null) as Partial<Cursor> | null;
+      if (args.mailboxes === undefined) return mailbox.poll(cursor);
+      const since = (args.mailboxes as Record<string, unknown>)[settings.address];
+      if (typeof since !== "string") return Promise.resolve({ events: [], cursor });
+      return mailbox.poll(cursor, since);
+    },
   },
 ];
 

@@ -113,6 +113,9 @@ const DesktopDialogs = lazy(() =>
 const Inspector = lazy(() =>
   import("./components/openteam/inspector").then((module) => ({ default: module.Inspector }))
 );
+const RoutineDialog = lazy(() =>
+  import("./components/openteam/routine-panel").then((module) => ({ default: module.RoutineDialog }))
+);
 const NewBotDialog = lazy(() =>
   import("./components/openteam/new-bot-dialog").then((module) => ({
     default: module.NewBotDialog,
@@ -255,8 +258,14 @@ export default function App() {
   const [routineOpenTarget, setRoutineOpenTarget] = useState<{
     channelId: string;
     routineId: string;
-    nonce: number;
+    trigger: HTMLElement;
   } | null>(null);
+  const returnToWebhookRoutine = useRef<NonNullable<typeof routineOpenTarget> | null>(null);
+  const [routineSectionTarget, setRoutineSectionTarget] = useState<{ channelId: string; nonce: number } | null>(null);
+  useEffect(() => {
+    setRoutineOpenTarget((current) => current?.channelId === selectedId ? current : null);
+    setRoutineSectionTarget((current) => current?.channelId === selectedId ? current : null);
+  }, [selectedId]);
   const [transferredDraft, setTransferredDraft] = useState<{
     channelId: string | null;
     draft: PromptDraft;
@@ -285,8 +294,14 @@ export default function App() {
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null);
   const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("summary");
-  // A routine opened from bot settings returns there, not to the details summary.
-  const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
+  const showRoutineSection = useCallback((channelId: string) => {
+    setInspectorMode("summary");
+    setDetailsOpen(true);
+    setRoutineSectionTarget((current) => ({ channelId, nonce: (current?.nonce ?? 0) + 1 }));
+  }, []);
+  const clearRoutineSectionTarget = useCallback((nonce: number) => {
+    setRoutineSectionTarget((current) => current?.nonce === nonce ? null : current);
+  }, []);
   const [enabledScreenIds, setEnabledScreenIds] = useState<ReadonlySet<string>>(() => new Set());
   const [computerHandoff, setComputerHandoff] = useState<ComputerHandoffOpenDetail | null>(null);
   const [a2aExchange, setA2AExchange] = useState<A2AExchangeState | null>(null);
@@ -458,10 +473,15 @@ export default function App() {
         setPluginTarget({ pluginId: target.pluginId });
         setPluginsOpen(true);
       }
+      if (target?.kind === "routines" && selectedId) {
+        const channel = index.channelById.get(selectedId);
+        if (channel?.kind !== "bot_dm" && channel?.kind !== "group") return;
+        showRoutineSection(selectedId);
+      }
     };
     window.addEventListener(OPENTEAM_DEEP_LINK_EVENT, handleDeepLink);
     return () => window.removeEventListener(OPENTEAM_DEEP_LINK_EVENT, handleDeepLink);
-  }, []);
+  }, [index.channelById, selectedId, showRoutineSection]);
   const openDesktopNotification = useCallback((target: DesktopNotificationTarget) => {
     const { channelId } = target;
     invalidateSearchNavigation([selectedId, searchMessageTarget?.channelId, channelId], channelId);
@@ -824,6 +844,18 @@ export default function App() {
     setSettingsOpen(true);
   }, []);
   const openSettings = useCallback(() => openSettingsTarget(null), [openSettingsTarget]);
+  const openWebhookDelivery = useCallback((routine: NonNullable<typeof routineOpenTarget>) => {
+    returnToWebhookRoutine.current = routine;
+    setRoutineOpenTarget(null);
+    openSettingsTarget("webhook-delivery");
+  }, [openSettingsTarget]);
+  const changeSettingsOpen = useCallback((open: boolean) => {
+    setSettingsOpen(open);
+    if (!open && returnToWebhookRoutine.current) {
+      setRoutineOpenTarget(returnToWebhookRoutine.current);
+      returnToWebhookRoutine.current = null;
+    }
+  }, []);
   useEffect(
     () =>
       window.openteam?.onMenuAction?.((action) => {
@@ -981,15 +1013,15 @@ export default function App() {
           (channelId) =>
             [
               channelId,
-              (routineId: string) => {
-                setRoutineOpenTarget({ channelId, routineId, nonce: Date.now() });
-                setInspectorMode("routine");
-                setDetailsOpen(true);
+              (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => {
+                const target = { channelId, routineId, trigger };
+                if (connectWebhook) openWebhookDelivery(target);
+                else setRoutineOpenTarget(target);
               },
             ] as const
         )
       ),
-    [warmIds]
+    [openWebhookDelivery, warmIds]
   );
 
   const updateInspectorWidth = (width: number) => {
@@ -1255,6 +1287,10 @@ export default function App() {
       }
       if (!result.channelId) return;
       selectSidebarChannel(result.channelId);
+      if (result.kind === "routine") {
+        showRoutineSection(result.channelId);
+        return;
+      }
       if (result.messageId) {
         const nonce = ++searchLoadNonce.current;
         const startedAt = performance.now();
@@ -1284,7 +1320,7 @@ export default function App() {
           .catch(() => undefined);
       }
     },
-    [ensureMessageLoaded, selectSidebarChannel]
+    [ensureMessageLoaded, selectSidebarChannel, showRoutineSection]
   );
 
   if (!snapshot) {
@@ -1379,11 +1415,10 @@ export default function App() {
                 inspectorMode={inspectorMode}
                 onDetailsOpenChange={(open) => {
                   if (open) setInspectorMode("summary");
+                  else setRoutineSectionTarget(null);
                   setDetailsOpen(open);
                 }}
-                onShowSummary={() =>
-                  setInspectorMode(inspectorMode === "routine" ? routineReturnMode : "summary")
-                }
+                onShowSummary={() => setInspectorMode("summary")}
                 onShowSettings={() => setInspectorMode("settings")}
                 exchange={
                   a2aExchange && a2aExchangeChannel
@@ -1658,21 +1693,24 @@ export default function App() {
                             mode={inspectorMode}
                             onEnableScreen={enableScreen}
                             onFinishComputerHandoff={() => setComputerHandoff(null)}
-                            onModeChange={(mode) => {
-                              if (mode === "routine")
-                                setRoutineReturnMode(inspectorMode === "settings" ? "settings" : "summary");
-                              setInspectorMode(mode);
-                            }}
+                            onModeChange={setInspectorMode}
                             onOpenTeam={openInspectorBot}
                             onRetryBot={retryInspectorBot}
                             onSetGroupAvatar={setChannelAvatar}
                             onSetMembers={setChannelMembers}
                             onUpdateGroupProfile={updateGroupProfile}
-                            routineOpenRequest={
-                              routineOpenTarget?.channelId === selected.id
-                                ? routineOpenTarget
-                                : null
+                            onOpenRoutine={(routineId, trigger) =>
+                              setRoutineOpenTarget({ channelId: selected.id, routineId, trigger })
                             }
+                            focusRoutinesRequest={routineSectionTarget?.channelId === selected.id ? routineSectionTarget.nonce : undefined}
+                            onRoutineSectionFocused={clearRoutineSectionTarget}
+                            onDraftRoutinePrompt={(content) => {
+                              setTransferredDraft({
+                                channelId: selected.id,
+                                draft: { id: crypto.randomUUID(), content, attachments: [] },
+                              });
+                              if (detailsOverlay) setDetailsOpen(false);
+                            }}
                             onUpdateBot={updateInspectorBot}
                             onBotAction={handleStandardBotRowAction}
                           />
@@ -1699,6 +1737,25 @@ export default function App() {
             </AttachmentComposerProvider>
             </AttachmentStageChannel>
           </section>
+
+          {routineOpenTarget && selected?.id === routineOpenTarget.channelId && (
+            <Suspense fallback={null}>
+              <RoutineDialog
+                key={routineOpenTarget.routineId}
+                routineId={routineOpenTarget.routineId}
+                trigger={routineOpenTarget.trigger}
+                onClose={() => setRoutineOpenTarget(null)}
+                onConnectWebhook={() => openWebhookDelivery(routineOpenTarget)}
+                onEdit={(content) => {
+                  setTransferredDraft({
+                    channelId: routineOpenTarget.channelId,
+                    draft: { id: crypto.randomUUID(), content, attachments: [] },
+                  });
+                  if (detailsOverlay) setDetailsOpen(false);
+                }}
+              />
+            </Suspense>
+          )}
 
           {newBotPicker && (
             <Suspense fallback={null}>
@@ -1740,9 +1797,10 @@ export default function App() {
             <Suspense fallback={null}>
               <SidebarBotOrderContext.Provider value={sidebarBotOrder}>
                 <SettingsPanel
-                  onOpenChange={setSettingsOpen}
+                  onOpenChange={changeSettingsOpen}
                   open={settingsOpen}
                   target={settingsTarget}
+                  onWebhookReady={() => { if (returnToWebhookRoutine.current) changeSettingsOpen(false); }}
                 />
               </SidebarBotOrderContext.Provider>
             </Suspense>

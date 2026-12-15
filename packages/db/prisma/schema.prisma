@@ -461,6 +461,9 @@ model Routine {
   pendingNotices  Json                @default("[]")
   raisedNotices   Json                @default("[]")
   runLedger       Json                @default("[]")
+  webhookKeyVersion String?           @db.Uuid
+  webhookSigned   Boolean             @default(false)
+  webhookDeliveries Json              @default("[]")
   revisions       RoutineRevision[]
   executions      RoutineExecution[]
   createdAt       DateTime            @default(now())
@@ -1252,24 +1255,10 @@ model WebToolProvider {
   @@id([tool, provider])
 }
 
-model AutomationWebhook {
-  externalAppKey String? @unique
-  id String @id @default(uuid()) @db.Uuid
-  source String
-  ownerKind String
-  ownerId String @db.Uuid
-  configuration Json @default("{}")
-  signingSecret String
-  apiToken String?
-  callbackUrl String
-  enabled Boolean @default(true)
-  status String @default("pending")
-  remoteId String?
-  expiresAt DateTime?
-  statusMessage String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  @@index([ownerKind,ownerId])
+model RoutineWebhookSettings {
+  id String @id
+  origin String
+  provider String
 }
 
 // Single deployment owner's registered physical computers. Offline devices stay listed.

@@ -49,6 +49,7 @@ import {
 import { modelCommand } from "./model-command";
 import { notificationsCommand } from "./notifications";
 import { tailscaleCommand } from "./tailscale-command";
+import { webhookTunnelCommand } from "./webhook-tunnels";
 import { setupCommand } from "./setup";
 
 const main = async (): Promise<void> => {
@@ -69,6 +70,11 @@ const main = async (): Promise<void> => {
   }
   const runner = new SystemCommandRunner();
   switch (options.command) {
+    case "webhooks-enable":
+    case "webhooks-status":
+    case "webhooks-disable":
+      await webhookTunnelCommand(paths, options, runner);
+      break;
     case "tailscale-enable":
     case "tailscale-status":
     case "tailscale-disable":

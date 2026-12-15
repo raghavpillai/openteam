@@ -1,4 +1,5 @@
 import { describeTrigger } from "@openteam/contracts/reference-main-parsers";
+import { activeRoutineTrigger } from "./automation-trigger";
 
 /** A routine as the prompt sees it: its saved definition plus the run ledger. */
 interface RoutineStatusSource {
@@ -44,15 +45,15 @@ const summarizeLastRun = (runs: readonly LedgerRun[], timeZone: string): string 
 
 /** The definition half of a routine's line in the <automation_status> reminder. */
 export const routineDefinitionLine = (routine: RoutineStatusSource): string => {
-  const trigger = routine.trigger as { type?: unknown } | null;
+  const trigger = activeRoutineTrigger(routine.trigger);
   let described: string;
   try {
-    described = describeTrigger(trigger as never);
+    described = trigger ? describeTrigger(trigger) : "Unavailable event trigger";
   } catch {
     described = routine.scheduleText;
   }
   const raw = trigger?.type === "cron" ? ` (${routine.scheduleText})` : "";
-  return `- ${routine.name} [${routine.enabled ? "enabled" : "paused"}]: ${described}${raw}; folder ${routine.slug}`;
+  return `- ${routine.name} [${routine.enabled && trigger ? "enabled" : "paused"}]: ${described}${raw}; folder ${routine.slug}`;
 };
 
 const AUTOMATION_STATUS_HEADER =

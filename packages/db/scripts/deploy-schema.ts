@@ -34,6 +34,23 @@ DO $$
 DECLARE
   memory_namespace_changed boolean := false;
 BEGIN
+  IF to_regclass('"RoutineWebhookSettings"') IS NOT NULL THEN
+    DELETE FROM "RoutineWebhookSettings" WHERE "provider" = 'existing';
+  END IF;
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+      AND table_name = 'Routine' AND column_name = 'webhookReceivedAt') THEN
+    ALTER TABLE "Routine" ADD COLUMN IF NOT EXISTS "webhookDeliveries" jsonb NOT NULL DEFAULT '[]'::jsonb;
+    UPDATE "Routine" AS routine SET "webhookDeliveries" = jsonb_build_array(jsonb_strip_nulls(jsonb_build_object(
+      'id', gen_random_uuid(),
+      'at', to_char("webhookReceivedAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'version', "webhookKeyVersion",
+      'status', "webhookDeliveryStatus",
+      'failure', to_jsonb(routine)->>'webhookFailure',
+      'executionId', "webhookExecutionId"
+    ))) WHERE "webhookReceivedAt" IS NOT NULL AND "webhookDeliveryStatus" IS NOT NULL AND "webhookDeliveries" = '[]';
+    ALTER TABLE "Routine" DROP COLUMN "webhookReceivedAt", DROP COLUMN "webhookDeliveryStatus",
+      DROP COLUMN IF EXISTS "webhookFailure", DROP COLUMN "webhookExecutionId";
+  END IF;
   IF to_regclass('"MemoryFact"') IS NOT NULL THEN
     -- UUID values are case-insensitive, but namespace text was not. Preserve
     -- existing facts and history when converging legacy UUID spellings.
@@ -152,6 +169,8 @@ END $$;
 DROP TYPE IF EXISTS "InboxDeliveryMode";
 -- Auto-review's settings and Allow / Ask first rules.
 DROP TABLE IF EXISTS "AutoReviewSettings";
+-- Routines have their own webhook credentials. Retire shared callback registrations and secrets.
+DROP TABLE IF EXISTS "AutomationWebhook";
 `;
 
 const retireUnusedStorage = async () => {

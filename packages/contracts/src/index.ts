@@ -1183,7 +1183,7 @@ export const UpdateMemoryToolInput = Schema.Struct({
 export type UpdateMemoryToolInput = typeof UpdateMemoryToolInput.Type;
 
 export const UpdateRoutineToolInput = Schema.Struct({
-  action: Schema.Literal("create", "get", "update", "pause", "resume", "delete"),
+  action: Schema.Literal("create", "get", "update", "pause", "resume", "delete", "mailboxes"),
   id: optionalText,
   name: optionalText,
   prompt: optionalText,

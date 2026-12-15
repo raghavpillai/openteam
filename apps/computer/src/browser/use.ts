@@ -247,11 +247,17 @@ export class BrowserUseSession {
   // lease for callers that intentionally share an endpoint with unrelated work.
   static async connect(endpoint: string, artifactDirectory: string, adoptExisting = true, downloadDirectory = join(homedir(), "Downloads"), lease?: { targets: Map<string, string>; selected: string | null; nextId: number }, connectTimeoutMs?: number): Promise<BrowserUseSession> {
     const driver = await outOfProcessPlaywright();
-    const browser = await driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined);
+    const attach = () => attachAfterReloads(() =>
+      driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined), endpoint);
+    // reconnect() has already revived crashed tabs and passes a lease.
+    const crashReloads = new Map<string, number>();
+    const { browser, notice } = lease ? { browser: await attach(), notice: null } : await firstAttach(attach, endpoint, crashReloads);
     const context = browser.contexts()[0];
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
     session.endpoint = endpoint;
+    session.crashReloads = crashReloads;
+    session.recoveryNotice = notice;
     session.downloads = await BrowserDownloads.create(browser, context, () => session.leasedPages(), downloadDirectory);
     if (lease) {
       session.nextViewId = lease.nextId;
@@ -1660,6 +1666,39 @@ const CRASH_LOOP_MS = 5 * 60_000;
 
 const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
 
+/** A healthy attach takes well under a second; a crashed tab holds it until it times out. */
+const ATTACH_STALL_MS = 3_000;
+
+/** When the latest reload of a crashed tab finishes, per browser. */
+const tabReloads = new Map<string, Promise<number>>();
+
+/** An attach under way while a crashed tab is reloaded completes, but that tab never answers it. Start over. */
+async function attachAfterReloads(connect: () => Promise<Browser>, endpoint: string): Promise<Browser> {
+  for (;;) {
+    const started = performance.now();
+    const browser = await connect();
+    const reloadedAt = await tabReloads.get(endpoint);
+    if (reloadedAt === undefined || reloadedAt < started) return browser;
+    void browser.close().catch(() => {});
+  }
+}
+
+/** The first attach has no earlier session to report a crash, so look for one only once it stalls. */
+async function firstAttach(attach: () => Promise<Browser>, endpoint: string, crashReloads: Map<string, number>): Promise<{ browser: Browser; notice: string | null }> {
+  const first = attach();
+  const quick = await Promise.race([first, new Promise<null>(resolve => setTimeout(() => resolve(null), ATTACH_STALL_MS))]);
+  if (quick) return { browser: quick, notice: null };
+  first.catch(() => {}); // Awaited below, after the check.
+  const notice = await reviveCrashedTabs(endpoint, [], crashReloads).catch(() => null);
+  if (notice) return { browser: await first.catch(() => attach()), notice };
+  const browser = await first;
+  // Usually the browser was only slow. Someone may also have reloaded a crashed tab by hand.
+  const answers = Promise.all(browser.contexts().flatMap(context => context.pages()).map(page => page.title())).then(() => true, () => false);
+  if (await Promise.race([answers, new Promise<boolean>(resolve => setTimeout(() => resolve(false), 5_000))])) return { browser, notice };
+  void browser.close().catch(() => {});
+  return { browser: await attach(), notice };
+}
+
 /** Reloads crashed tabs over raw CDP; a tab that crashes again soon after a reload is closed instead. */
 async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads: Map<string, number>): Promise<string | null> {
   const http = endpoint.replace(/^ws(s?):/, "http$1:").replace(/\/devtools\/browser\/.*$/, "");
@@ -1686,21 +1725,25 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
         closed.push(targetInfo.url);
         continue;
       }
-      const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
-      await cdp.call("Page.reload", {}, sessionId);
-      // Like browser_navigate, wait (bounded) until the new document is parsed, so
-      // the next call attaches to a page rather than one still building its frames.
-      // The crashed renderer never answers Page.enable, so poll the new one instead.
-      for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
-        const state = await Promise.race([
-          cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
-            .then(reply => reply.result?.value, () => undefined),
-          new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
-        ]);
-        if (state === "interactive" || state === "complete") break;
-        await new Promise(resolve => setTimeout(resolve, 200));
-      }
-      await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+      const reload = (async () => {
+        const { sessionId } = await cdp.call<{ sessionId: string }>("Target.attachToTarget", { targetId, flatten: true });
+        await cdp.call("Page.reload", {}, sessionId);
+        // Like browser_navigate, wait (bounded) until the new document is parsed, so
+        // the next call attaches to a page rather than one still building its frames.
+        // The crashed renderer never answers Page.enable, so poll the new one instead.
+        for (const deadline = Date.now() + 8_000; Date.now() < deadline;) {
+          const state = await Promise.race([
+            cdp.call<{ result?: { value?: unknown } }>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }, sessionId)
+              .then(reply => reply.result?.value, () => undefined),
+            new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
+          ]);
+          if (state === "interactive" || state === "complete") break;
+          await new Promise(resolve => setTimeout(resolve, 200));
+        }
+        await cdp.call("Target.detachFromTarget", { sessionId }).catch(() => {});
+      })();
+      tabReloads.set(endpoint, reload.then(() => performance.now(), () => performance.now()));
+      await reload;
       crashReloads.set(targetId, Date.now());
       reloaded.push(targetInfo.url);
     }

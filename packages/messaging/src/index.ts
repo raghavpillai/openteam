@@ -77,8 +77,14 @@ import { renderMemoryContextBlock } from "./memory-rendering";
 export type { BotFileTarget } from "./agent-data";
 export { AgentDataStore } from "./agent-data";
 export {
+  pluginPackageSummary,
+  WITHOUT_PLUGIN_PACKAGE,
+  withPluginManifest,
+  withPluginManifests,
+  withPluginPackages,
+} from "./plugin-packages";
+export {
   cachedPluginPackage,
-  pluginPackageRevision,
   pluginSkillsForAgent,
   renderPluginSkillCatalog,
   type PluginSkillCache,

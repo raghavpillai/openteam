@@ -51,7 +51,7 @@ interface PluginAgent extends PluginCommand {
   model?: string;
   readonly?: boolean;
 }
-interface PluginRuntimeComponents {
+export interface PluginRuntimeComponents {
   hooks: PluginHook[];
   rules: PluginRule[];
   commands: PluginCommand[];

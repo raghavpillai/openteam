@@ -15,6 +15,7 @@ Check,
 ChevronDown,
 ChevronLeft,
 ChevronRight,
+CircleArrowUp,
 Copy,
 ExternalLink,
 KeyRound,
@@ -289,18 +290,80 @@ export function CustomMcpView({
   );
 }
 
+/** Numbered steps behind a quiet chevron disclosure, matching the page's other controls. */
+function StepsDisclosure({
+  summary,
+  steps,
+  intro,
+  link,
+  open = false,
+  className,
+}: {
+  summary: string;
+  steps: string[];
+  intro?: string;
+  link?: { href: string; label: string };
+  open?: boolean;
+  className?: string;
+}) {
+  return (
+    <details className={cn("animated-disclosure group/steps text-[12px]", className)} open={open}>
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md py-0.5 text-foreground-secondary outline-none transition-colors duration-120 ease-out hover:text-foreground focus-visible:ring-2 focus-visible:ring-blue-500 [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-3.5 transition-transform duration-200 ease-out group-open/steps:rotate-90 motion-reduce:transition-none" />
+        {summary}
+      </summary>
+      <div className="mt-2 max-w-[720px] rounded-[14px] bg-[#77777717] px-3.5 py-3 leading-[18px]">
+        {intro ? <p className="mb-2.5 text-foreground-secondary">{intro}</p> : null}
+        <ol className="space-y-2">
+          {steps.map((step, index) => (
+            <li className="flex gap-2.5" key={step}>
+              <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-foreground/[0.07] text-[10.5px] tabular-nums text-foreground-secondary">
+                {index + 1}
+              </span>
+              <span className="min-w-0 pt-px">{step}</span>
+            </li>
+          ))}
+        </ol>
+        {link ? (
+          <a className="mt-2.5 inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400" href={link.href} rel="noreferrer" target="_blank">
+            {link.label} <ExternalLink className="size-3" />
+          </a>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
 function DetailAccordion({
   children,
   summary,
   onOpenChange,
   open = false,
+  revealOnOpen = false,
 }: {
   children: React.ReactNode;
   summary: React.ReactNode;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
+  /** Scroll the opened content into view when it would land below the fold. */
+  revealOnOpen?: boolean;
 }) {
   const [expanded, setExpanded] = useState(open);
+  const itemRef = useRef<HTMLDivElement>(null);
+  const reveal = () =>
+    window.setTimeout(() => {
+      const item = itemRef.current;
+      const scroller = item?.closest<HTMLElement>(".bot-scrollbar");
+      if (!item || !scroller) return;
+      const itemBox = item.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      const below = itemBox.bottom + 16 - viewport.bottom;
+      if (below <= 0) return;
+      // Show as much as fits, but never push the header out of view.
+      const top = Math.min(below, itemBox.top - viewport.top - 12);
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroller.scrollBy({ top, behavior: reduce ? "auto" : "smooth" });
+    }, 220);
   return (
     <Accordion.Root
       type="single"
@@ -310,10 +373,11 @@ function DetailAccordion({
         const nextOpen = value === "content";
         setExpanded(nextOpen);
         onOpenChange?.(nextOpen);
+        if (nextOpen && revealOnOpen) reveal();
       }}
       className="plugin-management-card overflow-hidden"
     >
-      <Accordion.Item value="content">
+      <Accordion.Item ref={itemRef} value="content">
         <Accordion.Header>
           <Accordion.Trigger className="group flex min-h-[42px] w-full cursor-pointer items-center px-3.5 py-3 text-left text-[13px] font-normal leading-[18px] outline-none transition-colors duration-120 ease-out hover:bg-black/[0.08] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 motion-reduce:transition-none dark:hover:bg-white/[0.08]">
             <span className="flex-1">{summary}</span>
@@ -995,8 +1059,12 @@ export function PluginDetail({
         {plugin.description}
       </p>
       {install && updateAvailable && (
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-blue-500/10 px-3 py-2.5">
-          <p className="text-[13px] font-medium text-blue-800 dark:text-blue-200">Update available</p>
+        <div className="mt-4 flex items-center gap-3 rounded-[14px] bg-blue-500/[0.08] px-3.5 py-3 dark:bg-blue-400/[0.12]">
+          <CircleArrowUp aria-hidden className="size-4 shrink-0 text-blue-600 dark:text-blue-400" strokeWidth={1.8} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-medium leading-[18px]">Update available</p>
+            <p className="mt-0.5 text-[12px] leading-4 text-foreground-secondary">See what changes before you update.</p>
+          </div>
           <ButtonPrimitive
             className={secondaryButton}
             onClick={onReviewUpdate}
@@ -1007,8 +1075,23 @@ export function PluginDetail({
         </div>
       )}
 
-      {plugin.installationSteps?.length ? <details className="animated-disclosure mt-4 text-[12px]" open={!install && plugin.setupFields.some((field) => field.required)}><summary className="cursor-pointer">Installation steps</summary><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.installationSteps.map(step => <li key={step}>{step}</li>)}</ol></details> : null}
-      {!install && plugin.setup ? <details className="animated-disclosure mt-3 text-[12px]"><summary className="cursor-pointer">Provider setup: {plugin.setup.title}</summary><p className="mt-2">{plugin.setup.description}</p><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.setup.steps.map(step => <li key={step}>{step}</li>)}</ol>{plugin.setup.documentationUrl && <a href={plugin.setup.documentationUrl} target="_blank" rel="noreferrer" className="underline">Provider setup guide</a>}</details> : null}
+      {plugin.installationSteps?.length ? (
+        <StepsDisclosure
+          className="mt-4"
+          open={!install && plugin.setupFields.some((field) => field.required)}
+          steps={plugin.installationSteps}
+          summary="Installation steps"
+        />
+      ) : null}
+      {!install && plugin.setup ? (
+        <StepsDisclosure
+          className="mt-2"
+          intro={plugin.setup.description}
+          link={plugin.setup.documentationUrl ? { href: plugin.setup.documentationUrl, label: "Provider setup guide" } : undefined}
+          steps={plugin.setup.steps}
+          summary={`Provider setup: ${plugin.setup.title}`}
+        />
+      ) : null}
       {!install && plugin.setupFields.length ? (
         <div className="mt-5 grid grid-cols-2 gap-2 rounded-[10px] bg-black/[0.035] p-3 dark:bg-white/[0.045] max-sm:grid-cols-1">
           {plugin.setupFields.map((field) => (
@@ -1193,8 +1276,8 @@ export function PluginDetail({
       </section>
       {install && advancedSettings ? <section className="mt-6">
         <h3 className="mb-2 px-3.5 text-[13px] text-foreground-tertiary">Settings</h3>
-        <DetailAccordion summary="Advanced settings">
-          <div className="border-t border-foreground/10 p-4">{advancedSettings}</div>
+        <DetailAccordion revealOnOpen summary="Advanced settings">
+          <div className="border-t border-foreground/10">{advancedSettings}</div>
         </DetailAccordion>
       </section> : null}
       {recentActivity.length ? (

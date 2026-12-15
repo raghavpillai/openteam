@@ -97,7 +97,12 @@ export const REPORT_TASK_PROGRESS_TOOL = {
         items: { type: "string", minLength: 1, maxLength: 8000 },
         maxItems: 30,
       },
-      nextAction: { type: "string", minLength: 1, maxLength: 8000 },
+      nextAction: {
+        type: "string",
+        minLength: 1,
+        maxLength: 8000,
+        description: "Required whenever remaining is not empty.",
+      },
       checkAt: {
         type: "string",
         description:
@@ -118,12 +123,12 @@ export const REPORT_TASK_PROGRESS_TOOL = {
 export const REPORT_REQUEST_PROGRESS_TOOL = {
   ...REPORT_TASK_PROGRESS_TOOL,
   name: "ReportRequestProgress",
-  description: "Keep the user's requested outcome owned across scoped subtasks, approval replies and waits. This parent-only record is separate from TodoWrite and worker progress. Task automatically starts tracking new work and returns request_run_id; acknowledgements need no progress call. Omit request_run_id to start tracking the current request; use the returned request_run_id for every related Task and progress update, including after approval replies. Different user requests keep separate IDs. State complete ends THIS TURN and requires evidence that the requested outcome was verified and delivered, with no unfinished obligations or active workers. Deliver any other ready results before this call. A completed narrow worker step is not completion of the broader request. If the outside outcome is pending, use waiting with remaining work, nextAction and checkAt before any known deadline; the host schedules one private continuation and ends this turn. Read/check only within the user's existing scope; get fresh approval before any additional outgoing action that exceeds the previous approval. If further progress actually needs a decision, ask it and save blocked with its source, rather than offering to continue an already requested task. Never claim a tool refusal without its actual error. Every unfinished state requires nextAction. Use stable milestone keys only for identical retries; any content or check-time change needs a new key. Use evidence references rather than copied transcripts, and no passwords, PINs or tokens. This tool grants no permission and does not revive cancelled work. No routine is needed for this request's saved check.",
+  description: "Keep the user's requested outcome owned across scoped subtasks, approval replies and waits. This parent-only record is separate from TodoWrite and worker progress. Task automatically starts tracking new work and returns request_run_id; acknowledgements need no progress call. Omit request_run_id for an automatic continuation to use its bound request, or on a new user request to start tracking it. Keep the original ID for related Task calls and progress updates on later user replies. Different user requests keep separate IDs. State complete ends THIS TURN and requires evidence that the requested outcome was verified and delivered, with no unfinished obligations or active workers. Deliver any other ready results before this call. A completed narrow worker step is not completion of the broader request. If the outside outcome is pending, use waiting with remaining work, nextAction and checkAt before any known deadline; the host schedules one private continuation and ends this turn. Read/check only within the user's existing scope; get fresh approval before any additional outgoing action that exceeds the previous approval. If further progress actually needs a decision, ask it and save blocked with its source, rather than offering to continue an already requested task. Never claim a tool refusal without its actual error. Every unfinished state requires nextAction. Use stable milestone keys only for identical retries; any content or check-time change needs a new key. Use evidence references rather than copied transcripts, and no passwords, PINs or tokens. This tool grants no permission and does not revive cancelled work. No routine is needed for this request's saved check.",
   inputSchema: {
     ...REPORT_TASK_PROGRESS_TOOL.inputSchema,
     properties: {
       ...REPORT_TASK_PROGRESS_TOOL.inputSchema.properties,
-      request_run_id: { type: "string", format: "uuid", description: "The original request_run_id returned when tracking this user request; keep it across approval replies and worker changes." },
+      request_run_id: { type: "string", format: "uuid", description: "The original ID returned when tracking this user request. For an automatic continuation, omit this field to use the request already bound to the turn." },
     },
   },
 } as const;

@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, realpath, rename, rm } from "node:fs/promises";
 import { PluginPackageCache } from "./plugin-package-cache";
 import { ManagedRuntimeCache } from "@openteam/plugin-sdk/runtime-assets";
+import { toolOutputValidator } from "@openteam/plugin-sdk/json-schema";
 import type { PluginRuntimeAsset } from "@openteam/plugin-sdk";
 import { SecretRedactor } from "@openteam/shell-jobs";
 import { McpDiagnostics } from "./mcp-diagnostics";
@@ -264,7 +265,7 @@ export class StdioMcpManager {
       return this.get(connectionId, input, generation);
     }
     if (existing) throw new Error("MCP configuration changed; reconnect to apply it");
-    const client = new Client({ name: "openteam-computer", version: "0.0.0" });
+    const client = new Client({ name: "openteam-computer", version: "0.0.0" }, { jsonSchemaValidator: toolOutputValidator });
     const managed: ManagedStdioClient = {
       fingerprint,
       launchFingerprint,

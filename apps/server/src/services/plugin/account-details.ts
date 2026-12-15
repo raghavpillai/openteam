@@ -53,6 +53,13 @@ const identityChecks = new Map<string, AccountIdentityCheck>([
     identity: ({ login }) => typeof login === "string" && /^[a-z0-9][a-z0-9-]{0,38}(?:\[bot\])?$/i.test(login)
       ? `@${login}` : undefined,
   }],
+  ["x", {
+    connectorKey: "x", transport: "http", auth: "oauth", name: "get_users_me",
+    identity: ({ data }) => {
+      const { username } = jsonObject(data);
+      return typeof username === "string" && /^[a-z0-9_]{1,15}$/i.test(username) ? `@${username}` : undefined;
+    },
+  }],
   ["gmail", {
     connectorKey: "gmail", transport: "stdio", auth: "oauth", name: "get_profile", identity: googleIdentity,
   }],

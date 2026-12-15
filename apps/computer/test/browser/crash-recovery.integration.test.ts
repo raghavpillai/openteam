@@ -124,6 +124,43 @@ realBrowserTest("a crashed tab is reloaded and the session recovers, including c
   });
 }, 120_000);
 
+realBrowserTest("a first connection reloads a tab that crashed before it arrived", async () => {
+  await withChrome(async (endpoint, root, url) => {
+    const earlier = await BrowserUseSession.connect(endpoint, root, true, root);
+    await earlier.execute("browser_navigate", { url: url("/") });
+    const target = await pageTarget(endpoint);
+    await crash(endpoint, target);
+    await untilDisconnected(earlier);
+    earlier.retire();
+
+    // A new worker has no earlier session to reconnect. Unrepaired, this waits 30 s and fails.
+    const started = Date.now();
+    const session = await BrowserUseSession.connect(endpoint, root, true, root);
+    expect(Date.now() - started).toBeLessThan(20_000);
+    const snapshot = text(await session.execute("browser_snapshot", {}));
+    expect(snapshot).toContain(`A browser tab crashed and was reloaded (${url("/")})`);
+    expect(snapshot).toContain("Main content");
+    expect(await pageTarget(endpoint)).toBe(target);
+  });
+}, 120_000);
+
+realBrowserTest("workers connecting at different moments after a crash all get a working tab", async () => {
+  await withChrome(async (endpoint, root, url) => {
+    const earlier = await BrowserUseSession.connect(endpoint, root, true, root);
+    await earlier.execute("browser_navigate", { url: url("/") });
+    await crash(endpoint, await pageTarget(endpoint));
+    await untilDisconnected(earlier);
+    earlier.retire();
+
+    // The later ones are already attaching when the first reloads the tab.
+    const workers = await Promise.all([0, 1_500, 2_900].map(async delay => {
+      await sleep(delay);
+      return BrowserUseSession.connect(endpoint, root, true, root);
+    }));
+    for (const worker of workers) expect(text(await worker.execute("browser_snapshot", {}))).toContain("Main content");
+  });
+}, 120_000);
+
 realBrowserTest("browser_run_code fails fast while a crashed tab is still open", async () => {
   await withChrome(async (endpoint, root, url) => {
     const session = await BrowserUseSession.connect(endpoint, root, true, root);

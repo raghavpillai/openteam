@@ -43,7 +43,9 @@ struct LaunchContentView: View {
             if store.onboarding == .showing {
               OnboardingView()
             } else {
-              HomeView().transition(reduceMotion ? .identity : .wizardArrival)
+              // Keep the navigation stack at the window's edges during launch
+              // so iOS can place Duo's vertical toolbar before the cover fades.
+              HomeView().transition(showingLaunch || reduceMotion ? .identity : .wizardArrival)
             }
           }
         }

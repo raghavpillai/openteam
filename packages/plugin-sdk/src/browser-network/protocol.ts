@@ -3,6 +3,8 @@ export const NETWORK_PROTOCOL = "openteam-browser-network.v1";
 export const LEASE_MS = 6_000;
 export const RENEW_MS = 2_000;
 export const MAX_STREAMS = 64;
+/** Left free by the local proxy so DNS (2) and direct health checks (4) always get through. */
+export const RESERVED_STREAMS = 8;
 export const WINDOW = 128 * 1024;
 // v1 peers without a capability advertisement retain the original window.
 export const MAX_WINDOW = 256 * 1024;

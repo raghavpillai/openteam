@@ -3,6 +3,7 @@ import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { ApiError } from "@openteam/contracts";
 import { connectorHostTools, MCP_TOOL_CALL_TIMEOUT_MS, type PluginToolDefinition } from "@openteam/plugin-sdk";
 import type { Prisma, PrismaClient } from "@openteam/db";
+import { pluginPackageSummary, WITHOUT_PLUGIN_PACKAGE } from "@openteam/messaging";
 import { isMcpAuthorizationError, type McpHttpClientManager } from "../../plugins/mcp-client-manager";
 import { OpenTeamOAuthProvider, type StoredOAuthState } from "../../plugins/oauth-provider";
 import {
@@ -60,7 +61,7 @@ export class PluginTransport {
       const current = await this.prisma.pluginConnection.findUnique({
         where: { id: invocation.connectionId },
         include: {
-          installation: true,
+          installation: WITHOUT_PLUGIN_PACKAGE,
         },
       });
       if (
@@ -74,7 +75,7 @@ export class PluginTransport {
           "Connection access was revoked before this call could run"
         );
       const hostTools = connectorHostTools(
-        definitionFromManifest(current.installation.manifest)?.connections.find(
+        definitionFromManifest((await pluginPackageSummary(this.prisma, current.installation)).manifest)?.connections.find(
           (connector) => connector.key === current.connectorKey
         )
       );
@@ -384,11 +385,11 @@ export class PluginTransport {
     const response = await this.callComputer(`/v1/mcp/connections/${connection.id}/discover`, await this.stdioRuntime(connection));
     const current = await this.prisma.pluginConnection.findUnique({
       where: { id: connection.id },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     const hidden = current
       ? connectorHostTools(
-          definitionFromManifest(current.installation.manifest)?.connections.find(
+          definitionFromManifest((await pluginPackageSummary(this.prisma, current.installation)).manifest)?.connections.find(
             (c) => c.key === current.connectorKey
           )
         )

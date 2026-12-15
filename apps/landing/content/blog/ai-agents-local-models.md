@@ -6,7 +6,7 @@ date: 2026-10-23
 category: Guides
 image: /blog/images/openteam-local-models-settings.png
 imageAlt: OpenTeam's Model settings with Ollama as the provider, the model qwen3.5-agent:latest, reasoning effort Off, and Test and Apply buttons
-related: self-host-ai-agents, ai-agent-own-computer, best-self-hosted-ai-agents
+related: qwen4-local-ai-agents, amazon-ergo-ai-agents, self-host-ai-agents
 ---
 
 **Yes. OpenTeam, a team of self-hosted AI agents, can run every bot on a local model served by Ollama, LM Studio or vLLM through their OpenAI-compatible APIs. You add the endpoint once on the host and choose it in the app. Give the model a context window of 64,000 tokens or more, since a new chat's first request carries about 22,000 tokens.**

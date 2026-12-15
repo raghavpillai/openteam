@@ -20,36 +20,6 @@ interface DisplayImage {
   height?: number;
 }
 
-/**
- * Keeps showing the previous image until its replacement has decoded. A sent
- * image changes from its local staged preview to the uploaded copy, which is
- * fetched with authentication; swapping immediately would blank the frame.
- * Blob URLs are not retained: their owner may already have revoked them.
- */
-const useSettledImageSource = (source: string | null) => {
-  const [shown, setShown] = useState(source);
-  useEffect(() => {
-    if (!source || source === shown) return;
-    if (!shown || shown.startsWith("blob:")) {
-      setShown(source);
-      return;
-    }
-    let cancelled = false;
-    const next = new Image();
-    next.src = source;
-    void next
-      .decode()
-      .catch(() => undefined)
-      .then(() => {
-        if (!cancelled) setShown(source);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [shown, source]);
-  return !source || source === shown || !shown || shown.startsWith("blob:") ? source : shown;
-};
-
 const previewMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
 type PreviewSize = { width: number; height: number };
 
@@ -133,11 +103,22 @@ export function ImageAttachment({
 }) {
   const [open, setOpen] = useState(false);
   const resourcesActive = useResourceActive();
+  const generation = useSyncExternalStore(subscribeAuthSnapshot, getAuthCredentialGeneration);
   const label = image.alt?.trim() || "Image";
   const rawSource = image.url.startsWith("/api/")
     ? new URL(image.url, API_BASE).toString()
     : image.url;
+  const [loadedStage, setLoadedStage] = useState<{
+    url: string;
+    fileName: string | undefined;
+    generation: number;
+  }>();
+  useEffect(() => {
+    if (!resourcesActive) setLoadedStage(undefined);
+  }, [resourcesActive]);
   const [failedImage, setFailedImage] = useState<string | null>(null);
+  const failureKey = `${generation}:${rawSource}`;
+  const failed = failedImage === failureKey;
   // Reserve the frame from attachment metadata before fetching/decoding bytes.
   // Images without dimensions keep the fallback frame even after load, so
   // revisiting a chat or remounting a virtual row cannot change its height.
@@ -160,9 +141,18 @@ export function ImageAttachment({
     size,
     variant === "message" ? "contain" : "cover",
     resourcesActive,
-    () => setFailedImage(rawSource)
+    () => setFailedImage(failureKey)
   );
-  const source = useSettledImageSource(fetchedSource);
+  // Keep the already loaded image element in place while fetching the upload.
+  // The send queue can remove the staged file as soon as the upload commits.
+  const stagedSource =
+    resourcesActive &&
+    loadedStage?.generation === generation &&
+    loadedStage.fileName === image.fileName &&
+    protectedResourceUrl(rawSource, API_BASE)
+      ? loadedStage.url
+      : null;
+  const source = fetchedSource ?? stagedSource;
   const messageStyle =
     variant === "message"
       ? {
@@ -193,9 +183,19 @@ export function ImageAttachment({
           style={{ cursor: "zoom-in" }}
           type="button"
         >
-          {source && failedImage !== rawSource ? (
+          {source && (!failed || source === stagedSource) ? (
             <img
-              onError={() => setFailedImage(rawSource)}
+              onLoad={() => {
+                setLoadedStage(
+                  source.startsWith("openteam-staged:")
+                    ? { url: source, fileName: image.fileName, generation }
+                    : undefined
+                );
+              }}
+              onError={() => {
+                if (source === stagedSource) setLoadedStage(undefined);
+                else setFailedImage(failureKey);
+              }}
               alt={label}
               className={cn(
                 variant === "message" ? "size-full object-contain" : "size-full object-cover"
@@ -205,7 +205,7 @@ export function ImageAttachment({
               onContextMenu={(event) => event.stopPropagation()}
               src={source}
             />
-          ) : failedImage === rawSource ? (
+          ) : failed ? (
             <span
               aria-label={`Image unavailable: ${label}`}
               className="grid size-full place-items-center text-foreground-secondary"
@@ -322,12 +322,12 @@ function MediaThumbnail({
   );
 }
 
-/** The chat column a message sits in: the message body row spans it at full width. */
+/** Measure the full message row so attachment content can size independently. */
 const useChatColumnWidth = (ref: RefObject<HTMLElement | null>) => {
   const [width, setWidth] = useState(640);
   useLayoutEffect(() => {
-    const column =
-      ref.current?.closest<HTMLElement>(".group-message-body") ?? ref.current?.parentElement;
+    const column = ref.current?.closest<HTMLElement>(".group-message-body, [data-thread-message-id]")
+      ?? ref.current?.parentElement;
     if (!column) return;
     const measure = () => setWidth(column.getBoundingClientRect().width);
     measure();

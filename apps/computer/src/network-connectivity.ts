@@ -83,6 +83,7 @@ export function applyNetworkFamilies(families: Families, signal: AbortSignal): P
 export function startNetworkConnectivity(options: {
   route: () => Route | null;
   probe: (family: Family, signal: AbortSignal) => Promise<NetworkFamilyHealth>;
+  /** Checks the path applications use. "checking" means it could not be measured. */
   verify?: (family: Family, signal: AbortSignal) => Promise<NetworkFamilyHealth>;
   apply: (families: Families, signal: AbortSignal) => Promise<void>;
   changed: () => void;
@@ -131,7 +132,11 @@ export function startNetworkConnectivity(options: {
               return { state: "unavailable", reason: "path_failed" };
             });
             signal.throwIfAborted();
-            if (result.state !== "working") {
+            if (result.state === "checking") {
+              // Removing the route here would cut off every application, and their closing
+              // packets with it, so the connections filling the path could never drain.
+              if (value?.[family].state !== "working") results[family] = result;
+            } else if (result.state !== "working") {
               enabled[family] = false;
               results[family] = { state: "unavailable", reason: "path_failed" };
             }

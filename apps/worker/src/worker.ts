@@ -179,6 +179,7 @@ interface Claimed {
   taskConfiguration: TaskConfiguration | null;
   fileAttachments: string[];
   attachmentOwnerBotId: string;
+  taskContextRunId?: string;
   /** The non-user run this typed message superseded. */
   interruptedRunId: string | null;
 }
@@ -302,6 +303,9 @@ const revivalOf = (wake: RevivalWake): RevivalCompletion | null => {
   return typeof revival?.block === "string" ? revival : null;
 };
 
+const taskContextOf = (wake: RevivalWake) =>
+  (wake.payload as { taskContextRunId?: string } | null)?.taskContextRunId;
+
 /** A background result resumes either the chat it came from or the routine run that started it. */
 const routineRevivalContext = (wake: RevivalWake): string | null =>
   wake.run.origin === "routine" && revivalOf(wake)
@@ -309,9 +313,8 @@ const routineRevivalContext = (wake: RevivalWake): string | null =>
     : null;
 
 /**
- * Background results ready in the same channel when the agent becomes free reach it
- * as one revival, as in the reference; a result that waited says how long. Null keeps
- * the claimed wake's own prompt.
+ * Background results for the same request reach the agent as one revival.
+ * A result that waited says how long. Null keeps the claimed wake's own prompt.
  */
 export const revivalBatch = <T extends RevivalWake>(claimed: T, pending: readonly T[], now = Date.now()): { content: string; folded: T[] } | null => {
   const batch = revivalBatchContent(claimed, pending, now);
@@ -337,7 +340,9 @@ const revivalBatchContent = <T extends RevivalWake>(claimed: T, pending: readonl
     const blocks = [claimed, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map((wake) => revivalOf(wake)!.block);
     return { content: renderQuietRevivalBatchPrompt(blocks), folded };
   }
-  const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" && wake.run.channelId === claimed.run.channelId && revivalOf(wake));
+  const taskContext = taskContextOf(claimed);
+  const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" &&
+    wake.run.channelId === claimed.run.channelId && taskContextOf(wake) === taskContext && revivalOf(wake));
   const completions = [claimed, ...folded]
     .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
     .map((wake) => {
@@ -1414,6 +1419,7 @@ export class WakeWorker {
           clientId?: string;
           channelId?: string;
           automationContextRunId?: string;
+          taskContextRunId?: string;
           interruptedRunId?: unknown;
         };
         if (!payload.content || !payload.clientId) {
@@ -1550,6 +1556,7 @@ export class WakeWorker {
           conversationId: inbox.conversationId,
           ownerId,
           content: batch?.content ?? payload.content,
+          taskContextRunId: payload.taskContextRunId,
           interruptedRunId: typeof payload.interruptedRunId === "string" ? payload.interruptedRunId : null,
           images: await this.messaging.assets.runtimeImages(assetRefs(payload.attachments)),
           clientId: payload.clientId,
@@ -1669,7 +1676,12 @@ export class WakeWorker {
           origin: claimed.origin,
           inboxType: claimed.inboxType,
           runtimeProfile: claimed.runtimeProfile,
-          notes: [platformPrompt.automationStatus, platformPrompt.agentProfileUpdate, platformPrompt.instructionsUpdate],
+          notes: [
+            platformPrompt.automationStatus, platformPrompt.agentProfileUpdate, platformPrompt.instructionsUpdate,
+            claimed.taskContextRunId && claimed.origin !== "routine" && claimed.runtimeProfile === "agent"
+              ? `This continuation belongs to request ${claimed.taskContextRunId}. Omit request_run_id in ReportRequestProgress to use that request. Confirm a check was saved before telling the user it is scheduled.`
+              : null,
+          ],
           unfinishedTasks: await this.supersededUnfinishedRun(claimed),
         }, draftContent),
         ...(draftSnapshot ? { draftStateRevision: draftSnapshot.revision } : {}),

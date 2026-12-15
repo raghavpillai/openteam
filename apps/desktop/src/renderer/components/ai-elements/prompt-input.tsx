@@ -189,8 +189,16 @@ export function PromptInput({
     sendAfterVoice.current = false;
   }, transcribeVoiceNote);
   useLayoutEffect(() => {
-    if (focusRequest !== undefined && !disabled)
+    if (focusRequest === undefined || disabled) return;
+    // On mount, the chat composer portal is attached by a parent layout effect.
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
       textareaRef.current?.focus({ preventScroll: true });
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [focusRequest, disabled]);
 
   useLayoutEffect(() => {

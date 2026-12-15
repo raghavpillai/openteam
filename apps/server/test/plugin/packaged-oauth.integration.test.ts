@@ -110,6 +110,10 @@ dbIt("packaged OAuth keeps account tokens isolated, serializes refresh, and pass
   discoveryFailure = false;
   await run(service.connect(second.id));
   expect(await read(second.id)).toContain("Account B");
+  // A revoked grant asks for plugin sign-in; a 401 would read as an expired OpenTeam session and sign the app out.
+  const granted = (await row(second.id)).credentials as any;
+  await prisma.pluginConnection.update({ where: { id: second.id }, data: { credentials: { ...granted, oauth: { ...granted.oauth, tokens: undefined } } } });
+  expect(await run(Effect.flip(service.testTool(second.id, { toolName: "whoami", arguments: {} })))).toMatchObject({ status: 409, code: "plugin_auth_required" });
   await run(service.disconnect(first.id));
   expect(JSON.stringify(await run(service.configuration.get(first.id)))).not.toContain("fixture-client-secret");
   expect(configurations.length).toBeGreaterThan(5);

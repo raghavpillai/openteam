@@ -499,18 +499,14 @@ export class BrowserBroker {
   }
 
   private async deleteCookie(peer: Peer, cookie: BrowserCookie): Promise<void> {
-    const expired: JsonObject = {
-      name: cookie.name,
-      value: "",
-      domain: cookie.domain,
-      path: cookie.path,
-      expires: 1,
-    };
-    if (cookie.partitionKey && !cookie.partitionKeyOpaque)
-      expired.partitionKey = cookie.partitionKey;
-    // Not every Chromium exposes browser-level Storage.deleteCookies. Replacing
-    // the exact cookie with an already-expired value is compatible and keeps the
-    // domain, path, and partition identity intact.
+    // It was never shared, and without its partition this would remove a different cookie.
+    if (cookie.partitionKeyOpaque) return;
+    // Not every Chromium exposes browser-level Storage.deleteCookies, so replace the
+    // cookie with an expired one. It needs the attributes of the original: Chromium
+    // refuses a __Secure-, __Host- or partitioned cookie that is not marked secure.
+    // It also refuses a secure cookie with an http source, which localhost apps set.
+    const { sourceScheme: _scheme, sourcePort: _port, ...parameter } = cookieParameter(cookie);
+    const expired = { ...parameter, value: "", expires: 1 };
     await peer.cdp.call("Storage.setCookies", { cookies: [expired] });
   }
 

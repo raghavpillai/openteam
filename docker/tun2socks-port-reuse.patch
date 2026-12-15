@@ -1,0 +1,49 @@
+diff --git a/core/option/option.go b/core/option/option.go
+--- a/core/option/option.go
++++ b/core/option/option.go
+@@ -2,6 +2,7 @@ package option
+ 
+ import (
+ 	"fmt"
++	"time"
+ 
+ 	"golang.org/x/time/rate"
+ 	"gvisor.dev/gvisor/pkg/tcpip"
+@@ -43,6 +44,13 @@ const (
+ 	// tcp selective ACK.
+ 	tcpSACKEnabled = true
+ 
++	// tcpTimeWaitTimeout is how long a closed connection keeps its ports.
++	// Connections are accepted by a forwarder, which gVisor doesn't count as a
++	// listener, so a new connection that reuses the ports is dropped until this
++	// ends. The default is 60 seconds. The host kernel is the only peer, so no
++	// late packets need to be waited out.
++	tcpTimeWaitTimeout = time.Millisecond
++
+ 	// tcpRecovery is the loss detection algorithm used by TCP.
+ 	tcpRecovery = tcpip.TCPRACKLossDetection
+ 
+@@ -102,6 +110,8 @@ func WithDefault() Option {
+ 			// duplicate acknowledgements rule to mark the segments as lost. This
+ 			// is used when reordering is not detected.
+ 			WithTCPRecovery(tcpRecovery),
++
++			WithTCPTimeWaitTimeout(tcpTimeWaitTimeout),
+ 		}
+ 
+ 		for _, opt := range opts {
+@@ -256,3 +266,14 @@ func WithTCPRecovery(v tcpip.TCPRecovery) Option {
+ 		return nil
+ 	}
+ }
++
++// WithTCPTimeWaitTimeout sets how long closed connections stay in TIME-WAIT.
++func WithTCPTimeWaitTimeout(v time.Duration) Option {
++	return func(s *stack.Stack) error {
++		opt := tcpip.TCPTimeWaitTimeoutOption(v)
++		if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
++			return fmt.Errorf("set TCP time-wait timeout: %s", err)
++		}
++		return nil
++	}
++}

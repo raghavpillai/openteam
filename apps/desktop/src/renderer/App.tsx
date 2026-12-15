@@ -319,6 +319,9 @@ export default function App() {
   const [composerFocus, setComposerFocus] = useState<{ channelId: string; nonce: number } | null>(
     null
   );
+  const requestComposerFocus = useCallback((channelId: string) => {
+    setComposerFocus((previous) => ({ channelId, nonce: (previous?.nonce ?? 0) + 1 }));
+  }, []);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const readReceipts = useRef(createReadReceiptController());
@@ -491,6 +494,7 @@ export default function App() {
     restoreA2AFocusAfterClose.current = false;
     setNewBotPicker(false);
     setSelectedId(channelId);
+    requestComposerFocus(channelId);
     setInspectorMode("summary");
     setDetailsOpen(false);
     void (async () => {
@@ -526,6 +530,7 @@ export default function App() {
   }, [
     ensureNotificationLoaded,
     invalidateSearchNavigation,
+    requestComposerFocus,
     searchMessageTarget?.channelId,
     selectedId,
     setSelectedId,
@@ -719,10 +724,11 @@ export default function App() {
       await landingStep("open", () => {
         clearLandingRow();
         setSelectedId(channelId);
+        requestComposerFocus(channelId);
         setLanding(null);
       });
     },
-    [finishOnboarding, refresh, setSelectedId]
+    [finishOnboarding, refresh, requestComposerFocus, setSelectedId]
   );
 
   // Setup's first bot. Setup keeps one request ID per profile, so pressing Create again after
@@ -748,8 +754,9 @@ export default function App() {
   useEffect(() => {
     if (!pendingBot?.dmChannelId || !index.channelById.has(pendingBot.dmChannelId)) return;
     setSelectedId(pendingBot.dmChannelId);
+    requestComposerFocus(pendingBot.dmChannelId);
     setPendingBot(null);
-  }, [index.channelById, pendingBot, setSelectedId]);
+  }, [index.channelById, pendingBot, requestComposerFocus, setSelectedId]);
 
   const retryInspectorBot = useCallback(
     async (botId: string) => {
@@ -865,9 +872,8 @@ export default function App() {
   const openSearch = useCallback(() => setSearchOpen(true), []);
   const selectSidebarChannel = useCallback(
     (id: string, focusComposer = false) => {
-      setComposerFocus((previous) =>
-        focusComposer ? { channelId: id, nonce: (previous?.nonce ?? 0) + 1 } : null
-      );
+      if (focusComposer) requestComposerFocus(id);
+      else setComposerFocus(null);
       invalidateSearchNavigation([selectedId, searchMessageTarget?.channelId]);
       setA2AExchange(null);
       a2aExchangeTrigger.current = null;
@@ -879,6 +885,7 @@ export default function App() {
     },
     [
       invalidateSearchNavigation,
+      requestComposerFocus,
       searchMessageTarget?.channelId,
       selectedId,
       markChannelRead,

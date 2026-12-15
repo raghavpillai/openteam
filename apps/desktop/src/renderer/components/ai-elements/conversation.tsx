@@ -18,6 +18,7 @@ import {
 } from "use-stick-to-bottom";
 import { ScrollArea } from "radix-ui";
 import { arrivedMessageIds, type WatchedTranscript } from "../../lib/message-arrivals";
+import { sendScrollMotion } from "../../lib/send-scroll-motion";
 import { cn } from "../../lib/cn";
 import { recordPerformance } from "../../lib/performance";
 import { Button } from "../ui/button";
@@ -88,7 +89,7 @@ export const registerConversationViewportSync = (state: StickToBottomState, sync
  */
 export const glideConversationToBottom = (
   context: StickToBottomContext,
-  { awaitGrowth = 0, durationMs }: { awaitGrowth?: number; durationMs?: number } = {}
+  { awaitGrowth = 0, sending = false }: { awaitGrowth?: number; sending?: boolean } = {}
 ): Promise<boolean> => {
   const { scrollRef, state } = context;
   activeGlides.get(state)?.();
@@ -107,17 +108,13 @@ export const glideConversationToBottom = (
     let velocity = 0;
     let lastFrameAt = startedAt;
     let frame = 0;
-    let segmentFrom = position;
-    let segmentTarget = startBottom;
-    let segmentStartedAt = startedAt;
-    let initializedSendTarget = false;
-    let followingSpring = durationMs === undefined;
     if (startBottom - position > viewport.clientHeight * GLIDE_MAX_VIEWPORTS) {
       position = startBottom - viewport.clientHeight * GLIDE_LEAD_VIEWPORTS;
       viewport.scrollTop = position;
       viewportSyncs.get(state)?.();
-      segmentFrom = position;
     }
+    let motion = sending ? sendScrollMotion(position, startBottom) : null;
+    let waitingForRow = sending;
     // While gliding, the library's notion of "bottom" is the glide position:
     // its resize-follow then cannot jump ahead, and it reports the reader as
     // being at the bottom so the newest-message controls stay hidden.
@@ -141,28 +138,17 @@ export const glideConversationToBottom = (
       const seconds = Math.min(0.05, Math.max(0, now - lastFrameAt) / 1000);
       lastFrameAt = now;
       const target = bottom();
-      if (!followingSpring) {
-        if (target !== segmentTarget) {
-          if (!initializedSendTarget) {
-            // The optimistic row initializes the send's 350ms ease-in-out.
-            segmentFrom = position;
-            segmentTarget = target;
-            segmentStartedAt = now;
-            initializedSendTarget = true;
-          } else {
-            // Further measurement, media or incoming rows must not restart the
-            // easing at zero speed. Retarget the spring from the last position
-            // and the smoothstep's derivative, then keep following continuously.
-            followingSpring = true;
-          }
-        }
+      if (waitingForRow && target !== startBottom) {
+        // The outgoing row mounts asynchronously. Begin at its first layout.
+        waitingForRow = false;
+        motion = sendScrollMotion(position, target);
       }
-      if (!followingSpring && durationMs !== undefined) {
-        const t = Math.min(1, Math.max(0, (now - segmentStartedAt) / durationMs));
-        const eased = t * t * (3 - 2 * t);
-        position = segmentFrom + (segmentTarget - segmentFrom) * eased;
-        velocity = ((segmentTarget - segmentFrom) * 6 * t * (1 - t)) / (durationMs / 1000);
+      const sample = motion?.(seconds, target);
+      if (sample) {
+        position = sample.offset;
+        velocity = sample.velocity;
       } else {
+        motion = null;
         // Exact critically damped step, independent of refresh rate.
         const offset = position - target;
         const decay = Math.exp(-GLIDE_OMEGA * seconds);
@@ -170,7 +156,7 @@ export const glideConversationToBottom = (
         velocity = (velocity - GLIDE_OMEGA * impulse) * decay;
         position = target + (offset + impulse) * decay;
       }
-      const settled = Math.abs(position - target) < 0.5 && Math.abs(velocity) < 30;
+      const settled = sample?.settled ?? (Math.abs(position - target) < 0.5 && Math.abs(velocity) < 30);
       if (settled) {
         position = target;
         velocity = 0;

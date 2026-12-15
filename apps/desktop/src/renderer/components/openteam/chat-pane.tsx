@@ -1398,7 +1398,7 @@ export const ChatPane = memo(function ChatPane({
     const loadingLatest = Promise.resolve(onScrollToNewest?.());
     const glide = () => {
       const conversation = conversationRef.current;
-      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, durationMs: 350 });
+      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, sending: true });
     };
     if (historyMode === "latest" && !hasNewerGap) {
       glide();

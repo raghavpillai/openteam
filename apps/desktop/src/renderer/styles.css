@@ -650,11 +650,6 @@ textarea,
 }
 
 @keyframes message-row-enter-outgoing {
-  from { transform: translateY(12px); }
-  to { transform: translateY(0); }
-}
-
-@keyframes message-row-fade {
   from { opacity: 0; }
   to { opacity: 1; }
 }
@@ -679,8 +674,10 @@ textarea,
 
 .message-row[data-enter="new"][data-role="user"] > .message-row-content {
   transform-origin: right bottom;
-  animation-name: message-row-enter-outgoing, message-row-fade;
-  animation-duration: 240ms, 200ms;
+  /* The transcript owns translation. A second slide would outrun the rows above. */
+  animation-name: message-row-enter-outgoing;
+  animation-duration: 200ms;
+  animation-timing-function: ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {

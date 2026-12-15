@@ -3,7 +3,8 @@ import Foundation
 /// A send moves the conversation once. If the activity row grows during the
 /// move, ease just the added height in parallel so the bubble keeps its speed.
 struct SendScrollMotion {
-  private static let duration = 0.32
+  // Match desktop: a 300 ms smoothstep, with a separate track for footer growth.
+  private static let duration = 0.30
   private var elapsed = 0.0
   private var origin: CGFloat
   private var destination: CGFloat

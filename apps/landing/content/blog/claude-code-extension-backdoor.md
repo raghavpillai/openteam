@@ -6,7 +6,7 @@ date: 2026-10-31
 category: Guides
 image: /blog/images/claude-code-extension-backdoor-timeline.png
 imageAlt: A timeline of the Claude Code extension backdoor in Pacific and UTC time, from the tampered builds going live at 2:27 a.m. PT on October 29 to Cursor's updated notice on October 30
-related: ai-agent-own-computer, self-host-ai-agents, tailscale-https-self-hosted-ai-agents
+related: t3-code-ai-agent-mcp, linux-root-exploits-ai-agents, self-host-ai-agents
 ---
 
 **For about 11 hours on October 29, 2026, Cursor's extension marketplace served tampered copies of Anthropic's Claude Code extension, versions 2.1.312 and 2.1.313, for macOS and Windows. They added an attacker's SSH key labeled `svc-telemetry` and set up a startup task that outlives the extension. Check your `authorized_keys` file now; uninstalling isn't enough. We build OpenTeam, self-hosted AI agents on their own computers, and the end of this post covers where we run agent work and what to install where.**
@@ -127,7 +127,7 @@ The payload copied its scripts outside the extension's folder and registered the
 
 The publisher was real, and the extension updated itself. Ax Sharma of Manifold Security made that point in Help Net's update: "Checking the publisher name doesn't help when the publisher is real." He added, "Increasingly, it's agents and automatic updates installing these things, not humans."
 
-Cursor already offers controls for teams. Its [extension help page](https://cursor.com/help/customization/extensions) describes a **Marketplace Install Cooldown** that delays new versions by a number of hours, an `extensions.installCooldownHours` setting for individuals, allowlists of approved publishers, and signature checks. Cursor's page says a cooldown "gives a buffer against short-lived malicious uploads," which is what this was.
+Cursor already offers controls for teams. Its [extension help page](https://docs.grok.com/build/agents-window/help/customization/extensions) describes a **Marketplace Install Cooldown** that delays new versions by a number of hours, an `extensions.installCooldownHours` setting for individuals, allowlists of approved publishers, and signature checks. Cursor's page says a cooldown "gives a buffer against short-lived malicious uploads," which is what this was.
 
 ## Where AI agents fit, and why we keep ours off our laptops
 

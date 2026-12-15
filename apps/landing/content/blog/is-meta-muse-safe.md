@@ -3,33 +3,35 @@ title: "Is Meta Muse safe? What it can see, and what self-hosting changes"
 seoTitle: "Is Meta Muse safe? Privacy, permissions and self-hosting"
 description: Muse has strong guardrails, training on by default and a rocky first month. What it sees, what self-hosted AI agents like OpenTeam change, and a checklist.
 date: 2026-10-25
-updated: 2026-11-10
+updated: 2026-12-14
 category: Comparisons
-image: /blog/images/meta-muse-vs-openteam-data.png
+image: /blog/images/meta-muse-vs-openteam-data-december.png
 imageAlt: "Muse keeps your data in a VM in Meta's cloud with training on by default; a self-hosted OpenTeam server keeps it on your machine and sends prompts to the model you pick"
-related: meta-muse-not-available-in-your-country, grok-bot-vs-meta-muse-vs-openai-dots, ai-agent-own-computer
+related: meta-muse-uk-eu, meta-muse-not-available-in-your-country, ai-agent-own-computer
 ---
 
-**Meta Muse is reasonably safe to try if you connect it carefully, but it asks for more trust than most apps. Its agent lives in a dedicated cloud VM behind a gatekeeper it can't override. Meta still trains on your chats by default and can reach your data. OpenTeam, an open-source, self-hosted AI agent team, moves that data to your own server.**
+**Meta Muse is reasonably safe to try if you connect it carefully, but it asks for more trust than most apps. Its agent lives in a dedicated cloud VM behind a gatekeeper it can't override. Meta still trains on your chats by default and can reach data in a standard VM. OpenTeam, an open-source, self-hosted AI agent team, moves that data to your own server.**
 
-We build OpenTeam (GPL-3.0), so weigh our view accordingly. On October 25, 2026, Muse was offered in the US, Canada and, since October 23, Japan ([Meta](https://about.fb.com/ja/news/2026/10/muse-personal-ai-agent-launches-in-japan/)). Singapore followed on October 27 ([Meta](https://about.fb.com/news/2026/10/muse-is-now-available-in-singapore-the-worlds-first-personal-ai-agent-built-for-everyone/)), and on November 10 we added Muse's newer features below. We haven't tested it ourselves.
+We build OpenTeam (GPL-3.0), so weigh our view accordingly. We haven't tested Muse ourselves.
+
+> **Updated December 14, 2026:** Muse has gone from three countries to 49 since this post was first published, including [the UK on November 24](https://about.fb.com/news/2026/11/introducing-muse-in-the-uk-a-personal-ai-agent-you-control/) and [the EU on December 7](https://about.fb.com/news/2026/12/meet-muse-your-personal-ai-agent-now-in-the-eu/) ([full list](https://business.meta.com/news/more-ways-to-grow-your-small-business-with-muse/)). The EU has its own privacy policy, regulators in the UK and Ireland have commented, and Meta's help center now describes a [Confidential VM](https://www.meta.com/help/superintelligence/947796291517569/). We've added all three below.
 
 ## Meta Muse vs a self-hosted agent team at a glance
 
-Muse facts come from Meta's [launch post](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/), [engineering post](https://research.meta.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse), [help center](https://www.meta.com/help/superintelligence/1047255454427887/) and [privacy policy](https://muse.ai/privacy), checked October 25, 2026. OpenTeam facts come from its [docs](/docs/configuration/privacy) and code.
+Muse facts come from Meta's [launch post](https://about.fb.com/news/2026/09/introducing-muse-personal-ai-agent/), [engineering post](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse), [help center](https://www.meta.com/help/superintelligence/1047255454427887/) and [privacy policy](https://muse.ai/privacy), checked December 14, 2026. OpenTeam facts come from its [docs](/docs/configuration/privacy) and code.
 
 | | Meta Muse | OpenTeam (self-hosted) |
 |---|---|---|
 | Where it runs | A Linux VM per person, in Meta's cloud | Docker on your computer, home server or cloud VM |
 | Who stores your data | Meta, in your VM, backed up continuously | Your server; backups are yours |
-| Who else can reach it | Meta, "when necessary to support, secure or operate the service" | Whoever you let onto your server |
+| Who else can reach it | Meta, "when necessary to support, secure or operate the service," unless you use a Confidential VM | Whoever you let onto your server |
 | Training on your data | On by default; opt out in Data controls | None by OpenTeam; you choose the model provider |
 | Approvals | Sentinel allows, denies or asks, per your settings | Email and Slack drafts and texts wait for your Send |
 | Sign-ins | A store the agent can't read | Secure forms fill passwords without the model seeing them |
 | Prompt-injection defenses | Trained model, classifiers, Sentinel, egress checks | Tool results labeled as untrusted data, plus prompt rules |
 | Open source | No | Yes, GPL-3.0 |
 | Who patches it | Meta | You, with `openteam update` |
-| Price and regions | Free tier, $20 and $100 plans; US, Canada, Japan, Singapore | Free; you pay for hardware and model use; any country your provider serves |
+| Price and regions | Free tier, $20 and $100 plans; [49 countries](/blog/meta-muse-not-available-in-your-country) | Free; you pay for hardware and model use; any country your provider serves |
 
 ## What Muse can see and do once you connect it
 
@@ -40,11 +42,12 @@ Meta launched Muse on September 8. It can "open a browser, fill out forms, and n
 - **Your Mac.** The Mac app "works with your desktop computer files, apps and browser tabs" ([Meta](https://ai.meta.com/muse/)). Reading Messages needs Full Disk Access plus a Messages connector, Meta says ([TechCrunch](https://techcrunch.com/2026/09/30/meta-disputes-claim-that-muse-read-a-users-private-messages-without-permission/)).
 - **Your money.** Checkout can run through Link by Stripe, which issues a single-use card number per purchase.
 - **What it remembers.** Memory files such as MEMORY.md, which you can edit ([Meta](https://www.meta.com/help/superintelligence/2225571704857152/)), and "a page for every person in the user's life," refreshed hourly ([Wired](https://www.wired.com/story/muse-creates-detailed-profiles-of-all-your-friends-and-family/)).
-- **New since this post.** On November 5, US users got voice conversations with Muse ([Meta](https://about.fb.com/news/2026/11/introducing-muse-ai-voice-expressive-avatars/)). On November 6, Meta added spaces, custom views that draw on your accounts, such as "a school dashboard that finds the events relevant to your kids in school emails and adds them to your calendar" ([Meta](https://about.fb.com/news/2026/11/introducing-spaces-customize-muse-app/)).
+- **The phone.** Paid subscribers in the US can have Muse ring US businesses. It asks before every call, and the transcript goes to your Activity log ([Meta](https://www.meta.com/help/superintelligence/1355022073359111/)).
+- **New since this post.** On November 5, Muse got voice conversations, starting in the US ([Meta](https://about.fb.com/news/2026/11/introducing-muse-ai-voice-expressive-avatars/)). On November 6, Meta added spaces, custom views that draw on your accounts, such as "a school dashboard that finds the events relevant to your kids in school emails and adds them to your calendar" ([Meta](https://about.fb.com/news/2026/11/introducing-spaces-customize-muse-app/)).
 
-Connecting email "won't download your whole inbox (unless you tell it to)," and the email connector filters out one-time codes and password-reset links ([Meta](https://research.meta.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse)).
+Connecting email "won't download your whole inbox (unless you tell it to)," and the email connector filters out one-time codes and password-reset links ([Meta](https://muse.ai/blog/security-and-safety-for-ai-agents-our-approach-with-muse)).
 
-![Muse's cloud VM holds the agent, a browser and a credential store; Sentinel gates its reach to email, Meta apps, websites, payments, your Mac and phone, and unreviewed custom connectors](/blog/images/meta-muse-what-it-can-reach.png "Everything that leaves Muse's VM passes through Sentinel, but the list grows with every connector. Diagram: OpenTeam, from Meta's documentation.")
+![Muse's cloud VM holds the agent, a browser and a credential store; Sentinel gates its reach to email, Meta apps, websites, payments, your Mac and phone, and unreviewed custom connectors](/blog/images/meta-muse-what-it-can-reach-december.png "Everything that leaves Muse's VM passes through Sentinel, but the list grows with every connector. Diagram: OpenTeam, from Meta's documentation.")
 
 ## How Meta says it protects you
 
@@ -56,8 +59,10 @@ On data, in Meta's words:
 
 - **Training.** "This setting is on when you first use Muse." Meta first strips personal details "like names, email addresses, phone numbers and Social Security Numbers," and connector data used in tasks falls under the same switch ([privacy policy](https://muse.ai/privacy)).
 - **Ads.** "Muse doesn't share your conversations or the data in your virtual machine with Meta ad systems." But sites see Muse's visits "as your activity," so a shop could still retarget you.
-- **Meta's access.** Policy "restricts access to your data by Meta personnel" but "does not prevent Meta from accessing data when necessary to support, secure or operate the service." A Confidential VM that even Meta can't open was promised for "later this year"; on October 25, the privacy policy still said "in the future."
-- **Retention.** Muse's pages give no retention period, and Meta "may access and retain logs of actions taken by Muse" ([terms](https://muse.ai/terms)). The privacy policy lists no regional differences.
+- **Meta's access.** Policy "restricts access to your data by Meta personnel" but "does not prevent Meta from accessing data when necessary to support, secure or operate the service."
+- **Confidential VM.** Meta's help center now says you can choose one, and that Meta then "can't see your conversations with Muse, Muse's memories, the files and artifacts you create together" or train on them. It still sees usage and which services you connect, and voice and phone calls don't work there yet ([Meta](https://www.meta.com/help/superintelligence/947796291517569/)). The privacy policy still describes it as coming "in the future," so check whether your account offers it.
+- **Retention.** Muse's pages give no retention period, and Meta "may access and retain logs of actions taken by Muse" ([terms](https://muse.ai/terms)).
+- **Europe.** The EU and neighbors such as Switzerland and Norway have [their own policy](https://muse.ai/privacy-eu). It says interactions used for training "do not include private communications or special categories of data." The general policy, which covers the UK, doesn't say that, though [Meta's newsroom](https://about.fb.com/news/2026/11/muse-now-available-in-the-uk-muse-does-the-work-you-stay-in-control/) makes a similar promise about private messages. Our guide to [Muse in the UK and EU](/blog/meta-muse-uk-eu) compares them.
 
 The terms put the risk on you: you "will maintain meaningful human oversight over all actions taken."
 
@@ -73,7 +78,9 @@ The terms put the risk on you: you "will maintain meaningful human oversight ove
 - **October 5.** 404 Media reported a pre-launch "mad dash" to fix "a sudden spike in reported KVM escapes" ([404 Media](https://www.404media.co/meta-rushed-to-fix-muse-vm-escape-vulnerability-immediately-before-launch/)). Meta cited "agentic red teaming and our bug bounty program."
 - **October 6.** Techdirt called Muse "an adorable privacy and security dumpster fire" ([Techdirt](https://www.techdirt.com/2026/10/06/metas-muse-is-an-adorable-privacy-and-security-dumpster-fire/)), drawing 392 points and 290 comments on [Hacker News](https://news.ycombinator.com/item?id=49977588).
 
-On October 9, Sierra published a draft Personal Agent Protocol, built with Meta, for agents to identify themselves to businesses ([Sierra](https://sierra.ai/blog/poppy)). We found no regulator action aimed at Muse by October 25.
+On October 9, Sierra published a draft Personal Agent Protocol, built with Meta, for agents to identify themselves to businesses ([Sierra](https://sierra.ai/blog/poppy)).
+
+Regulators have started to comment. On November 24, the UK's data regulator said Meta had agreed to "a voluntary monitoring and reporting scheme" for Muse, and that Meta remains responsible for complying with the law ([ICO](https://ico.org.uk/about-the-ico/media-centre/news-and-blogs/2026/11/statement-on-uk-launch-of-meta-muse/)). On December 4, Ireland's said training AI on people's private communications "is not compliant with the GDPR," without naming a company ([DPC](https://dataprotection.ie/en/news-media/latest-news/dpc-statement-ai-agents-other-personalised-intelligence-tools-and-ai-model-training)). We found no fine or order aimed at Muse by December 14.
 
 ### What Meta says, and what independent experts say
 
@@ -87,7 +94,7 @@ Wardle told 404 Media that "having access to production environment literally on
 - **Who trains on it.** OpenTeam has no model to train, and its makers never receive your chats. You choose the model provider: use [a local model](/blog/ai-agents-local-models) to keep prompts at home, or a [zero-data-retention route](https://openrouter.ai/docs/guides/features/zdr) for hosted ones.
 - **Who can read the code.** It's GPL-3.0, so you can check where every request goes ([GitHub](https://github.com/raghavpillai/openteam)). Muse's agent is closed.
 
-![Muse stores chats, files and sign-ins in Meta's cloud with training on by default; OpenTeam stores them on your server, and prompts go to the hosted or local model you pick](/blog/images/meta-muse-vs-openteam-data.png "Self-hosting moves storage to your machine, and you pick where prompts go. Diagram: OpenTeam.")
+![Muse stores chats, files and sign-ins in Meta's cloud with training on by default; OpenTeam stores them on your server, and prompts go to the hosted or local model you pick](/blog/images/meta-muse-vs-openteam-data-december.png "Self-hosting moves storage to your machine, and you pick where prompts go. Diagram: OpenTeam.")
 
 ## How OpenTeam keeps you in the loop
 
@@ -110,7 +117,7 @@ OpenTeam puts you in charge of the steps that matter most:
 6. **Turn off training** you don't want, in the agent and at your model provider.
 7. **Be stingy with system permissions** like Full Disk Access, and give password managers a vault with only the logins needed ([accounts](/docs/integrations/accounts)).
 8. **Treat what it reads as untrusted.** Don't let it act on strangers' email or pages unchecked.
-9. **Revoke access you don't use.** Disconnecting stops new reads, not old ones: that data "may remain in Muse's memories," Meta says.
+9. **Revoke access you don't use.** Disconnecting stops new reads, not old ones: that data "might still remain in Muse's memories," [Meta says](https://www.meta.com/help/superintelligence/1687253048996149/).
 10. **Keep it patched.** For a self-hosted agent such as OpenTeam, run it on its own machine or VM, keep the host, Docker and OpenTeam updated ([updates](/docs/manage/updates)), keep [backups](/docs/manage/backups), and reach it over your network or [Tailscale](/blog/tailscale-https-self-hosted-ai-agents) rather than a public port.
 
 ## Frequently asked questions
@@ -129,7 +136,7 @@ No. The Muse agent and apps are proprietary. Meta publishes some open-weight mod
 
 ### Can I self-host Meta Muse?
 
-No. Muse runs only in Meta's cloud, and the promised Confidential VM would still run on Meta's servers. To self-host, you need a different agent, such as OpenTeam.
+No. Muse runs only in Meta's cloud, and a Confidential VM still runs on Meta's servers. To self-host, you need a different agent, such as OpenTeam.
 
 ### Where does a self-hosted agent like OpenTeam keep my data?
 

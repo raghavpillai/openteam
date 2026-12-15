@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Guides
 image: /blog/images/openteam-remote-access-tailscale.png
 imageAlt: OpenTeam desktop settings open on Server, with the Remote access section showing Tailscale HTTPS configured at https://office-server.tail1a2b3c.ts.net
-related: openclaw-alternative, introducing-openteam, ai-agent-phone-calls
+related: ai-agent-home-internet-connection, home-assistant-ai-agent, self-host-ai-agents
 ---
 
 **OpenTeam 0.0.2 can serve your bots at a trusted HTTPS address, such as `https://office-server.tail1a2b3c.ts.net`, that only devices in your tailnet can reach. OpenTeam is a self-hosted AI agent team. In this mode, its desktop and iPhone apps connect from anywhere those devices run Tailscale, and nothing opens to the internet.**

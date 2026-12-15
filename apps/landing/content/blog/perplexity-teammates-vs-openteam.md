@@ -6,7 +6,7 @@ date: 2026-11-05
 category: Comparisons
 image: /blog/images/perplexity-teammates-openteam-comparison.png
 imageAlt: A comparison table of Perplexity Teammates and OpenTeam covering where each runs, price, availability, the agent's computer, models, what starts work, working together, Slack and web search
-related: ai-agent-everyday-errands, how-ai-agents-talk-to-each-other, best-open-source-grok-bot-alternatives
+related: microsoft-copilot-autopilot-vs-openteam, ai-agents-with-their-own-computer, ai-agent-everyday-errands
 ---
 
 **Perplexity Teammates are hosted agents that own ongoing work, each with its own computer, for Max subscribers at $200 a month. OpenTeam, our open-source, self-hosted AI agent team, does the same kind of work on hardware you control, with no subscription. OpenTeam's case is cost, model choice and where your data lives, and it handled all four jobs we gave it.**

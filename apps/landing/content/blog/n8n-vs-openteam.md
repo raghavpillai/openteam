@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Comparisons
 image: /blog/images/n8n-openteam-job-results.png
 imageAlt: A results table comparing n8n and OpenTeam on building and running a Hacker News digest, cost per run, a JavaScript page with a login, and the bridges between them
-related: self-host-ai-agents, ai-agent-own-computer, best-self-hosted-ai-agents
+related: reliable-scheduled-ai-agents, self-hosted-claude-managed-agents-vs-openteam, self-host-ai-agents
 ---
 
 **n8n is a workflow builder: you wire the steps, and an AI node can fill one of them in. OpenTeam is an open-source, self-hosted AI agent team: you tell a bot the job, and it works out the steps on its own Linux computer. Pick n8n when you know the steps and a bot when you don't. They connect over MCP and webhooks.**

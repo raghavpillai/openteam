@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Guides
 image: /blog/images/iphone-duo-openteam-unfolded.png
 imageAlt: OpenTeam on an unfolded iPhone Duo, with the conversation list beside a Researcher chat that compares three vendors in a table
-related: self-host-ai-agents, tailscale-https-self-hosted-ai-agents, ai-agent-own-computer
+related: iphone-action-button-ai-agent, voice-notes-ai-agent-iphone, ai-agent-own-computer
 ---
 
 **Yes, there's an AI agent app made for iPhone Duo. OpenTeam's iPhone app, the client for a self-hosted team of AI agents, fills both displays. Folded, it's one column; unfolded, your chats sit beside the open chat, and a bot's computer gets the big screen. It's a free TestFlight beta that connects to an OpenTeam server you run.**

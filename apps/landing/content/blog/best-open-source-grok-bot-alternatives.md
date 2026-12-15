@@ -3,11 +3,11 @@ title: Open-source Grok Bot alternatives, tested on one Mac
 seoTitle: "Open-source Grok Bot alternatives: 6 installed and tested"
 description: We installed Rakazo, MausBot, Open Duet, OpenTeam and two more self-hosted Grok Bot alternatives, gave each the same task and model, and timed the results.
 date: 2026-10-26
-updated: 2026-11-10
+updated: 2026-12-14
 category: Comparisons
 image: /blog/images/roundup-six-projects-results.png
 imageAlt: A results table for six self-hostable Grok Bot alternatives showing setup time, the research task and a two-bot handoff for Rakazo, MausBot, Open Duet and OpenTeam, and the sign-in walls that stopped nightly-labs OpenBot and CopilotKit OpenBot
-related: open-source-grok-bot-alternative, best-self-hosted-ai-agents, self-host-ai-agents
+related: rakazo-vs-openteam, mausbot-vs-openteam, open-source-grok-bot-alternative
 ---
 
 **We installed six open-source and source-available Grok Bot alternatives on October 26, 2026, and four finished our test. Rakazo is the closest all-round copy, and MausBot suits bots on CLIs you already use. Open Duet asks before acting; OpenTeam, our self-hosted AI agent team, gives each bot its own Linux desktop on a server. Two stopped at required accounts.**
@@ -66,7 +66,7 @@ We didn't create vendor accounts. Two projects require one before you can chat, 
 
 ![Rakazo's web app with Scout's chat on the left and a side panel showing Scout's screen, a Chromium window on DuckDuckGo, and a Routines section](/blog/images/rakazo-bot-screen-panel.png "Scout's chat beside its own computer screen. Screenshot: Rakazo running locally, Oct 26, 2026. Image: OpenTeam.")
 
-**What got in the way.** Nothing stopped it. The OpenRouter key in its config file exposed only the default model, GPT-6 Luna. To choose Sonnet 5.5, we added OpenRouter again as a personal provider in Settings. Its approval checker stayed on Luna. Its docs say a new space starts in Ask mode, which asks before any change ([self-hosting guide](https://github.com/elie222/rakazo/blob/main/docs/self-host.md)); our task raised no prompts.
+**What got in the way.** Nothing stopped it. The OpenRouter key in its config file exposed only the default model, GPT-6 Luna. To choose Sonnet 5.5, we added OpenRouter again as a personal provider in Settings. Its approval checker stayed on Luna. Our task raised no approval prompts: a bot's shell, browser and file tools are [exempt](https://github.com/elie222/rakazo/blob/v0.11.0/packages/core/src/action-approval.ts), because they act on its own computer. For other actions, a new space now starts in Auto, which asks like Ask until an approval model is available ([docs](https://github.com/elie222/rakazo/blob/v0.11.0/docs/self-host-models.md)).
 
 **Who it suits.** Anyone who wants Grok Bot's full shape, phone apps on both platforms and a choice of sandbox providers.
 
@@ -82,7 +82,7 @@ Our first run went out on Sonnet 5 before we noticed, so it didn't count. On the
 
 ![MausBot's chat with Scout showing the handoff request, a Sent to Ada marker, an Ada replied marker and Scout's summary of the fourth event, with a side panel set to Claude Sonnet 5.5 and Just do it](/blog/images/mausbot-bot-handoff.png "Scout hands the job to Ada and checks her work. Screenshot: MausBot running locally, Oct 26, 2026. Image: OpenTeam.")
 
-**What got in the way.** No blocker. New bots default to "Just do it", so they act without asking; "Ask me first" is one click away. On the free plan, bots work only while your computer is on. Cloud plans that keep them running cost $15 to $99 a month for one person ([pricing](https://mausbot.com/pricing)).
+**What got in the way.** No blocker. New bots default to "Just do it", so they act without asking; "Ask me first" is one click away. Current versions call these [Full access and Ask for approval](https://github.com/milind-soni/OpenMausBot/blob/v0.1.175/docs/approval-levels.md). With the free app on your own computer, bots work only while it's on. Cloud plans that keep them running cost $15 to $99 a month for one person ([pricing](https://mausbot.com/pricing)).
 
 **Who it suits.** People who already pay for Claude or ChatGPT and want a different model per bot, on Windows and Intel Macs too.
 
@@ -148,7 +148,7 @@ Its license is PolyForm Noncommercial 1.0.0, so it's source-available, not open 
 - **Choose Open Duet if** you want approval before each change and a lead that delegates to specialists.
 - **Choose nightly-labs OpenBot if** your use is noncommercial and you want the most agent CLIs.
 - **Choose CopilotKit OpenBot if** you're building a product and want a policy gate on every action.
-- **Stay with Grok Bot if** you want xAI to run everything, with apps on every device, iPad included ([xAI](https://docs.x.ai/grok-bot/faq)).
+- **Stay with Grok Bot if** you want xAI to run everything, with apps on every device, iPad included ([xAI](https://docs.grok.com/grok-bot/faq)).
 
 ## Frequently asked questions
 

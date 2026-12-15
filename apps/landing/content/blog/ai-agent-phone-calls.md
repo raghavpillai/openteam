@@ -6,7 +6,7 @@ date: 2026-10-15
 category: Guides
 image: /blog/images/openteam-call4me-call-chat.png
 imageAlt: An OpenTeam chat where the Errands bot calls a fictional internet provider with call4me, asks for the account ZIP code mid-call, and reports a $15 monthly credit for a $1.25 call
-related: introducing-openteam, best-self-hosted-ai-agents, claude-cowork-alternative
+related: voice-notes-ai-agent-iphone, ai-agent-everyday-errands, ai-agent-maps-nearby-places
 ---
 
 **Yes, an OpenTeam bot can phone a business for you. OpenTeam is a self-hosted AI agent team, and connecting [call4me](https://call4.me/) as a custom MCP server gives your bots a calling tool. The bot dials, asks you in chat when the business needs something, and reports the outcome and transcript. Calls cost $0.25 a minute from pickup, and your brief sets what the bot may share and agree to.**

@@ -19,17 +19,17 @@ We build OpenTeam, so weigh our view accordingly. Grok Bot facts come from xAI's
 
 Not officially. TestingCatalog, which tracks unreleased features, posted on October 30: "The first stable Grok Bot version is now available!" ([TestingCatalog on X](https://x.com/testingcatalog/status/2116312361086624003)). Its write-up adds that the 1.0.0 build can be downloaded "although it has not officially rolled out to users" ([TestingCatalog](https://www.testingcatalog.com/spacexsi-prepares-texting-and-tasks-hub-support-for-grok-bot/)).
 
-xAI hasn't said so. Its Grok Bot [changelog](https://x.ai/changelog/bot) lists versions and dates, and the newest entry is 0.78.1 on October 27. No entry mentions 1.0, a stable release or an end to the beta, which is what xAI called Grok Bot at its August launch ([xAI](https://x.ai/news/introducing-grok-bot)).
+xAI hasn't said so. Its Grok Bot [changelog](https://grok.com/product/bot/changelog) lists versions and dates, and the newest entry is 0.78.1 on October 27. No entry mentions 1.0, a stable release or an end to the beta, which is what xAI called Grok Bot at its August launch ([xAI](https://grok.com/news/introducing-grok-bot)).
 
 Version numbers alone don't settle it either. The iPhone app has been numbered 1.x since its first release on August 11, and version 1.19.0 shipped on October 28 ([App Store](https://apps.apple.com/us/app/grok-bot/id6794501026)). So "1.0" can only refer to the desktop app, and until xAI publishes release notes, there's no list of what 1.0 changes.
 
 ## What changed in Grok Bot in October
 
-xAI's [changelog](https://x.ai/changelog/bot) and posts show a busy month. Most of it is about doing more of your errands, with more of your accounts.
+xAI's [changelog](https://grok.com/product/bot/changelog) and posts show a busy month. Most of it is about doing more of your errands, with more of your accounts.
 
 ![A timeline of Grok Bot's October: 800,000 paid weekly users on October 20, phone apps and Pages on October 22, Vault on October 23, phone calls per Musk on October 25, shopping cards on October 27, and a reported 1.0 build on October 30](/blog/images/xai-bot-october-timeline.png "Each item is labeled with its source. Only the 1.0 build comes from a third-party report. Diagram: OpenTeam.")
 
-- **Phone apps (October 22).** "Grok Bot can now use Calendar, Reminders, Contacts, and more apps on your phone. Rolling out now on iOS and Android" ([@bot](https://x.com/bot/status/2113393684209176718)). The docs list Calendar, Contacts, Location and Alarms on both, plus Reminders and Apple Home on iPhone. They work only while the app is open on the phone ([xAI](https://docs.x.ai/grok-bot/mobile)).
+- **Phone apps (October 22).** "Grok Bot can now use Calendar, Reminders, Contacts, and more apps on your phone. Rolling out now on iOS and Android" ([@bot](https://x.com/bot/status/2113393684209176718)). The docs list Calendar, Contacts, Location and Alarms on both, plus Reminders and Apple Home on iPhone. They work only while the app is open on the phone ([xAI](https://docs.grok.com/grok-bot/mobile)).
 - **Pages (October 22).** Bots build "reports, memos, and dashboards" that you edit together or that the bot keeps up to date.
 - **Vault (October 23).** "Bots can save your logins, cards, and contact info to a Vault in Settings and fill them in to sign in or check out." Bots can also forward email from their own inbox.
 - **Fewer approvals (October 24).** Auto-review now checks an action before it shows you an approval card, and a bot can offer to add or change a rule.
@@ -61,7 +61,7 @@ Grok Bot facts from the xAI and Cursor pages linked in this post, as of October 
 
 ### The computer
 
-Both give bots a real computer that keeps working with your laptop closed. Grok Bot's is a cloud machine per person: "The computer is assigned per user, not per Bot," and each bot gets its own screen on it ([xAI](https://docs.x.ai/grok-bot/faq)). Those computers "run in the United States" ([xAI](https://docs.x.ai/grok-bot/security)).
+Both give bots a real computer that keeps working with your laptop closed. Grok Bot's is a cloud machine per person: "The computer is assigned per user, not per Bot," and each bot gets its own screen on it ([xAI](https://docs.grok.com/grok-bot/faq)). Those computers "run in the United States" ([xAI](https://docs.grok.com/grok-bot/security)).
 
 OpenTeam gives each bot its own persistent Linux desktop with Chromium and a terminal, and all of them run in one container on your server. You can watch a bot's screen and take over, and bots share a `/workspace` folder and website sign-ins ([how the bot computer works](/blog/ai-agent-own-computer)). The difference is who runs the machine.
 
@@ -75,7 +75,7 @@ OpenTeam's iPhone and iPad app, on TestFlight, talks to your bots over your netw
 
 ### Routines and apps
 
-Grok Bot's routines have several kinds of trigger. A bot can hold up to 50, at least five minutes apart ([xAI](https://docs.x.ai/grok-bot/skills-routines-and-automations)). Besides schedules, they start on "a Slack message, a GitHub, Linear, Sentry, or PagerDuty event," an email to the bot's own address, or "a webhook call." Its app catalog runs from Gmail and Notion to Robinhood and Shop Pay ([Cursor](https://cursor.com/help/grok-bot/connect-apps)). A bot can also add an MCP server "by URL or by a command that runs on its computer" ([xAI](https://docs.x.ai/grok-bot/computer-and-apps)).
+Grok Bot's routines have several kinds of trigger. A bot can hold up to 50, at least five minutes apart ([xAI](https://docs.grok.com/grok-bot/skills-routines-and-automations)). Besides schedules, they start on "a Slack message, a GitHub, Linear, Sentry, or PagerDuty event," an email to the bot's own address, or "a webhook call." Its app catalog runs from Gmail and Notion to Robinhood and Shop Pay ([Cursor](https://docs.grok.com/grok-bot/computer-and-apps#connect-an-app)). A bot can also add an MCP server "by URL or by a command that runs on its computer" ([xAI](https://docs.grok.com/grok-bot/computer-and-apps)).
 
 OpenTeam's routines run on a schedule or when an email arrives through the Email plugin. They run on the server with the apps closed ([routines](/docs/usage/routines)). It bundles 15 plugins, including Gmail, Google Calendar, Drive, Docs, Sheets and Slides, GitHub, Linear, Notion, Slack, Granola, 1Password and Plaid, plus custom MCP servers and saved skills ([plugins](/docs/usage/plugins)). Every plugin and connected account is available to every bot.
 
@@ -83,7 +83,7 @@ OpenTeam's routines run on a schedule or when an email arrives through the Email
 
 ### Model, price and data
 
-Grok Bot "has no per-user or per-request model selection, and there is no model picker" ([Cursor](https://cursor.com/help/grok-bot/models)). It's included in the $30-a-month Premium plan and the higher tiers of xAI's new plans ([xAI](https://x.ai/news/x-subscription), [plans](https://docs.x.ai/x-subscription/pricing)). Older Cursor plans and linked SuperGrok or X Premium+ subscriptions still include it ([Cursor](https://cursor.com/help/grok-bot/plans)).
+Grok Bot "has no per-user or per-request model selection, and there is no model picker" ([Cursor](https://docs.grok.com/grok-bot/faq#can-i-pick-the-model)). It's included in the $30-a-month Premium plan and the higher tiers of xAI's new plans ([xAI](https://grok.com/news/x-subscription), [plans](https://docs.grok.com/x-subscription/pricing)). Older Cursor plans and linked SuperGrok or X Premium+ subscriptions still include it ([Cursor](https://docs.grok.com/grok-bot/faq#how-much-does-grok-bot-cost)).
 
 With OpenTeam you choose the model for your bots in **Settings → Model**: a ChatGPT or Claude subscription sign-in, an OpenAI, Anthropic or OpenRouter key, or a compatible endpoint, including a local model ([models](/docs/configuration/models)). Conversations, files, memory and sign-ins stay on your server, and only what each task needs goes to the provider you picked ([privacy](/docs/configuration/privacy)). It's free, and the bill is your machine and your model usage.
 

@@ -58,9 +58,7 @@ final class NativeSmokeTests: XCTestCase {
     capture("native-message-accepted", app)
   }
   func testRoutineAuthoringDraftsEditableChatText() async throws {
-    let app = try await launch()
-    app.buttons["channel-channel-research"].tap()
-    XCTAssertTrue(input(app).waitForExistence(timeout: 10))
+    let app = try await launch(opening: "channel-research")
     let details = app.buttons["conversation-details"]
     waitForArrival(details)
     details.tap()
@@ -75,12 +73,19 @@ final class NativeSmokeTests: XCTestCase {
     let draftOpened = expectation(
       for: NSPredicate(format: "value == %@", question), evaluatedWith: input(app))
     await fulfillment(of: [draftOpened], timeout: 10)
-    XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
     XCTAssertTrue(app.buttons["send-button"].isEnabled)
     let keyboardIntroduction = app.buttons["Continue"].firstMatch
     if keyboardIntroduction.exists, keyboardIntroduction.isHittable { keyboardIntroduction.tap() }
-    XCTAssertLessThanOrEqual(input(app).frame.maxY, app.keyboards.firstMatch.frame.minY + 1)
+    let keyboardDeadline = ContinuousClock.now + .seconds(8)
+    while ContinuousClock.now < keyboardDeadline {
+      if keyboard.exists && input(app).frame.maxY <= keyboard.frame.minY + 1 { break }
+      try await Task.sleep(for: .milliseconds(150))
+    }
     capture("native-routine-create-draft", app)
+    XCTAssertTrue(keyboard.exists)
+    XCTAssertLessThanOrEqual(input(app).frame.maxY, keyboard.frame.minY + 1)
 
     waitForArrival(details)
     details.tap()

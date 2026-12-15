@@ -1,3 +1,4 @@
+import { PluginSelect } from "./plugin-select";
 import type { PluginConnectionView, PluginSettingsView } from "@openteam/contracts";
 import type {
   PluginConfigurationInput,
@@ -11,7 +12,6 @@ import { api } from "../../../client/openteam-api";
 import {
   cardFieldClass,
   PluginButton,
-  PluginSelect,
   SettingRow,
   SettingsGroup,
   SettingsRowsSkeleton,

@@ -4,7 +4,7 @@ import type { DesktopTailscaleStatus } from "@openteam/contracts/tailscale";
 import { API_BASE } from "../../../client/http";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
-import { TailscaleMark } from "./webhook-tunnels";
+import { TailscaleMark } from "./tailscale-mark";
 import {
   SettingsGroup,
   SettingsRow,

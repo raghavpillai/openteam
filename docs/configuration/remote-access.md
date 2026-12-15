@@ -58,7 +58,7 @@ Serve mappings survive restarts. `openteam status`, `openteam doctor`, and `open
 
 Use **Settings → Server → Webhooks** to connect a tunnel for [routine webhooks](../usage/routines.md#run-a-routine-from-a-webhook). The tunnel carries incoming deliveries to the webhook gateway, which forwards `POST /api/v0/automation-hooks/<id>` to OpenTeam. The connection check confirms that the gateway can reach a ready OpenTeam server. The app, login, and agent screens keep using the existing server address.
 
-Under **Delivery provider**, choose **Tailscale Funnel** or **Cloudflare Tunnel** and connect it once per server. OpenTeam uses that tunnel to create a private URL for each webhook routine. If you switch tunnels, copy the updated URL into each sending service.
+Choose **Tailscale Funnel** or **Cloudflare Tunnel** and connect it once per server. OpenTeam uses that tunnel to create a private URL for each webhook routine. If you switch tunnels, copy the updated URL into each sending service.
 
 ### Tailscale Funnel
 

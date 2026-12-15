@@ -1126,6 +1126,17 @@ export const ChatPane = memo(function ChatPane({
       })),
     [channelSends, enteringMessageIds, messages]
   );
+  // Use the delivery projection's nonce matching, including retries. A user
+  // message from another device has no local delivery and still counts.
+  const localEchoIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (channelSends.length) {
+      for (const { delivery, message } of outgoingMessages) {
+        if (delivery) ids.add(message.id);
+      }
+    }
+    return ids;
+  }, [channelSends, outgoingMessages]);
   const questionMessages = useMemo(() => projectQuestionLifecycle(outgoingMessages
     .filter((entry) => entry.delivery?.phase !== "failed" || entry.delivery.failure?.uncertain)
     .map((entry) => entry.message)), [outgoingMessages]);
@@ -1747,16 +1758,10 @@ export const ChatPane = memo(function ChatPane({
             active={composerExpanded || pendingAttachmentCount > 0}
           />
           <ConversationScrollButton
-            authoritativeMessageCount={messages.length}
             conversationId={channel.id}
             forceLatest={historyMode !== "latest" || hasNewerGap}
-            latestEntryKey={
-              renderedTimeline.length > 0
-                ? `${renderedTimeline[renderedTimeline.length - 1]?.type}:${renderedTimeline[renderedTimeline.length - 1]?.id}`
-                : null
-            }
-            latestMessageKey={messages.at(-1)?.id ?? null}
-            messageCount={renderedTimeline.length}
+            localEchoIds={localEchoIds}
+            messages={messages}
             onAtBottomChange={onViewportAtBottomChange}
             onScrollToNewest={onScrollToNewest}
             trackNewMessages={historyMode === "latest"}

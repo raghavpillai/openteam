@@ -544,11 +544,11 @@ async function questionScenario() {
 const controller = desktopDurableSendController();
 let lastFailure: DurableSendRecord | undefined;
 const userRows = () => [...document.querySelectorAll<HTMLElement>('[data-role="user"][data-message-id]')];
-type Mode = "retry-failure" | "failed" | "uncertain-late-echo";
+type Mode = "interrupted" | "retry-failure" | "failed" | "uncertain-late-echo";
 async function sendScenario(id: Mode) {
   clockOffset = 0;
   newChat(id, "bot_dm");
-  messages = Array.from({ length: 5 }, (_, i) => message(id, i, `Earlier message ${i + 1}`));
+  messages = Array.from({ length: id === "interrupted" ? 180 : 5 }, (_, i) => message(id, i, `Earlier message ${i + 1}`));
   let dispatches = 0;
   let resolveDispatch: (value: { message: ChannelMessageView }) => void = () => {};
   let rejectDispatch: (reason: unknown) => void = () => {};
@@ -561,7 +561,7 @@ async function sendScenario(id: Mode) {
     }),
     sendMessage: async (_channel: string, content: string, _assets: unknown, _reply: unknown, options: { clientId: string }) => {
       dispatches++;
-      echo = { id: `server-${id}`, clientId: options.clientId, channelId: id, sequence: "21", sender: "user",
+      echo = { id: `server-${id}`, clientId: options.clientId, channelId: id, sequence: String(messages.length + 1), sender: "user",
         senderBotId: null, sourceRunId: null, content, metadata: {}, createdAt: new Date(wallNow()).toISOString() };
       return new Promise<{ message: ChannelMessageView }>((resolve, reject) => { resolveDispatch = resolve; rejectDispatch = reject; });
     },
@@ -575,6 +575,49 @@ async function sendScenario(id: Mode) {
   composer.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText" }));
   await pause(250);
   enter();
+  if (id === "interrupted") {
+    await until(() => dispatches === 1, "Missing outgoing request");
+    await pause(85);
+    const viewport = document.querySelector<HTMLElement>(".conversation-scroll")!;
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -1200, bubbles: true }));
+    viewport.scrollTop -= 1200;
+    viewport.dispatchEvent(new Event("scroll"));
+    await pause(600);
+    const anchor = [...viewport.querySelectorAll<HTMLElement>("[data-message-id]")].find(
+      row => row.getBoundingClientRect().top > viewport.getBoundingClientRect().top
+    )!;
+    const top = anchor.getBoundingClientRect().top;
+    const latest = () => document.querySelector<HTMLButtonElement>('button[aria-label^="Scroll to "]:not([aria-hidden="true"])');
+    const expectNotice = async (label: string) => {
+      await pause(400);
+      check(latest()?.ariaLabel === label, "Expected " + label + ", saw " + latest()?.ariaLabel);
+      const current = viewport.querySelector<HTMLElement>(`[data-message-id="${anchor.dataset.messageId}"]`);
+      check(current && Math.abs(current.getBoundingClientRect().top - top) <= 2, `Lost reader at ${label}, anchor ${anchor.dataset.messageId}, top ${top} now ${current?.getBoundingClientRect().top}`);
+    };
+    await expectNotice("Scroll to newest message");
+    resolveDispatch({ message: echo! });
+    await pause(200);
+    messages.push(echo!);
+    drawChat();
+    await expectNotice("Scroll to newest message");
+    messages.unshift(...Array.from({ length: 20 }, (_, i) => message(id, i - 20, "Older " + i)));
+    messages.push(message(id, 181, "New reply"));
+    drawChat();
+    await expectNotice("Scroll to 1 new message");
+    drawChat();
+    await expectNotice("Scroll to 1 new message");
+    messages.splice(0, 2);
+    messages.push(message(id, 182, "Reply two"), message(id, 183, "Reply three"));
+    drawChat();
+    await expectNotice("Scroll to 3 new messages");
+    latest()!.click();
+    await until(() => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 3, "Latest did not return to bottom");
+    check(userRows().length === 1 && dispatches === 1, "Outgoing message duplicated");
+    reports.push("interrupted send, late echo, mixed paging, repeated snapshot and live replies");
+    render(null);
+    await pause(50);
+    return;
+  }
   await pause(650);
   const node = userRows()[0]!;
   check(node && dispatches === 1, `${id}: optimistic send missing or duplicated`);
@@ -685,6 +728,7 @@ async function threadReplyActions() {
 try {
   document.documentElement.dataset.theme = "dark";
   await controller.restore();
+  await sendScenario("interrupted");
   await inputScenario();
   for (const kind of ["bot_dm", "group"] as const) await chatScenario(kind);
   await historyScenario();

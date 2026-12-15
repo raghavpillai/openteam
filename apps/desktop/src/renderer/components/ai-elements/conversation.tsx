@@ -17,6 +17,7 @@ import {
   useStickToBottomContext,
 } from "use-stick-to-bottom";
 import { ScrollArea } from "radix-ui";
+import { arrivedMessageIds, type WatchedTranscript } from "../../lib/message-arrivals";
 import { cn } from "../../lib/cn";
 import { recordPerformance } from "../../lib/performance";
 import { Button } from "../ui/button";
@@ -339,69 +340,6 @@ const CloseIcon = () => (
   </svg>
 );
 
-const appendedTimelineEntryCount = ({
-  previousCount,
-  nextCount,
-  previousLatestKey,
-  nextLatestKey,
-  previousLatestMessageKey = previousLatestKey,
-  nextLatestMessageKey = nextLatestKey,
-}: {
-  previousCount: number;
-  nextCount: number;
-  previousLatestKey: string | null;
-  nextLatestKey: string | null;
-  previousLatestMessageKey?: string | null;
-  nextLatestMessageKey?: string | null;
-}) => {
-  if (
-    !previousLatestMessageKey ||
-    !nextLatestMessageKey ||
-    nextCount <= previousCount ||
-    nextLatestMessageKey === previousLatestMessageKey
-  )
-    return 0;
-  return nextCount - previousCount;
-};
-
-type ConversationNoticeSnapshot = {
-  conversationId: string;
-  messageCount: number;
-  latestEntryKey: string | null;
-  latestMessageKey: string | null;
-  trackNewMessages: boolean;
-};
-
-const conversationNoticeTransition = ({
-  previous,
-  next,
-  trackNewMessages,
-}: {
-  previous: ConversationNoticeSnapshot;
-  next: ConversationNoticeSnapshot;
-  trackNewMessages: boolean;
-}) => {
-  if (
-    !trackNewMessages ||
-    !previous.trackNewMessages ||
-    previous.conversationId !== next.conversationId
-  ) {
-    return { appendedCount: 0, reset: true };
-  }
-
-  return {
-    appendedCount: appendedTimelineEntryCount({
-      previousCount: previous.messageCount,
-      nextCount: next.messageCount,
-      previousLatestKey: previous.latestEntryKey,
-      nextLatestKey: next.latestEntryKey,
-      previousLatestMessageKey: previous.latestMessageKey,
-      nextLatestMessageKey: next.latestMessageKey,
-    }),
-    reset: next.messageCount < previous.messageCount,
-  };
-};
-
 type ConversationViewportFocusTarget = {
   focus: (options?: FocusOptions) => void;
   hasAttribute: (name: string) => boolean;
@@ -419,20 +357,16 @@ const focusConversationViewport = (
 
 export const ConversationScrollButton = ({
   conversationId,
-  messageCount,
-  latestEntryKey,
-  authoritativeMessageCount,
-  latestMessageKey,
+  messages,
+  localEchoIds,
   forceLatest = false,
   trackNewMessages = true,
   onAtBottomChange,
   onScrollToNewest,
 }: {
   conversationId: string;
-  messageCount: number;
-  latestEntryKey: string | null;
-  authoritativeMessageCount?: number;
-  latestMessageKey?: string | null;
+  messages: readonly { id: string }[];
+  localEchoIds: ReadonlySet<string>;
   forceLatest?: boolean;
   trackNewMessages?: boolean;
   onAtBottomChange?: (atBottom: boolean) => void;
@@ -466,40 +400,33 @@ export const ConversationScrollButton = ({
     viewport.addEventListener("scroll", update, { passive: true });
     return () => viewport.removeEventListener("scroll", update);
   }, [scrollRef]);
-  const trackedMessageCount = authoritativeMessageCount ?? messageCount;
-  const trackedLatestMessageKey = latestMessageKey ?? latestEntryKey;
-  const previousMessagesRef = useRef({
-    conversationId,
-    messageCount: trackedMessageCount,
-    latestEntryKey,
-    latestMessageKey: trackedLatestMessageKey,
-    trackNewMessages,
-  });
+  const previousMessagesRef = useRef<WatchedTranscript | null>(null);
   const visible = forceLatest || (!isAtBottom && !scrolling && !gliding);
 
   useEffect(() => {
     const previous = previousMessagesRef.current;
-    const next = {
-      conversationId,
-      messageCount: trackedMessageCount,
-      latestEntryKey,
-      latestMessageKey: trackedLatestMessageKey,
-      trackNewMessages,
-    };
-    previousMessagesRef.current = next;
-
-    const transition = conversationNoticeTransition({
-      previous,
-      next,
-      trackNewMessages,
-    });
-    if (transition.reset) {
+    const latestMessageId = messages.at(-1)?.id ?? null;
+    previousMessagesRef.current = trackNewMessages ? { channelId: conversationId, latestMessageId } : null;
+    if (!trackNewMessages || previous?.channelId !== conversationId || !previous.latestMessageId || !latestMessageId) {
       setNewMessageCount(0);
       setNoticeDismissed(false);
       return;
     }
+    if (previous.latestMessageId === latestMessageId) return;
 
-    if (transition.appendedCount === 0) return;
+    // A page can prepend or evict rows in the same commit as a reply.
+    // Only messages below the old tail arrived. A replaced page has no common tail.
+    const arrivals = arrivedMessageIds(messages, conversationId, previous);
+    if (!arrivals.size) {
+      setNewMessageCount(0);
+      setNoticeDismissed(false);
+      return;
+    }
+    let appendedCount = 0;
+    for (const id of arrivals) {
+      if (!localEchoIds.has(id)) appendedCount++;
+    }
+    if (!appendedCount) return;
 
     const current = contextRef.current;
     if (
@@ -516,16 +443,10 @@ export const ConversationScrollButton = ({
     }
 
     if (!wasAtBottomRef.current) {
-      setNewMessageCount((count) => count + transition.appendedCount);
+      setNewMessageCount((count) => count + appendedCount);
       setNoticeDismissed(false);
     }
-  }, [
-    conversationId,
-    latestEntryKey,
-    trackNewMessages,
-    trackedLatestMessageKey,
-    trackedMessageCount,
-  ]);
+  }, [conversationId, localEchoIds, messages, trackNewMessages]);
 
   useEffect(() => {
     // A glide is already heading to the newest message, including one that was

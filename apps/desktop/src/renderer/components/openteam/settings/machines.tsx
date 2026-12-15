@@ -8,7 +8,6 @@ import { api } from "../../../client/openteam-api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../ui/dropdown-menu";
 import { lastOpened } from "./last-opened";
 import {
-  SectionLabel,
   SettingsGroup,
   SkeletonBar,
   SkeletonControl,
@@ -114,7 +113,6 @@ export function MachineSettings() {
     finally { setBusy(false); }
   };
   return <>
-    <SectionLabel>Manage devices</SectionLabel>
     <SettingsGroup>
       {!loaded ? (
         <div aria-label="Loading devices" role="status">
@@ -150,7 +148,6 @@ export function AdvancedComputerSettings() {
     finally { setBusy(false); }
   };
   return <>
-    <SectionLabel>Advanced</SectionLabel>
     <SettingsGroup>
       <details className="animated-disclosure border-b border-black/[0.065] py-3 text-[12.5px] dark:border-white/[0.07]"><summary>Connect a bridge manually</summary>
       <form className="flex flex-wrap gap-2 pt-2.5" onSubmit={event => { event.preventDefault(); void change(async () => { await api.registerMachine(address); setAddress(""); }); }}>

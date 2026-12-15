@@ -76,22 +76,22 @@ test.skipIf(!url)(
 );
 
 test.skipIf(!url)(
-  "a broken event destination does not block healthy listeners and retries stay idempotent",
+  "webhook deliveries stay scoped to their routine and retries stay idempotent",
   async () => {
     const f = await fixture();
     try {
-      await f.create({ trigger: { type: "webhook" } });
+      const other = await f.create({ trigger: { type: "webhook" } });
       const { routineId: healthy } = await f.group({ type: "webhook" });
       await f.db.channel.update({ where: { id: f.channelId }, data: { archivedAt: new Date() } });
-      const event = { id: randomUUID(), source: "webhook", kind: "webhook", text: "payload" };
-      await expect(f.service.dispatchEventToAll(event)).rejects.toMatchObject({
-        code: "routine_channel_unavailable",
-      });
+      const { webhookKeyVersion } = await f.read(healthy);
+      expect(webhookKeyVersion).toBeString();
+      const event = { id: randomUUID(), source: "webhook" as const, kind: "webhook", text: "payload" };
+      const send = () => f.service.dispatchRoutineWebhook(healthy, webhookKeyVersion!, event, new Date());
+      const first = await send();
+      expect(first.routineId).toBe(healthy);
+      expect(await send()).toEqual(first);
       expect(await f.db.routineExecution.count({ where: { routineId: healthy } })).toBe(1);
-      await expect(f.service.dispatchEventToAll(event)).rejects.toMatchObject({
-        code: "routine_channel_unavailable",
-      });
-      expect(await f.db.routineExecution.count({ where: { routineId: healthy } })).toBe(1);
+      expect(await f.db.routineExecution.count({ where: { routineId: other } })).toBe(0);
     } finally {
       await f.close();
     }

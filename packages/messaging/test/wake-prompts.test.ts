@@ -101,19 +101,19 @@ describe("routine wakes", () => {
   });
 
   test("an event wake leads with the event, coalescing several under the newest", () => {
-    const event = (id: string, text: string) => ({ id, source: "slack" as const, kind: "message", text, channel: "#support", actor: "Dana" });
+    const event = (id: string, text: string) => ({ id, source: "webhook" as const, kind: "reply", text });
     const wake = (events: ReturnType<typeof event>[]) => eventRoutineWakeContent({
-      name: "Support replies", folder: "support-replies", schedule: "Event: slack",
-      trigger: { type: "slack", channel: "#support", match: { kind: "message" } },
+      name: "Support replies", folder: "support-replies", schedule: "Event: webhook",
+      trigger: { type: "webhook" },
       firedAt: new Date("2026-10-23T15:00:00.000Z"), timeZone: "America/New_York",
       prompt: "Summarize the reply for the user.", provenance: "user", events,
     });
     const one = wake([event("e1", "The refund went through")]);
-    expect(one).toContain('What woke you: Dana in #support: "The refund went through"\n<slack_message>');
-    expect(one.indexOf("<slack_message>")).toBeLessThan(one.indexOf("Summarize the reply for the user."));
+    expect(one).toContain('What woke you: Webhook reply: "The refund went through"\n<webhook_event>');
+    expect(one.indexOf("<webhook_event>")).toBeLessThan(one.indexOf("Summarize the reply for the user."));
     const two = wake([event("e1", "First reply"), event("e2", "Second reply")]);
-    expect(two).toContain('What woke you: 2 events; latest: Dana in #support: "Second reply"');
-    expect(two.split("<slack_message>").length - 1).toBe(2);
+    expect(two).toContain('What woke you: 2 events; latest: Webhook reply: "Second reply"');
+    expect(two.split("<webhook_event>").length - 1).toBe(2);
     expect(two.split("What woke you:").length - 1).toBe(1);
   });
 });

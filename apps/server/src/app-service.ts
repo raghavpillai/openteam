@@ -1,7 +1,7 @@
 import { clearUserLocation } from "./services/user-location";
 import { ApnsSettingsStore } from "@openteam/db/apns-settings";
 import { MachineService } from "./services/machine-service";
-import { AutomationWebhooksService } from "./services/automation-webhooks";
+import { RoutineWebhooksService } from "./services/routine-webhooks";
 import { ApiError, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
 import { createPrismaClient, Prisma, type PrismaClient } from "@openteam/db";
 import {
@@ -9,7 +9,6 @@ import {
   AgentMessaging,
   appendAgentTimelineEvent,
   AssetStore,
-  type RoutineMutationInput,
   RoutineService,
   userTimeZoneView,
 } from "@openteam/messaging";
@@ -49,7 +48,7 @@ export class AppService {
   readonly transcription: TranscriptionService;
   readonly apnsSettings: ApnsSettingsStore;
   readonly webProviders: WebProviderSettingsService;
-  readonly automationWebhooks: AutomationWebhooksService;
+  readonly routineWebhooks: RoutineWebhooksService;
   private readonly settings: SettingsService;
 
   readonly prisma: PrismaClient;
@@ -209,19 +208,19 @@ export class AppService {
     );
     this.routines = new RoutineService(this.prisma, this.messaging, this.agentData);
     this.messaging.onGroupRoutineSettled = (settled) => this.routines.afterGroupExecution(settled);
-    this.automationWebhooks = new AutomationWebhooksService(this.prisma, (owner, event) =>
-      this.routines.dispatchEvent(owner, event)
-    );
+    this.routineWebhooks = new RoutineWebhooksService(this.prisma,
+      this.routines.dispatchRoutineWebhook.bind(this.routines), process.env.OPENTEAM_AUTH_SECRET ?? "");
     this.pluginEvents = new PluginEventPoller(
       this.prisma,
-      (connection, toolName, args) => this.plugins.callHostTool(connection, toolName, args),
-      (event) => this.routines.dispatchEventToAll(event)
+      (connection, tool, args) => this.plugins.callHostTool(connection, tool, args),
+      this.routines
     );
     this.durableState = new DurableStateService(
       this.prisma,
       this.routines,
       this.agentData,
-      this.messaging
+      this.messaging,
+      this.plugins.listRoutineEmailMailboxes
     );
     this.internalTools = new InternalToolService(
       this.prisma,
@@ -247,9 +246,6 @@ export class AppService {
       await this.eventWakeup.start();
       await this.snapshots.pruneEvents();
       this.eventPruneTimer = setInterval(() => {
-        void this.automationWebhooks
-          .renew()
-          .catch(() => console.warn("Automation subscription renewal failed"));
         void this.snapshots.pruneEvents().catch((error) => console.error("event retention", error));
       }, 5 * 60_000);
       this.eventPruneTimer.unref?.();
@@ -406,39 +402,6 @@ export class AppService {
     serviceEffect(async () =>
       this.routines.detailOwner(await this.routines.owner(routineId), routineId)
     );
-
-  createGroupRoutine = (channelId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const owner = { kind: "group" as const, id: channelId };
-      const created = await this.routines.mutateOwner(owner, clientId, null, {
-        ...input,
-        action: "create",
-        source: "ui",
-      });
-      return this.routines.detailOwner(owner, String(created.id));
-    });
-
-  createRoutine = (botId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const created = await this.routines.mutate(botId, clientId, null, {
-        ...input,
-        action: "create",
-        source: "ui",
-      });
-      return this.routines.detail(botId, String(created.id));
-    });
-
-  updateRoutine = (routineId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const owner = await this.routines.owner(routineId);
-      await this.routines.mutateOwner(owner, clientId, null, {
-        ...input,
-        id: routineId,
-        action: "update",
-        source: "ui",
-      });
-      return this.routines.detailOwner(owner, routineId);
-    });
 
   routineLifecycle = (
     routineId: string,

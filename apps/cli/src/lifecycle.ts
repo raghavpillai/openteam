@@ -15,6 +15,7 @@ import {
 import type { InstallationManifest, InstallationPaths } from "./config";
 import {
   createEnvironment,
+  composeProfiles,
   ensureAuthenticationSecret,
   ensureDirectory,
   installationExists,
@@ -68,6 +69,7 @@ import {
   maintenanceWarning,
 } from "./disk-maintenance";
 import { assertNoAgentWorking, UpdateBusyError, updateWaitsForIdle } from "./update-gate";
+import { configureWebhookTunnel } from "./webhook-tunnels";
 
 export const UPDATE_PROGRESS_PREFIX = "@@OPENTEAM_UPDATE@@";
 type UpdateProgressPhase =
@@ -694,6 +696,12 @@ export const uninstallCommand = async (
     printMessage("Uninstall cancelled.", "muted");
     return;
   }
+  if (
+    composeProfiles(
+      parseEnvironment(readFileSync(paths.environment, "utf8")).get("COMPOSE_PROFILES")
+    ).includes("webhook-funnel")
+  )
+    configureWebhookTunnel(paths, runner, { provider: "funnel", action: "disable" });
   const project = requireComposeProject(paths, runner, manifestProjectName(manifest));
   project.runOrThrow(
     options.purge ? ["down", "--volumes", "--remove-orphans"] : ["down", "--remove-orphans"],

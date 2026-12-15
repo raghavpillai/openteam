@@ -1,6 +1,6 @@
 {
   "key": "gmail",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "name": "Gmail",
   "description": "Search, read, draft, and manage email, and send reviewed drafts from your Gmail address.",
   "publisher": "OpenTeam",
@@ -55,6 +55,7 @@
       "auth": "oauth",
       "endpoint": "",
       "tools": [],
+      "events": { "source": "email", "pollTool": "poll_new_mail", "intervalSeconds": 60 },
       "drafts": {
         "platform": "email",
         "tool": "send_reviewed_email"

@@ -4,7 +4,7 @@ import { api } from "../client/openteam-api";
 import type { BotRowAction } from "../components/openteam/sidebar";
 import type { OpenTeamMutation } from "../state/use-openteam";
 
-export type InspectorMode = "summary" | "settings" | "routine";
+export type InspectorMode = "summary" | "settings";
 
 export function useBotRowActions(options: {
   mutate: OpenTeamMutation;

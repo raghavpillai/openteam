@@ -1,98 +1,72 @@
-import { expect, test } from 'bun:test';
-import { matchesAutomationEvent as match, parseAutomationEvent } from '../src/automation-events';
-import { parseStoredTrigger } from '../src/automation-trigger';
-import { normalizeRoutineMutationTrigger } from '../src/routines';
-const event = { id: 'delivery', source: 'github' as const, kind: 'ci-failed', text: 'Tests failed', repo: 'org/repo', actor: 'Alice', branch: 'main' };
-test('event matching respects source, repo, branch, OR listeners, and target-specific filters', () => {
- const github = parseStoredTrigger({ type: 'github', repo: 'org/repo', events: ['ci-failed'], ciBranch: 'main', userAllowlist: ['alice'] });
- expect(match(github, event)).toBe(true); expect(match(github, { ...event, branch: 'other' })).toBe(false);
- // CI is never user-gated.
- expect(match(github, { ...event, actor: 'Mallory' })).toBe(true);
- expect(match({ type: 'group', listeners: [{ type: 'cron', schedule: '@daily' }, github] }, event)).toBe(true);
- const slack = parseStoredTrigger({ type: 'slack', channel: '#eng', match: { kind: 'reaction', emoji: ['eyes'], bySelf: true } });
- expect(match(slack, { id: '1', source: 'slack', kind: 'reaction', text: '', channel: '#eng', emoji: ':eyes:', bySelf: true })).toBe(true);
- expect(match(slack, { id: '1', source: 'slack', kind: 'reaction', text: '', channel: '#eng', emoji: 'eyes' })).toBe(false);
- const teams = parseStoredTrigger({ type: 'microsoftTeams', tenantId: 'a', teamIds: ['b'], messageContains: '^deploy', messageContainsIsRegex: true, blockUnauthenticatedTeamsUsers: true });
- expect(match(teams, { id: '1', source: 'microsoftTeams', kind: 'message', text: 'Deploy failed', tenantId: 'a', teamId: 'b', authenticatedUser: true })).toBe(true);
- expect(match(teams, { id: '1', source: 'microsoftTeams', kind: 'message', text: 'Deploy failed', tenantId: 'a', teamId: 'b' })).toBe(false);
- expect(match({ type: 'linear', event: { case: 'statusChanged', statusIds: ['done'] }, projectIds: ['project'] }, { id: '1', source: 'linear', kind: 'statusChanged', text: '', statusId: 'done', projectId: 'other' })).toBe(false);
- expect(() => parseAutomationEvent({ ...event, text: 'x'.repeat(32_001) })).toThrow();
-});
-test('a GitHub allowlist gates the user who drives each event kind', () => {
- const listener = parseStoredTrigger({ type: 'github', repo: 'org/repo', pr: 7, userAllowlist: ['@Me'],
-  events: ['pr-pushed', 'pr-comment', 'review-approved', 'review-thread-resolved', 'issue-assigned', 'ci-failed'] });
- const pr = { id: 'd', source: 'github' as const, text: '', repo: 'org/repo', pr: 7 };
- // PR and comment events: the PR author, whoever pushed or commented.
- expect(match(listener, { ...pr, kind: 'pr-pushed', actor: 'teammate', prOwner: 'me' })).toBe(true);
- expect(match(listener, { ...pr, kind: 'pr-comment', actor: 'me', prOwner: 'teammate' })).toBe(false);
- // Review events: the reviewer or the PR author.
- expect(match(listener, { ...pr, kind: 'review-approved', actor: 'reviewer', prOwner: 'me' })).toBe(true);
- expect(match(listener, { ...pr, kind: 'review-thread-resolved', actor: 'me', prOwner: 'teammate' })).toBe(true);
- expect(match(listener, { ...pr, kind: 'review-approved', actor: 'reviewer', prOwner: 'teammate' })).toBe(false);
- // Assignments: the assigner. CI: never gated. A missing identity fails closed.
- expect(match(listener, { ...pr, kind: 'issue-assigned', actor: 'me' })).toBe(true);
- expect(match(listener, { ...pr, kind: 'ci-failed', actor: 'github-actions' })).toBe(true);
- expect(match(listener, { ...pr, kind: 'pr-pushed', actor: 'me' })).toBe(false);
- expect(parseAutomationEvent({ ...pr, kind: 'pr-pushed', prOwner: 'me' }).prOwner).toBe('me');
-});
-test('email triggers match the receiving inbox, sender allowlist, and sender authentication', () => {
- const mail = { id: 'bot@example.com:7:42', source: 'email' as const, kind: 'received', text: 'Subject: Hi', channel: 'Bot@Example.com', actor: 'Alice@Partner.com', authenticatedUser: true };
- const any = parseStoredTrigger({ type: 'email', inbox: 'BOT@example.com' });
- expect(any).toEqual({ type: 'email', inbox: 'bot@example.com' });
- expect(match(any, mail)).toBe(true);
- expect(match(any, { ...mail, channel: 'other@example.com' })).toBe(false);
- expect(match(any, { ...mail, authenticatedUser: false })).toBe(false);
- expect(match(any, { ...mail, authenticatedUser: undefined })).toBe(false);
- const unauthenticated = parseStoredTrigger({ type: 'email', inbox: 'bot@example.com', requireAuthPass: false });
- expect(match(unauthenticated, { ...mail, authenticatedUser: false })).toBe(true);
- const allowlist = parseStoredTrigger({ type: 'email', inbox: 'bot@example.com', from: ['alice@partner.com', 'ALICE@partner.com', '@raghav.sh'] });
- expect(allowlist).toEqual({ type: 'email', inbox: 'bot@example.com', from: ['alice@partner.com', '@raghav.sh'] });
- expect(match(allowlist, mail)).toBe(true);
- expect(match(allowlist, { ...mail, actor: 'me@raghav.sh' })).toBe(true);
- expect(match(allowlist, { ...mail, actor: 'mallory@notraghav.sh' })).toBe(false);
- expect(match(allowlist, { ...mail, actor: 'bob@partner.com' })).toBe(false);
- expect(match({ type: 'group', listeners: [{ type: 'cron', schedule: '@daily' }, allowlist] }, mail)).toBe(true);
- expect(match(any, { ...mail, source: 'webhook' })).toBe(false);
- expect(parseAutomationEvent(mail).source).toBe('email');
-});
-test('email triggers reject malformed inboxes, senders, and flags', () => {
- expect(() => parseStoredTrigger({ type: 'email' })).toThrow('trigger.inbox');
- expect(() => parseStoredTrigger({ type: 'email', inbox: 'not-an-address' })).toThrow('inbox must be an email address');
- expect(() => parseStoredTrigger({ type: 'email', inbox: 'bot@example.com', from: 'alice@example.com' })).toThrow('list of addresses');
- expect(() => parseStoredTrigger({ type: 'email', inbox: 'bot@example.com', from: ['alice'] })).toThrow('addresses or @domains');
- expect(() => parseStoredTrigger({ type: 'email', inbox: 'bot@example.com', requireAuthPass: 'no' })).toThrow('requireAuthPass');
- expect(() => parseStoredTrigger({ type: 'group', listeners: [{ type: 'origin', repo: 'o/r', events: ['pr-opened'] }, { type: 'email', inbox: 'bot@example.com' }] })).toThrow('email');
-});
+import { expect, test } from "bun:test";
+import { matchesAutomationEvent, parseAutomationEvent } from "../src/automation-events";
+import { activeRoutineTrigger, parseStoredTrigger } from "../src/automation-trigger";
+import { normalizeMainToolArguments } from "@openteam/contracts/reference-main-parsers";
+
+const webhook = { type: "webhook" };
+const cron = { type: "cron", schedule: "0 9 * * 1-5" };
 
 test.each([
-  {},
-  { type: "unknown" },
-  { type: "cron" },
-  { type: "group", listeners: [] },
-  { type: "slack", channel: "#eng", match: { kind: "unknown" } },
-])("invalid automation trigger %j is a client error", (trigger) => {
-  expect(() => normalizeRoutineMutationTrigger({ trigger }, "UTC")).toThrow(
-    expect.objectContaining({ status: 400, code: "invalid_routine_trigger" })
-  );
+  "github",
+  "slack",
+  "linear",
+  "sentry",
+  "pagerduty",
+  "microsoftTeams",
+  "origin",
+  "email",
+])("new routines reject retired trigger %s while saved supported listeners still work", (type) => {
+  const retired = { type };
+  const mixed = { type: "group", listeners: [retired, cron, webhook] };
+  expect(() => parseStoredTrigger(mixed)).toThrow("Use a schedule, webhook, or connected mailbox");
+  expect(() =>
+    normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: mixed })
+  ).toThrow();
+  expect(parseStoredTrigger(mixed, true)).toEqual(mixed);
+  expect(activeRoutineTrigger(mixed)).toEqual({ type: "group", listeners: [cron, webhook] });
+  expect(activeRoutineTrigger(retired)).toBeNull();
 });
 
-test("oversized trigger groups are rejected instead of silently dropping listeners", () => {
-  const listeners = Array.from({ length: 9 }, (_, index) => ({ type: "cron", schedule: `0 ${index} * * *` }));
-  for (const trigger of [listeners, { type: "group", listeners }, { type: "group", triggers: listeners }]) expect(() => parseStoredTrigger(trigger)).toThrow("at most 8");
-  expect(parseStoredTrigger({ type: "group", listeners: listeners.slice(0, 8) })).toMatchObject({ listeners: listeners.slice(0, 8) });
+test("a union of schedules and webhooks supports both authored group shapes", () => {
+  const listeners = [cron, webhook];
+  const trigger = { type: "group", listeners };
+  expect(parseStoredTrigger(listeners)).toEqual(trigger);
+  expect(parseStoredTrigger(trigger)).toEqual(trigger);
+  expect(() =>
+    parseStoredTrigger({ type: "group", listeners: [{ type: "group", listeners }] })
+  ).toThrow("may not contain another group");
+  expect(() => parseStoredTrigger({ type: "group", listeners: [] })).toThrow(
+    "at least one listener"
+  );
+  const event = parseAutomationEvent({
+    source: "webhook",
+    id: "fixture",
+    kind: "alert",
+    text: "Incoming",
+  });
+  expect(matchesAutomationEvent(trigger, event)).toBe(true);
+  expect(matchesAutomationEvent(cron, event)).toBe(false);
+  expect(matchesAutomationEvent(trigger, { ...event, source: "email" })).toBe(false);
 });
 
-test("repo-wide listeners may not carry the high-volume event kinds", () => {
-  const refusal = (trigger: unknown) => {
-    try { normalizeRoutineMutationTrigger({ trigger }, "UTC"); return null; } catch (error) { return (error as Error).message; }
-  };
-  expect(refusal({ type: "github", repo: "org/app", events: ["pr-opened", "pr-pushed", "review-commented"] })).toBe(
-    `the github listener on "org/app" was not saved: pr-pushed, review-commented are not scoped on the repo. Narrow it with a 'pr' or 'userAllowlist' filter and try again.`
-  );
-  expect(refusal([{ type: "cron", schedule: "0 9 * * 1-5" }, { type: "origin", repo: "org/app", events: ["pr-comment"] }])).toBe(
-    `the origin listener on "org/app" was not saved: pr-comment are not scoped on the repo. Narrow it with a 'pr' or 'userAllowlist' filter and try again.`
-  );
-  expect(refusal({ type: "github", repo: "org/app", events: ["pr-pushed", "pr-comment"], pr: 7 })).toBeNull();
-  expect(refusal({ type: "github", repo: "org/app", events: ["inline-review-comment"], userAllowlist: ["@octocat"] })).toBeNull();
-  expect(refusal({ type: "github", repo: "org/app", events: ["pr-opened", "pr-merged"] })).toBeNull();
+test("Gmail stands alone and the agent inbox can share a schedule", () => {
+  const mailbox = { mailboxId: "11111111-2222-4333-8444-555555555555", inbox: "mail@example.com" };
+  const gmail = { type: "gmail", ...mailbox, subjectContains: "Report" };
+  const agent = { type: "agent-email", ...mailbox, to: "mail+reports@example.com", requireAuthPass: false };
+  const grouped = { type: "group", listeners: [cron, agent] };
+  expect(parseStoredTrigger(gmail)).toEqual(gmail);
+  expect(() => parseStoredTrigger([cron, gmail])).toThrow("only trigger");
+  expect(normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: gmail })).toMatchObject({ trigger: gmail });
+  expect(normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: grouped })).toMatchObject({ trigger: grouped });
+  expect(() => normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: [cron, gmail] })).toThrow();
+  expect(parseStoredTrigger({ ...agent, from: ["*@example.com"] })).toMatchObject({ from: ["@example.com"] });
+  const email = parseAutomationEvent({
+    source: "email", mailProvider: "email", id: "fixture", kind: "received", text: "Report",
+    mailboxId: mailbox.mailboxId, channel: mailbox.inbox, subject: "new report",
+    occurredAt: "2026-12-10T09:00:00Z", recipients: [agent.to], authenticatedUser: false,
+  });
+  expect(matchesAutomationEvent(agent, email)).toBe(true);
+  expect(matchesAutomationEvent({ ...agent, requireAuthPass: true }, email)).toBe(false);
+  expect(matchesAutomationEvent(gmail, email)).toBe(false);
+  expect(matchesAutomationEvent(gmail, { ...email, mailProvider: "gmail" })).toBe(true);
 });

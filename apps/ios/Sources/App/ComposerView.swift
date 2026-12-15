@@ -860,7 +860,7 @@ private final class NativeMenuController: UIViewController {
 
 /// Focus only after the native push/pop completes. Focusing a returning page
 /// during an interactive pop can leave SwiftUI's keyboard inset at zero.
-private struct ComposerFocusLifecycle: UIViewControllerRepresentable {
+struct ComposerFocusLifecycle: UIViewControllerRepresentable {
   var appeared: () -> Void
   final class Controller: UIViewController {
     var appeared: () -> Void = {}

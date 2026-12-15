@@ -1,29 +1,4 @@
-import type { RoutineExecutionView, RoutineView, UpdateRoutineInput } from "@openteam/contracts";
-
-type RoutineScheduleEditMode = "editable" | "event" | "composite";
-
-const triggerType = (trigger: unknown): unknown =>
-  trigger && typeof trigger === "object" && !Array.isArray(trigger)
-    ? (trigger as Record<string, unknown>).type
-    : null;
-
-/** A simple client must never flatten an event or grouped schedule while editing other fields. */
-export const routineScheduleEditMode = (routine: RoutineView | null): RoutineScheduleEditMode => {
-  if (!routine || routine.scheduleKind === "event") return routine ? "event" : "editable";
-  return routine.schedules.length > 1 || triggerType(routine.trigger) === "group"
-    ? "composite"
-    : "editable";
-};
-
-export const routineSchedulePatch = (
-  routine: RoutineView,
-  schedule: string
-): Pick<UpdateRoutineInput, "schedule"> | Record<never, never> => {
-  const normalized = schedule.trim();
-  return routineScheduleEditMode(routine) === "editable" && normalized !== routine.schedule
-    ? { schedule: normalized }
-    : {};
-};
+import type { RoutineExecutionView } from "@openteam/contracts";
 
 /** Formats an integer for human-facing schedule and list labels. */
 export const routineOrdinalLabel = (value: number): string => {

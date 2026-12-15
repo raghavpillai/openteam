@@ -16,7 +16,6 @@ import { DragDropProvider, KeyboardSensor, PointerSensor } from "@dnd-kit/react"
 import { isSortable, useSortable } from "@dnd-kit/react/sortable";
 import { PrivateSettingValue } from "./private-value";
 import {
-  SectionLabel,
   SettingsGroup,
   SettingsReveal,
   SkeletonBar,
@@ -214,8 +213,7 @@ function BrowserNetworkSettings() {
   const ready = view && ["ready", "server"].includes(view.runtime.state);
   const loading = !view && !error;
   return (
-    <section className="bn-network" data-settings-anchor="browser-network">
-      <SectionLabel>Computer network</SectionLabel>
+    <section className="bn-network" aria-label="Computer network">
       <SettingsGroup>
         <div
           role="status"

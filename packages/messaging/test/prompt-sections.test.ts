@@ -102,11 +102,11 @@ describe("routine status reminder", () => {
   };
   const vendor = {
     id: "r2", name: "Vendor replies", slug: "vendor-replies", enabled: true,
-    trigger: { type: "email", inbox: "me+vendor@mail.example" }, scheduleText: "Event: email", nextRunAt: null, runLedger: [],
+    trigger: { type: "webhook" }, scheduleText: "Event: webhook", nextRunAt: null, runLedger: [],
   };
 
   test("lines name the trigger, folder, and next and last runs in the user's zone", () => {
-    expect(routineDefinitionLine({ ...vendor, enabled: false })).toBe("- Vendor replies [paused]: When email arrives at me+vendor@mail.example; folder vendor-replies");
+    expect(routineDefinitionLine({ ...vendor, enabled: false })).toBe("- Vendor replies [paused]: When a webhook fires; folder vendor-replies");
     const reminder = renderAutomationStatusReminder([digest, vendor], "America/Los_Angeles")!;
     expect(reminder).toStartWith("<system_reminder>\n<automation_status>\n");
     expect(reminder).toContain("- Morning digest [enabled]: Weekdays at 8:47 AM (47 8 * * 1-5); folder morning-digest; next run 10/20/2026, 6:05:37 PM PDT; last run 10/19/2026, 5:05:37 PM PDT (succeeded)");

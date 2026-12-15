@@ -114,7 +114,7 @@ Modes as named in `openteam setup` in 0.0.2, from the [remote access docs](/docs
 
 A sixth mode, **Public address without HTTPS**, is for temporary testing only.
 
-Tailscale HTTPS needs Tailscale on every device that connects. To reach your bots from a device that can't run it, such as a locked-down work laptop, use **Public domain with automatic HTTPS**. It needs a domain pointed at the server and inbound ports 80 and 443. Routines triggered by GitHub, Slack or Linear webhooks also need a public HTTPS address, because those services can't reach a tailnet ([routines](/docs/usage/routines)).
+Tailscale HTTPS needs Tailscale on every device that connects. To reach your bots from a device that can't run it, such as a locked-down work laptop, use **Public domain with automatic HTTPS**. It needs a domain pointed at the server and inbound ports 80 and 443. Webhook-triggered routines need an HTTPS address the sender can reach. A sender outside your tailnet needs a public address ([routines](/docs/usage/routines)).
 
 ## Upgrading from OpenTeam 0.0.0 or 0.0.1
 

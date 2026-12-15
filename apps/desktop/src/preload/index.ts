@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { parseNotificationTarget } from "../main/notifications";
 import type { DesktopNotificationTarget } from "@openteam/contracts/notification-content";
+import type { RemoteAccessRequest } from "@openteam/contracts/tailscale";
 import type { ApplicationMenuAction } from "../main/application-menu";
 
 
@@ -252,7 +253,7 @@ contextBridge.exposeInMainWorld("openteam", {
       }),
   },
   tailscale: {
-    request: (request: { serverUrl: string; action: "status" | "enable" | "disable"; httpsPort?: string }) => ipcRenderer.invoke("openteam:tailscale", request),
+    request: (request: RemoteAccessRequest) => ipcRenderer.invoke("openteam:tailscale", request),
   },
   updates: {
     status: () => ipcRenderer.invoke("openteam:updates:status"),

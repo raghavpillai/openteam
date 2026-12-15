@@ -109,7 +109,7 @@ Duet checks your accounts "at set intervals, so it might not see something urgen
 
 OpenTeam gives you a finer clock, and a trigger. A routine can have up to eight schedules, as exact times in your time zone or intervals as short as every five minutes. It can also start on an event instead: new mail in a mailbox you've connected.
 
-For email, the [Email plugin](/docs/integrations/email) checks each connected mailbox about once a minute. A routine can watch for chosen senders, and by default only mail that passes DMARC fires it, so forged senders are ignored. It connects over IMAP, and Gmail and Google Workspace accounts sign in with an app password.
+For email, connect the [Email plugin](/docs/integrations/email) and have a scheduled routine check for messages that need attention.
 
 ![Two panels for an email that arrives at 10:12 AM. Claude Duet checks every few hours, with Anthropic's line that it might not see something urgent right away. OpenTeam's email routine wakes at about 10:13, reads and decides, then messages you with a reply draft](/blog/images/claude-duet-urgent-email-december.png "An urgent email at 10:12 AM: Duet sees it at its next check, OpenTeam's email routine within about a minute. Diagram: OpenTeam.")
 
@@ -187,7 +187,7 @@ You can have a working morning brief tonight, wherever your model provider serve
 2. **Connect a model.** Sign in with your Claude plan or paste an Anthropic API key to get Claude; any provider in the list works.
 3. **Connect your apps.** In the app's **Marketplace**, add Gmail, Google Calendar and Slack. Google's plugins use your own OAuth app in Google Cloud, a one-time setup that the [Google guide](/docs/integrations/google) walks through. The Slack plugin needs an HTTPS address for your server and your own internal Slack app ([plugins](/docs/usage/plugins)).
 4. **Ask for the brief.** Send a bot the routine above, then press **Test run** in its routine panel to see one now.
-5. **Add an urgent-mail watcher.** Connect the Email plugin and ask: "When an email arrives from @northwind.example, tell me if it needs a reply today, and draft one."
+5. **Add a scheduled inbox check.** Connect the Email plugin and ask your bot to check for messages from @northwind.example each weekday and draft replies that need attention.
 6. **Reach it from anywhere.** Use your home network or a VPN such as Tailscale, so you can check briefs away from home ([remote access](/docs/configuration/remote-access)).
 
 ## Other Claude Duet alternatives

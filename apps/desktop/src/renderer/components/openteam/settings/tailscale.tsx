@@ -1,67 +1,56 @@
-import { Input } from "../../ui/input";
-import { Button } from "../../ui/button";
+import { Copy, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { DesktopTailscaleStatus } from "@openteam/contracts/tailscale";
 import { API_BASE } from "../../../client/http";
+import { Button } from "../../ui/button";
+import { Input } from "../../ui/input";
+import { TailscaleMark } from "./webhook-tunnels";
 import {
-  SectionLabel,
   SettingsGroup,
-  SettingsReveal,
   SettingsRow,
-  SkeletonText,
-  settingsSecondaryButton,
   settingsInput,
+  settingsPrimaryButton,
+  settingsSecondaryButton,
 } from "./ui";
 
-const statusRequest = () =>
-  window.openteam?.tailscale?.request({ serverUrl: API_BASE, action: "status" }) ??
-  Promise.resolve(undefined);
+const sshKey = `openteam.remote-access.ssh:${API_BASE}`;
 
-// Asked for as soon as this code loads (Settings preloads it on open) and kept between
-// visits: whether this desktop can manage Tailscale decides which rows the section has.
-let lastResult: DesktopTailscaleStatus | null = null;
-void statusRequest()
-  .then((next) => {
-    if (next) lastResult ??= next;
-  })
-  .catch(() => undefined);
-
-export function TailscaleSettings() {
-  const [result, setResult] = useState<DesktopTailscaleStatus | null>(() => lastResult);
-  const [port, setPort] = useState(() => lastResult?.status?.httpsPort ?? "443");
-  // A known status is refreshed quietly on open; Refresh and the actions show their progress.
-  const [busy, setBusy] = useState<string | null>(() =>
-    lastResult ? null : "Checking Tailscale…"
-  );
+export function useTailscaleAccess() {
+  const [result, setResult] = useState<DesktopTailscaleStatus | null>(null);
+  const [port, setPort] = useState("443");
+  const [sshHost, setSshHost] = useState(() => localStorage.getItem(sshKey) || "");
+  const [sshDraft, setSshDraft] = useState(sshHost);
+  const [busy, setBusy] = useState<string | null>("Checking Tailscale…");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
   const refresh = useCallback(async () => {
+    setBusy("Checking Tailscale…");
+    setError(null);
     try {
-      const next = await statusRequest();
-      if (next) lastResult = next;
-      setResult(
-        next ?? {
-          canManage: false,
-          status: null,
-          message: "Run these commands on your OpenTeam server host.",
-        }
-      );
+      const next = await window.openteam?.tailscale?.request({
+        serverUrl: API_BASE,
+        action: "status",
+        sshHost: sshHost || undefined,
+      });
+      setResult(next ?? { canManage: false, status: null, message: null });
       if (next?.status) setPort(next.status.httpsPort);
-      setError(null);
+      if (sshHost) localStorage.setItem(sshKey, sshHost);
+      else localStorage.removeItem(sshKey);
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
+      setResult(null);
     } finally {
       setBusy(null);
     }
-  }, []);
+  }, [sshHost]);
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   const change = async (action: "enable" | "disable") => {
-    setBusy(
-      action === "enable" ? "Configuring and verifying HTTPS…" : "Switching to local access…"
-    );
+    setBusy(action === "enable" ? "Applying Tailscale settings…" : "Disabling Tailscale Serve…");
     setError(null);
     setNotice(null);
     try {
@@ -69,69 +58,131 @@ export function TailscaleSettings() {
         serverUrl: API_BASE,
         action,
         httpsPort: port,
+        sshHost: sshHost || undefined,
       });
       setResult(next);
-      lastResult = next;
-      setNotice(
-        `Server address: ${next.status?.publicUrl}. Reconnect your apps using this address. ${action === "disable" ? "User-managed Serve mappings were preserved." : "Keep Tailscale connected on your devices."}`
-      );
+      if (next.status) setPort(next.status.httpsPort);
+      if (sshHost && next.status?.publicUrl)
+        localStorage.setItem(`openteam.remote-access.ssh:${next.status.publicUrl}`, sshHost);
+      if (next.status?.publicUrl && next.status.publicUrl !== API_BASE)
+        setNotice("Reconnect your devices using the address above.");
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(null);
     }
   };
+
+  function connect(host: string) {
+    if (host === sshHost) {
+      void refresh();
+      return;
+    }
+    setResult(null);
+    setNotice(null);
+    setSshHost(host);
+  }
+
+  return {
+    result,
+    sshHost,
+    port,
+    setPort,
+    busy,
+    error,
+    setError,
+    notice,
+    setNotice,
+    refresh,
+    change,
+    connect,
+  };
+}
+
+export function TailscaleSettings({ access }: { access: ReturnType<typeof useTailscaleAccess> }) {
+  const {
+    result,
+    sshHost,
+    port,
+    setPort,
+    busy,
+    error,
+    setError,
+    notice,
+    setNotice,
+    refresh,
+    change,
+    connect,
+  } = access;
+  const [sshDraft, setSshDraft] = useState(sshHost);
   const status = result?.status;
-  // The first status check: what this desktop can manage decides the rows below.
-  const loading = result === null && !error;
   const validPort = /^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535;
-  const buttonClass = settingsSecondaryButton;
+  const accessAddress = status?.publicUrl !== API_BASE ? status?.publicUrl : null;
+  const canUseSsh = Boolean(window.openteam?.tailscale);
+
   return (
-    <>
-      <SectionLabel>Remote access</SectionLabel>
-      <SettingsGroup>
+    <SettingsGroup>
+      {canUseSsh && (!result?.canManage || !!sshHost) && (
         <SettingsRow
-          title="Tailscale HTTPS"
-          anchors={["tailscale-https"]}
-          description="Use a private HTTPS address to connect your devices. Tailscale must be running on the server and on each device."
+          title={result?.canManage ? `Managing ${sshHost} over SSH` : "Connect over SSH"}
+          description="Use the server’s alias from your SSH configuration."
+          stackControl
           control={
-            <Button
-              size="xs"
-              variant="secondary"
-              className={buttonClass}
-              disabled={!!busy}
-              onClick={() => {
-                setBusy("Checking Tailscale…");
-                void refresh();
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                connect(sshDraft.trim());
               }}
             >
-              Refresh
-            </Button>
+              <Input
+                aria-label="SSH host alias"
+                placeholder="my-vps"
+                autoComplete="off"
+                value={sshDraft}
+                className={`${settingsInput} w-32`}
+                disabled={!!busy}
+                onChange={(event) => setSshDraft(event.target.value)}
+              />
+              <Button
+                size="xs"
+                type="submit"
+                variant="secondary"
+                className={settingsSecondaryButton}
+                disabled={!!busy || (!sshHost && !sshDraft.trim())}
+              >
+                {sshHost && !sshDraft.trim() ? "Disconnect" : "Connect"}
+              </Button>
+            </form>
           }
         />
+      )}
+      {result?.canManage && (
         <SettingsRow
-          title="Server address"
-          description={
-            loading ? (
-              <SkeletonText width={176} />
-            ) : (
-              <SettingsReveal>{status?.publicUrl || API_BASE}</SettingsReveal>
-            )
+          stackControl
+          className="flex-col items-stretch gap-2.5"
+          title={
+            <span className="flex items-center gap-2">
+              <TailscaleMark />
+              Tailscale Serve
+            </span>
           }
-        />
-        {loading ? (
-          <SettingsRow
-            title={<SkeletonText size="title" width={140} />}
-            description={<SkeletonText width={260} />}
-          />
-        ) : result?.canManage ? (
-          <>
-            <SettingsRow
-              title="HTTPS port"
-              description="Default 443. Choose another port if another application uses it."
-              control={
+          description={
+            <>
+              {accessAddress ? (
+                <span className="block break-all">{accessAddress}</span>
+              ) : (
+                !status?.enabled && <span className="block">Private HTTPS for your tailnet.</span>
+              )}
+              Changes restart the server and may disconnect devices.
+            </>
+          }
+          control={
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="grid gap-1 text-xs">
+                HTTPS port
                 <Input
-                  aria-label="Tailscale HTTPS port"
+                  aria-invalid={!validPort}
                   className={`${settingsInput} w-24`}
                   type="number"
                   min="1"
@@ -140,90 +191,81 @@ export function TailscaleSettings() {
                   disabled={!!busy}
                   onChange={(event) => setPort(event.target.value)}
                 />
-              }
-            />
-            <SettingsRow
-              title="HTTPS address"
-              description={
-                status?.hostname && validPort
-                  ? `https://${status.hostname}${Number(port) === 443 ? "" : `:${Number(port)}`}`
-                  : "Start Tailscale on the host to detect its HTTPS address."
-              }
-            />
-            <SettingsRow
-              title={status?.enabled ? "Tailscale HTTPS configured" : "Enable Tailscale HTTPS"}
-              description={
-                status?.enabled
-                  ? `${status.verified ? "HTTPS endpoint verified." : "This connection needs attention."} ${status.ownership === "openteam" ? "Managed by OpenTeam." : status.ownership === "external" ? "Uses an existing user-managed route." : ""}`
-                  : "Enabling restarts the server and creates or reuses a private Serve mapping. HTTPS must be enabled for your tailnet."
-              }
-              control={
+              </label>
+              <Button
+                size="xs"
+                className={settingsPrimaryButton}
+                disabled={!!busy || !validPort}
+                onClick={() => void change("enable")}
+              >
+                {status?.enabled ? (status.verified ? "Apply" : "Repair") : "Enable"}
+              </Button>
+              {(status?.enabled || !!status?.managedRoutes) && (
                 <Button
                   size="xs"
                   variant="secondary"
-                  className={buttonClass}
-                  disabled={!!busy || !validPort}
-                  onClick={() => void change("enable")}
+                  className={settingsSecondaryButton}
+                  disabled={!!busy}
+                  onClick={() => void change("disable")}
                 >
-                  {status?.enabled ? "Apply / repair" : "Enable"}
+                  Disable
                 </Button>
-              }
-            />
-            {(status?.enabled || !!status?.managedRoutes) && (
-              <SettingsRow
-                title="Disable Tailscale HTTPS"
-                description="Switch to local access and restart the server. Remote devices will disconnect. Only unchanged OpenTeam-managed mappings are removed."
-                control={
-                  <Button
-                    size="xs"
-                    variant="secondary"
-                    className={buttonClass}
-                    disabled={!!busy}
-                    onClick={() => void change("disable")}
-                  >
-                    Disable
-                  </Button>
-                }
-              />
-            )}
-          </>
-        ) : (
-          <SettingsRow
-            title="Configure on the server"
-            description={
-              <div className="space-y-2 py-2">
-                <p>{result?.message || "Tailscale is managed on the server host."}</p>
-                <code className="block select-all">openteam tailscale enable --https-port 443</code>
-                <code className="block select-all">openteam tailscale status</code>
-                <code className="block select-all">openteam tailscale disable</code>
-                <p>
-                  You can also choose Tailscale HTTPS in <code>openteam setup</code>.
-                </p>
-              </div>
-            }
-          />
-        )}
-      </SettingsGroup>
-      {result?.canManage && !validPort && (
-        <p className="px-2 text-xs text-destructive" role="alert">
-          Enter an HTTPS port from 1 to 65535.
+              )}
+              <Button
+                size="xs"
+                variant="secondary"
+                className={settingsSecondaryButton}
+                disabled={!!busy}
+                aria-label="Check Tailscale status"
+                title="Check Tailscale status"
+                onClick={() => void refresh()}
+              >
+                <RefreshCw aria-hidden="true" className="size-3" />
+              </Button>
+              {accessAddress && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  className={settingsSecondaryButton}
+                  onClick={() =>
+                    void navigator.clipboard.writeText(accessAddress).then(
+                      () => setNotice("Address copied."),
+                      () => setError("Could not copy the server address.")
+                    )
+                  }
+                >
+                  <Copy aria-hidden="true" className="size-3" /> Copy address
+                </Button>
+              )}
+            </div>
+          }
+        />
+      )}
+      {!canUseSsh && (
+        <p className="py-2 text-xs text-foreground-secondary">
+          On the server, run <code>openteam tailscale enable</code>.
         </p>
       )}
-      {busy && !loading && (
-        <p className="px-2 text-xs text-foreground-secondary" role="status">
+      {result?.canManage && !validPort && (
+        <p className="pb-2 text-xs text-destructive" role="alert">
+          Enter a port from 1 to 65535.
+        </p>
+      )}
+      {busy && (
+        <p className="pb-2 text-xs text-foreground-secondary" role="status">
           {busy}
         </p>
       )}
       {(error || status?.issue) && (
-        <p className="px-2 text-xs text-destructive" role="alert">
+        <p className="pb-2 text-xs text-destructive" role="alert">
           {error || status?.issue}
         </p>
       )}
       {notice && (
-        <p className="px-2 text-xs text-foreground-secondary" role="status">
+        <p className="pb-2 text-xs text-foreground-secondary" role="status">
           {notice}
         </p>
       )}
-    </>
+    </SettingsGroup>
   );
 }

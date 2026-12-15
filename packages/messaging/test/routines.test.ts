@@ -65,7 +65,7 @@ describe("routine schedules", () => {
     expect(weekday.schedule).toMatchObject({ cronExpression: "0 11 * * 1-5", timezone: "America/New_York" });
     expect(nextRoutineTriggerRun(weekday.trigger, weekday.schedule, new Date("2026-09-02T14:59:00Z"))).toEqual(new Date("2026-09-02T15:00:00Z"));
     expect(normalizeRoutineMutationTrigger({ trigger: { type: "webhook" } }, "UTC")).toMatchObject({ schedule: { scheduleKind: "event" } });
-    const mixed = { type: "group", listeners: [{ type: "cron", schedule: "0 11 * * 1-5" }, { type: "pagerduty", event: { case: "incidentAny" } }] };
+    const mixed = { type: "group", listeners: [{ type: "cron", schedule: "0 11 * * 1-5" }, { type: "webhook" }] };
     expect(normalizeRoutineMutationTrigger({ trigger: mixed }, "UTC")).toMatchObject({ schedule: { scheduleKind: "cron" }, trigger: { type: "group" } });
   });
 
@@ -142,13 +142,6 @@ describe("durable routine cadence", () => {
     const calendar = nextRoutineTriggerRun(trigger, fallback, anchor, "UTC", anchor);
     expect(calendar.toISOString()).toBe("2026-01-01T00:10:00.000Z");
     expect(nextRoutineTriggerRun(trigger, fallback, calendar, "UTC", anchor).toISOString()).toBe("2026-01-01T00:15:00.000Z");
-  });
-
-  test("rejects an invalid Teams regex before enabling a listener", () => {
-    const teams = (messageContains: string) =>
-      normalizeRoutineMutationTrigger({ trigger: { type: "microsoftTeams", tenantId: "t", teamIds: ["team"], messageContains, messageContainsIsRegex: true } }, "UTC");
-    expect(() => teams("[")).toThrow("valid regular expression");
-    expect(teams("alert.*").trigger).toMatchObject({ messageContains: "alert.*" });
   });
 });
 

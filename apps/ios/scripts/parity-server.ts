@@ -286,6 +286,23 @@ const server = Bun.serve({
     if (path.endsWith("/hidden") && method === "PATCH") { channel!.hiddenFromSidebar = input.hidden; emit("channel.updated"); return response(channel); }
     if (path.match(/^\/api\/v0\/(?:bots|channels)\/[^/]+$/) && method === "DELETE") { const id = path.split("/")[4]; const bot = snapshot.bots.find(b => b.id === id); snapshot.bots = snapshot.bots.filter(b => b.id !== id); snapshot.channels = snapshot.channels.filter(c => c.id !== id && c.id !== bot?.dmChannelId); emit("channel.deleted"); return response({ ok: true }); }
     if (path.match(/^\/api\/v0\/runs\/[^/]+\/cancel$/)) { snapshot.runs = []; emit("run.updated"); return response({ ok: true }); }
+    if (method === "GET" && path === "/api/v0/bots/bot-research/routines") {
+      return response([{
+        id: "routine-fixture", folder: "vendor-replies", name: "Vendor replies",
+        prompt: "Summarize new vendor replies.", schedule: "Event: agent-email", scheduleKind: "event",
+        timezone: "UTC", enabled: false, revision: 1, schedules: [],
+        trigger: { type: "agent-email", mailboxId: "95bd8088-8cfe-4c34-b1b2-7dd00a223465", inbox: "agent@example.test" },
+      }, {
+        id: "routine-webhook-fixture", folder: "build-alerts", name: "Build alerts",
+        prompt: "Report failures in this chat.", schedule: "Event: webhook", scheduleKind: "event",
+        timezone: "UTC", enabled: true, revision: 1, schedules: [], trigger: { type: "webhook" },
+      }]);
+    }
+    if (method === "GET" && path === "/api/v0/routines/routine-fixture/executions") return response([]);
+    if (method === "GET" && path === "/api/v0/routines/routine-webhook-fixture/executions") return response([]);
+    if (method === "GET" && path === "/api/v0/routines/routine-webhook-fixture/webhook")
+      return response({ url: "https://hooks.example.test/api/v0/automation-hooks/fixture-private-url",
+        mode: "url", signingKey: null, lastDelivery: null });
     if (path === "/api/v0/bots") return response(snapshot.bots);
     if (path === "/api/v0/groups") return response(snapshot.channels.filter(c => c.kind === "group"));
     return response({ error: { code: "not_implemented_in_fixture", message: `Fixture does not implement ${method} ${path}` } }, 404);

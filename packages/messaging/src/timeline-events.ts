@@ -9,6 +9,7 @@ export type AgentTimelineEvent =
       action: AutomationChangedAction;
       automationId: string;
       automationName: string;
+      webhook?: boolean;
     };
 
 export interface TimelineEventWakeHost {

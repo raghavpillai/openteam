@@ -41,7 +41,6 @@
     "./messages-send": "./src/messages-send.ts",
     "./bot-recipe": "./src/bot-recipe.ts",
     "./web-search": "./src/web-search.ts",
-    "./automation-webhooks": "./src/automation-webhooks.ts",
     "./tool-contracts": "./src/tool-contracts.ts",
     "./reference-parsers": "./src/reference-parsers.ts",
     "./reference-formatters": "./src/reference-formatters.ts",

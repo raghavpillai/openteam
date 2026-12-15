@@ -4,9 +4,12 @@ import {
   openSync,
   chmodSync,
   existsSync,
-  mkdirSync,
+  mkdtempSync,
   readFileSync,
+  readdirSync,
+  renameSync,
   rmSync,
+  rmdirSync,
   statfsSync,
   statSync,
   writeFileSync,
@@ -118,13 +121,28 @@ const processIsAlive = (pid: number): boolean => {
   }
 };
 
-export const activeUpdateProcess = (paths: InstallationPaths): number | null => {
-  const ownerPath = join(paths.updateLock, "owner.json");
+function updateLockOwners(directory: string): string[] {
   try {
-    const owner = JSON.parse(readFileSync(ownerPath, "utf8")) as { pid?: unknown };
-    if (typeof owner.pid === "number" && processIsAlive(owner.pid)) return owner.pid;
+    return readdirSync(directory).filter((file) => /^owner(?:-[a-f\d-]+)?\.json$/.test(file));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+function lockPid(directory: string, file: string): number | null {
+  try {
+    const owner = JSON.parse(readFileSync(join(directory, file), "utf8")) as { pid?: unknown };
+    return typeof owner.pid === "number" && processIsAlive(owner.pid) ? owner.pid : null;
   } catch {
-    // A CLI bootstrap worker writes its PID before the server transaction takes the lock.
+    return null;
+  }
+}
+
+export const activeUpdateProcess = (paths: InstallationPaths): number | null => {
+  for (const file of updateLockOwners(paths.updateLock)) {
+    const pid = lockPid(paths.updateLock, file);
+    if (pid !== null) return pid;
   }
   const state = readUpdateState(paths);
   return state?.status === "running" &&
@@ -136,34 +154,57 @@ export const activeUpdateProcess = (paths: InstallationPaths): number | null => 
 
 export const acquireUpdateLock = (paths: InstallationPaths): (() => void) => {
   ensureDirectory(paths.directory);
-  const ownerPath = join(paths.updateLock, "owner.json");
-  const claim = () => {
-    mkdirSync(paths.updateLock, { mode: 0o700 });
+  const owner = `owner-${randomUUID()}.json`;
+  const candidate = mkdtempSync(`${paths.updateLock}.claim-`);
+  const contention = (error: unknown) =>
+    ["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(
+      (error as NodeJS.ErrnoException).code ?? ""
+    );
+  const removeEmptyLock = () => {
+    try {
+      rmdirSync(paths.updateLock);
+    } catch (error) {
+      if (!["ENOENT", "EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? ""))
+        throw error;
+    }
+  };
+  const busy = (pid: number | null = null) =>
+    new CliError(
+      `Another OpenTeam configuration or update is already running${pid === null ? "" : ` (process ${pid})`}. Wait for it to finish, then try again.`
+    );
+  try {
+    // Publish the lock and owner together. Contenders cannot see a live lock with no owner.
     writeFileSync(
-      ownerPath,
+      join(candidate, owner),
       `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })}\n`,
       { encoding: "utf8", mode: 0o600 }
     );
-  };
-  try {
-    claim();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    let owner: { pid?: unknown } | null = null;
     try {
-      owner = JSON.parse(readFileSync(ownerPath, "utf8")) as { pid?: unknown };
-    } catch {
-      owner = null;
+      renameSync(candidate, paths.updateLock);
+    } catch (error) {
+      if (!contention(error)) throw error;
+      const files = updateLockOwners(paths.updateLock);
+      for (const file of files) {
+        const pid = lockPid(paths.updateLock, file);
+        if (pid !== null) throw busy(pid);
+        // A competing recovery can install a new owner. Remove only the name we read.
+        rmSync(join(paths.updateLock, file), { force: true });
+      }
+      removeEmptyLock();
+      try {
+        renameSync(candidate, paths.updateLock);
+      } catch (retryError) {
+        if (!contention(retryError)) throw retryError;
+        throw busy();
+      }
     }
-    if (typeof owner?.pid === "number" && processIsAlive(owner.pid)) {
-      throw new CliError(
-        `Another OpenTeam setup or update is already running (process ${owner.pid}). Wait for it to finish, then try again.`
-      );
-    }
-    rmSync(paths.updateLock, { recursive: true, force: true });
-    claim();
+  } finally {
+    rmSync(candidate, { recursive: true, force: true });
   }
-  return () => rmSync(paths.updateLock, { recursive: true, force: true });
+  return () => {
+    rmSync(join(paths.updateLock, owner), { force: true });
+    removeEmptyLock();
+  };
 };
 
 export const assertUpdatePreflight = (

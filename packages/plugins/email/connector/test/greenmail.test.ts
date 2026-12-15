@@ -52,7 +52,7 @@ suite("Email connector against an IMAP/SMTP server", () => {
       to: bot,
       subject: `Q3 numbers ${id}`,
       text: "Hi! Attached are the Q3 numbers. What was the total for September?",
-      headers: { "Authentication-Results": "mx.test; dkim=pass header.d=partner.test; dmarc=pass header.from=partner.test" },
+      headers: { "Authentication-Results": "mx.test; dkim=pass header.d=partner.test; dmarc=pass header.from=partner.test", "Delivered-To": `bot-${id}+reports@example.test` },
       attachments: [
         { filename: "q3.csv", content: "month,total\nJuly,1200\nAugust,1450\nSeptember,1630\n", contentType: "text/csv" },
         { filename: "q3.pdf", content: pdf, contentType: "application/pdf" },
@@ -65,7 +65,10 @@ suite("Email connector against an IMAP/SMTP server", () => {
     // The routine wake: headers only, with the ids ReadEmailThread needs.
     const polled = await mailbox.poll(baseline.cursor);
     expect(polled.events).toHaveLength(1);
-    expect(polled.events[0]).toMatchObject({ channel: bot, actor: alice, authenticatedUser: true });
+    expect(polled.events[0]).toMatchObject({
+      channel: bot, actor: alice, authenticatedUser: true, hasAttachments: true, isReply: false,
+      recipients: expect.arrayContaining([bot, `bot-${id}+reports@example.test`]),
+    });
     const wake = polled.events[0]!.text.split("\n");
     expect(wake[0]).toBe(`New email in ${bot}:`);
     expect(wake[1]).toMatch(new RegExp(`^received \\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ · message_id ${message} · thread_id ${message}$`));
@@ -74,6 +77,17 @@ suite("Email connector against an IMAP/SMTP server", () => {
     expect(wake.at(-1)).toBe("Read the conversation with ReadEmailThread and its thread_id.");
     expect(polled.events[0]!.text).not.toContain("What was the total");
     expect((await mailbox.poll(polled.cursor)).events).toEqual([]);
+    await imap(bot, (client) => client.append("INBOX", Buffer.from(
+      "From: Archive <archive@partner.test>\r\nTo: " + bot + "\r\nSubject: Historical message\r\n\r\nOld mail"
+    ), [], new Date("2000-01-01T00:00:00.000Z")));
+    const activated = new Date(Date.now() - 10_000).toISOString();
+    expect(await call("poll_new_mail", { cursor: null, mailboxes: { "relinked@example.test": activated } }))
+      .toMatchObject({ events: [], cursor: null });
+    const firstRoutinePoll = await call("poll_new_mail", { cursor: null, mailboxes: { [bot]: activated } });
+    expect(firstRoutinePoll).toMatchObject({ events: [{
+      channel: bot, actor: alice, messageId: message, threadId: message,
+    }] });
+    expect((firstRoutinePoll as { events: unknown[] }).events).toHaveLength(1);
 
     // SearchEmailThreads returns plain text.
     const search = (await call("SearchEmailThreads", { query: `Q3 numbers ${id}`, mode: "keyword" })) as string;

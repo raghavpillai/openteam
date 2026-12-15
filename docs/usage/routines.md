@@ -1,6 +1,6 @@
 # Routines
 
-A routine is a task that a bot or group runs on a schedule, such as a morning briefing or a weekly report. Routines can also run when an email arrives.
+A routine is a task that a bot or group runs on a schedule, when a webhook arrives, or when new mail arrives in a connected inbox.
 
 ## Start with a task that works
 
@@ -16,38 +16,55 @@ Say what the result should be and any limits, such as "prepare drafts, but don't
 
 The bot sets up the routine. To see it on desktop, choose the computer button at the top right of the conversation (for a group, select its name), and look under **Routines**. On iPhone and iPad, tap the conversation's name at the top and scroll to **Routines**.
 
-You can also create one yourself:
-
-- **Desktop:** open the bot's settings (the gear at the top of that panel) and choose **Add routine** under **Routines**. Give it a name, the instructions to follow each time, and a schedule under **When to run**. Group routines are created by asking a bot.
-- **iPhone and iPad:** choose **Add routine** under **Routines** in the bot's or group's details, then fill in **Name**, **Instructions**, and **Schedule**, and choose **Save**.
+On desktop, **Create a routine** appears under **Suggested** in the conversation details when the bot has no routines. It opens an editable question in the message composer. Send it when you're ready, or replace it with the routine you want. You can also ask for a new routine directly in chat.
 
 ## Edit a routine
 
-Open a routine to change its name, instructions, or schedule.
+Open a saved routine from the Activity panel or the confirmation in chat. Choose **Edit** to draft a message about that routine. Describe the change and send the message to the bot, which updates the routine.
 
 On desktop:
 
 - **Test run** runs it once now, so you can check the result.
-- **Active** turns the routine on or off. Turning it off keeps the routine but stops it from running.
+- Use the switch next to a routine in the list, or choose **Pause** or **Resume** in its details.
+- **Next run** shows the next scheduled time or whether the routine is waiting for an event. Open **Instructions** to read the saved prompt.
 - **Run history** shows each past run and whether it succeeded.
 
-On iPhone and iPad, the same controls are **Run now**, **Enabled**, and **Recent runs**. You can also swipe a routine in the full **Routines** list to pause or resume it. A routine with more than one schedule shows its schedule there but can only be changed on desktop.
+On iPhone and iPad, use **Run now**, **Active**, and **Recent runs**. You can also swipe a routine in the full **Routines** list to pause or resume it.
 
 ## Schedules
 
-On desktop, a routine can have up to eight schedules. Choose **Add trigger** (or **Add another**) **→ On a schedule**, then pick a preset such as **Every hour**, **Weekdays**, or **Every week**, or set an **Interval**. To enter a cron expression, change the schedule's frequency to **Custom**. On iPhone and iPad, a routine you create has one schedule, chosen from the same presets or an **Interval**. Routines can run at most once every five minutes.
+Ask the bot for a schedule in plain language, such as “every weekday at 8 AM” or “every two hours.” A routine can have up to eight triggers and can run at most once every five minutes.
 
 With several schedules, the next run is the earliest occurrence across them; occurrences at the same instant are combined. Running a routine manually does not reset its interval cadence. When editing the instructions, existing schedules are preserved. An invalid definition stays visible but disabled until corrected; check its error before running it again.
 
-Routines use your time zone, whether you set the schedule in the app or a bot creates the routine. It follows your device unless you choose one in **Settings → General → Timezone** on desktop or **Settings → More preferences → Timezone** on iPhone and iPad.
+Routines use your time zone by default. It follows your device unless you choose one in **Settings → General → Timezone** on desktop or **Settings → More preferences → Timezone** on iPhone and iPad.
 
 Routines need the server and bot computer online to run. They don't need the app to be open, unless the routine works on your own computer. A delayed run tells the bot the actual start time; if it starts at least five minutes late, it also identifies its scheduled time.
 
-## Run a routine when an email arrives
+## Run a routine from a webhook
 
-Connect a mailbox with the [Email plugin](../integrations/email.md) and ask a bot to watch it, for example to reply when a particular sender writes. OpenTeam checks the mailbox itself, so email routines don't need a public server address. See [have a bot answer mail](../integrations/email.md#have-a-bot-answer-mail).
+Ask the bot what to do when a webhook arrives. It saves the routine and creates a private URL for it. If you haven't set up webhook delivery, choose **Connect webhook delivery** and connect Tailscale Funnel or Cloudflare Tunnel once in [Server settings](../configuration/remote-access.md#public-webhook-tunnels). Then choose **Copy webhook URL** on the routine and paste it into the sending service.
 
-On desktop, email routines don't appear in the **Routines** list, so ask the bot when you want to see, pause, or change one. On iPhone and iPad, they're listed with your other routines.
+Send a POST with an optional JSON body of up to 32,000 bytes. The URL is a secret and can wake only that routine. Use **Advanced → Rotate URL** to revoke it, or **Require signed requests** to replace URL-only access with HMAC verification. Signed requests use `x-openteam-signature-256` with `sha256=` followed by the hex HMAC-SHA256 of the exact request body.
+
+Use the same `Idempotency-Key`, `Webhook-Id`, or `X-GitHub-Delivery` when retrying an event. Ask the bot to match a JSON field if only some deliveries should run the routine. The routine shows **Waiting for first delivery** until a request is received and then reports the latest delivery and its outcome.
+
+**Delivery history** keeps up to 20 authenticated deliveries per routine. It shows missing filter fields, mismatched values, paused requests, duplicate retries, invalid JSON, and the outcome of the linked run. The bot can check the same receipts and up to 20 recent runs. Rotating credentials keeps earlier receipts labeled **Previous credentials**. The history contains outcomes and timestamps. Request bodies and headers stay out of the receipt history.
+
+If a receipt is missing, check the sending app for its HTTP response or a connection error. A configured tunnel can still be offline.
+
+When events arrive faster than a routine can run, OpenTeam queues batches of up to 25 events and starts them one at a time. HTTP `202` means the event was queued, `200` with `status: "filtered"` means it did not match, and `409` with `status: "paused"` means the routine was paused. Use Run history to check execution. **Test run** runs the routine directly. To test the tunnel, send a POST from the sending app.
+
+## Run a routine when email arrives
+
+Ask the bot to watch a specific connected mailbox and describe what it should do with incoming mail.
+
+- **Gmail** watches an account connected through the Gmail plugin. You can filter by sender and subject. Gmail runs as the routine's only trigger.
+- **Agent inbox** watches a dedicated mailbox connected through the [Email plugin](../integrations/email.md). You can filter by sender, subject, recipient or plus alias, replies, and attachments. Sender authentication is required by default. The mailbox provider must deliver the alias in the message headers for an alias filter to match.
+
+Sender filters accept full addresses and domains, such as `@example.org`. Email contents and sender details are input to the routine.
+
+The server polls watched mailboxes about once a minute and checks for arrivals since the watch started. A routine gets the sender, subject, and message and thread IDs when mail arrives. It can read the conversation through the same connected account when the saved instructions call for it.
 
 ## When a routine fails
 

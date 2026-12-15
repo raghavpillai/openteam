@@ -294,6 +294,7 @@ public struct SearchResult: Decodable, Identifiable, Sendable {
 public struct SearchResponse: Decodable, Sendable { public var results: [SearchResult] }
 public struct Routine: Codable, Identifiable, Sendable {
   public var id: String
+  public var folder: String?
   public var name: String
   public var prompt: String
   public var schedule: String

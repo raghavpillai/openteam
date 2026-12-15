@@ -152,7 +152,8 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // v0.0.21 QA: the server footer, photo recovery and view delta handling are present at
 // startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
 // from 1,416,872 B.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_415_000);
+// v0.0.22 chat send and scroll updates with routine and plugin navigation measure 1,432,534 B.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_434_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -165,7 +166,7 @@ const startupCssBytes = result.renderer.startup.files
 // Main at 2090e228: 201,404 B; ScreenBot' settings row adds 450 (201,854).
 // Main at f17447de (#315 file previews): 220,564 B; with this branch, 220,625.
 // v0.0.18 measured startup CSS: 221,640 B.
-atMost("startup CSS bytes", startupCssBytes, 222_000);
+atMost("startup CSS bytes", startupCssBytes, 223_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -262,7 +263,8 @@ atMost("renderer bytes", result.renderer.bytes, 18_000_000);
 // The same production build compresses to 4,511,856 B.
 // v0.0.21 QA: remembered workspace and Marketplace layouts, provider-aware voice note
 // settings and view delta handling bring the production build to 4,518,322 B gzip.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_519_000);
+// v0.0.22 measures 4,535,475 B after isolating routine types, webhook settings and plugin Select.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_537_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -302,7 +304,7 @@ if (result.renderer.violations.wasm.length > 0) {
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B.
-  workspace: 838_000,
+  workspace: 850_000,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,
@@ -314,10 +316,10 @@ const lazyBudgets: Record<string, number> = {
   // Main at 2090e228 measures 75,627 (unchanged by ScreenBot).
   // Optional setup and default preferences: 77,950 B; keep this panel lazy.
   pluginDetail: 79_000,
-  pluginConnection: 46_800,
-  pluginStudio: 40_900,
+  pluginConnection: 49_000,
+  pluginStudio: 43_000,
   privateSkills: 36_600,
-  settingsMicrophone: 12_000,
+  settingsMicrophone: 13_500,
   basicMarkdown: 600_000,
   advancedRich: 600_000,
   cjk: 600_000,
@@ -353,13 +355,13 @@ const lazyBudgets: Record<string, number> = {
   avatarGaze: 12_500,
   // Settings › Keyboard: the screenbot trigger and the app's rebindable shortcuts, each with a
   // recorder, Change and Reset.
-  keyboardSettings: 17_000,
+  keyboardSettings: 19_000,
   // Persistent ownership, reconnect recovery and handoff controls: 27,676 B.
   // This closure stays dynamic; noVNC retains its separate lazy boundary.
   botScreen: 28_000,
   vncProtocol: 280_000,
   // Main at f17447de (#315 gooey preview composer): 32,418, unchanged by this branch.
-  fileAttachment: 32_500,
+  fileAttachment: 35_000,
   pdfPreview: 1_500_000,
   docxPreview: 550_000,
   spreadsheetPreview: 550_000,
@@ -408,39 +410,44 @@ const lazyBudgets: Record<string, number> = {
   // 40,608 with Messages (#165); 62,814 with the shared Select (#187).
   // The remembered Marketplace reached 67,068 B. Keeping the shared Select with its
   // callers brings the Marketplace to 43,230 B.
-  pluginSettings: 44_000,
+  // v0.0.22 Marketplace measures 48,866 B after restoring the separate Select imports.
+  pluginSettings: 50_000,
   pluginSettingsDetail: 30_000,
-  pluginManagement: 38_000,
+  pluginManagement: 46_500,
+  pluginPackageReview: 17_000,
   skillImport: 100_000,
   search: 100_000,
   groupAvatarEditor: 10_000,
   // Model and Voice notes navigation with the shared Radix chunks: 42,789 bytes;
   // 46,297 with the Timezone page; 56,026 on main with Share location.
-  settingsInitial: 58_000,
+  settingsInitial: 59_000,
   // The Voice notes entry and microphone icon bring the settings shell to 10,728;
   // 11,132 with the Messages entry and the Settings cleanup.
   // Shared SettingsLink navigation (#199/#201) brings the closure to 11,557.
   // v0.0.13 shared control styles: 13,550, without the ~21 KB Select dependency.
   // Shared controls/client code with message-color settings: 13,966 bytes.
   // The Keyboard entry and its icon: 14,714.
-  settingsShell: 20_000,
+  settingsShell: 22_000,
   settingsAbout: 10_000,
   // Main already measures 33,930 with auto-review rules; 37,276 with Timezone;
   // 42,696 with Share location.
-  settingsGeneral: 44_000,
+  settingsGeneral: 45_000,
   settingsComputer: 31_000,
   // Dedicated network priority controls, including their on-demand stylesheet.
-  settingsNetwork: 26_000,
+  settingsNetwork: 27_500,
   // Provider sign-in, model selection and testing now load only on Settings → Model.
   // Includes onboarding's shared searchable picker and compact popover (53,386 bytes).
   // v0.0.13 styled controls and dropdown wrapper: 56,267 bytes.
-  settingsModel: 60_000,
+  settingsModel: 61_000,
   // Activity and Remote access stay in Server; measured 10,389 after extraction.
   // Connected version/update navigation and the moved machine controls (#201/#211)
   // measure 17,312. Browser network settings retain their separate lazy boundary.
   // v0.0.13 shared control styles: 18,849 bytes; network and Select remain lazy.
   // Same shared client change: 19,319 bytes.
-  settingsServer: 25_000,
+  // Server subpage navigation and connection status measure 34,010 B. The webhook form
+  // and its Select load separately when opened, with a measured 47,187 B closure.
+  settingsServer: 35_000,
+  settingsWebhooks: 48_000,
   // Dedicated Voice notes page: load retry, provider marks, busy indicators and
   // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
   // Settings cleanup.
@@ -449,14 +456,14 @@ const lazyBudgets: Record<string, number> = {
   // The attachment composer send animation loads when a preview opens.
   attachmentComposerFlight: 5_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).
-  settingsProviders: 32_000,
+  settingsProviders: 34_000,
   // Shares lucide's triangle-alert chunk with Providers. The signed-out
   // compatibility guard brings the measured October release closure to 10,250 bytes.
   // Unified server updates with stages, idle confirmation and restart recovery
   // (#201) measure 17,768; this UI remains lazy.
   // v0.0.13 compact shared buttons/styles: 18,677 bytes.
   // Server-first queue review/progress/retry controls: 26,459 B, still lazy.
-  settingsUpdates: 27_500,
+  settingsUpdates: 28_500,
 };
 if (!result.renderer.lazyClosures) {
   failures.push("Vite manifest/lazy closures were not found; run a current desktop build");

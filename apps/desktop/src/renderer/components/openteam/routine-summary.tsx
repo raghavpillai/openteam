@@ -1,5 +1,5 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { isRoutineEmailTrigger } from "@openteam/contracts";
+import { isRoutineEmailTrigger } from "@openteam/contracts/routine-types";
 import { Switch } from "../ui/switch";
 import { useWindowVisible } from "../../hooks/use-window-active";
 import { CalendarClock, ChevronRight, LoaderCircle, Mail, Plus, Webhook } from "lucide-react";

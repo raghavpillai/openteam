@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -179,8 +180,14 @@ describe("idle browser close", () => {
       lastUsedAt: Date.now() - 10 * 60_000,
     } as unknown as ScreenSession;
     (broker as unknown as { sessions: Map<string, ScreenSession> }).sessions.set("bot", session);
-    const cleanup = async () => {
-      for (const child of [...core, browser]) child.kill("SIGKILL");
+    const cleanup = async (additionalChildren: ChildProcess[] = []) => {
+      await Promise.all([...core, browser, ...additionalChildren].map(async (child) => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        const exited = once(child, "exit");
+        child.kill("SIGKILL");
+        await exited;
+      }));
+      await broker.shutdown();
       await rm(home, { recursive: true, force: true });
     };
     const useCgroup = (pids: number[] | null) => { cgroup = pids; };
@@ -257,8 +264,7 @@ describe("idle browser close", () => {
       expect(launches[2]).not.toContain("--restore-last-session");
       expect(session.restoreCheck).toBeDefined();
     } finally {
-      for (const child of spawned) child.kill("SIGKILL");
-      await cleanup();
+      await cleanup(spawned);
     }
   });
 
@@ -411,8 +417,7 @@ describe("idle browser close", () => {
       expect(b.state).toBe("ready");
       await rm(session.runtimeDirectory, { recursive: true, force: true });
     } finally {
-      for (const child of spawned) child.kill("SIGKILL");
-      await cleanup();
+      await cleanup(spawned);
     }
   });
 

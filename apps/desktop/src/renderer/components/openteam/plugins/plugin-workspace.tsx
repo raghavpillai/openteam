@@ -1,3 +1,4 @@
+import { PluginSelect } from "./plugin-select";
 import type { PluginSettingsView } from "@openteam/contracts";
 import type { PluginManagementView } from "@openteam/contracts/plugin-management";
 import { Check, Copy } from "lucide-react";
@@ -17,7 +18,6 @@ import {
   cardFieldClass,
   downloadPlugin,
   PluginButton,
-  PluginSelect,
   SettingRow,
   SettingsGroup,
   SettingsRowsSkeleton,

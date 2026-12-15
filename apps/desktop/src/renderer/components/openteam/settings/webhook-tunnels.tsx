@@ -11,11 +11,10 @@ import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
 import cloudflareMark from "../../../assets/webhook-providers/cloudflare.svg?url";
-import tailscaleDark from "../../../assets/webhook-providers/tailscale-dark.svg?url";
-import tailscaleLight from "../../../assets/webhook-providers/tailscale-light.svg?url";
 import { API_BASE } from "../../../client/http";
 import { api } from "../../../client/openteam-api";
 import { routineWebhookChanged } from "../routine-webhook";
+import { TailscaleMark } from "./tailscale-mark";
 import { SettingsSelectContent } from "./select-content";
 import {
   SettingsGroup,
@@ -53,15 +52,6 @@ function cloudflareToken(value: string) {
       .match(
         /(?:^|\s)(?:--token(?:=|\s+)|service\s+install\s+)["']?([a-z\d_+/=-]{32,4096})(?=["']?(?:\s|$))/i
       )?.[1] ?? value.trim()
-  );
-}
-
-export function TailscaleMark() {
-  return (
-    <>
-      <img alt="" className="size-5 dark:hidden" src={tailscaleDark} />
-      <img alt="" className="hidden size-5 dark:block" src={tailscaleLight} />
-    </>
   );
 }
 

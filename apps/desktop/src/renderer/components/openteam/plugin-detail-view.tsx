@@ -1,5 +1,5 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { PluginSelect } from "./plugins/plugin-ui";
+import { PluginSelect } from "./plugins/plugin-select";
 import type {
 PluginCatalogItemView,
 PluginConnectionView,

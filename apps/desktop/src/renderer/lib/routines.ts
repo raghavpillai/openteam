@@ -1,4 +1,4 @@
-import { routineEmailTriggers } from "@openteam/contracts";
+import { routineEmailTriggers } from "@openteam/contracts/routine-types";
 import type {
   RoutineExecutionView,
   RoutineView,

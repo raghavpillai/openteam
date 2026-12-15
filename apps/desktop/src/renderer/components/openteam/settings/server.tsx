@@ -17,7 +17,6 @@ import { AdvancedComputerSettings, MachineSettings } from "./machines";
 import { preloadable } from "./preloadable";
 import { TailscaleSettings, useTailscaleAccess } from "./tailscale";
 import { ServerActivity } from "./server-activity";
-import { WebhookTunnelSettings } from "./webhook-tunnels";
 import {
   SettingsGroup,
   SettingsLink,
@@ -28,6 +27,9 @@ import {
 } from "./ui";
 
 const BrowserNetworkSettings = preloadable(() => import("./browser-network")).Component;
+const WebhookTunnelSettings = preloadable(() =>
+  import("./webhook-tunnels").then((module) => ({ default: module.WebhookTunnelSettings }))
+).Component;
 
 const pages = {
   server: { title: "Server" },
@@ -262,20 +264,28 @@ export default function ServerSettings({
         return <ServerOverview access={access} onOpen={(page) => openPage("server", { page })} />;
       case "webhooks":
         return (
-          <WebhookTunnelSettings
-            canManage={!!access.result?.canManage}
-            checkingAccess={!access.result && !!access.busy}
-            sshHost={access.sshHost}
-            servePort={access.result?.status?.enabled ? access.result.status.httpsPort : null}
-            onConnect={
-              window.openteam?.tailscale
-                ? () => openPage("webhooks", { page: "remote", focusSsh: true })
-                : undefined
+          <Suspense
+            fallback={
+              <SettingsGroup>
+                <SettingsRow title={<SkeletonText size="title" width={142} />} />
+              </SettingsGroup>
             }
-            status={tunnels}
-            onStatusChange={setTunnels}
-            onWebhookReady={onWebhookReady}
-          />
+          >
+            <WebhookTunnelSettings
+              canManage={!!access.result?.canManage}
+              checkingAccess={!access.result && !!access.busy}
+              sshHost={access.sshHost}
+              servePort={access.result?.status?.enabled ? access.result.status.httpsPort : null}
+              onConnect={
+                window.openteam?.tailscale
+                  ? () => openPage("webhooks", { page: "remote", focusSsh: true })
+                  : undefined
+              }
+              status={tunnels}
+              onStatusChange={setTunnels}
+              onWebhookReady={onWebhookReady}
+            />
+          </Suspense>
         );
       case "remote":
         return <TailscaleSettings access={access} />;

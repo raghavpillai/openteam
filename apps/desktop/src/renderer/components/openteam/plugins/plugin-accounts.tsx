@@ -1,5 +1,5 @@
 import { ButtonPrimitive } from "../../ui/button-primitive";
-import { PluginSelect } from "./plugin-ui";
+import { PluginSelect } from "./plugin-select";
 import type { PluginConnectionView } from "@openteam/contracts";
 import { Check, SquarePen, Plus, Settings2 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";

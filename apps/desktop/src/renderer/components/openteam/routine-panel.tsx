@@ -23,7 +23,7 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from "../ui/dialog";
 import { LoadingOrb } from "../ui/loading-orb";
 import { RoutineDefinitionError } from "./routine-definition-error";
 import { RoutineWebhook } from "./routine-webhook";
-import { routineWebhookTriggers } from "@openteam/contracts";
+import { routineWebhookTriggers } from "@openteam/contracts/routine-types";
 
 const executionStatus = (execution: RoutineExecutionView): string =>
   routineExecutionStatusPresentation(execution.status, "activity").label;

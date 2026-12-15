@@ -49,6 +49,19 @@ test("a union of schedules and webhooks supports both authored group shapes", ()
   expect(matchesAutomationEvent(trigger, { ...event, source: "email" })).toBe(false);
 });
 
+test("a webhook body filter survives the UpdateRoutine parser and the stored trigger", () => {
+  const filtered = { type: "webhook", where: { path: ["build", "status"], equals: "failed" } };
+  for (const trigger of [filtered, { type: "group", listeners: [cron, filtered] }]) {
+    const { trigger: parsed } = normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger });
+    expect(parsed).toEqual(trigger);
+    expect(parseStoredTrigger(parsed)).toEqual(trigger);
+  }
+  for (const where of [{ path: [], equals: "failed" }, { path: ["status"], equals: { nested: true } }, { path: ["status"] }]) {
+    expect(() => normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: { type: "webhook", where } })).toThrow();
+    expect(() => parseStoredTrigger({ type: "webhook", where })).toThrow("scalar value");
+  }
+});
+
 test("Gmail stands alone and the agent inbox can share a schedule", () => {
   const mailbox = { mailboxId: "11111111-2222-4333-8444-555555555555", inbox: "mail@example.com" };
   const gmail = { type: "gmail", ...mailbox, subjectContains: "Report" };

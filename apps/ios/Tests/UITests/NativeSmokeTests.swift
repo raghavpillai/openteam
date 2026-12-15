@@ -29,6 +29,63 @@ final class NativeSmokeTests: XCTestCase {
   func input(_ app: XCUIApplication) -> XCUIElement {
     app.descendants(matching: .any).matching(identifier: "message-input").firstMatch
   }
+  func testAcknowledgementDoesNotSnapConsecutiveSendsToBottom() async throws {
+    continueAfterFailure = false
+    try await fixture.post("/__qa/reset")
+    let app = XCUIApplication()
+    app.launchArguments = ["--ui-testing", "--server", fixture.base,
+      "--open-channel", "channel-research", "--trace-scroll-frames", "--ui-testing-scroll-geometry"]
+    app.launch()
+    let field = input(app)
+    XCTAssertTrue(field.waitForExistence(timeout: 15))
+    field.tap()
+    let history = app.tables["chat-history"]
+    func geometry() throws -> [String: Any] {
+      let value = try XCTUnwrap(history.value as? String)
+      return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any])
+    }
+    let keyboard = app.keyboards.firstMatch
+    XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+    let screen = app.frame
+    let send = app.buttons["send-button"]
+    for text in ["First message", "Second message"] {
+      field.typeText(text)
+      // XCTest can briefly report both the keyboard and composer below their
+      // final positions after typing. Require both to be on screen together.
+      func readyToTap() -> Bool {
+        guard keyboard.exists, send.exists else { return false }
+        let keys = keyboard.frame
+        return keys.midY < screen.maxY && send.frame.maxY <= keys.minY + 1 && send.isHittable
+      }
+      let readyBy = ContinuousClock.now + .seconds(8)
+      while !readyToTap() && ContinuousClock.now < readyBy {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertTrue(readyToTap())
+      XCTAssertEqual(field.value as? String, text)
+      let before = try geometry()
+      let start = try XCTUnwrap(before["offset"] as? Double)
+      send.tap()
+      XCTAssertTrue(send.waitForNonExistence(timeout: 8))
+      // The composer clears before the list finishes following the new row.
+      var after = try geometry()
+      let deadline = ContinuousClock.now + .seconds(5)
+      while after["moving"] as? Bool == true && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(50))
+        after = try geometry()
+      }
+      if text == "First message" { continue }
+      let end = try XCTUnwrap(after["offset"] as? Double)
+      XCTAssertGreaterThan(end - start, 20)
+      let previous = try XCTUnwrap((before["motion"] as? [[String: Any]])?.last?["t"] as? Double)
+      let frames = try XCTUnwrap(after["motion"] as? [[String: Any]])
+      let offsets = frames.filter { ($0["t"] as? Double ?? 0) > previous }.compactMap { $0["off"] as? Double }
+      // Allow different refresh rates. A single jump followed by a stationary
+      // display link has no intermediate positions in the middle of the move.
+      let middle = offsets.filter { $0 > start + 4 && $0 < end - 4 }
+      XCTAssertGreaterThanOrEqual(middle.count, 3, "Offsets: \(offsets)")
+    }
+  }
   func testChatKeyboardSendAndLostAcknowledgment() async throws {
     let app = try await launch()
     capture("native-home-light", app)

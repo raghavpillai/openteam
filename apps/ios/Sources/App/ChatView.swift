@@ -164,8 +164,8 @@ struct ChatView: View {
     .onChange(of: store.online) { _, online in
       if online && showsLoadError { Task { await store.loadHistory(channel.id) } }
     }
-    .onChange(of: store.state.outbox.count) { old, new in
-      if new > old { Task { await jumpToLatest() } }
+    .onChange(of: pendingMessages.map(\.id)) { old, new in
+      if let last = new.last, !old.contains(last) { Task { await jumpToLatest() } }
     }
     .task(id: "\(channel.id):\(positioningNotification)") {
       store.activeChannel = channel.id
@@ -415,7 +415,7 @@ struct ChatView: View {
   /// page's offsets but starts the glide a screen above the end of the new one.
   private func jumpToLatest() async {
     if hasLater, !(await store.loadLatest(channel.id)) { return }
-    followsLatest = true
+    // A drag can cancel the request. Only onScroll knows if the list resumed following.
     scrollRequest = HistoryScrollRequest(id: "bottom")
   }
   private func focusIfVisible(_ id: String) {
@@ -661,14 +661,12 @@ struct MessageArrival<Content: View>: View {
       .environment(\.messageArrivesLive, arrivesLive)
       .opacity(visible ? 1 : 0)
       .animation(.easeOut(duration: reduceMotion ? 0.12 : isUser ? 0.20 : 0.132), value: visible)
-      .offset(y: visible || reduceMotion ? 0 : isUser ? 8 : 12)
+      .offset(y: visible || reduceMotion || isUser ? 0 : 12)
       .scaleEffect(visible || reduceMotion || isUser ? 1 : 0.94, anchor: .bottomLeading)
       .animation(
         reduceMotion
           ? nil
-          : isUser
-            ? .easeInOut(duration: 0.35)
-            : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
+          : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
       )
       .onAppear { visible = true }
       // The arrival owns its fade; SwiftUI's implicit insertion fade otherwise
@@ -1070,8 +1068,11 @@ struct MarkdownText: View {
         RichMarkdownView(source: source)
       } else if IdentifierMessageText.requiresNativeWrapping(source) {
         IdentifierMessageText(source: source, color: textColor)
-      } else {
+      } else if source.contains("```") {
         blocks.tint(textColor)
+      } else {
+        // The common single-block case needs no split, ForEach or code layout.
+        LinkedText(text: inline(source)).tint(textColor)
       }
     }.environment(\.openURL, InAppBrowser.action)
   }
@@ -1395,8 +1396,8 @@ struct ThreadPage: View {
         store.flushPersistence()
       }
       // As in the main chat, sending a reply glides to it from any position.
-      .onChange(of: pendingCount) { old, new in
-        if new > old { scrollRequest = HistoryScrollRequest(id: "bottom") }
+      .onChange(of: pending.map(\.id)) { old, new in
+        if let last = new.last, !old.contains(last) { scrollRequest = HistoryScrollRequest(id: "bottom") }
       }
       .onChange(of: store.focusedMessage) { _, id in
         if let id { focus(id) }
@@ -1424,7 +1425,6 @@ struct ThreadPage: View {
   private var pending: [PendingSend] {
     store.state.outbox.filter { $0.channelId == channel.id && $0.draftKey == draftKey }
   }
-  private var pendingCount: Int { pending.count }
   private var rows: [NativeHistoryItem] {
     let projected = timelineCache.project(messages, includeBranched: true)
     let presented = timelineCache.present(projected, pending: pending, animateNew: ready)

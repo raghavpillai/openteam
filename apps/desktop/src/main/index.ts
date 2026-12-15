@@ -1075,14 +1075,21 @@ const createWindow = async () => {
     if (current && url !== current) event.preventDefault();
   });
   mainWindow.webContents.on("context-menu", (_event, params) => {
-    if (params.mediaType !== "image" || !params.hasImageContents || !params.srcURL) return;
-    showImageContextMenu(mainWindow as BrowserWindow, {
-      altText: params.altText,
-      sourceUrl: params.srcURL,
-      x: params.x,
-      y: params.y,
-      suggestedFilename: params.suggestedFilename,
-    });
+    const window = mainWindow;
+    if (!window) return;
+    if (params.mediaType === "image" && params.hasImageContents && params.srcURL) {
+      showImageContextMenu(window, {
+        altText: params.altText,
+        sourceUrl: params.srcURL,
+        x: params.x,
+        y: params.y,
+        suggestedFilename: params.suggestedFilename,
+      });
+      return;
+    }
+    if (params.selectionText && params.editFlags.canCopy) {
+      Menu.buildFromTemplate([{ role: "copy" }]).popup({ window });
+    }
   });
   mainWindow.webContents.on("unresponsive", () =>
     console.warn("OpenTeam renderer became unresponsive")

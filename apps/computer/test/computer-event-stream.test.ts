@@ -58,16 +58,19 @@ describe("computer event stream", () => {
   });
 
   test("quiet foreground tasks keep their HTTP event stream alive", async () => {
+    // Bun checks idle sockets on a 4 s sweep. An idleTimeout of 1 s closes the socket at the next
+    // sweep whatever was written, so use 5 s (two sweeps, which a write postpones) and stay quiet
+    // longer than the 8 s an unwritten stream can last.
     const server = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,
-      idleTimeout: 1,
+      idleTimeout: 5,
       fetch() {
         return new Response(
           computerEventStream(
             (async function* () {
               yield { type: "turn.started", turnId: "quiet-routine" } as any;
-              await Bun.sleep(2200);
+              await Bun.sleep(8500);
               yield { type: "turn.completed", turnId: "quiet-routine", status: "completed" } as any;
             })(),
             undefined,
@@ -86,7 +89,7 @@ describe("computer event stream", () => {
     } finally {
       server.stop(true);
     }
-  }, 10000);
+  }, 20_000);
 
   test("disconnect cancels the owning runtime before returning its iterator", async () => {
     const order: string[] = [];

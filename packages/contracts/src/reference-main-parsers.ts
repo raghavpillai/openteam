@@ -248,8 +248,18 @@ var cronTriggerMember = external_exports.object({
   )
 });
 
+// An optional exact match on one JSON body field, with the stored trigger's limits.
 var webhookTrigger = external_exports.object({
-  type: external_exports.literal("webhook")
+  type: external_exports.literal("webhook"),
+  where: external_exports.object({
+    path: external_exports.array(external_exports.string().min(1).max(128)).min(1).max(8),
+    equals: external_exports.union([
+      external_exports.string().max(512),
+      external_exports.number().finite(),
+      external_exports.boolean(),
+      external_exports.null()
+    ])
+  }).optional()
 });
 
 var emailTrigger = external_exports.object({
@@ -344,7 +354,7 @@ var memoryParameters = external_exports.object({
 });
 
 var AUTOMATION_TRIGGER_SHAPE_LINES = [
-  '  { "type": "webhook" } runs when the server receives a webhook at this routine’s URL.',
+  '  { "type": "webhook" } runs when its own webhook URL receives an event. Optionally add a where object with a path array and equals scalar for an exact match on the JSON body.',
   '  { "type": "cron", "schedule": "0 8 * * 1-5" } runs on a schedule.',
   '  { "type": "gmail", "mailboxId": "<Gmail connection id>", "inbox": "<address>", "from"?: ["sender@example.com", "@example.org"], "subjectContains"?: "invoice" } watches connected Gmail. It must be the only trigger.',
   '  { "type": "agent-email", "mailboxId": "<Email connection id>", "inbox": "<address>" } watches a dedicated inbox. Optional filters: from, subjectContains, to, requireAuthPass (default true), isReply, hasAttachments.',

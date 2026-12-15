@@ -127,6 +127,7 @@ dbTest("an owner that outlived its lease cannot write, acknowledge or release it
   }
 }));
 
+// Three attempts back off 2 s, then 4 s, and the lease renews every 5 s: this takes over 6 s.
 dbTest("an inference outage keeps the exchange for retry, renews the lease while retrying, and releases it after", fixture(async ({ prisma, botId, learner, held }) => {
   let calls = 0, firstExpiry = 0;
   const run = { user: "Remember my timezone is Europe/Lisbon.", assistant: "Saved.", runId: crypto.randomUUID() };
@@ -144,7 +145,7 @@ dbTest("an inference outage keeps the exchange for retry, renews the lease while
     .recordTurnMemory(botId, run)).toBe(true);
   expect(await held()).toEqual([]);
   expect(await facts(prisma, botId)).toEqual([{ fact: "Timezone is Europe/Lisbon." }]);
-}));
+}), 20_000);
 
 dbTest("a transient provider failure is retried with the same prompt and its result published", fixture(async ({ prisma, botId, learner, held }) => {
   const prompts: string[] = [];

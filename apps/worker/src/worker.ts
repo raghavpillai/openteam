@@ -1767,6 +1767,9 @@ export class WakeWorker {
       // Routine settlement may launch a follow-up. Acquire its owner gate before any run or
       // inbox row, matching retirement and routine launch instead of inverting their order.
       await lockAgentLifecycle(tx, claimed.botId);
+      // Request settlement below takes the bot's claim gate after this lease is deleted, while a
+      // claim holds that gate and then clears finished leases. Take the gate first, as claims do.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${claimed.botId}`}))`;
       await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
       const current = await tx.run.findUnique({ where: { id: claimed.runId }, select: { status: true } });
       if (await tx.botRunLease.findFirst({

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Effect } from "effect";
 import type { ComputerTurnRequest } from "@openteam/contracts";
+import { createPrismaClient } from "@openteam/db";
 import { AppService } from "../../../server/src/app-service";
 import { WakeWorker } from "../../src/worker";
 
@@ -86,15 +87,24 @@ export async function startStack(options: {
     async close() {
       try {
         if (stack.app) {
-          await stack.stopWorker();
-          const db = stack.app.prisma;
-          const bots = (await db.bot.findMany({ where: { defaultDirectory: { startsWith: root } }, select: { id: true } })).map((bot) => bot.id);
-          await db.memoryFact.deleteMany({ where: { writtenByBotId: { in: bots } } });
-          await db.bot.deleteMany({ where: { id: { in: bots } } });
-          await db.channel.deleteMany({ where: { kind: "group", workingDirectory: { startsWith: root } } });
-          await db.userTimeZoneSettings.deleteMany({ where: { id: "global" } });
-          if (zone) await db.userTimeZoneSettings.create({ data: zone as never });
-          await stack.shutdown();
+          // Stop the worker and the app's file importer before deleting their bots. A file
+          // reconcile updates one bot, then rewrites its room's members (locking the other
+          // bots), so it can deadlock with a delete of several bots.
+          try {
+            await stack.shutdown();
+          } finally {
+            const db = createPrismaClient(databaseUrl!);
+            try {
+              const bots = (await db.bot.findMany({ where: { defaultDirectory: { startsWith: root } }, select: { id: true } })).map((bot) => bot.id);
+              await db.memoryFact.deleteMany({ where: { writtenByBotId: { in: bots } } });
+              await db.bot.deleteMany({ where: { id: { in: bots } } });
+              await db.channel.deleteMany({ where: { kind: "group", workingDirectory: { startsWith: root } } });
+              await db.userTimeZoneSettings.deleteMany({ where: { id: "global" } });
+              if (zone) await db.userTimeZoneSettings.create({ data: zone as never });
+            } finally {
+              await db.$disconnect();
+            }
+          }
         }
       } finally {
         computer.stop(true);

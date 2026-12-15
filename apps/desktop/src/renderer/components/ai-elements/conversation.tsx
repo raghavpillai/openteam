@@ -135,11 +135,15 @@ export const glideConversationToBottom = (
     notifyGlide(state);
     const step = (now: number) => {
       if (!viewport.isConnected) return finish(false);
-      const seconds = Math.min(0.05, Math.max(0, now - lastFrameAt) / 1000);
+      let seconds = Math.min(0.05, Math.max(0, now - lastFrameAt) / 1000);
       lastFrameAt = now;
       const target = bottom();
       if (waitingForRow && target !== startBottom) {
         // The outgoing row mounts asynchronously. Begin at its first layout.
+        // The frame timestamp can predate the keypress when React mounted
+        // the row in this frame. Include layout time on that first sample.
+        // sendScrollMotion still caps progress to one 60 Hz frame.
+        seconds = (performance.now() - startedAt) / 1000;
         waitingForRow = false;
         motion = sendScrollMotion(position, target);
       }

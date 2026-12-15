@@ -694,6 +694,52 @@ async function sendScenario(id: Mode) {
   await pause(50);
 }
 
+// Hold the first response so this checks optimistic feedback independently
+// of machine speed. Later sends must appear locally while dispatch stays ordered.
+async function burstScenario() {
+  newChat("burst", "bot_dm");
+  messages = Array.from({ length: 180 }, (_, i) => message(channel.id, i, "History " + i));
+  const sent: string[] = [];
+  const expected = Array.from({ length: 6 }, (_, i) => "Burst " + i);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  Object.assign(api, {
+    messageDeliveryStatus: async (_channel: string, clientId: string) => ({
+      clientId, status: "not_found", acceptedAtMs: null, message: null,
+    }),
+    sendMessage: async (_channel: string, content: string, _assets: unknown, _reply: unknown, options: { clientId: string }) => {
+      sent.push(content);
+      await gate;
+      const echo = { ...message(channel.id, messages.length, content, "user"),
+        clientId: options.clientId, createdAt: new Date(Date.now()).toISOString() };
+      messages.push(echo);
+      drawChat();
+      return { message: echo };
+    },
+  });
+  drawChat();
+  await until(() => Boolean(editor()), "Burst composer missing");
+  editor().focus();
+  try {
+    for (const word of expected) {
+      await type(word);
+      enter();
+      await until(() => userRows().some((row) => row.textContent?.includes(word)), "Missing local " + word);
+    }
+    check(sent.length === 1, "A queued send overtook the first response");
+  } finally {
+    release();
+  }
+  await until(() => messages.length === 180 + expected.length && !controller.getSnapshot().some(
+    (record) => record.target.channelId === channel.id
+  ), "Burst echoes did not reconcile");
+  check(sent.join() === expected.join(), "Burst dispatch duplicated or reordered a message");
+  check(userRows().length === expected.length, "Burst lost or duplicated a bubble");
+  reports.push("six sends appear before the first response and reconcile once in order");
+  render(null);
+  await pause(50);
+}
+
 async function threadReplyActions() {
   check(lastFailure, "Missing failed-send fixture");
   const delivery = { ...lastFailure!, payload: { ...lastFailure!.payload, content: "Hi" } };
@@ -729,6 +775,7 @@ try {
   document.documentElement.dataset.theme = "dark";
   await controller.restore();
   await sendScenario("interrupted");
+  await burstScenario();
   await inputScenario();
   for (const kind of ["bot_dm", "group"] as const) await chatScenario(kind);
   await historyScenario();

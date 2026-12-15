@@ -87,6 +87,7 @@ import {
   routineChangedEventFor,
   turnInterruptedEventFor,
 } from "../../lib/channel-events";
+import { channelSendSnapshot } from "../../lib/channel-send-snapshot";
 import { cn } from "../../lib/cn";
 import { messageSelectionCopyAction, trimTrailingMessageBlankLines } from "../../lib/message-clipboard";
 import { botMessageColorStyle, readBotMessageColors, subscribeBotMessageColors } from "../../lib/message-colors";
@@ -1051,16 +1052,16 @@ export const ChatPane = memo(function ChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const fileDropTargetRef = useRef<HTMLDivElement>(null);
   const [sendController] = useState(desktopDurableSendController);
-  const durableSends = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getSnapshot,
-    sendController.getSnapshot
+  const readSends = useMemo(
+    () => channelSendSnapshot(sendController.getSnapshot, channel.id),
+    [channel.id, sendController]
   );
-  const durableRecoveries = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getRecoverySnapshot,
-    sendController.getRecoverySnapshot
+  const readRecoveries = useMemo(
+    () => channelSendSnapshot(sendController.getRecoverySnapshot, channel.id),
+    [channel.id, sendController]
   );
+  const channelSends = useSyncExternalStore(sendController.subscribe, readSends, readSends);
+  const channelRecoveries = useSyncExternalStore(sendController.subscribe, readRecoveries, readRecoveries);
   const [composerRecovery, setComposerRecovery] = useState<{
     id: string;
     payload: DurableSendPayload;
@@ -1106,14 +1107,6 @@ export const ChatPane = memo(function ChatPane({
   useEffect(() => {
     void sendController.reconcile(messages);
   }, [messages, sendController]);
-  const channelSends = useMemo(
-    () => durableSends.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableSends]
-  );
-  const channelRecoveries = useMemo(
-    () => durableRecoveries.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableRecoveries]
-  );
   const outgoingKeyAliases = useRef(new Map<string, string>());
   const outgoingMessages = useMemo(
     () =>

@@ -39,6 +39,8 @@ interface BrowserTarget {
   sessionId: string;
   origin: string;
   browserContextId?: string;
+  // A crashed tab never answers a script, so it is skipped until Chromium reloads it.
+  crashed: boolean;
 }
 
 /** What a bot's browser last held for an origin, and the shared copy at that moment. */
@@ -170,6 +172,11 @@ export class BrowserBroker {
       unresponsive: false,
       stale: false,
     };
+    const markCrashed = (crashed: boolean) => (_params: unknown, sessionId: string | undefined) => {
+      for (const target of peer.targets.values()) if (target.sessionId === sessionId) target.crashed = crashed;
+    };
+    cdp.on("Inspector.targetCrashed", markCrashed(true));
+    cdp.on("Inspector.targetReloadedAfterCrash", markCrashed(false));
     this.peers.set(botId, peer);
     await this.setCookies(peer, [...this.cookies.values()]);
     peer.baseline = await this.readCookies(peer.cdp);
@@ -367,8 +374,10 @@ export class BrowserBroker {
           flatten: true,
         });
         if (!attached.sessionId) continue;
-        target = { targetId: info.targetId, sessionId: attached.sessionId, origin, browserContextId: info.browserContextId };
+        target = { targetId: info.targetId, sessionId: attached.sessionId, origin, browserContextId: info.browserContextId, crashed: false };
         peer.targets.set(info.targetId, target);
+        // Chromium reports a tab that has already crashed as soon as this is enabled.
+        await peer.cdp.call("Inspector.enable", {}, attached.sessionId).catch(() => undefined);
       } else if (target.origin !== origin) {
         target.origin = origin;
       }
@@ -430,20 +439,16 @@ export class BrowserBroker {
     target: BrowserTarget
   ): Promise<BrowserOriginState | null> {
     try {
-      const evaluated = await peer.cdp.call<{
+      const evaluated = await this.evaluate<{
         result?: { value?: unknown };
         exceptionDetails?: unknown;
-      }>(
-        "Runtime.evaluate",
-        {
-          expression: BROWSER_STATE_EXPORT_EXPRESSION,
-          awaitPromise: true,
-          returnByValue: true,
-          userGesture: false,
-        },
-        target.sessionId
-      );
-      if (evaluated.exceptionDetails) return null;
+      }>(peer, target, {
+        expression: BROWSER_STATE_EXPORT_EXPRESSION,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: false,
+      });
+      if (!evaluated || evaluated.exceptionDetails) return null;
       const value = evaluated.result?.value;
       if (!value || typeof value !== "object" || Array.isArray(value)) return null;
       const state = value as BrowserOriginState;
@@ -465,21 +470,38 @@ export class BrowserBroker {
     if (state.origin !== target.origin) return false;
     const expression = `(${BROWSER_STATE_IMPORT_FUNCTION})(${JSON.stringify(state)})`;
     try {
-      const evaluated = await peer.cdp.call<{ exceptionDetails?: unknown; result?: { value?: unknown } }>(
-        "Runtime.evaluate",
-        {
-          expression,
-          awaitPromise: true,
-          returnByValue: true,
-          userGesture: false,
-        },
-        target.sessionId
+      const evaluated = await this.evaluate<{ exceptionDetails?: unknown; result?: { value?: unknown } }>(
+        peer,
+        target,
+        { expression, awaitPromise: true, returnByValue: true, userGesture: false }
       );
-      return !evaluated.exceptionDetails && evaluated.result?.value === true;
+      return !!evaluated && !evaluated.exceptionDetails && evaluated.result?.value === true;
     } catch {
       // A page can navigate or close while its origin state is being restored.
       return false;
     }
+  }
+
+  /** Runs a script in a tab; null if the tab has crashed or crashes before answering. */
+  private evaluate<T>(peer: Peer, target: BrowserTarget, params: JsonObject): Promise<T | null> {
+    if (target.crashed) return Promise.resolve(null);
+    return new Promise<T | null>((resolve, reject) => {
+      const off = peer.cdp.on("Inspector.targetCrashed", (_params, sessionId) => {
+        if (sessionId !== target.sessionId) return;
+        off();
+        resolve(null);
+      });
+      peer.cdp.call<T>("Runtime.evaluate", params, target.sessionId).then(
+        (value) => {
+          off();
+          resolve(value);
+        },
+        (error: unknown) => {
+          off();
+          reject(error);
+        }
+      );
+    });
   }
 
   private async readCookies(cdp: CdpConnection): Promise<Map<string, BrowserCookie>> {

@@ -1841,10 +1841,14 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
     if (leased.length > 0 && !pages.some(target => leased.includes(target.targetId))) return { notice: null, reopened: true };
     const crashed = (await Promise.all(pages.map(async target =>
       known.includes(target.targetId) || await reportsCrashed(cdp!, target.targetId) ? target : null))).filter(target => target !== null);
+    let open = pages.length;
     for (const { targetId, url } of crashed) {
       const targetInfo = { url };
       const last = crashReloads.get(targetId);
       if (last !== undefined && Date.now() - last < CRASH_LOOP_MS) {
+        // Closing its last tab quits a browser with a window, so leave a blank one open.
+        if (open === 1) await cdp.call("Target.createTarget", { url: "about:blank" });
+        else open--;
         await cdp.call("Target.closeTarget", { targetId });
         crashReloads.delete(targetId);
         closed.push(targetInfo.url);

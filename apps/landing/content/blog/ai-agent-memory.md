@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Engineering
 image: /blog/images/memory-design-overview.png
 imageAlt: "Ladder of memory designs from v0, the bare context window, to where OpenTeam ended up, above a table comparing the two"
-related: how-ai-agents-talk-to-each-other, introducing-openteam, best-self-hosted-ai-agents
+related: ai-agent-context-compaction, how-ai-agents-talk-to-each-other, introducing-openteam
 ---
 
 **OpenTeam's bots remember by writing short, dated facts into Markdown files: a profile of lasting facts plus monthly logs, kept separately for each bot, for you and for shared projects. After each real exchange, a background model call decides what to keep. Every prompt gets a budgeted slice, and a word-search tool finds the rest. There are no embeddings.**

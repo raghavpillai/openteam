@@ -13,7 +13,7 @@ import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { normalizeAccountLabel, pluginToolArguments } from "./plugin/tool-arguments";
 import { connectionNamespaces } from "@openteam/plugin-sdk";
 import type { ConfigurePluginConnectionInput, PluginTestInput, RunOrigin } from "@openteam/contracts";
-import { ApiError } from "@openteam/contracts";
+import { ApiError, routineEmailAddress, type RoutineEmailMailbox } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
 import type { AgentDataStore } from "@openteam/messaging";
 import { Effect, Either } from "effect";
@@ -32,7 +32,7 @@ import {
   type PluginToolDefinition,
 } from "@openteam/plugin-sdk";
 import { PluginConnectors } from "./plugin/connectors";
-import type { PollableConnection } from "./plugin/events";
+import { emailPluginKeys, type PollableConnection } from "./plugin/events";
 import { PluginInstallations } from "./plugin/installations";
 import { PluginInvocations } from "./plugin/invocations";
 import { PluginQueries } from "./plugin/queries";
@@ -472,6 +472,38 @@ export class PluginService {
       });
       return { result };
     });
+
+  listRoutineEmailMailboxes = async (): Promise<RoutineEmailMailbox[]> => {
+    const accounts = await this.prisma.pluginConnection.findMany({
+      where: {
+        status: "ready",
+        transport: "stdio",
+        installation: { status: "installed", pluginKey: { in: [...emailPluginKeys] } },
+      },
+      orderBy: [{ alias: "asc" }, { id: "asc" }],
+      select: {
+        id: true, alias: true, connectorKey: true, configuration: true, accountIdentity: true,
+        installation: { select: { pluginKey: true, manifest: true } },
+      },
+    });
+    const mailboxes = await Promise.all(accounts.map(async (account): Promise<RoutineEmailMailbox | null> => {
+      const provider = account.installation.pluginKey;
+      if (provider !== "gmail" && provider !== "email") return null;
+      const events = definitionFromManifest(account.installation.manifest)?.connections.find(
+        (connector) => connector.key === account.connectorKey
+      )?.events;
+      if (events?.source !== "email") return null;
+      let inbox = provider === "email"
+        ? routineEmailAddress(jsonObject(jsonObject(account.configuration).values).EMAIL_ADDRESS)
+        : routineEmailAddress(account.accountIdentity);
+      if (provider === "gmail" && !inbox) {
+        const checked = await runAuthentication(this.checkAccount(account.id)).catch(() => null);
+        inbox = routineEmailAddress(checked?.accountDetails?.verifiedIdentity);
+      }
+      return inbox ? { id: account.id, inbox, provider, label: account.alias } : null;
+    }));
+    return mailboxes.filter((mailbox) => mailbox !== null);
+  };
 
   checkAccount = (connectionId: string) =>
     serviceEffect(async () => {

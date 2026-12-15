@@ -14,7 +14,7 @@ import { sheetsTools } from "../google-sheets/connector/server";
 import { slidesTools } from "../google-slides/connector/server";
 
 const surfaces = {
-  gmail: { tools: gmailTools, references: ["gmail"], extra: ["get_profile", "search_messages", "send_reviewed_email"] },
+  gmail: { tools: gmailTools, references: ["gmail"], extra: ["get_profile", "poll_new_mail", "search_messages", "send_reviewed_email"] },
   calendar: { tools: calendarTools, references: ["calendar"], extra: ["get_profile"] },
   drive: { tools: driveTools, references: ["drive", "driveFiles"], extra: ["get_profile"] },
   docs: { tools: docsTools, references: ["docs"], extra: [] },

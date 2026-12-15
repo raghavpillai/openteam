@@ -277,21 +277,24 @@ for (const kind of ["peer", "manual-routine", "scheduled-routine", "event-follow
   else {
     const routines = new RoutineService(wrapped, messaging);
     const routine = await routines.mutate(target.id, crypto.randomUUID(), null, { action: "create", name: "Deletion race", prompt: "Check once", enabled: true,
-      ...(kind === "event-followup" ? { trigger: { type: "github", repo: "org/repo", ciBranch: "main", events: ["ci-failed"] } } : { schedule: "@every 5m" }) });
+      ...(kind === "event-followup" ? { trigger: { type: "webhook" } } : { schedule: "@every 5m" }) });
     if (kind === "event-followup") {
       pause = false;
-      const event = { id: "first", source: "github", kind: "ci-failed", repo: "org/repo", branch: "main", text: "Failed" };
-      const [first] = await routines.dispatchEvent({ kind: "bot", id: target.id }, event);
+      const id = String(routine.id);
+      const { webhookKeyVersion } = await h.db.routine.findUniqueOrThrow({ where: { id } });
+      expect(webhookKeyVersion).toBeString();
+      const event = { id: "first", source: "webhook" as const, kind: "build-failed", text: "Failed" };
+      const first = await routines.dispatchRoutineWebhook(id, webhookKeyVersion!, event, new Date());
       const mark = async (status: string, inbox: string) => {
-        await h.db.run.update({ where: { id: first!.runId! }, data: { status: status as never } });
-        await h.db.routineExecution.update({ where: { id: first!.id }, data: { status: status as never } });
-        await h.db.inboxEvent.updateMany({ where: { runId: first!.runId! }, data: { status: inbox as never } });
+        await h.db.run.update({ where: { id: first.runId! }, data: { status: status as never } });
+        await h.db.routineExecution.update({ where: { id: first.id }, data: { status: status as never } });
+        await h.db.inboxEvent.updateMany({ where: { runId: first.runId! }, data: { status: inbox as never } });
       };
       await mark("running", "processing");
-      await routines.dispatchEvent({ kind: "bot", id: target.id }, { ...event, id: "follow-up" });
+      await routines.dispatchRoutineWebhook(id, webhookKeyVersion!, { ...event, id: "follow-up" }, new Date());
       await mark("completed", "completed");
       pause = true;
-      pending = wrapped.$transaction(tx => routines.startEventFollowUp(tx, String(routine.id)));
+      pending = wrapped.$transaction(tx => routines.startEventFollowUp(tx, id));
     } else if (kind === "manual-routine") pending = routines.runNow(target.id, String(routine.id), crypto.randomUUID());
     else {
       await h.db.routine.update({ where: { id: String(routine.id) }, data: { nextRunAt: new Date(Date.now() - 1000) } });

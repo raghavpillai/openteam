@@ -34,13 +34,11 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
   const messages=path.match(/^\/api\/server-settings\/machines\/([^/]+)\/messages$/);
   if(messages?.[1] && request.method === "GET")return json(await app.machines.messagesSettings(decodeURIComponent(messages[1])));
   if(messages?.[1] && request.method === "PATCH")return json(await app.machines.updateMessagesSettings(decodeURIComponent(messages[1]), await request.json()));
-  if(path === "/api/server-settings/automation-webhooks") {
-    if(request.method === "GET")return json(await app.automationWebhooks.list());
-    if(request.method === "POST")return json(await app.automationWebhooks.save(await request.json()));
+  if (path === "/api/server-settings/routine-webhook-address") {
+    if (request.method === "GET") return json(await app.routineWebhooks.address());
+    if (request.method === "PATCH")
+      return json(await app.routineWebhooks.setAddress(await request.json().catch(() => null)));
   }
-  const webhook=path.match(/^\/api\/server-settings\/automation-webhooks\/([\da-f-]{36})(?:\/(connect))?$/i);
-  if(webhook?.[1] && request.method === "DELETE")return json(await app.automationWebhooks.remove(webhook[1]));
-  if(webhook?.[1] && webhook[2] && request.method === "POST")return json(await app.automationWebhooks.connect(webhook[1]));
   if (path === "/api/server-settings/web-providers") {
     if (request.method === "GET") return json(await app.webProviders.view());
     if (request.method === "PATCH")

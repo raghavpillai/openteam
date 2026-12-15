@@ -1,8 +1,8 @@
 {
   "key": "email",
-  "version": "2.0.4",
+  "version": "2.0.6",
   "name": "Email",
-  "description": "Give your Bots an inbox over IMAP and SMTP: search threads, read conversations and attachments, reply through review cards, and run routines when mail arrives.",
+  "description": "Give your Bots an inbox over IMAP and SMTP: search threads, read conversations and attachments, reply through review cards.",
   "publisher": "OpenTeam",
   "category": "Inbox & Collaboration",
   "featured": true,
@@ -22,7 +22,7 @@
       "Turn on 2-Step Verification for that account, then create an app password (Google: myaccount.google.com/apppasswords; iCloud: account.apple.com, Sign-In and Security, App-Specific Passwords; Yahoo and Fastmail have the same option).",
       "Enter the full email address and the app password. Leave the servers on auto; OpenTeam finds them from the address. For your own server or Proton Mail Bridge, enter the IMAP and SMTP addresses.",
       "Choose Connect. OpenTeam signs in to check the password, then the account shows Connected.",
-      "Ask a Bot to set up a routine that watches this mailbox, for example: reply to mail from my address. List that address under Your own addresses so the Bot reads it as yours. Replies wait on a draft card for you to send. To let a Bot email someone without asking, choose Always allow in the card's approval menu."
+      "Ask a Bot to read this mailbox or prepare a reply. List your address under Your own addresses so the Bot reads it as yours. Replies wait on a draft card for you to send. To let a Bot email someone without asking, choose Always allow in the card's approval menu."
     ],
     "fields": [
       {
@@ -85,7 +85,7 @@
   "skills": [
     {
       "name": "email-mailbox",
-      "description": "When reading, answering, sending, or searching mail in a connected Email plugin inbox, or setting up a routine that watches one.",
+      "description": "When reading, answering, sending, or searching mail in a connected Email plugin inbox.",
       "path": "skills/email-mailbox"
     }
   ],
@@ -127,6 +127,6 @@
   "installationSteps": [
     "Install this plugin from the registry.",
     "Open account settings, enter the mailbox address and app password, and choose Connect. Add more accounts for more mailboxes.",
-    "Confirm the account is Connected. Every Bot can use it; mail wakes a Bot only through a routine with an email trigger."
+    "Confirm the account is Connected. Every Bot can use it."
   ]
 }

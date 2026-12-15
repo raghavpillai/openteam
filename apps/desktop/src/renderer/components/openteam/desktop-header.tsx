@@ -41,7 +41,7 @@ export function DesktopHeader({
     phase: A2AExchangePhase;
   };
   inspectorWidth: number;
-  inspectorMode: "summary" | "settings" | "routine";
+  inspectorMode: "summary" | "settings";
   selected: ChannelView | null;
   selectedBot?: BotView;
   onDetailsOpenChange: (open: boolean) => void;
@@ -234,22 +234,6 @@ export function DesktopHeader({
                   </Button>
                   <span className="relative top-0.5 text-center text-[13px] font-medium leading-[18px]">
                     Settings
-                  </span>
-                </>
-              ) : inspectorMode === "routine" ? (
-                <>
-                  <Button
-                    aria-label="Back to Routines"
-                    ref={backRef}
-                    className="rounded-full text-foreground-tertiary"
-                    onClick={showSummary}
-                    size="icon-sm"
-                    variant="ghost"
-                  >
-                    <ChevronLeft className="size-4" />
-                  </Button>
-                  <span className="relative top-0.5 text-center text-[13px] font-medium leading-[18px]">
-                    Routine
                   </span>
                 </>
               ) : (

@@ -19,6 +19,7 @@ struct ChatView: View {
   private var usesNativeInboxChrome: Bool { leadingControl == nil && sideChrome == nil }
   @State private var details = false
   @State private var replyFocusRequest = UUID()
+  @State private var focusRoutineDraftOnReturn = false
   @State private var computerBot: Bot?
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -203,6 +204,12 @@ struct ChatView: View {
       if !store.busy.contains("history-" + channel.id) { historyAvailable = true }
       if store.focusedRoutine != nil { details = true }
     }
+    .onAppear {
+      if focusRoutineDraftOnReturn {
+        focusRoutineDraftOnReturn = false
+        replyFocusRequest = UUID()
+      }
+    }
     .onDisappear {
       store.flushPersistence()
       // Both destinations continue reading this channel. Clearing it on an
@@ -238,13 +245,14 @@ struct ChatView: View {
       }
     }
     .navigationDestination(isPresented: $details) {
-      ConversationDetails(channelID: channel.id)
+      ConversationDetails(channelID: channel.id, onRoutinePrompt: draftRoutinePrompt)
     }
     .navigationDestination(item: $exchange) { peer in BotExchangeView(channel: channel, peer: peer) }
     .messageModalHost(modals)
     .fullScreenCover(item: $computerBot) { bot in ComputerView(bot: bot) }
     .navigationDestination(item: $thread) { message in
-      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies)
+      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies,
+        onRoutinePrompt: draftRoutinePrompt)
         .onDisappear { threadFocus = nil }
     }
   }
@@ -545,6 +553,15 @@ struct ChatView: View {
         ? "Yesterday" : date.formatted(.dateTime.month(.abbreviated).day())
     return day + " " + formatter.string(from: date)
   }
+  private func draftRoutinePrompt(_ prompt: String) {
+    var draft = store.draft(channel.id)
+    draft.text = [draft.text, prompt].filter { !$0.isEmpty }.joined(separator: "\n")
+    store.saveDraft(draft, channel: channel.id)
+    focusRoutineDraftOnReturn = true
+    details = false
+    thread = nil
+  }
+
   func reply(_ message: Message) {
     var draft = store.draft(channel.id)
     draft.replyTo = message.id
@@ -1270,16 +1287,18 @@ struct ThreadView: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   @State private var child: Message?
   @State private var childBranches = true
   var body: some View {
     ThreadPage(
-      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies
+      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies,
+      onRoutinePrompt: onRoutinePrompt
     ) {
       message, branches in
       childBranches = branches; child = message
     }.navigationDestination(item: $child) { message in
-      ThreadView(root: message, channel: channel, branchesReplies: childBranches)
+      ThreadView(root: message, channel: channel, branchesReplies: childBranches, onRoutinePrompt: onRoutinePrompt)
     }
   }
 }
@@ -1292,6 +1311,7 @@ struct ThreadPage: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   let onThread: (Message, Bool) -> Void
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -1358,7 +1378,9 @@ struct ThreadPage: View {
       .modifier(SideChromeBar(top: EmptyView?.none, side: sideControls))
       .preference(key: ContextualSideControlsKey.self, value: sideChrome != nil)
       .navigationDestination(item: $exchange) { BotExchangeView(channel: channel, peer: $0) }
-      .navigationDestination(isPresented: $details) { ConversationDetails(channelID: channel.id) }
+      .navigationDestination(isPresented: $details) {
+        ConversationDetails(channelID: channel.id, onRoutinePrompt: onRoutinePrompt)
+      }
       .background(NativeBackGesture().frame(width: 0, height: 0))
       .onAppear {
         visible = true

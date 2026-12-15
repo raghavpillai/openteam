@@ -1,8 +1,7 @@
+import { routineEmailTriggers } from "@openteam/contracts";
 import type {
-  CreateRoutineInput,
   RoutineExecutionView,
   RoutineView,
-  UpdateRoutineInput,
 } from "@openteam/contracts";
 import {
   formatRoutineExecutionCalendarTime,
@@ -11,6 +10,29 @@ import {
 import { isTransientRoutineExecutionStatus } from "@openteam/product-core/statuses";
 
 export type { RoutineExecutionView, RoutineView } from "@openteam/contracts";
+export const routineSetupPrompt = "What's a routine and how do I set one up?";
+export const routineEditPrompt = (routine: Pick<RoutineView, "name" | "folder">) =>
+  `Change the routine ${JSON.stringify(routine.name)} (folder ${routine.folder}) so it `;
+
+export const describeRoutineNextRun = (routine: RoutineView, locale?: string): string => {
+  if (routine.validationError) return "Unavailable";
+  if (!routine.enabled) return "Paused";
+  if (!routine.nextRunAt) {
+    return routine.scheduleKind === "event" ? "Waiting for an event" : "No upcoming run";
+  }
+  const date = new Date(routine.nextRunAt);
+  if (!Number.isFinite(date.getTime())) return "No upcoming run";
+  const options: Intl.DateTimeFormatOptions = {
+    weekday: "short", month: "short", day: "numeric",
+    hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  };
+  try {
+    return date.toLocaleString(locale, { ...options, timeZone: routine.timezone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    return date.toLocaleString(locale, options);
+  }
+};
 
 /**
  * The routine summary refreshes while it is visible. Preserve the current
@@ -276,26 +298,6 @@ export const routineScheduleValues = (draft: RoutineScheduleDraft): string[] => 
 const listField = (values: readonly number[]): string =>
   values.length > 0 ? [...new Set(values)].sort((left, right) => left - right).join(",") : "*";
 
-export const routineTriggerValue = (
-  drafts: readonly RoutineScheduleDraft[],
-  timeZone?: string
-): Record<string, unknown> => {
-  const listeners = drafts.flatMap((draft) =>
-    routineScheduleValues(draft).map((schedule) => ({
-      type: "cron",
-      schedule:
-        (draft.timeZone ?? timeZone) &&
-        !schedule.startsWith("@every ") &&
-        !/^(?:CRON_TZ|TZ)=/.test(schedule)
-          ? `CRON_TZ=${draft.timeZone ?? timeZone} ${schedule}`
-          : schedule,
-    }))
-  );
-  return listeners.length === 1
-    ? (listeners[0] ?? { type: "cron", schedule: "" })
-    : { type: "group", listeners };
-};
-
 export const routineScheduleDrafts = (routine: RoutineView): RoutineScheduleDraft[] => {
   if (routine.scheduleKind === "event" && routine.schedules.length === 0) return [];
   const presented = routinePresentationDrafts(routine.triggerPresentation);
@@ -337,191 +339,17 @@ const presentationMatchesRoutine = (
   return true;
 };
 
-const editedCronListeners = (
-  routine: RoutineView,
-  drafts: readonly RoutineScheduleDraft[]
-): unknown[] => {
-  const originalDrafts = routineScheduleDrafts(routine);
-  const originalSchedules = routine.schedules.length ? routine.schedules : [routine.schedule];
-  let offset = 0;
-  const groups = originalDrafts.map((draft) => {
-    const count = routineScheduleValues(draft).length;
-    const schedules = originalSchedules.slice(offset, offset + count);
-    offset += count;
-    return schedules;
-  });
-  return drafts.flatMap((draft) => {
-    const index = originalDrafts.findIndex(
-      (original) => JSON.stringify(original) === JSON.stringify(draft)
-    );
-    if (index >= 0) return groups[index]!.map((schedule) => ({ type: "cron", schedule }));
-    const generated = routineTriggerValue([draft]);
-    return generated.type === "group" ? (generated.listeners as unknown[]) : [generated];
-  });
-};
-
-/** Omit scheduling fields on unrelated edits so every original listener survives. */
-export const routineScheduleUpdate = (
-  routine: RoutineView,
-  drafts: readonly RoutineScheduleDraft[]
-): { trigger?: unknown; presentation?: unknown } => {
-  if (JSON.stringify(drafts) === JSON.stringify(routineScheduleDrafts(routine))) return {};
-  const original = routine.trigger as
-    | { type?: string; listeners?: Array<{ type?: string }> }
-    | undefined;
-  const events =
-    original?.type === "group"
-      ? (original.listeners ?? []).filter((listener) => listener.type !== "cron")
-      : original && original.type !== "cron"
-        ? [original]
-        : [];
-  const cron = editedCronListeners(routine, drafts);
-  const listeners = [...cron, ...events];
-  return {
-    trigger: listeners.length === 1 ? listeners[0] : { type: "group", listeners },
-    presentation: routinePresentationValue(drafts),
-  };
-};
-
-/** Content autosaves may be queued before a later Pause/Resume click. */
-export const routineUpdateInput = (
-  routine: RoutineView,
-  input: { name: string; prompt: string; schedules: readonly RoutineScheduleDraft[] },
-  desiredEnabled: boolean
-): UpdateRoutineInput => ({
-  name: input.name.trim(),
-  prompt: input.prompt.trim(),
-  ...routineScheduleUpdate(routine, input.schedules),
-  ...(routine.enabled !== desiredEnabled ? { enabled: desiredEnabled } : {}),
-  expectedRevision: routine.revision,
-});
-
-export const routineSchedulesError = (
-  drafts: readonly RoutineScheduleDraft[],
-  routine?: RoutineView | null
-): string | null => {
-  const existingDrafts = routine ? routineScheduleDrafts(routine) : [];
-  for (const draft of drafts) {
-    if (existingDrafts.some((existing) => JSON.stringify(existing) === JSON.stringify(draft)))
-      continue;
-    if (draft.preset === "advanced" && draft.advancedTimeMode === "every") {
-      if (
-        draft.advancedEveryUnit === "d" &&
-        draft.advancedEveryAmount > 1 &&
-        draft.advancedDayMode !== "every-day"
-      ) {
-        return "Every N days cannot also restrict weekdays or month days. Use At times to schedule the selected days.";
-      }
-      const [from] = timeFields(draft.advancedFromTime);
-      const [to] = timeFields(draft.advancedToTime);
-      if (from > to) return "The end hour must be after the start hour.";
-    }
-  }
-  const original = routine?.trigger as
-    | { type?: string; listeners?: Array<{ type?: string }> }
-    | undefined;
-  const eventCount =
-    original?.type === "group"
-      ? (original.listeners ?? []).filter((listener) => listener.type !== "cron").length
-      : original && original.type !== "cron"
-        ? 1
-        : 0;
-  const timeCount = routine
-    ? editedCronListeners(routine, drafts).length
-    : drafts.flatMap(routineScheduleValues).length;
-  if (timeCount + eventCount > 8)
-    return "These schedules expand to more than 8 triggers. Remove a time or schedule before saving.";
-  return null;
-};
-
-/** Apply Pause/Resume independently of content validity once a create's ID is known. */
-export const synchronizeRoutineEnabled = async (
-  routine: RoutineView,
-  desired: () => boolean,
-  change: (routine: RoutineView, enabled: boolean) => Promise<RoutineView>,
-  refresh: (id: string) => Promise<RoutineView>,
-  isConflict: (error: unknown) => boolean
-): Promise<RoutineView> => {
-  const enabled = desired();
-  if (routine.enabled === enabled) return routine;
-  try {
-    return await change(routine, enabled);
-  } catch (error) {
-    if (!isConflict(error)) throw error;
-    const latest = await refresh(routine.id);
-    const nextEnabled = desired();
-    return latest.enabled === nextEnabled ? latest : change(latest, nextEnabled);
-  }
-};
-
-export type RoutineEditorSaveState = "idle" | "saving" | "saved" | "error" | "conflict";
-
-/** Hidden editors retain outstanding local work; clean existing records reload normally. */
-export const routineEditorResumeState = <Draft>(
-  context: {
-    routine: RoutineView | null;
-    draft: Draft;
-    dirty: boolean;
-    saving: boolean;
-    toggling?: boolean;
-    pending: Draft | null;
-    createAttempt?: RoutineCreateAttempt;
-    saveState?: RoutineEditorSaveState;
-  },
-  routineId: string | null
-) => {
-  const retain =
-    context.dirty ||
-    context.saving ||
-    context.toggling ||
-    context.pending !== null ||
-    (!routineId && (context.routine || context.createAttempt));
-  if (!retain) return null;
-  return {
-    routine: context.routine,
-    draft: context.draft,
-    dirty: context.dirty,
-    saveState: context.saving
-      ? ("saving" as const)
-      : (context.saveState ?? (context.dirty ? ("idle" as const) : ("saved" as const))),
-  };
-};
-
-/** A control-only conflict retry must not grant permission to overwrite newer instructions. */
-export const routineDefinitionEqual = (left: RoutineView, right: RoutineView): boolean => {
-  const definition = (routine: RoutineView) => [
-    routine.name,
-    routine.prompt,
-    routine.trigger,
-    routine.triggerPresentation,
-    routine.schedule,
-    routine.schedules,
-    routine.scheduleKind,
-    routine.timezone,
-    routine.timezoneMode,
-    routine.cronExpression,
-    routine.intervalSeconds,
-    routine.validationError,
-  ];
-  return JSON.stringify(definition(left)) === JSON.stringify(definition(right));
-};
-
-export interface RoutineCreateAttempt {
-  clientId: string;
-  input: CreateRoutineInput;
-}
-
-/** Recover the original receipt before applying edits made after an uncertain create. */
-export const recoverRoutineCreation = async (
-  attempt: RoutineCreateAttempt,
-  desired: CreateRoutineInput,
-  create: (input: CreateRoutineInput, clientId: string) => Promise<RoutineView>,
-  recovered: (routine: RoutineView) => RoutineView | void | Promise<RoutineView | void>,
-  update: (routine: RoutineView) => Promise<RoutineView>
-): Promise<RoutineView> => {
-  const routine = await create(attempt.input, attempt.clientId);
-  const prepared = (await recovered(routine)) ?? routine;
-  return JSON.stringify(attempt.input) === JSON.stringify(desired) ? prepared : update(prepared);
+export const describeRoutineTriggers = (routine: RoutineView): string => {
+  const schedules = routineScheduleDrafts(routine);
+  const trigger = routine.trigger as { type?: string; listeners?: Array<{ type?: string }> } | undefined;
+  const listeners = trigger?.type === "group" ? trigger.listeners ?? [] : [trigger];
+  return [
+    schedules.length ? describeRoutineSchedules(schedules) : null,
+    ...routineEmailTriggers(trigger).map(({ type, inbox }) =>
+      type === "gmail" ? `Gmail · ${inbox}` : type === "agent-email" ? `Agent inbox · ${inbox}` : `Email to ${inbox}`
+    ),
+    listeners.some((listener) => listener?.type === "webhook") ? "On a webhook" : null,
+  ].filter(Boolean).join(" · ") || "On an event";
 };
 
 const schedulePresets = new Set<RoutineSchedulePreset>([
@@ -609,14 +437,6 @@ const routinePresentationDrafts = (presentation: unknown): RoutineScheduleDraft[
     : null;
 };
 
-export const routinePresentationValue = (
-  schedules: readonly RoutineScheduleDraft[]
-): Record<string, unknown> => ({
-  version: 2,
-  kind: "bot-time-routines",
-  schedules,
-});
-
 const formatTime = (time: string) => {
   const [hour, minute] = timeFields(time);
   return new Date(2026, 0, 1, hour, minute).toLocaleTimeString([], {
@@ -659,6 +479,27 @@ const describeAdvancedTimes = (draft: RoutineScheduleDraft): string => {
     return `${cadence}${day}, ${formatTime(times[0] ?? "08:00")} – ${formatTime(times.at(-1) ?? "08:00")}`;
   }
   return `At ${times.map(formatTime).join(", ")}${day}`;
+};
+
+/** These numeric cron expressions cover several fixed hours on each day or weekday. */
+const describeCronHours = (schedule: string): string | undefined => {
+  const [minute, hours, day, month, weekday, extra] = schedule.split(/\s+/);
+  if (
+    extra !== undefined || !minute || !/^\d{1,2}$/.test(minute) || Number(minute) >= 60 ||
+    day !== "*" || month !== "*" || (weekday !== "*" && weekday !== "1-5")
+  ) return;
+  const range = hours?.match(/^(\d{1,2})-(\d{1,2})$/);
+  const dayLabel = weekday === "1-5" ? " on weekdays" : "";
+  if (range) {
+    const [, start = "", end = ""] = range;
+    if (Number(start) >= Number(end) || Number(end) >= 24) return;
+    return `Every hour${dayLabel}, ${formatTime(clock(start, minute))}–${formatTime(clock(end, minute))}`;
+  }
+  if (!hours || !/^\d{1,2}(,\d{1,2})+$/.test(hours)) return;
+  const times = [...new Set(hours.split(",").map(Number))].sort((a, b) => a - b);
+  if (times.some((hour) => hour >= 24)) return;
+  const labels = times.map((hour) => formatTime(clock(String(hour), minute)));
+  return `At ${labels.join(", ")}${dayLabel}`;
 };
 
 export const describeRoutineSchedule = (draft: RoutineScheduleDraft): string => {
@@ -720,7 +561,8 @@ const describeSchedule = (draft: RoutineScheduleDraft): string => {
           amount
         )}`;
       }
-      return `Cron ${draft.customSchedule.trim()}`;
+      const schedule = draft.customSchedule.trim();
+      return describeCronHours(schedule) ?? `Cron ${schedule}`;
     }
   }
 };
@@ -744,21 +586,3 @@ export const routineIsRunning = (routine: RoutineView): boolean =>
   Boolean(
     routine.latestExecution && isTransientRoutineExecutionStatus(routine.latestExecution.status)
   );
-
-export const routineDraftValid = (input: {
-  name: string;
-  prompt: string;
-  schedule: RoutineScheduleDraft;
-}): boolean => {
-  if (!input.name.trim() || !input.prompt.trim()) return false;
-  const schedule = routineScheduleValue(input.schedule);
-  if (!schedule) return false;
-  if (/^@every\s+\d+(?:ms|s|m|h|d)(?:\/\d+(?:ms|s|m|h|d))?$/i.test(schedule)) return true;
-  if (/^@(hourly|daily|midnight|weekly|monthly|yearly|annually)$/i.test(schedule)) return true;
-  return (
-    schedule
-      .replace(/^(?:CRON_TZ|TZ)=[^\s]+\s+/, "")
-      .trim()
-      .split(/\s+/).length === 5
-  );
-};

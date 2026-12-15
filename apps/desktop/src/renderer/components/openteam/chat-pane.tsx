@@ -11,6 +11,7 @@ import type { BotAvatarMode } from "@openteam/contracts/robot-avatar";
 import { EXECUTING_ASYNC_TASK_STATUSES } from "../../lib/async-tasks";
 import { firstUnreadMessageId, groupChatActivity, type GroupActivity } from "../../lib/group-chat-presentation";
 import { GroupActivityContent } from "./group-activity";
+import { RoutineWebhook } from "./routine-webhook";
 import { TranscriptSenderAvatar, TranscriptSenderName } from "./transcript-sender";
 import "./group-chat.css";
 import { ConversationTimestampPeek, TimestampedEntry } from "../ai-elements/timestamp-peek";
@@ -197,7 +198,7 @@ interface ChatPaneProps {
   ) => void;
   onCloseViewOnly?: () => void;
   onOpenA2A?: (sourceBotId: string, peerId: string, trigger: HTMLButtonElement) => void;
-  onOpenRoutine?: (routineId: string) => void;
+  onOpenRoutine?: (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => void;
   onOpenBotChat?: (botId: string) => void;
   onOpenBotProfile?: (botId: string) => void;
 }
@@ -396,7 +397,7 @@ const MessageRow = memo(function MessageRow({
   onReply: (message: ChannelMessageView) => void;
   onReact: (message: ChannelMessageView, emoji: string) => void;
   onOpenThread: (message: ChannelMessageView) => void;
-  onOpenRoutine?: (routineId: string) => void;
+  onOpenRoutine?: (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => void;
   onOpenBotChat?: (botId: string) => void;
   onOpenBotProfile?: (botId: string) => void;
   threadReplyCount: number;
@@ -490,7 +491,7 @@ const MessageRow = memo(function MessageRow({
   if (routineEvent) {
     return (
       <div
-        className={`flex min-h-8 items-center justify-center gap-1 px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${
+        className={`flex min-h-8 flex-wrap items-center justify-center gap-1 px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${
           separatedFromPrevious ? " mt-3" : ""
         }`}
         data-channel-event="automation-changed"
@@ -501,13 +502,17 @@ const MessageRow = memo(function MessageRow({
           aria-label={`Open routine ${routineEvent.automationName}`}
           className="inline-flex h-6 min-w-0 items-center gap-1 rounded-full px-1.5 outline-none transition-colors hover:bg-[#f1f1f1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 dark:hover:bg-[#252525]"
           data-routine-event-link=""
-          onClick={() => onOpenRoutine?.(routineEvent.automationId)}
+          onClick={(event) => onOpenRoutine?.(routineEvent.automationId, event.currentTarget)}
           title={routineEvent.automationName}
           type="button"
         >
           <Clock3 className="size-3 shrink-0" strokeWidth={1.7} />
           <span className="max-w-[240px] truncate">{routineEvent.automationName}</span>
         </ButtonPrimitive>
+        {routineEvent.webhook && (routineEvent.action === "created" || routineEvent.action === "updated") && (
+          <RoutineWebhook compact id={routineEvent.automationId}
+            onConnect={(trigger) => onOpenRoutine?.(routineEvent.automationId, trigger, true)} />
+        )}
       </div>
     );
   }

@@ -2,7 +2,6 @@ import { ServerUpdates, serverUpdateRoute } from "./server-updates";
 import { internalNotificationsRoute } from "./routes/internal-notifications";
 import { machineChannelResponse } from "./machine-http";
 import { connectorTransferResponse, boundedRequest } from "./connector-transfer-http";
-import { automationWebhookBinding, receiveAutomationWebhook } from "./automation-webhooks";
 import { AdminBroadcastInput, DynamicToolCallRequest, ShellCompletionInput, ScreenControlIdentity } from "@openteam/contracts";
 import { Effect, Schema } from "effect";
 import { timingSafeEqual } from "node:crypto";
@@ -129,14 +128,10 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         if (request.method !== "POST") return json({ error: { code: "method_not_allowed" } }, 405);
         return json(serverUpdates.heartbeat(await request.json()));
       }
-      const automationHook = path.match(/^\/api\/automation-hooks\/([a-zA-Z0-9_-]{1,100})$/);
-      if (automationHook && request.method === "POST") {
-        const native=await app.automationWebhooks.receive(automationHook[1]!,request);
-        if(native)return native;
-        const binding = await automationWebhookBinding(automationHook[1]!);
-        if (!binding) return json({ error: "Webhook not found" }, 404);
-        return await receiveAutomationWebhook(request, binding, (binding.secretEnv ? process.env[binding.secretEnv] : "") ?? "", (owner, event) => app.routines.dispatchEvent(owner, event));
-      }
+      const webhookPath = "/api/automation-hooks/";
+      if (request.method === "POST" && path.startsWith(webhookPath))
+        return await app.routineWebhooks.receive(path.slice(webhookPath.length), request)
+          ?? json({ error: "Webhook not found" }, 404);
       const publicTemplate = path.match(/^\/api\/templates\/([a-f0-9-]{36})$/i);
       if (request.method === "GET" && publicTemplate?.[1]) return json(await app.sharedTemplateRecipe(publicTemplate[1], true));
       if (request.method === "GET" && path === "/api/auth/config") {
@@ -206,12 +201,6 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         return json(
           await Effect.runPromise(app.handleDynamicTool(await parseBody(request, DynamicToolCallRequest)), {signal:request.signal})
         );
-      }
-      if (request.method === "POST" && path === "/api/internal/automation-events") {
-        if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
-        const input = await request.json() as { owner?: { kind: "bot" | "group"; id: string }; event?: unknown };
-        if (!input.owner || !["bot", "group"].includes(input.owner.kind) || typeof input.owner.id !== "string" || !/^[a-f0-9-]{36}$/i.test(input.owner.id)) return json({ error: { code: "invalid_owner", message: "A valid event owner is required" } }, 400);
-        return json({ executions: await app.routines.dispatchEvent(input.owner, input.event) });
       }
       if (request.method === "POST" && path === "/api/internal/shell-completions") {
         if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);

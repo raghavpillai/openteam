@@ -5,6 +5,11 @@ import {
   settingsViewForAnchor,
 } from "../src/renderer/lib/app-deep-links";
 
+test("a routine link opens the current conversation's Activity without a target override", () => {
+  expect(parseOpenTeamDeepLink("openteam://app/v1/routines")).toEqual({ kind: "routines" });
+  expect(parseOpenTeamDeepLink("openteam://app/v1/routines?id=another-conversation")).toBeNull();
+});
+
 describe("OpenTeam deep-link routing parity", () => {
   test("accepts every documented settings anchor and resolves its exact panel", () => {
     for (const anchor of SETTINGS_ANCHORS) {
@@ -15,6 +20,7 @@ describe("OpenTeam deep-link routing parity", () => {
     expect(settingsViewForAnchor("update-status")).toBe("updates");
     expect(settingsViewForAnchor("server-update")).toBe("updates");
     expect(settingsViewForAnchor("browser-network")).toBe("server");
+    expect(settingsViewForAnchor("webhook-delivery")).toBe("server");
     expect(parseOpenTeamDeepLink("openteam://app/v1/settings?id=local-execution")).toBeNull();
     for (const anchor of ["inference-provider", "inference-model", "inference-reasoning"] as const) {
       expect(settingsViewForAnchor(anchor)).toBe("model");

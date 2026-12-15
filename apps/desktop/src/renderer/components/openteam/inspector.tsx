@@ -1,6 +1,6 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
 import type { BotView, ChannelView, UpdateBotInput } from "@openteam/contracts";
-import { Clock3, ChevronRight, Plus, Share, Trash2, X } from "lucide-react";
+import { Plus, Share, Trash2, X } from "lucide-react";
 import {
   lazy,
   memo,
@@ -33,6 +33,8 @@ import { Textarea } from "../ui/textarea";
 import { api } from "../../client/openteam-api";
 import { botTemplateRecipe, downloadBotTemplate } from "../../lib/bot-template";
 import { BotAvatar } from "./avatar";
+import { routineSetupPrompt } from "../../lib/routines";
+import type { InspectorMode } from "../../hooks/use-bot-row-actions";
 
 const AvatarPicker = lazy(() =>
   import("./avatar-picker").then((module) => ({ default: module.AvatarPicker }))
@@ -44,9 +46,6 @@ const BotScreen = lazy(() =>
 // const BotMemoryButton = lazy(() =>
 //   import("./bot-memory").then((module) => ({ default: module.BotMemoryButton }))
 // );
-const RoutineEditor = lazy(() =>
-  import("./routine-panel").then((module) => ({ default: module.RoutineEditor }))
-);
 const RoutinesSummary = lazy(() =>
   import("./routine-summary").then((module) => ({ default: module.RoutinesSummary }))
 );
@@ -57,7 +56,6 @@ const ChannelLibrary = lazy(() =>
   import("./channel-library").then((module) => ({ default: module.ChannelLibrary }))
 );
 
-type InspectorMode = "summary" | "settings" | "routine";
 
 interface ProfileDraft {
   name: string;
@@ -84,12 +82,14 @@ function BotSettings({
   active,
   onUpdate,
   onOpenRoutine,
+  onAddRoutine,
   onAction,
 }: {
   bot: BotView;
   active: boolean;
   onUpdate: (input: UpdateBotInput) => Promise<BotView>;
-  onOpenRoutine: (routineId: string | null) => void;
+  onOpenRoutine: (routineId: string, trigger: HTMLElement) => void;
+  onAddRoutine: () => void;
   onAction?: (action: BotSettingsAction) => void;
 }) {
   const [exporting, setExporting] = useState(false);
@@ -242,6 +242,7 @@ function BotSettings({
           active={active}
           embedded
           onOpen={onOpenRoutine}
+          onAdd={onAddRoutine}
           ownerId={bot.id}
           ownerKind="bot"
         />
@@ -479,7 +480,10 @@ export const Inspector = memo(function Inspector({
   onSetMembers,
   onUpdateGroupProfile,
   onBotAction,
-  routineOpenRequest,
+  onOpenRoutine,
+  focusRoutinesRequest,
+  onRoutineSectionFocused,
+  onDraftRoutinePrompt,
   libraryRevision,
 }: {
   channel: ChannelView;
@@ -501,7 +505,10 @@ export const Inspector = memo(function Inspector({
     name: string,
     description: string
   ) => Promise<ChannelView>;
-  routineOpenRequest?: { routineId: string; nonce: number } | null;
+  onOpenRoutine: (routineId: string, trigger: HTMLElement) => void;
+  focusRoutinesRequest?: number;
+  onRoutineSectionFocused: (nonce: number) => void;
+  onDraftRoutinePrompt: (prompt: string) => void;
   libraryRevision?: string;
   onBotAction?: (bot: BotView, action: BotSettingsAction) => void;
 }) {
@@ -518,7 +525,9 @@ export const Inspector = memo(function Inspector({
   const [summaryTab, setSummaryTab] = useState<"activity" | "library">("activity");
   const tabId = useId();
   useEffect(() => setSummaryTab("activity"), [channel.id]);
-  const [selectedRoutineId, setSelectedRoutineId] = useState<string | null>(null);
+  useEffect(() => {
+    if (focusRoutinesRequest !== undefined) setSummaryTab("activity");
+  }, [focusRoutinesRequest]);
   const [memberMutationPending, setMemberMutationPending] = useState(false);
   const [memberMutationError, setMemberMutationError] = useState<string | null>(null);
   const [removeMemberTarget, setRemoveMemberTarget] = useState<BotView | null>(null);
@@ -552,10 +561,6 @@ export const Inspector = memo(function Inspector({
     setMemberMutationError(null);
     setRemoveMemberTarget(null);
   }, [channel.id]);
-  useEffect(() => {
-    if (routineOpenRequest) setSelectedRoutineId(routineOpenRequest.routineId);
-  }, [routineOpenRequest]);
-
   if (bot && mode === "settings") {
     return (
       <aside aria-label="Settings" className="size-full bg-background">
@@ -563,10 +568,8 @@ export const Inspector = memo(function Inspector({
           active={active}
           bot={bot}
           onAction={onBotAction ? (action) => onBotAction(bot, action) : undefined}
-          onOpenRoutine={(routineId) => {
-            setSelectedRoutineId(routineId);
-            onModeChange("routine");
-          }}
+          onAddRoutine={() => onDraftRoutinePrompt(routineSetupPrompt)}
+          onOpenRoutine={onOpenRoutine}
           onUpdate={(input) => onUpdateBot(bot.id, input)}
         />
       </aside>
@@ -583,27 +586,6 @@ export const Inspector = memo(function Inspector({
           onSetAvatar={(pngBase64) => onSetGroupAvatar(channel.id, pngBase64)}
           onUpdate={(name, description) => onUpdateGroupProfile(channel.id, name, description)}
         />
-      </aside>
-    );
-  }
-
-  if (mode === "routine") {
-    return (
-      <aside className="size-full bg-background">
-        <Suspense
-          fallback={<div aria-label="Loading routine editor" className="size-full" role="status" />}
-        >
-          <RoutineEditor
-            active={active}
-            ownerId={bot?.id ?? channel.id}
-            ownerKind={bot ? "bot" : "group"}
-            onDeleted={() => {
-              setSelectedRoutineId(null);
-              onModeChange("summary");
-            }}
-            routineId={selectedRoutineId}
-          />
-        </Suspense>
       </aside>
     );
   }
@@ -696,21 +678,16 @@ export const Inspector = memo(function Inspector({
               library
             ) : (
               <>
-                <section aria-label="Suggested">
-                  <div className="bot-details-heading">Suggested</div>
-                  <ButtonPrimitive
-                    className="bot-details-routine"
-                    type="button"
-                    onClick={() => {
-                      setSelectedRoutineId(null);
-                      onModeChange("routine");
-                    }}
-                  >
-                    <Clock3 className="size-4" />
-                    <span>Create a routine</span>
-                    <ChevronRight className="size-4" />
-                  </ButtonPrimitive>
-                </section>
+                <RoutinesSummary
+                  active={active}
+                  ownerId={bot.id}
+                  ownerKind="bot"
+                  onAdd={() => onDraftRoutinePrompt(routineSetupPrompt)}
+                  onOpen={onOpenRoutine}
+                  suggestWhenEmpty
+                  focusRequest={focusRoutinesRequest}
+                  onFocused={onRoutineSectionFocused}
+                />
                 <section aria-label="Computer preview">
                   <div className="bot-details-heading">Computer</div>
                   <BotScreen
@@ -725,15 +702,6 @@ export const Inspector = memo(function Inspector({
                   />
                 </section>
                 {/* <BotMemoryButton bot={bot} active={active} /> */}
-                <RoutinesSummary
-                  active={active}
-                  ownerId={bot.id}
-                  ownerKind="bot"
-                  onOpen={(routineId) => {
-                    setSelectedRoutineId(routineId);
-                    onModeChange("routine");
-                  }}
-                />
               </>
             )}
           </div>
@@ -832,10 +800,10 @@ export const Inspector = memo(function Inspector({
                     active={active}
                     ownerId={channel.id}
                     ownerKind="group"
-                    onOpen={(routineId) => {
-                      setSelectedRoutineId(routineId);
-                      onModeChange("routine");
-                    }}
+                    onAdd={() => onDraftRoutinePrompt(routineSetupPrompt)}
+                    onOpen={onOpenRoutine}
+                    focusRequest={focusRoutinesRequest}
+                    onFocused={onRoutineSectionFocused}
                   />
                 </Suspense>
                 <AlertDialog

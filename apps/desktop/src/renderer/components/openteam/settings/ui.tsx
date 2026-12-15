@@ -1,5 +1,6 @@
 import { Skeleton } from "../../ui/skeleton";
-import type { CSSProperties, ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
+import { type CSSProperties, type ReactNode, useId } from "react";
 import { OPENTEAM_DEEP_LINK_EVENT, type SettingsAnchor } from "../../../lib/app-deep-links";
 import { cn } from "../../../lib/cn";
 import "./ui.css";
@@ -108,6 +109,49 @@ export function SettingsRow({
         </div>
       ) : null}
     </div>
+  );
+}
+
+export function SettingsPageButton({
+  title,
+  icon,
+  description,
+  disabled,
+  onOpen,
+}: {
+  title: string;
+  icon: ReactNode;
+  description?: string;
+  disabled?: boolean;
+  onOpen: () => void;
+}) {
+  const descriptionId = useId();
+  return (
+    <button
+      type="button"
+      className="flex min-h-11 w-full items-center gap-2.5 py-2 text-left text-[13px] outline-none hover:text-foreground/80 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 disabled:opacity-55"
+      aria-label={title}
+      aria-describedby={description ? descriptionId : undefined}
+      disabled={disabled}
+      data-slot="settings-row"
+      onClick={onOpen}
+    >
+      <span
+        className="grid size-5 shrink-0 place-items-center text-foreground-secondary"
+        aria-hidden="true"
+      >
+        {icon}
+      </span>
+      <span className="min-w-0 flex-1">
+        {title}
+        {description && (
+          <span id={descriptionId} className="block text-xs text-foreground-secondary">
+            {description}
+          </span>
+        )}
+      </span>
+      <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-foreground-secondary" />
+    </button>
   );
 }
 

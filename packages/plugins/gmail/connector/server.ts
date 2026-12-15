@@ -1,3 +1,4 @@
+import { pollGmail } from "./poll";
 import { GoogleApi, page, segment, servePlugin, string, tool, ToolNotes, type Args, type Tool } from '../../_shared/google';
 import { compact, mapConcurrent, referenceTool, referenceTools } from '../../_shared/reference';
 import { assertAttachmentsComplete, searchCoverageNote, unwrappedBody, withIdNote } from './guards';
@@ -73,6 +74,13 @@ export function gmailTools(api = new GoogleApi('https://gmail.googleapis.com/gma
     return typeof signature === 'string' && signature.trim() ? signature.slice(0, 20_000) : undefined;
   };
   const tools: Tool[] = [
+    {
+      ...tool('poll_new_mail', 'Collect new INBOX messages for email routines.', {
+        cursor: { type: ['object', 'null'] },
+        mailboxes: { type: 'object', additionalProperties: { type: 'string' } },
+      }, ['cursor', 'mailboxes'], (args) => pollGmail(api, args.cursor, args.mailboxes)),
+      _meta: HOST_ONLY,
+    },
     tool('get_profile', 'Identify the signed-in Gmail account and mailbox counts.', {}, [], () => api.request('/profile')),
     tool('search_messages', 'Search messages using Gmail syntax. Follow nextPageToken for more results.', { query: string('Gmail query'), ...page }, ['query'], a => api.request('/messages', { q: a.query, pageToken: a.pageToken, maxResults: a.maxResults ?? 25 })),
     ref('list_labels', async () => {

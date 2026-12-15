@@ -159,6 +159,20 @@ export const parseEnvironment = (contents: string): ReadonlyMap<string, string> 
   return values;
 };
 
+export const webhookProfiles = ["webhook-funnel", "webhook-cloudflare"] as const;
+export const composeProfiles = (value = "") =>
+  value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+export const preserveWebhookProfiles = (accessProfiles: string, previous?: string): string =>
+  [
+    ...new Set([
+      ...composeProfiles(accessProfiles),
+      ...webhookProfiles.filter((profile) => composeProfiles(previous).includes(profile)),
+    ]),
+  ].join(",");
+
 export const replaceEnvironmentValue = (contents: string, key: string, value: string): string => {
   assertSingleLine(key, value);
   const lines = contents.split(/\r?\n/);
@@ -167,6 +181,12 @@ export const replaceEnvironmentValue = (contents: string, key: string, value: st
   else lines.push(`${key}=${value}`);
   return `${lines.filter((line, lineIndex) => line || lineIndex < lines.length - 1).join("\n")}\n`;
 };
+
+export const removeEnvironmentValue = (contents: string, key: string): string =>
+  contents
+    .split(/\r?\n/)
+    .filter((line) => !line.includes("=") || line.split("=", 1)[0]?.trim() !== key)
+    .join("\n");
 
 export const ensureAuthenticationSecret = (contents: string): string => {
   let updated = contents;

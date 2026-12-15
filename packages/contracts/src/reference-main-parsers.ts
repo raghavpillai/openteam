@@ -248,236 +248,43 @@ var cronTriggerMember = external_exports.object({
   )
 });
 
-var slackListener2 = external_exports.object({
-  type: external_exports.literal("slack"),
-  channel: external_exports.string().trim().min(1).describe('A channel ("#eng"), a DM ("@dana"), or "*" for anywhere.'),
-  match: external_exports.discriminatedUnion("kind", [
-    external_exports.object({ kind: external_exports.literal("mention") }),
-    external_exports.object({
-      kind: external_exports.literal("keyword"),
-      keyword: external_exports.string().trim().min(1)
-    }),
-    external_exports.object({ kind: external_exports.literal("message") }),
-    external_exports.object({
-      kind: external_exports.literal("reaction"),
-      emoji: external_exports.array(external_exports.string().trim().min(1)).optional().describe(
-        'Normalized short names without colons ("eyes", "white_check_mark"). Absent or empty means any emoji.'
-      ),
-      bySelf: external_exports.boolean().optional().describe("When true, only the user's own reactions fire it \u2014 not a colleague's.")
-    })
-  ]).describe("What makes a message count as a match.")
-});
-
-var GITHUB_EVENT_KINDS = [
-  "pr-opened",
-  "pr-pushed",
-  "pr-merged",
-  "pr-closed",
-  "review-requested",
-  "review-approved",
-  "review-changes-requested",
-  "review-commented",
-  "pr-comment",
-  "inline-review-comment",
-  "review-thread-resolved",
-  "review-thread-unresolved",
-  "issue-assigned",
-  "ci-passed",
-  "ci-failed"
-];
-
-var githubListener2 = external_exports.object({
-  type: external_exports.literal("github"),
-  repo: external_exports.string().trim().min(1).describe('One concrete "owner/name" repo. No wildcards; omit pr for repo-wide events.'),
-  events: external_exports.array(external_exports.enum(GITHUB_EVENT_KINDS)).min(1).describe(
-    'Which GitHub events fire this routine. For a PR babysitter, use ["review-requested", "review-approved", "review-changes-requested", "review-commented", "pr-comment", "inline-review-comment", "review-thread-resolved", "review-thread-unresolved", "pr-pushed", "pr-merged", "pr-closed", "ci-passed", "ci-failed"].'
-  ),
-  pr: external_exports.number().int().positive().optional().describe(
-    "Optional pull request number. When set, only events for that PR fire; a listener containing pr-merged or pr-closed deletes itself after that terminal wake finishes."
-  ),
-  userAllowlist: external_exports.array(external_exports.string().trim().min(1)).optional().describe(
-    'Git usernames that may fire this listener ("alice", "@bob"). Absent or empty means anyone. Does not apply to ci-passed/ci-failed \u2014 CI is never user-gated.'
-  ),
-  ciBranch: external_exports.string().trim().min(1).optional().describe(
-    'REQUIRED when repo-wide events includes ci-passed or ci-failed: the one branch whose settled checks fire them ("main"). Omit it when pr is set; that PR scopes CI instead.'
-  )
-});
-
-var ORIGIN_EVENT_KINDS = [
-  "pr-opened",
-  "pr-pushed",
-  "pr-merged",
-  "review-requested",
-  "review-approved",
-  "review-changes-requested",
-  "review-commented",
-  "pr-comment",
-  "inline-review-comment",
-  "review-thread-resolved",
-  "review-thread-unresolved",
-  "ci-passed",
-  "ci-failed"
-];
-
-var originListener2 = external_exports.object({
-  type: external_exports.literal("origin"),
-  repo: external_exports.string().trim().min(1).describe(
-    'One concrete native Origin "owner/name" repo. Mirrored repos are rejected; no wildcards.'
-  ),
-  events: external_exports.array(external_exports.enum(ORIGIN_EVENT_KINDS)).min(1).describe(
-    'Which Origin events fire this routine. For a PR babysitter, use ["review-requested", "review-approved", "review-changes-requested", "review-commented", "pr-comment", "inline-review-comment", "review-thread-resolved", "review-thread-unresolved", "pr-pushed", "pr-merged", "ci-passed", "ci-failed"].'
-  ),
-  pr: external_exports.number().int().positive().optional().describe(
-    "Optional Origin pull request number. Required for ci-passed/ci-failed; a listener containing pr-merged deletes itself after that merged wake finishes."
-  ),
-  userAllowlist: external_exports.array(external_exports.string().trim().min(1)).optional().describe(
-    "Origin actor IDs in either user-facing or internal numeric form. PR/comment events gate the PR owner; review/reviewer/thread events require both actor and PR owner; CI ignores this list. Missing required identities fail closed."
-  )
-});
-
-var microsoftTeamsTrigger2 = external_exports.object({
-  type: external_exports.literal("microsoftTeams"),
-  tenantId: external_exports.string().trim().min(1).describe("The Microsoft Entra tenant ID."),
-  teamId: external_exports.string().optional().describe(
-    "One Microsoft Teams Graph API team ID. At least one of teamId or teamIds is required."
-  ),
-  teamIds: external_exports.array(external_exports.string()).optional().describe("Microsoft Teams Graph API team IDs. At least one of teamId or teamIds is required."),
-  channelIds: external_exports.array(external_exports.string()).optional().describe(
-    "Optional channel filter using Microsoft Teams Graph API channel IDs. Empty or absent means every channel."
-  ),
-  messageContains: external_exports.string().optional().describe("Optional message text filter. Empty or absent means any message."),
-  messageContainsIsRegex: external_exports.boolean().optional().describe("Whether messageContains is a regular expression."),
-  blockUnauthenticatedTeamsUsers: external_exports.boolean().optional().describe("When true, messages from unauthenticated Microsoft Teams users do not fire it.")
-});
-
-var linearTrigger2 = external_exports.object({
-  type: external_exports.literal("linear"),
-  event: external_exports.discriminatedUnion("case", [
-    external_exports.object({
-      case: external_exports.literal("issueCreated").describe("Fire when a Linear issue is created.")
-    }),
-    external_exports.object({
-      case: external_exports.literal("statusChanged").describe("Fire when a Linear issue changes status."),
-      statusIds: external_exports.array(external_exports.string()).optional().describe(
-        "Optional narrowing filter using Linear status UUIDs. Empty or absent means any status."
-      )
-    }),
-    external_exports.object({
-      case: external_exports.literal("endOfCycle").describe("Fire when a Linear cycle ends."),
-      cycleIds: external_exports.array(external_exports.string()).optional().describe(
-        "Optional narrowing filter using Linear cycle UUIDs. Empty or absent means any cycle."
-      )
-    })
-  ]).describe("Which Linear event fires this routine."),
-  projectIds: external_exports.array(external_exports.string()).optional().describe(
-    "Optional narrowing filter using Linear project UUIDs. Empty or absent means any project."
-  ),
-  teamIds: external_exports.array(external_exports.string()).optional().describe("Optional narrowing filter using Linear team UUIDs. Empty or absent means any team.")
-});
-
-var SENTRY_EVENT_CASES = [
-  "issueCreated",
-  "issueResolved",
-  "issueAssigned",
-  "issueArchived",
-  "issueUnresolved",
-  "issueAny"
-];
-
-var sentryTrigger2 = external_exports.object({
-  type: external_exports.literal("sentry"),
-  event: external_exports.object({
-    case: external_exports.enum(SENTRY_EVENT_CASES).describe("Which Sentry issue event fires the routine.")
-  }).describe("The Sentry event to watch."),
-  projectIds: external_exports.array(external_exports.string()).optional().describe("Optional project ID filter. Empty or absent means any Sentry project.")
-});
-
-var PAGERDUTY_EVENT_CASES = [
-  "incidentTriggered",
-  "incidentAcknowledged",
-  "incidentResolved",
-  "incidentEscalated",
-  "incidentAny"
-];
-
-var pagerdutyTrigger = external_exports.object({
-  type: external_exports.literal("pagerduty"),
-  event: external_exports.object({
-    case: external_exports.enum(PAGERDUTY_EVENT_CASES).describe("Which PagerDuty incident event fires the routine.")
-  }).describe("The PagerDuty event to watch."),
-  serviceIds: external_exports.array(external_exports.string()).optional().describe("Optional service ID filter. Empty or absent means any PagerDuty service.")
-});
-
-var webhookTrigger2 = external_exports.object({
+var webhookTrigger = external_exports.object({
   type: external_exports.literal("webhook")
 });
 
-// Email listener, fed by connected Email plugin mailboxes.
 var emailTrigger = external_exports.object({
   type: external_exports.literal("email"),
-  inbox: external_exports.string().describe("One of the user's connected Email plugin inbox addresses (ListEmailInboxes)."),
-  from: external_exports.array(external_exports.string()).optional().describe("Optional sender addresses. Omit for any sender."),
-  requireAuthPass: external_exports.boolean().optional().describe("Default true; false also wakes on mail that failed SPF/DKIM/DMARC.")
+  mailboxId: external_exports.string().uuid(),
+  inbox: external_exports.string().email(),
+  from: external_exports.array(external_exports.string()).max(50).optional()
 });
-
-var triggerMember = external_exports.discriminatedUnion("type", [
-  cronTriggerMember,
-  slackListener2,
-  githubListener2,
-  originListener2,
-  microsoftTeamsTrigger2,
-  linearTrigger2,
-  sentryTrigger2,
-  pagerdutyTrigger,
-  emailTrigger,
-  webhookTrigger2
-]);
+var gmailTrigger = emailTrigger.extend({
+  type: external_exports.literal("gmail"),
+  subjectContains: external_exports.string().trim().min(1).max(512).optional()
+});
+var agentEmailTrigger = gmailTrigger.extend({
+  type: external_exports.literal("agent-email"),
+  requireAuthPass: external_exports.boolean().optional(),
+  to: external_exports.string().email().optional(),
+  isReply: external_exports.boolean().optional(),
+  hasAttachments: external_exports.boolean().optional()
+});
+var triggerMember = external_exports.discriminatedUnion("type", [cronTriggerMember, webhookTrigger, emailTrigger, agentEmailTrigger]);
 
 var automationTriggerShape = external_exports.union([
   external_exports.discriminatedUnion("type", [
     cronTriggerMember,
-    slackListener2,
-    githubListener2,
-    originListener2,
-    microsoftTeamsTrigger2,
-    linearTrigger2,
-    sentryTrigger2,
-    pagerdutyTrigger,
+    webhookTrigger,
     emailTrigger,
-    webhookTrigger2,
+    gmailTrigger,
+    agentEmailTrigger,
     external_exports.object({
       type: external_exports.literal("group"),
-      listeners: external_exports.array(triggerMember).min(1).describe(
-        "Any one of these fires the same prompt. Origin may mix with cron, Slack, or GitHub, but not with server-only listener types."
-      )
+      listeners: external_exports.array(triggerMember).min(1).max(8)
     })
   ]),
-  external_exports.array(triggerMember).min(1).describe("Bare-array shorthand for the group form: any one member fires the prompt.")
-]).superRefine((value, ctx) => {
-  let members;
-  if (Array.isArray(value)) members = value;
-  else if (value.type === "group") members = value.listeners;
-  else members = [value];
-  for (const member of members) {
-    if (member.type === "origin" && member.pr === void 0 && member.events.some((event) => event === "ci-passed" || event === "ci-failed")) {
-      ctx.addIssue({
-        code: "custom",
-        message: "Origin CI listeners require one explicit PR number."
-      });
-    }
-  }
-  if (!members.some((member) => member.type === "origin")) return;
-  const incompatible = members.find(
-    (member) => ["microsoftTeams", "linear", "sentry", "pagerduty", "email", "webhook"].includes(member.type)
-  );
-  if (incompatible === void 0) return;
-  ctx.addIssue({
-    code: "custom",
-    message: `Origin can't be grouped with ${incompatible.type} until both have one scheduling authority.`
-  });
-}).describe(
-  "What fires the routine. Prefer an event listener (Slack, GitHub, Origin, Microsoft Teams, Linear, Sentry, PagerDuty, email) over polling on a cron when the event you care about is one of the listed shapes; never pass both this and the schedule argument."
-);
+  external_exports.array(triggerMember).min(1).max(8)
+]);
 
 var automationTrigger2 = external_exports.preprocess(
   recoverTriggerModelSentAsJsonEncodedString,
@@ -536,30 +343,12 @@ var memoryParameters = external_exports.object({
   })
 });
 
-// The routines skill's trigger shapes, which an invalid trigger is answered with. OpenTeam's
-// email listener reads a connected Email plugin inbox, the cron example keeps a named time, and a
-// webhook URL is registered per bot in the server's automation webhook settings, not per routine.
 var AUTOMATION_TRIGGER_SHAPE_LINES = [
-  '  { "type": "slack", "channel": "#eng" | "@someone" | "*", "match": { "kind": "mention" } | { "kind": "keyword", "keyword": "deploy" } | { "kind": "message" } | { "kind": "reaction" } }',
-  `A reaction match also takes two optional filters: "emoji" (short names without colons, e.g. { "kind": "reaction", "emoji": ["eyes", "pencil2"] }, and any one of them fires it; omit for any reaction) and "bySelf": true (only the user's OWN reactions, not a colleague's). Reach for both together with "channel": "*" when the user wants their own emoji to be the signal: "when I react :eyes: to anything, do X".`,
-  '  { "type": "github", "repo": "owner/name" (one concrete repo, no wildcard), "events": ["pr-opened" | "pr-pushed" | "pr-merged" | "pr-closed" | "review-requested" | "review-approved" | "review-changes-requested" | "review-commented" | "pr-comment" | "inline-review-comment" | "review-thread-resolved" | "review-thread-unresolved" | "issue-assigned" | "ci-passed" | "ci-failed", ...], "pr"?: 123 (OPTIONAL; only that pull request), "userAllowlist"?: ["octocat", ...] (OPTIONAL git logins, "@" optional; omit or leave empty for anyone), "ciBranch"?: "main" (REQUIRED for CI events when pr is absent) }',
-  `userAllowlist filters the github listener to events involving those git users; omit it (or leave it empty) to fire for anyone. The gated user is per event kind, matching who drives it: the PR author for pr-opened/pr-pushed/pr-merged/pr-comment/inline-review-comment; BOTH the actor AND the PR author for review-approved/review-changes-requested/review-commented/review-thread-resolved/review-thread-unresolved/review-requested; the assigner for issue-assigned; and it does NOT apply to ci-passed/ci-failed (CI is never user-gated). So "PRs I open" is the user's own login on the pr-* events, and "reviews on my PRs" is the user's login on the review-* events. Use the user's actual GitHub login (confirm it, e.g. with \`gh api user\`, rather than guessing from their display name).`,
-  'For a repo subscription, omit pr: { "type": "github", "repo": "owner/name", "events": ["pr-opened", "pr-merged"] }. pr-pushed, pr-comment, inline-review-comment, and review-commented are refused repo-wide; they need pr or userAllowlist.',
-  `For "subscribe to / babysit this PR", use this default pack: { "type": "github", "repo": "owner/name", "pr": 123, "events": ["review-requested", "review-approved", "review-changes-requested", "review-commented", "pr-comment", "inline-review-comment", "review-thread-resolved", "review-thread-unresolved", "pr-pushed", "pr-merged", "pr-closed", "ci-passed", "ci-failed"] }. With pr, CI means that PR's checks and ciBranch is unnecessary. Including pr-merged and pr-closed makes the routine delete itself after either terminal wake finishes. Without pr, CI remains branch-scoped: ciBranch names the ONE branch whose settled checks fire ci-passed / ci-failed. Ask which branch the user means (usually "main") rather than guessing.`,
-  '  { "type": "origin", "repo": "owner/name" (one concrete NATIVE Origin repo, and a mirrored repo is rejected), "events": ["pr-opened" | "pr-pushed" | "pr-merged" | "review-requested" | "review-approved" | "review-changes-requested" | "review-commented" | "pr-comment" | "inline-review-comment" | "review-thread-resolved" | "review-thread-unresolved" | "ci-passed" | "ci-failed", ...], "pr"?: 123, "userAllowlist"?: ["<Origin actor id>", ...] }',
-  "Origin userAllowlist accepts actor IDs in either user-facing or internal numeric form. It gates PR/comment events by the PR owner; review/reviewer/thread events require BOTH the actor and PR owner; CI ignores the allowlist. Missing required identities fail closed.",
-  'For "subscribe to / babysit this Origin PR", use this default pack: { "type": "origin", "repo": "owner/name", "pr": 123, "events": ["review-requested", "review-approved", "review-changes-requested", "review-commented", "pr-comment", "inline-review-comment", "review-thread-resolved", "review-thread-unresolved", "pr-pushed", "pr-merged", "ci-passed", "ci-failed"] }. Origin CI is PR-only: ci-passed / ci-failed are discarded unless pr is set. Including pr-merged makes the routine delete itself after its merged wake finishes. Use github only for GitHub repos and origin only for native Origin repos; never point origin at a GitHub mirror.',
-  '  { "type": "microsoftTeams", "tenantId": "<Microsoft Entra tenant id>", "teamIds": ["<Graph API team id>", ...], "channelIds"?: [...] (omit for every channel), "messageContains"?: "deploy" (omit for any message) }',
-  '  { "type": "linear", "event": { "case": "issueCreated" } | { "case": "statusChanged", "statusIds"?: [...] } | { "case": "endOfCycle", "cycleIds"?: [...] }, "projectIds"?: [...], "teamIds"?: [...] }',
-  '  { "type": "sentry", "event": { "case": "issueCreated" | "issueResolved" | "issueAssigned" | "issueArchived" | "issueUnresolved" | "issueAny" }, "projectIds"?: [...] }',
-  '  { "type": "pagerduty", "event": { "case": "incidentTriggered" | "incidentAcknowledged" | "incidentResolved" | "incidentEscalated" | "incidentAny" }, "serviceIds"?: [...] }',
-  `  { "type": "email", "inbox": "<one of the user's connected Email plugin inbox addresses (ListEmailInboxes)>", "from"?: ["sender@example.com", ...] (omit for any sender), "requireAuthPass"?: true (default; false also wakes on mail that failed SPF/DKIM/DMARC) }, which fires when mail arrives at that inbox. Mail matching no routine wakes nobody. The wake carries headers only; read the body with ReadEmailThread.`,
-  `  { "type": "webhook" }, which fires when an outside system POSTs to your webhook URL; every webhook routine you have fires on it. The URL and its signing secret are registered for you in the server's automation webhook settings; you never see or need the secret, so point the user at those settings rather than giving them a URL.`,
-  "The id arrays on the linear/sentry/pagerduty shapes, and a microsoftTeams channelIds, are optional narrowing filters (platform ids/UUIDs); omit one to fire for any project, status, cycle, channel, or service. A microsoftTeams trigger always names its scope: tenantId plus at least one team id (teamIds) are required.",
-  '  { "type": "group", "listeners": [ ...several listeners... ] }, where any one fires the same prompt. Origin can group with cron, Slack, and GitHub; do not group it with Microsoft Teams, Linear, Sentry, PagerDuty, email, or webhook until those triggers share one scheduling authority.',
-  '  { "type": "cron", "schedule": "0 8 * * 1-5" }, a schedule written as a listener, in the same format as schedule. It belongs in a group, so one prompt fires both on time and on events; on its own, pass schedule instead.',
-  "A bare array of listeners, [ { ... }, { ... } ], is shorthand for the group form.",
-  'A microsoftTeams trigger also takes "teamId": "<one Graph API team id>" in place of teamIds, "messageContainsIsRegex": true to read messageContains as a regular expression, and "blockUnauthenticatedTeamsUsers": true to ignore messages from unauthenticated Teams users.'
+  '  { "type": "webhook" } runs when the server receives a webhook at this routine’s URL.',
+  '  { "type": "cron", "schedule": "0 8 * * 1-5" } runs on a schedule.',
+  '  { "type": "gmail", "mailboxId": "<Gmail connection id>", "inbox": "<address>", "from"?: ["sender@example.com", "@example.org"], "subjectContains"?: "invoice" } watches connected Gmail. It must be the only trigger.',
+  '  { "type": "agent-email", "mailboxId": "<Email connection id>", "inbox": "<address>" } watches a dedicated inbox. Optional filters: from, subjectContains, to, requireAuthPass (default true), isReply, hasAttachments.',
+  '  { "type": "group", "listeners": [ ... ] } combines up to eight listeners. A bare array is shorthand.'
 ];
 var INVALID_AUTOMATION_TRIGGER_MESSAGE = ["Not a valid trigger. Trigger shapes:", ...AUTOMATION_TRIGGER_SHAPE_LINES].join("\n");
 var automationTriggerWithInvalidMessage = external_exports.unknown().transform((value, ctx) => {
@@ -571,8 +360,8 @@ var automationTriggerWithInvalidMessage = external_exports.unknown().transform((
 });
 
 var routineParameters = external_exports.object({
-  action: external_exports.enum(["create", "get", "update", "pause", "resume", "delete"]),
-  id: external_exports.string().trim().min(1).optional().describe("The routine's folder id. Required except on create."),
+  action: external_exports.enum(["create", "get", "update", "pause", "resume", "delete", "mailboxes"]),
+  id: external_exports.string().trim().min(1).optional().describe("The routine's folder id. Required except on create and mailboxes."),
   name: external_exports.string().trim().min(1).optional().describe("Required on create."),
   prompt: external_exports.string().trim().min(1).optional().describe(
     "What to do each time it fires, written to your future self as an intent, not a frozen tool recipe. Required on create."
@@ -1792,144 +1581,6 @@ function describeSlackScope(channel) {
   return `in ${channel}`;
 }
 
-function joinWithOr(parts) {
-  if (parts.length <= 1) return parts[0] ?? "";
-  if (parts.length === 2) return `${parts[0]} or ${parts[1]}`;
-  return `${parts.slice(0, -1).join(", ")}, or ${parts[parts.length - 1]}`;
-}
-
-function describeSlackListener(listener) {
-  const scope = describeSlackScope(listener.channel);
-  switch (listener.match.kind) {
-    case "mention":
-      return `When @mentioned ${scope}`;
-    case "keyword":
-      return `When "${listener.match.keyword}" is mentioned ${scope}`;
-    case "reaction": {
-      const emoji3 = listener.match.emoji ?? [];
-      const names3 = joinWithOr(emoji3.map((name17) => `:${name17}:`));
-      if (listener.match.bySelf === true) {
-        return `When you react${emoji3.length > 0 ? ` ${names3}` : ""} ${scope}`;
-      }
-      return `On ${emoji3.length > 0 ? names3 : "a reaction"} ${scope}`;
-    }
-    case "message":
-      return `On any message ${scope}`;
-  }
-}
-
-var GITHUB_EVENT_PHRASES = [
-  "a PR opens",
-  "a PR is updated",
-  "a PR merges",
-  "a PR closes",
-  "a review is requested",
-  "a review approves a PR",
-  "a review requests changes",
-  "a review comments on a PR",
-  "a PR comment lands",
-  "an inline review comment lands",
-  "a review thread is resolved",
-  "a review thread is reopened",
-  "an issue is assigned",
-  "CI passes",
-  "CI fails"
-];
-
-function githubEventPhrase(kind) {
-  return GITHUB_EVENT_PHRASES[GITHUB_EVENT_KINDS.indexOf(kind)] ?? "";
-}
-
-function isGithubCiEventKind(kind) {
-  return kind === "ci-passed" || kind === "ci-failed";
-}
-
-function describeGithubListener(listener) {
-  const phrases = listener.events.map((kind) => {
-    const phrase = githubEventPhrase(kind);
-    return isGithubCiEventKind(kind) && listener.ciBranch != null ? `${phrase} on ${listener.ciBranch}` : phrase;
-  });
-  const base = `When ${joinWithOr(phrases)} in ${listener.repo}${listener.pr != null ? ` on PR #${listener.pr}` : ""}`;
-  if (listener.userAllowlist == null || listener.userAllowlist.length === 0) {
-    return base;
-  }
-  const logins = joinWithOr(
-    listener.userAllowlist.map((login) => login.startsWith("@") ? login : `@${login}`)
-  );
-  return `${base} (by ${logins})`;
-}
-
-var ORIGIN_EVENT_PHRASES = {
-  "pr-opened": "a PR opens",
-  "pr-pushed": "a PR is updated",
-  "pr-merged": "a PR merges",
-  "review-requested": "a review is requested",
-  "review-approved": "a review approves a PR",
-  "review-changes-requested": "a review requests changes",
-  "review-commented": "a review comments on a PR",
-  "pr-comment": "a PR comment lands",
-  "inline-review-comment": "an inline review comment lands",
-  "review-thread-resolved": "a review thread is resolved",
-  "review-thread-unresolved": "a review thread is reopened",
-  "ci-passed": "CI passes",
-  "ci-failed": "CI fails"
-};
-
-function describeOriginListener(listener) {
-  const phrases = listener.events.map((kind) => ORIGIN_EVENT_PHRASES[kind]);
-  const base = `When ${joinWithOr(phrases)} in ${listener.repo}${listener.pr != null ? ` on PR #${listener.pr}` : ""}`;
-  if (listener.userAllowlist == null || listener.userAllowlist.length === 0) {
-    return base;
-  }
-  return `${base} (by ${joinWithOr(listener.userAllowlist)})`;
-}
-
-var LINEAR_EVENT_PHRASES = {
-  issueCreated: "a Linear issue is created",
-  statusChanged: "a Linear issue changes status",
-  endOfCycle: "a Linear cycle ends"
-};
-
-var SENTRY_EVENT_PHRASES = {
-  issueCreated: "a Sentry issue is created",
-  issueResolved: "a Sentry issue is resolved",
-  issueAssigned: "a Sentry issue is assigned",
-  issueArchived: "a Sentry issue is archived",
-  issueUnresolved: "a Sentry issue becomes unresolved",
-  issueAny: "a Sentry issue changes"
-};
-
-var PAGERDUTY_EVENT_PHRASES = {
-  incidentTriggered: "a PagerDuty incident is triggered",
-  incidentAcknowledged: "a PagerDuty incident is acknowledged",
-  incidentResolved: "a PagerDuty incident is resolved",
-  incidentEscalated: "a PagerDuty incident is escalated",
-  incidentAny: "a PagerDuty incident changes"
-};
-
-function describeListener(listener) {
-  switch (listener.type) {
-    case "slack":
-      return describeSlackListener(listener);
-    case "github":
-      return describeGithubListener(listener);
-    case "origin":
-      return describeOriginListener(listener);
-    case "microsoftTeams":
-      return listener.messageContains === "" ? "On a Microsoft Teams message" : `When a Microsoft Teams message matches "${listener.messageContains}"`;
-    case "linear":
-      return `When ${LINEAR_EVENT_PHRASES[listener.event.case]}`;
-    case "sentry":
-      return `When ${SENTRY_EVENT_PHRASES[listener.event.case]}`;
-    case "pagerduty":
-      return `When ${PAGERDUTY_EVENT_PHRASES[listener.event.case]}`;
-    case "email":
-      return listener.requireAuthPass === false ? `When email arrives at ${listener.inbox}, including unauthenticated senders` : `When email arrives at ${listener.inbox}`;
-    case "webhook":
-      return "When a webhook fires";
-  }
-}
-
 function triggerList(trigger2) {
   return trigger2.type === "group" ? trigger2.listeners : [trigger2];
 }
@@ -1940,7 +1591,14 @@ function decapitalize(phrase) {
 }
 
 function describeTrigger(trigger2) {
-  const describeMember = (member) => member.type === "cron" ? describeSchedule(member.schedule) : describeListener(member);
+  const describeMember = (member) => {
+    if (member.type === "cron") return describeSchedule(member.schedule);
+    if (member.type === "webhook") return "When a webhook fires";
+    if (member.type === "gmail") return `When mail arrives in Gmail at ${member.inbox}`;
+    if (member.type === "agent-email") return `When mail arrives at the agent inbox ${member.inbox}`;
+    if (member.type === "email" && member.mailboxId) return `When email arrives at ${member.inbox}`;
+    return "Unavailable event trigger";
+  };
   const [first, ...rest] = triggerList(trigger2);
   return [
     describeMember(first),

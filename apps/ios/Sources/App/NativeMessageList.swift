@@ -106,7 +106,12 @@ struct NativeMessageList: UIViewControllerRepresentable {
   private var followingAtDragStart = false
   /// Height of a keyboard this drag dismissed (keyboardDismissMode is onDrag).
   private var keyboardDismissedByDrag: CGFloat?
-  private var keyboardTransition: (deadline: CFTimeInterval, options: UIView.AnimationOptions)?
+  private var keyboardTransition: (deadline: CFTimeInterval, options: UIView.AnimationOptions, travel: CGFloat)?
+  /// A viewport change that moved the transcript in the same step: where it
+  /// started, and whether the change's own animation carries the movement.
+  private var viewportShift: (from: CGFloat, animated: Bool)?
+  private var lastUnanimatedResize: CFTimeInterval = 0
+  private var resizeFollowKeys: [String] = []
   private var readingAnchor: Anchor?
   private var relocationSnapshot: UIView?
   private var relocationReveal: DispatchWorkItem?
@@ -201,6 +206,10 @@ struct NativeMessageList: UIViewControllerRepresentable {
       self, selector: #selector(keyboardWillChangeFrame(_:)),
       name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
     table.register(UITableViewCell.self, forCellReuseIdentifier: "message")
+    table.offsetForHeight = { [weak self] height in self?.offset(atViewportHeight: height) }
+    table.didResizeViewport = { [weak self] start, resize, moves in
+      self?.viewportResized(from: start, resize: resize, movesWithResize: moves)
+    }
     table.willLayout = { [weak self] in self?.captureLayoutStart() }
     table.didLayout = { [weak self] in self?.didLayout() }
     source = UITableViewDiffableDataSource<Int, String>(tableView: table) { [weak self] table, path, id in
@@ -360,8 +369,103 @@ struct NativeMessageList: UIViewControllerRepresentable {
     guard view.window != nil else { return }
     let duration = notification.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0
     let curve = notification.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
+    // Either frame can be empty (a hardware keyboard, or iOS reporting .zero);
+    // the first keyboard of a session then travels its own height.
+    let begin = notification.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? CGRect ?? .zero
+    let end = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .zero
     keyboardTransition = (CACurrentMediaTime() + (duration > 0 ? duration : 0.25),
-      UIView.AnimationOptions(rawValue: curve << 16).union([.beginFromCurrentState, .allowUserInteraction]))
+      UIView.AnimationOptions(rawValue: curve << 16).union([.beginFromCurrentState, .allowUserInteraction]),
+      begin.isEmpty ? end.height : end.isEmpty ? begin.height : abs(end.minY - begin.minY))
+  }
+  /// The transcript moves in the same step as its viewport, so what sits above
+  /// the composer stays above it, following the latest message or reading
+  /// history alike. Laid out at the old offset first, the rows at the bottom
+  /// edge left the shorter viewport and were rebuilt: the activity row started
+  /// over, and following its new height stranded the keyboard's movement.
+  private func offset(atViewportHeight height: CGFloat) -> CGFloat? {
+    guard positioned, !updating, !positioning, !scrollingToTarget, !table.isTracking, !table.isDragging,
+      !table.isDecelerating, glideLink == nil, footerDisplayLink == nil, relocationSnapshot == nil
+    else { return nil }
+    // A list opened at a message has no reading position until it is dragged.
+    // Hold the one it is resized at, as a resting reader's is.
+    if !following, readingAnchor == nil { readingAnchor = captureAnchor() }
+    let inset = table.adjustedContentInset
+    let safeArea = table.safeAreaInsets.top + table.safeAreaInsets.bottom
+    let offset = ViewportResize(offset: table.contentOffset.y, height: table.bounds.height,
+      contentHeight: table.contentSize.height, topInset: inset.top - table.contentInset.top,
+      bottomInset: inset.bottom, safeArea: safeArea, following: following).offset(atHeight: height)
+    // A short transcript rests on the composer by its top inset. Make room for
+    // a taller viewport first: UIKit would return an offset above the old
+    // inset inside the resize's animation, cancelling the movement.
+    let extraTop = max(0, height - safeArea - table.contentSize.height)
+    if extraTop > table.contentInset.top + 0.5 {
+      UIView.performWithoutAnimation { table.contentInset.top = extraTop }
+    }
+    return offset
+  }
+  private func viewportResized(from start: CGFloat, resize: CAAnimation?, movesWithResize: Bool) {
+    let moved = table.contentOffset.y - start
+    // The reading position moved with the viewport. Restoring the old one
+    // would put the transcript back under the composer.
+    if let anchor = readingAnchor {
+      readingAnchor = Anchor(id: anchor.id, offset: anchor.offset - moved, bottom: anchor.bottom)
+    }
+    if let resize, !movesWithResize, abs(moved) > 0.5 {
+      followViewport(from: start, to: table.contentOffset.y, matching: resize)
+    }
+    viewportShift = (start, resize != nil)
+  }
+  /// Animates a transcript that moved in one step with its viewport, when the
+  /// viewport's own animation did not carry it.
+  private func follow(_ shift: (from: CGFloat, animated: Bool), change: CGFloat) {
+    guard !shift.animated else { return }
+    if let resize = table.layer.animation(forKey: "bounds.size"), !UIAccessibility.isReduceMotionEnabled {
+      // The resize was animated after its bounds were set (iOS 27).
+      followViewport(from: shift.from, to: table.contentOffset.y, matching: resize)
+    } else {
+      followResize(from: shift.from, change: change)
+    }
+  }
+  /// A viewport that changed whole, without an animation of its own: the voice
+  /// bar, a draft growing a line, a keyboard that announced itself first. One
+  /// delivered a frame at a time has already moved the transcript with it.
+  private func followResize(from start: CGFloat, change: CGFloat) {
+    let now = CACurrentMediaTime()
+    let transition = keyboardTransition.flatMap { $0.deadline > now ? $0 : nil }
+    let follow = ViewportResize.follow(change: change, sinceLastChange: now - lastUnanimatedResize,
+      keyboardTravel: transition?.travel)
+    lastUnanimatedResize = now
+    let target = table.contentOffset
+    guard follow != .none, abs(target.y - start) > 0.5, !UIAccessibility.isReduceMotionEnabled else {
+      // A follow begun on the first step would trail every step after it.
+      if follow == .none { stopResizeFollow() }
+      return
+    }
+    stopResizeFollow()
+    let keys = Set(table.layer.animationKeys() ?? [])
+    table.setContentOffset(CGPoint(x: 0, y: start), animated: false)
+    CATransaction.begin()
+    CATransaction.setDisableActions(false)
+    if follow == .keyboard, let transition {
+      // Move with the keyboard's UIKit curve, so the transcript doesn't reach
+      // its final position ahead of the bar.
+      UIView.animate(withDuration: transition.deadline - now, delay: 0,
+        options: transition.options) { self.table.contentOffset = target }
+    } else {
+      // On the bar's own spring. Keyboard-sized changes are not restored to the
+      // old offset: in a much taller viewport that would briefly scroll the
+      // transcript out of view.
+      UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.84,
+        initialSpringVelocity: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+        self.table.contentOffset = target
+      }
+    }
+    CATransaction.commit()
+    resizeFollowKeys = (table.layer.animationKeys() ?? []).filter { !keys.contains($0) }
+  }
+  private func stopResizeFollow() {
+    for key in resizeFollowKeys { table.layer.removeAnimation(forKey: key) }
+    resizeFollowKeys = []
   }
   private var windowIDs: [String] {
     Array(orderedIDs.dropFirst(windowStart).prefix(windowSize))
@@ -563,6 +667,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
   private func didLayout() {
     let start = layoutStart
     layoutStart = nil
+    let shift = viewportShift
+    viewportShift = nil
     guard !updating, !positioning, table.bounds.height > 0, !orderedIDs.isEmpty else {
       layoutRows = [:]
       return
@@ -647,40 +753,17 @@ struct NativeMessageList: UIViewControllerRepresentable {
       positioning = false
     } else if resized && following && !table.isDragging && !scrollingToTarget {
       positioning = true
-      if viewportResized, let transition = keyboardTransition,
-        transition.deadline > CACurrentMediaTime(), !UIAccessibility.isReduceMotionEnabled {
-        // UIKit receives the final keyboard-safe bounds in one layout pass.
-        // Move the scroll offset with the keyboard's UIKit curve as well, so
-        // the transcript doesn't jump to its final position ahead of the bar.
-        let target = bottomOffset
-        table.setContentOffset(CGPoint(x: 0, y: previousBottom), animated: false)
-        CATransaction.begin()
-        CATransaction.setDisableActions(false)
-        UIView.animate(withDuration: transition.deadline - CACurrentMediaTime(), delay: 0,
-          options: transition.options) { self.table.contentOffset = target }
-        CATransaction.commit()
+      if viewportResized, let shift, abs(table.contentOffset.y - bottomOffset.y) <= 0.5 {
+        // Already at its new bottom, moved in the same step as the viewport.
+        follow(shift, change: viewportChange)
       } else if viewportResized, let resize = table.layer.animation(forKey: "bounds.size"),
         !UIAccessibility.isReduceMotionEnabled {
-        // The keyboard's safe-area change can lay out before its frame
-        // notification arrives (iOS 27), while UIKit already animates this
-        // table's bounds. Follow that animation instead of jumping to the bottom.
+        // UIKit already animates this table's bounds. Follow that animation
+        // instead of jumping to the bottom.
         followViewport(from: previousBottom, to: bottomOffset.y, matching: resize)
-      } else if viewportResized && abs(viewportChange) <= 120
-        && abs(bottomOffset.y - previousBottom) > 0.5 && !UIAccessibility.isReduceMotionEnabled {
-        // The voice bar grows and shrinks the composer without a keyboard
-        // notification. Follow it on the bar's own spring instead of moving the
-        // transcript to its new bottom in one frame. Keyboard-sized changes keep
-        // the path above: restoring the old bottom in a much taller viewport
-        // would briefly scroll the transcript out of view.
-        let target = bottomOffset
-        table.setContentOffset(CGPoint(x: 0, y: previousBottom), animated: false)
-        CATransaction.begin()
-        CATransaction.setDisableActions(false)
-        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.84,
-          initialSpringVelocity: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-          self.table.contentOffset = target
-        }
-        CATransaction.commit()
+      } else if viewportResized {
+        table.setContentOffset(bottomOffset, animated: false)
+        followResize(from: previousBottom, change: viewportChange)
       } else if footerResized && !viewportResized && !UIAccessibility.isReduceMotionEnabled {
         // Hosting cells report the footer's final intrinsic height. Follow that
         // change with the same timing as the robot instead of jumping 64 points.
@@ -694,6 +777,14 @@ struct NativeMessageList: UIViewControllerRepresentable {
       } else {
         table.setContentOffset(bottomOffset, animated: false)
       }
+      positioning = false
+    } else if viewportResized, let shift, !following, !table.isDragging, !table.isDecelerating,
+      !scrollingToTarget {
+      // The reading position moved with the viewport. Rows measured in this
+      // pass, or anything else that moved the offset, return to it.
+      if let readingAnchor { restore(readingAnchor) }
+      positioning = true
+      follow(shift, change: viewportChange)
       positioning = false
     } else if !following && !table.isDragging && !table.isDecelerating,
       !scrollingToTarget, let readingAnchor {
@@ -1136,7 +1227,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
       positioning = false
       return
     }
-    guard positioned, !updating, !positioning else { return }
+    guard positioned, !updating, !positioning, !table.resizingViewport else { return }
     // Self-sizing can correct only the offset, without changing contentSize.
     // While idle, such a correction must retain the last reading anchor too.
     if !following, !table.isDragging, !table.isDecelerating,
@@ -1606,6 +1697,63 @@ extension HistoryListController {
     set { super.accessibilityValue = newValue }
   }
   #endif
+  /// The content offset for a new viewport height, or nil to leave it alone.
+  var offsetForHeight: ((CGFloat) -> CGFloat?)?
+  /// Reports a viewport that changed together with its offset: the offset it
+  /// started from, the animation resizing it, and whether that animation
+  /// moves the offset as well.
+  var didResizeViewport: ((_ from: CGFloat, _ resize: CAAnimation?, _ movesWithResize: Bool) -> Void)?
+  private(set) var resizingViewport = false
+  // Auto Layout sets the bounds, and a parent may set the frame. Either way
+  // the new height and its offset are one change, inside whatever animation
+  // the keyboard's resize runs in, so the two cannot drift apart.
+  override var bounds: CGRect {
+    get { super.bounds }
+    set {
+      guard let (start, y) = offset(resizingTo: newValue.size) else { super.bounds = newValue; return }
+      let keys = Set(layer.animationKeys() ?? [])
+      resizingViewport = true
+      super.bounds = CGRect(x: newValue.minX, y: y, width: newValue.width, height: newValue.height)
+      resizingViewport = false
+      reportResize(from: start, since: keys)
+    }
+  }
+  override var frame: CGRect {
+    get { super.frame }
+    set {
+      guard let (start, y) = offset(resizingTo: newValue.size) else { super.frame = newValue; return }
+      let keys = Set(layer.animationKeys() ?? [])
+      resizingViewport = true
+      super.frame = newValue
+      super.bounds = CGRect(origin: CGPoint(x: super.bounds.minX, y: y), size: super.bounds.size)
+      resizingViewport = false
+      reportResize(from: start, since: keys)
+    }
+  }
+  /// Where the resize starts and where it ends, or nil to leave the offset alone.
+  private func offset(resizingTo size: CGSize) -> (start: CGFloat, end: CGFloat)? {
+    // A new width reflows every row (rotation); that keeps the reading anchor.
+    guard !resizingViewport, abs(size.height - super.bounds.height) > 0.01,
+      abs(size.width - super.bounds.width) <= 0.01 else { return nil }
+    let start = super.bounds
+    resizingViewport = true
+    defer { resizingViewport = false }
+    guard let end = offsetForHeight?(size.height) else { return nil }
+    // Making room for the new height can move the offset. The resize starts
+    // from where the transcript is displayed.
+    if super.bounds != start { UIView.performWithoutAnimation { super.bounds = start } }
+    return (start.minY, end)
+  }
+  private func reportResize(from start: CGFloat, since keys: Set<String>) {
+    var resize: CAAnimation?
+    var moves = false
+    for key in layer.animationKeys() ?? [] where !keys.contains(key) {
+      guard let animation = layer.animation(forKey: key) as? CAPropertyAnimation else { continue }
+      if animation.keyPath == "bounds.size" || animation.keyPath == "bounds" { resize = animation }
+      if animation.keyPath == "bounds.origin" || animation.keyPath == "bounds" { moves = true }
+    }
+    didResizeViewport?(start, resize, moves)
+  }
   override func layoutSubviews() {
     willLayout?()
     if animatesLayout { super.layoutSubviews() } else { UIView.performWithoutAnimation { super.layoutSubviews() } }

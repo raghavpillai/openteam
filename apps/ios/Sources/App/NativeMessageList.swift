@@ -5,6 +5,13 @@ import UIKit
 /// with a reserved frame need not finish downloading before history is shown.
 @MainActor protocol HistoryLayoutReadiness {
   var historyLayoutReady: Bool { get }
+  /// The content has painted (a WebKit document has rendered), not only taken
+  /// its final height. The list builds rows ahead of the screen only as fast
+  /// as these paint.
+  var historyContentPainted: Bool { get }
+}
+extension HistoryLayoutReadiness {
+  var historyContentPainted: Bool { true }
 }
 
 /// Whether the transcript is on screen yet. Content that finishes afterwards (a
@@ -228,6 +235,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
     NotificationCenter.default.addObserver(
       self, selector: #selector(memoryWarning),
       name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(contentSizeCategoryChanged),
+      name: UIContentSizeCategory.didChangeNotification, object: nil)
     table.register(UITableViewCell.self, forCellReuseIdentifier: "message")
     table.willLayout = { [weak self] in self?.captureLayoutStart() }
     table.didLayout = { [weak self] in self?.didLayout() }
@@ -479,7 +489,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
       guard self.view.window != nil, self.positioned, self.presentationFinished else { return }
       if self.transcriptIdle {
         guard !self.overscanFilled else { return }
-        self.setOverscan(min(Overscan.limit, self.overscan + Overscan.step))
+        if self.builtRowsPainted && MessageDocuments.renderersIdle {
+          self.setOverscan(min(Overscan.limit, self.overscan + Overscan.step))
+        }
       }
       self.scheduleOverscanGrowth()
     }
@@ -501,6 +513,19 @@ struct NativeMessageList: UIViewControllerRepresentable {
     return (above >= Overscan.rows || first == 0)
       && (below >= Overscan.rows || last >= table.numberOfRows(inSection: 0) - 1)
   }
+  /// Every built row has painted, the screen's and the margins'. Each WebKit
+  /// document renders in a process of its own; growing past ones still
+  /// rendering (all of a margin's rows right after a jump) built several at
+  /// once, which stalled the main thread for seconds in the simulator and kept
+  /// the screen's own documents blank meanwhile. Growth also waits for an
+  /// idle, loaded renderer (`MessageDocuments.renderersIdle`).
+  private var builtRowsPainted: Bool {
+    func painted(_ view: UIView) -> Bool {
+      if let content = view as? HistoryLayoutReadiness, !content.historyContentPainted { return false }
+      return view.subviews.allSatisfy(painted)
+    }
+    return table.visibleCells.allSatisfy(painted)
+  }
   /// Nothing is moving the transcript or about to: no gesture, glide, follow,
   /// keyboard, snapshot or relocation.
   private var transcriptIdle: Bool {
@@ -516,6 +541,12 @@ struct NativeMessageList: UIViewControllerRepresentable {
     let change = setOverscan(0)
     scheduleOverscanGrowth()
     return change
+  }
+  /// A new text size reflows and re-renders every row the table has built, as
+  /// a new width does. Build the screen's first.
+  @objc private func contentSizeCategoryChanged() {
+    // A snapshot being applied restores an anchor taken before the margin moved.
+    if overscan > 0, !updating { resetOverscan() }
   }
   @objc private func memoryWarning() {
     overscanAllowed = false
@@ -1080,26 +1111,31 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// the latest message stays where it is, instead of leaving the screen and
   /// being glided back to through everything measured above it.
   private func absorbMeasurementAbove() {
+    // The first row that reaches the screen: rows built ahead above it, in the
+    // overscan, are above the screen too.
+    let region = shownRegion
     guard positioned, following, !updating, !positioning, footerDisplayLink == nil,
       !table.isDragging, !table.isDecelerating,
-      let top = layoutRows.min(by: { $0.value.minY < $1.value.minY }),
+      let top = layoutRows.filter({ $0.value.maxY > region.minY }).min(by: { $0.value.minY < $1.value.minY }),
       let path = source.indexPath(for: top.key) else { return }
     let shift = table.rectForRow(at: path).minY - top.value.minY
     guard abs(shift) > 0.5 else { return }
     var y = table.contentOffset.y + shift
     // UIKit already moves the offset for a row that changes height within the
-    // table's top inset (built ahead in the overscan); adding the shift again
-    // would move everything on screen by as much. At rest on the latest
-    // message, stay on it either way.
-    if glideLink == nil {
+    // table's top inset (built ahead in the overscan), along with its content
+    // size; adding the shift again would move everything on screen by as
+    // much. At rest on the latest message, stay on it. Before UIKit's layout
+    // pass applies the new heights, the content size hasn't changed and the
+    // shift alone keeps the latest message in place.
+    if glideLink == nil, abs(table.contentSize.height - lastContent.height) > 0.5 {
       if abs(bottomOffset.y - table.contentOffset.y) <= abs(shift) + 0.5 { y = bottomOffset.y }
       y = min(y, bottomOffset.y)
     }
+    // What remains is a change on screen or below it, followed as before.
+    lastContent.height += shift
     positioning = true
     if abs(table.contentOffset.y - y) > 0.01 { table.contentOffset = CGPoint(x: table.contentOffset.x, y: y) }
     positioning = false
-    // What remains is a change on screen or below it, followed as before.
-    lastContent.height += shift
     for id in Array(layoutRows.keys) {
       if let path = source.indexPath(for: id) { layoutRows[id] = table.rectForRow(at: path) }
     }

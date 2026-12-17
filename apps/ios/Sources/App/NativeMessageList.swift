@@ -1289,7 +1289,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// a document, the robot appearing) during the motion are followed instead
   /// of stopped short of. Unlike animating the layer, UITableView mounts the
   /// rows passed on the way. A running glide keeps its position and velocity
-  /// and only adopts the new target. A drag cancels it immediately.
+  /// and only adopts a new target nearby; a distant one starts over. A drag
+  /// cancels it immediately.
   private func glide(to target: @escaping () -> CGFloat?, sending: Bool = false) {
     glideTarget = target
     if glideLink != nil {
@@ -1299,8 +1300,15 @@ struct NativeMessageList: UIViewControllerRepresentable {
         glideApplied = table.contentOffset.y
         glideOffset = glideApplied
         sendMotion = SendScrollMotion(from: glideApplied, to: destination)
+        return
       }
-      return
+      // A distant new destination (the latest message, requested during a
+      // glide to the top) starts a screen from it, as from rest, rather than
+      // racing there from this glide's speed through every row in between.
+      guard !sending, let destination = target(),
+        abs(destination - table.contentOffset.y) > visibleHeight * Glide.reach else { return }
+      stopGlide()
+      glideTarget = target
     }
     // Continue from what is on screen, including a robot follow or a keyboard
     // movement in flight.
@@ -1507,6 +1515,38 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // Last: the keyboard can resize the viewport before this returns, and the
     // transcript's movement with it must not be stopped as a follow in flight.
     onDismissKeyboard()
+  }
+  /// A status-bar tap. UIKit's own scroll to the top sets the offset every
+  /// frame toward a destination fixed at its start, undoing anything else that
+  /// moves the offset meanwhile (the margins growing, an anchor kept for a row
+  /// that changed height), and left the list following the latest message.
+  /// Glide there as to any other row, reading from the top as a drag there
+  /// would be.
+  func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+    let top = -table.adjustedContentInset.top
+    // A short transcript rests on the composer, its top and end together.
+    guard positioned, !updating, bottomOffset.y - top > 1 else { return false }
+    highlightTarget = nil
+    if pendingRequest?.id == "bottom" { pendingRequest = nil }
+    outgoingArrival = false
+    following = false
+    readingAnchor = nil
+    // A new motion, not a retarget: a glide still settling on the latest
+    // message would race from there through every row on the way up, rather
+    // than starting a screen from the top as a distant destination does.
+    stopGlide()
+    if UIAccessibility.isReduceMotionEnabled {
+      stopFooterFollow()
+      resetOverscan()
+      scrollingToTarget = true
+      table.setContentOffset(CGPoint(x: table.contentOffset.x, y: -table.adjustedContentInset.top), animated: false)
+      scrollingToTarget = false
+      readingAnchor = captureAnchor()
+    } else {
+      glide(to: { [weak self] in self.map { -$0.table.adjustedContentInset.top } })
+    }
+    reportScroll()
+    return false
   }
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
     if !positioning, let pinned = resizePinnedOffset,

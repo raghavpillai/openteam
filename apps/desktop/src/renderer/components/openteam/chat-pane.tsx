@@ -1,4 +1,5 @@
 import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-core/questions";
+import { liveCallTitle, parseLiveCallNotes, withoutCallerWords } from "@openteam/live";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";
 import { AttachmentComposerSource } from "./attachment-composer";
@@ -58,6 +59,7 @@ import {
   File,
   LockKeyhole,
   MessageCircle,
+  Phone,
   Reply,
   Smile,
   TriangleAlert,
@@ -362,6 +364,42 @@ const copyRequestId = (message: ChannelMessageView) => {
 };
 
 
+/** Notes a Live call posted for the agent, shown as a compact call record that opens to its transcript. */
+function LiveCallRecord({ lines, messageId, spaced }: { lines: { who: string; text: string }[]; messageId: string; spaced: boolean }) {
+  const [open, setOpen] = useState(false);
+  const title = liveCallTitle(lines);
+  return (
+    <div
+      className={`flex flex-col items-center px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${spaced ? " mt-3" : ""}`}
+      data-channel-event="live-call"
+      data-message-id={messageId}
+    >
+      <ButtonPrimitive
+        aria-expanded={open}
+        className="inline-flex h-6 min-w-0 max-w-full items-center gap-1 rounded-full px-2 outline-none transition-colors hover:bg-[#f1f1f1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 dark:hover:bg-[#252525]"
+        onClick={() => setOpen(!open)}
+        title={title ?? undefined}
+        type="button"
+      >
+        <Phone className="size-3 shrink-0" strokeWidth={1.7} />
+        <span className="shrink-0">Live call</span>
+        {title ? <span className="max-w-[320px] truncate" data-live-call-title="">· {title}</span> : null}
+        {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+      </ButtonPrimitive>
+      {open ? (
+        <div className="mt-1 w-full max-w-[560px] rounded-xl border-[0.5px] border-border px-3 py-2 text-left text-[13px] text-foreground" data-live-call-transcript="">
+          {lines.map((line, i) => (
+            <p className="py-0.5" key={i}>
+              {line.who ? <span className="font-medium text-foreground-secondary">{line.who === "Caller" ? "You" : line.who}: </span> : null}
+              {line.text}
+            </p>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 const MessageRow = memo(function MessageRow({
   message,
   channel,
@@ -477,6 +515,10 @@ const MessageRow = memo(function MessageRow({
         Renamed to {channelEvent.to}
       </div>
     );
+  }
+  const liveCallLines = message.sender === "user" ? parseLiveCallNotes(message.content) : null;
+  if (liveCallLines) {
+    return <LiveCallRecord lines={liveCallLines} messageId={message.id} spaced={separatedFromPrevious} />;
   }
   if (interruptedEvent) {
     return (
@@ -700,7 +742,9 @@ const MessageRow = memo(function MessageRow({
                           data-group-position={groupPosition}
                           from={from}
                         >
-                          <MessageResponse>{displayContent}</MessageResponse>
+                          <MessageResponse>
+                            {from === "user" ? withoutCallerWords(displayContent) : displayContent}
+                          </MessageResponse>
                         </MessageContent>
                         {actions}
                       </div>
@@ -712,7 +756,7 @@ const MessageRow = memo(function MessageRow({
                     data-message-bubble-id={message.id}
                     from={from}
                   >
-                    <MessageResponse>{message.content}</MessageResponse>
+                    <MessageResponse>{from === "user" ? withoutCallerWords(message.content) : message.content}</MessageResponse>
                   </MessageContent>
                 )}
                 {!actionsBesideCaption && actions}

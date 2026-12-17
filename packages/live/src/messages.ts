@@ -1,0 +1,204 @@
+/**
+ * How chat messages reach the voice: the recent chat goes into the instructions, and messages that land during the
+ * call are pushed in as agent updates. Shared by the server route, the desktop call and the eval driver.
+ */
+import type { LiveHistoryEntry } from "./config";
+
+/** Notes posted to the chat after a call, so the agent and later calls know what was said. */
+export const LIVE_NOTES_PREFIX = "Notes from a live call";
+
+export type LiveTranscriptLine = { who: "caller" | "assistant"; text: string };
+
+export type LiveChatMessage = {
+  id?: string;
+  sender: string;
+  content: string;
+  clientId?: string | null;
+  metadata?: unknown;
+  createdAt?: string;
+};
+
+type Relay = { toAgent?: { name?: string }; fromAgent?: { name?: string } };
+const relay = (m: LiveChatMessage) => (m.metadata ?? {}) as Relay;
+
+/** One message of the recent chat, for the instructions. */
+export function liveHistoryEntry(m: LiveChatMessage, botName: string): LiveHistoryEntry {
+  const md = relay(m);
+  if (m.sender === "user" && isLiveNotes(m.content))
+    return { author: "Notes from an earlier call", text: m.content, at: m.createdAt };
+  if (md.toAgent?.name) return { author: `${botName} → ${md.toAgent.name}`, text: m.content };
+  if (md.fromAgent?.name) return { author: `${md.fromAgent.name} (teammate)`, text: m.content };
+  return { author: m.sender === "user" ? "Caller" : botName, text: m.content, at: m.createdAt };
+}
+
+/**
+ * The agent update for a message that landed in the bot's chat during the call, or null when the voice shouldn't
+ * hear about it: the bot's own messages to teammates (their replies are what matter) and the caller's own posts.
+ * `text` defaults to the message content; callers may pass a richer rendering (widget text).
+ */
+export function liveUpdate(m: LiveChatMessage, text = m.content): string | null {
+  const md = relay(m);
+  if (md.toAgent || !text.trim()) return null;
+  // The agent's acknowledgement of earlier call notes isn't news.
+  if (m.sender !== "user" && /^noted\.?$/i.test(text.trim())) return null;
+  if (m.sender === "user" && !md.fromAgent) return null;
+  return md.fromAgent
+    ? `Agent update: ${md.fromAgent.name ?? "A teammate"} replied: ${text}`
+    : `Agent update: ${text}`;
+}
+
+/**
+ * What landed in the chat after the caller's last call ended (results, teammates' replies), as news for the next
+ * call's greeting. Once they type in the chat they're following it there, so nothing counts from then on (not even what
+ * came before: they've seen it). `endedAt` is when that call ended (epoch ms); messages are oldest first.
+ */
+export function landedSince(messages: LiveChatMessage[], endedAt: number | undefined, max = 3): string[] {
+  if (!endedAt) return [];
+  const landed: string[] = [];
+  for (const m of messages) {
+    const at = m.createdAt ? Date.parse(m.createdAt) : Number.NaN;
+    if (!(at > endedAt)) continue;
+    if (m.sender === "user" && !relay(m).fromAgent && !isLiveNotes(m.content)) return [];
+    const update = liveUpdate(m);
+    if (update) landed.push(update.replace(/^Agent update: /, ""));
+  }
+  return landed.slice(-max);
+}
+
+export type LiveFeedItem = { speak: boolean; text: string };
+
+/**
+ * Sorts chat messages that land during a call (fed in chat order) into what the voice hears. Results of work the call
+ * handed off are spoken. What the caller typed, and the agent's replies to it, are context only: the caller is reading
+ * the chat, and they may have typed precisely because it shouldn't be said out loud.
+ */
+export class LiveChatFeed {
+  private typedTurn = false;
+  /** What has been announced this call, normalized, so the agent relaying a teammate's reply isn't announced twice. */
+  private announced: string[] = [];
+
+  /** `fromCall` tells the call's own handoffs apart from what the caller typed. */
+  constructor(private readonly fromCall: (m: LiveChatMessage) => boolean) {}
+
+  next(m: LiveChatMessage, text = m.content): LiveFeedItem | null {
+    if (m.sender === "user" && !relay(m).fromAgent) {
+      if (!text.trim() || isLiveNotes(text)) return null;
+      this.typedTurn = !this.fromCall(m);
+      if (!this.typedTurn) return null;
+      return {
+        speak: false,
+        text: `The caller typed in the chat: ${text}\n(Your agent sees the chat and handles typed requests itself, so don't delegate it. They can see it, so don't bring it up on your own. If they ask about it, answer normally with the exact values, unless the message says not to say it aloud.)`,
+      };
+    }
+    const update = liveUpdate(m, text);
+    if (!update) return null;
+    if (this.typedTurn)
+      return {
+        speak: false,
+        text: `${update}\n(This answers what the caller typed, and they can read it in the chat. Mention it only if they ask.)`,
+      };
+    // A teammate's reply reaches the agent first; the agent's own post about it is what the caller hears, so the
+    // voice never reports something the chat doesn't show yet.
+    if (relay(m).fromAgent)
+      return {
+        speak: false,
+        text: `${update}\n(Your agent will post about this reply; tell the caller when it does.)`,
+      };
+    const key = normalized(text);
+    if (key.length >= 6 && this.announced.some((earlier) => earlier.includes(key)))
+      return { speak: false, text: `${update}\n(The caller has already heard this.)` };
+    this.announced.push(key);
+    return { speak: true, text: update };
+  }
+}
+
+const normalized = (text: string) =>
+  text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+
+/** Whether a caller message is a previous call's notes (not something typed during this call). */
+export const isLiveNotes = (text: string) => text.startsWith(LIVE_NOTES_PREFIX);
+
+/** The transcript in call notes, for showing them as a call record instead of a message to the agent. */
+export function parseLiveCallNotes(text: string): { who: string; text: string }[] | null {
+  if (!isLiveNotes(text)) return null;
+  const body = text.slice(text.indexOf("\n\n") + 2);
+  if (!body.trim() || body === text) return [];
+  return body
+    .split("\n")
+    .map((line) => {
+      const at = line.indexOf(": ");
+      return at > 0 ? { who: line.slice(0, at), text: line.slice(at + 2) } : { who: "", text: line };
+    })
+    .filter((line) => line.text.trim());
+}
+
+const FILLER = /^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?-]*)+/i;
+
+/** A short title for a call record: the caller's first real request, as they said it. */
+export function liveCallTitle(lines: { who: string; text: string }[], maxChars = 60): string | null {
+  for (const line of lines) {
+    if (line.who !== "Caller") continue;
+    const text = line.text.replace(FILLER, "").replace(/\s+/g, " ").trim();
+    if (text.split(" ").length < 3) continue;
+    const title = text.charAt(0).toUpperCase() + text.slice(1);
+    if (title.length <= maxChars) return title.replace(/[.,;:]$/, "");
+    const cut = title.slice(0, maxChars + 1);
+    return `${cut.slice(0, cut.lastIndexOf(" ") > 20 ? cut.lastIndexOf(" ") : maxChars).replace(/[.,;:]$/, "")}…`;
+  }
+  return null;
+}
+
+/**
+ * The chat message that records a finished call, or null when the caller never spoke. Everything in it was handled on
+ * the call, so it tells the agent not to act on it; long calls keep their most recent part.
+ */
+export function liveCallNotes(
+  lines: LiveTranscriptLine[],
+  botName: string,
+  maxChars = 6000
+): string | null {
+  const spoken = lines.filter((l) => l.text.trim());
+  if (!spoken.some((l) => l.who === "caller")) return null;
+  let body = spoken
+    .map((l) => `${l.who === "caller" ? "Caller" : botName}: ${l.text.replace(/\s+/g, " ").trim()}`)
+    .join("\n");
+  if (body.length > maxChars) body = `…${body.slice(-maxChars)}`;
+  return `${LIVE_NOTES_PREFIX}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise just reply "Noted."\n\n${body}`;
+}
+
+/**
+ * Post once the bot has been idle for `quietMs`, so the post can't supersede work still running (a new caller message
+ * interrupts the active run). Gives up after `timeoutMs` rather than cut off work. Resolves whether it posted.
+ */
+export async function postWhenIdle(options: {
+  busy: () => Promise<boolean>;
+  post: () => Promise<unknown>;
+  quietMs?: number;
+  timeoutMs?: number;
+  pollMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+}): Promise<boolean> {
+  const { quietMs = 3000, timeoutMs = 120_000, pollMs = 500 } = options;
+  const now = options.now ?? (() => Date.now());
+  const sleep =
+    options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = now() + timeoutMs;
+  let idleSince: number | null = null;
+  while (now() < deadline) {
+    const busy = await options.busy().catch(() => true);
+    if (busy) idleSince = null;
+    else {
+      idleSince ??= now();
+      if (now() - idleSince >= quietMs) {
+        await options.post();
+        return true;
+      }
+    }
+    await sleep(pollMs);
+  }
+  return false;
+}

@@ -16,6 +16,7 @@ import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { LiveCallButton } from "./live-call";
 
 export function DesktopHeader({
   agentNameById,
@@ -25,6 +26,7 @@ export function DesktopHeader({
   exchange,
   inspectorWidth,
   inspectorMode,
+  liveCallAvailable = false,
   selected,
   selectedBot,
   onDetailsOpenChange,
@@ -42,6 +44,8 @@ export function DesktopHeader({
   };
   inspectorWidth: number;
   inspectorMode: "summary" | "settings";
+  /** Live voice calls need Voice notes on OpenAI. */
+  liveCallAvailable?: boolean;
   selected: ChannelView | null;
   selectedBot?: BotView;
   onDetailsOpenChange: (open: boolean) => void;
@@ -200,6 +204,9 @@ export function DesktopHeader({
                 </ButtonPrimitive>
               )}
             </h2>
+            {selected.kind === "bot_dm" && selectedBot && liveCallAvailable && !exchange ? (
+              <LiveCallButton bot={selectedBot} />
+            ) : null}
           </div>
 
           <div

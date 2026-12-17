@@ -15,6 +15,7 @@
     "@modelcontextprotocol/sdk": "1.30.0",
     "@openteam/contracts": "workspace:*",
     "@openteam/db": "workspace:*",
+    "@openteam/live": "workspace:*",
     "@openteam/messaging": "workspace:*",
     "@openteam/plugin-sdk": "workspace:*",
     "@openteam/plugins": "workspace:*",

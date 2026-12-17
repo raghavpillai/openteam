@@ -12,6 +12,7 @@
     "@openteam/client-core": "workspace:*",
     "@openteam/contracts": "workspace:*",
     "@openteam/design-tokens": "workspace:*",
+    "@openteam/live": "workspace:*",
     "@openteam/plugin-sdk": "workspace:*",
     "@openteam/product-core": "workspace:*",
     "@openteam/shell-jobs": "workspace:*",

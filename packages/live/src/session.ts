@@ -124,6 +124,20 @@ export const isFarewell = (text: string) => {
   return words(said.replace(FAREWELL_WORDS, " ").replace(/[^\p{L}\p{N}\s]/gu, " ")) === 0;
 };
 
+/** What a progress question is made of; a turn that's nothing else asks about work already handed off. */
+const STATUS_WORDS =
+  /\b(how'?s (it|that) (going|coming( along)?)|how is (it|that) going|(is|was) (it|that) (done|there|up|posted|finished|in|sent)( yet| now)?|still waiting|any (news|update|word|luck)( yet)?|did (it|that) (go up|post|go through|work|land)|what (exactly )?did you (post|send)|how many( of (those|them))? (are|have been) (done|posted|up|sent)|which ones?( of (those|them))? (are|is|have been) (done|posted|up|sent)|(has|have) (it|that|they) (posted|gone up|finished|landed|been posted)( yet)?|where are we( at)?( with (that|it|those))?|status( update)?)\b/gi;
+const STATUS_FILLER = /\b(tell me|exactly|yet|now|so|okay|ok|and|well|then)\b/gi;
+
+/** "How's it going?", "Is it done now?" A voice can hand that off like a request; it's answered from the results. */
+export const isStatusCheck = (text: string) => {
+  const said = tidy(text);
+  if (!said || words(said) > 14) return false;
+  const asked = said.replace(STATUS_WORDS, " ");
+  if (asked === said) return false;
+  return words(asked.replace(STATUS_FILLER, " ").replace(/[^\p{L}\p{N}\s]/gu, " ")) === 0;
+};
+
 const FASTER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(faster|quicker)\b|\bspeed (it )?up\b|\bpick up the pace\b/i;
 const SLOWER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(slower|more slowly)\b|\bslow (it )?down\b/i;
 const NORMAL = /\b(normal|regular|usual) (speed|pace)\b/i;
@@ -390,9 +404,16 @@ export class LiveSession {
     const batch = this.held.splice(0);
     if (!batch.length) return Promise.resolve();
     const request = this.request(batch, end);
-    if (!request) {
+    if (typeof request !== "string") {
       if (!this.closed && !this.closing)
-        this.send(this.protocol.think("Nothing to hand off there: the caller is only saying thanks or goodbye.", batch.at(-1)!.id));
+        this.send(
+          this.protocol.think(
+            request.skipped === "status"
+              ? "That was a question about progress, not a new request, so nothing was handed off. Answer it from the agent updates you have; if a result hasn't come back yet, say it's still in progress."
+              : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
+            batch.at(-1)!.id
+          )
+        );
       return Promise.resolve();
     }
     this.awaiting.push(batch.at(-1)!.id);
@@ -410,12 +431,12 @@ export class LiveSession {
   /**
    * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
    * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code"
-   * or "the second one" means. Null when it's only a thank-you or goodbye.
+   * or "the second one" means. Skipped when it's only a thank-you or goodbye, or a question about progress.
    *
    * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
    * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
-  private request(batch: { text?: string; line: number }[], end: number): string | null {
+  private request(batch: { text?: string; line: number }[], end: number): string | { skipped: "farewell" | "status" } {
     const fresh = this.unquoted(this.turnStart(batch[0]!.line), end);
     const callerWords = tidy(
       fresh
@@ -425,7 +446,8 @@ export class LiveSession {
     );
     const stated = tidy(batch.map((h) => h.text?.trim()).filter(Boolean).join(" "));
     let main = callerWords || stated;
-    if (main && isFarewell(main)) return null;
+    if (main && isFarewell(main)) return { skipped: "farewell" };
+    if (main && isStatusCheck(main)) return { skipped: "status" };
     if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
     const bot = this.options.botName || "You";

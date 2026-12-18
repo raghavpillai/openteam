@@ -24,6 +24,7 @@ import {
   openaiLiveProtocol,
   parseLiveCallNotes,
   isFarewell,
+  isStatusCheck,
   postWhenIdle,
   withoutCallerWords,
 } from "../src/index";
@@ -425,6 +426,28 @@ describe("LiveSession", () => {
     await Bun.sleep(0);
     expect(u.delegated.map(withoutCallerWords)).toEqual(["Post fig 9 in the chat, thanks, bye."]);
     void u.session.close();
+  });
+
+  test("status questions aren't handed off again; the voice answers from its results", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Post watermelon 163 in our chat please."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    t.socket.emit(voice("Got it, sending that to the chat."));
+    t.socket.emit(caller("How's it going? Is it there yet?"));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post watermelon 163 in our chat please."]);
+    expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d2" });
+    expect(t.socket.sent.at(-1).content).toContain("question about progress");
+    void t.session.close();
+  });
+
+  test("status questions are told apart from requests", () => {
+    for (const text of ["How's it going?", "Is it there yet?", "Still waiting?", "Okay, is it done now?", "Did it go up? What exactly did you post?", "Okay. Tell me which ones are posted now.", "How many of those are done?"])
+      expect([text, isStatusCheck(text)]).toEqual([text, true]);
+    for (const text of ["Is it posted in the team channel yet?", "Tell me when Mia replies.", "Now post fig 9.", "Okay."])
+      expect([text, isStatusCheck(text)]).toEqual([text, false]);
   });
 
   test("farewells are told apart from requests that mention one", () => {

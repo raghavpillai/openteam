@@ -294,6 +294,22 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a goodbye sends what's held at once, and each delegation tells the voice where its result will go", async () => {
+    const t = setup();
+    t.socket.emit(caller("Ask Worker for the marshmallow result and let me know what they say."));
+    t.socket.emit(delegation("d1"));
+    expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d1" });
+    expect(t.socket.sent.at(-1).content).toContain("it will be in the chat");
+    t.socket.emit(voice("I'll check on the marshmallow result."));
+    t.socket.emit(caller("Actually I have to go now. Bye!"));
+    t.socket.emit(delegation("d2"));
+    await t.tick(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Ask Worker for the marshmallow result and let me know what they say."]);
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    void t.session.close();
+  });
+
   test("a goodbye after the voice acknowledged a request is its own turn", async () => {
     const t = setup();
     t.socket.emit(caller("What was the latest code Relay sent you?"));
@@ -362,7 +378,7 @@ describe("LiveSession", () => {
       type: "delegation.context.append",
       delegation_item_id: "item_1",
       channel: "commentary",
-      content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update; if the caller leaves before it does, tell them in your goodbye that it will be in the chat." }],
+      content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update." }],
     });
     // With no transcript of its own (none arrived yet), the delegation's text is the request.
     t.socket.emit({
@@ -416,7 +432,7 @@ describe("LiveSession", () => {
     expect(t.delegated).toHaveLength(1);
     expect(t.socket.types()).toContain("session.close");
     // No "handed off" note into a session that's closing.
-    expect(t.socket.types()).not.toContain("session.thinking.append");
+    expect(t.socket.sent.some((e) => String(e.content).startsWith("Your agent has the request now"))).toBe(false);
   });
 
   test("a delegated thank-you or goodbye isn't handed to the agent, even at hang-up", async () => {
@@ -490,7 +506,7 @@ describe("LiveSession", () => {
   });
 
   test("farewells are told apart from requests that mention one", () => {
-    for (const text of ["Okay, that's everything. Thanks, bye.", "Okay, that\u2019s everything. Thanks\u2014bye", "Thank you!", "Bye.", "Great, that's all for now, take care.", "Alright, gotta go. See ya."])
+    for (const text of ["Okay, that's everything. Thanks, bye.", "Okay, that\u2019s everything. Thanks\u2014bye", "Thank you!", "Bye.", "Great, that's all for now, take care.", "Alright, gotta go. See ya.", "Actually I have to go now. Bye!"])
       expect([text, isFarewell(text)]).toEqual([text, true]);
     // A cancellation is work for the agent even with a thank-you on it.
     for (const text of ["Thanks, can you look up the weather?", "Post bye for now in the chat.", "Okay, cancel it. Thanks.", "Okay."])

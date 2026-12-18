@@ -106,6 +106,10 @@ const CALLER_BYE =
 const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
 /** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
 const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
+/** Told to the voice as each delegation comes in, so its goodbye says where a pending result will be. */
+const HANDOFF_NOTE =
+  "Your agent is getting this request. If the caller leaves before its result comes back, tell them in your goodbye that it will be in the chat.";
+
 /** A turn that revises what was just asked rather than asking for something new. */
 const CORRECTION =
   /\b(wait|actually|instead|change (that|it)|scratch|cancel|never ?mind|not that|make it|sorry|correction|rather|i meant|hold on|don'?t|no,? (no|wait|not|make|change|it'?s))\b|^no\b/i;
@@ -118,7 +122,7 @@ const BACKCHANNEL = /^((m+-?hm+|uh-?huh|mhm|hmm+|mm+|go on)[.!,…]*\s*){1,2}$/i
 
 /** What a goodbye or a thank-you is made of; a line that's nothing else is small talk, not a task. */
 const FAREWELL_WORDS =
-  /\b(good ?bye|bye( bye| now| for now)?|good ?night|thanks?( you)?( so much| very much| a lot| again)?|cheers|that'?s (all|it|everything)( for (now|today))?|that'?ll be (all|it)|nothing else|(i'?m|we'?re) (done|good|all set)|see (you|ya)( later| soon| tomorrow)?|talk (to you )?(later|soon|tomorrow)|take care|have a (good|great|nice) (one|day|night|evening|weekend)|got(ta| to) go|okay|ok|alright|all right|great|cool|perfect|awesome|sounds good|yeah|yes|no|nope|so|well|um|uh)\b/gi;
+  /\b(good ?bye|bye( bye| now| for now)?|good ?night|thanks?( you)?( so much| very much| a lot| again)?|cheers|that'?s (all|it|everything)( for (now|today))?|that'?ll be (all|it)|nothing else|(i'?m|we'?re) (done|good|all set)|see (you|ya)( later| soon| tomorrow)?|talk (to you )?(later|soon|tomorrow)|take care|have a (good|great|nice) (one|day|night|evening|weekend)|got(ta| to) go|(i )?(have|need) to (go|run)( now)?|i'?m off|actually|okay|ok|alright|all right|great|cool|perfect|awesome|sounds good|yeah|yes|no|nope|so|well|um|uh)\b/gi;
 
 /** "Okay, that's everything, thanks. Bye." A voice can hand that off like a request; the agent has nothing to do. */
 export const isFarewell = (text: string) => {
@@ -314,19 +318,22 @@ export class LiveSession {
       }
       case "delegation": {
         const line = this.lastCallerLine();
-        const last = this.held.at(-1);
-        // A new request (a later turn that isn't a correction) sends what's held first, so separate tasks don't wait on
-        // each other; a correction joins what it corrects.
-        if (last && line > last.line) {
-          const start = this.turnStart(line);
-          const said = this.lines
-            .slice(start, line + 1)
+        const start = this.turnStart(line);
+        const said = tidy(
+          this.lines
+            .slice(Math.max(start, 0), line + 1)
             .filter((l) => l.who === "caller")
             .map((l) => l.text)
-            .join(" ");
-          if (start > last.line && !CORRECTION.test(tidy(said))) void this.releaseHeld(start);
-        }
+            .join(" ")
+        );
+        const farewell = isFarewell(said);
+        const last = this.held.at(-1);
+        // A new request (a later turn that isn't a correction) sends what's held first, so separate tasks don't wait on
+        // each other; a correction joins what it corrects. A goodbye sends it at once: the caller is leaving.
+        if (last && line > last.line && start > last.line && (farewell || !CORRECTION.test(said))) void this.releaseHeld(start);
         this.held.push({ id: event.id, at: this.now(), text: event.text, line });
+        if (!farewell && !isStatusCheck(said) && !saysWait(said))
+          this.send(this.protocol.think(HANDOFF_NOTE, event.id));
         if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
       }
@@ -443,7 +450,7 @@ export class LiveSession {
       )
       .then(() => {
         if (!this.closed && !this.closing)
-          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update; if the caller leaves before it does, tell them in your goodbye that it will be in the chat.", batch.at(-1)!.id));
+          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update.", batch.at(-1)!.id));
       })
       .catch((error) => {
         this.deliver(`Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`);

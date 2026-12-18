@@ -22,6 +22,7 @@ import {
 import {
   loadAdvancedMessagePlugins,
   preloadAdvancedMessagePlugins,
+  preloadCommonMessagePlugins,
 } from "./message-response/plugins";
 
 export function Message({
@@ -92,9 +93,12 @@ const loadAdvancedRenderer = () =>
 const LazyMarkdownMessageResponse = lazy(loadMarkdownRenderer);
 const LazyAdvancedMessageResponse = lazy(loadAdvancedRenderer);
 
+/** Loads what most bot replies render with: Markdown, code and CJK text, not math or diagrams. */
+export const preloadMarkdownRenderers = () =>
+  Promise.all([loadMarkdownRenderer(), loadAdvancedRenderer(), preloadCommonMessagePlugins()]);
 /** Loads the Markdown, code, math and diagram renderers once the app is idle. */
 export const preloadMessageRenderers = () =>
-  Promise.all([loadMarkdownRenderer(), loadAdvancedRenderer(), preloadAdvancedMessagePlugins()]);
+  Promise.all([preloadMarkdownRenderers(), preloadAdvancedMessagePlugins()]);
 const messageContainsDesktopMarkup = (content: string) =>
   messageContainsMarkdownSyntax(content) || /<\/?[a-z][^>]*>/i.test(content);
 export class MessageRendererBoundary extends Component<

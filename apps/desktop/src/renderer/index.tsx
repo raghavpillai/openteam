@@ -12,7 +12,14 @@ import { WindowResourceActivity } from "./hooks/resource-activity";
 import "./styles.css";
 
 // The signed-out window needs authentication UI, not the transcript, sidebar,
-// drag-and-drop engine and workspace state. Load the workspace after auth.
+// drag-and-drop engine and workspace state. Load the workspace after auth, except
+// when the window last closed on the workspace: this launch almost always opens it
+// again, so its code loads while the server confirms the sign-in. Signing out
+// unmounts the workspace and clears the mark.
+const WORKSPACE_OPEN_KEY = "openteam:workspace-open";
+const loadWorkspace = () => import("./App");
+if (localStorage.getItem(WORKSPACE_OPEN_KEY)) void loadWorkspace().catch(() => undefined);
+
 function Workspace() {
   const [loaded, setLoaded] = useState<{ component: ComponentType } | { error: unknown }>();
   useEffect(() => {
@@ -20,7 +27,7 @@ function Workspace() {
     // Commit as soon as the module resolves. Suspense retries can deliberately
     // retain a just-shown fallback for 300 ms, delaying the workspace bootstrap.
     let stopScreenBot: (() => void) | undefined;
-    void import("./App").then(
+    void loadWorkspace().then(
       ({ default: component }) => { if (active) setLoaded({ component }); },
       (error: unknown) => { if (active) setLoaded({ error }); }
     );
@@ -30,7 +37,12 @@ function Workspace() {
         if (active) stopScreenBot = startScreenBotBridge();
       });
     }
-    return () => { active = false; stopScreenBot?.(); };
+    localStorage.setItem(WORKSPACE_OPEN_KEY, "1");
+    return () => {
+      active = false;
+      stopScreenBot?.();
+      localStorage.removeItem(WORKSPACE_OPEN_KEY);
+    };
   }, []);
   if (loaded && "error" in loaded) throw loaded.error;
   // A first run keeps setup's empty frame up while the workspace loads (first-run-shell.tsx).

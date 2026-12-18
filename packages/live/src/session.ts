@@ -101,6 +101,9 @@ const CALLER_BYE =
 const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
 /** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
 const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
+/** A voice line that only acknowledges ("Mm-hmm.") while the caller is mid-request. */
+const BACKCHANNEL = /^((m+-?hm+|uh-?huh|mhm|hmm+|yeah|yep|okay|ok|right|sure|got it|go on|i see)[.!,…]*\s*){1,2}$/i;
+
 /** What a goodbye or a thank-you is made of; a line that's nothing else is small talk, not a task. */
 const FAREWELL_WORDS =
   /\b(good ?bye|bye( bye| now| for now)?|good ?night|thanks?( you)?( so much| very much| a lot| again)?|cheers|that'?s (all|it|everything)( for (now|today))?|that'?ll be (all|it)|nothing else|(i'?m|we'?re) (done|good|all set)|see (you|ya)( later| soon| tomorrow)?|talk (to you )?(later|soon|tomorrow)|take care|have a (good|great|nice) (one|day|night|evening|weekend)|got(ta| to) go|okay|ok|alright|all right|great|cool|perfect|awesome|sounds good|yeah|yes|no|nope|so|well|um|uh)\b/gi;
@@ -122,7 +125,8 @@ export class LiveSession {
   private lastAssistantAt = 0;
   /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
   private lastHeardVoiceAt = 0;
-  private held: { id: string; at: number; text?: string }[] = [];
+  /** `line`: the caller's latest line when the delegation came (the turn it was for), -1 if none. */
+  private held: { id: string; at: number; text?: string; line: number }[] = [];
   /** How far handoffs have quoted the transcript: lines before `line` fully, line `line` up to `chars`. */
   private quoted = { line: 0, chars: 0 };
   /** Delegations handed to the agent whose result hasn't come back. */
@@ -267,7 +271,7 @@ export class LiveSession {
         return;
       }
       case "delegation":
-        this.held.push({ id: event.id, at: this.now(), text: event.text });
+        this.held.push({ id: event.id, at: this.now(), text: event.text, line: this.lines.findLastIndex((l) => l.who === "caller") });
         if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
       case "closed":
@@ -376,19 +380,18 @@ export class LiveSession {
   }
 
   /**
-   * The request for the agent: the caller's own words since the last handoff (or, with none, the text the delegation
-   * carried), plus the recent exchange so the agent knows what "that code" or "the second one" means. Null when it's
+   * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
+   * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code" or "the second one" means. Null when it's
    * only a thank-you or goodbye.
    *
    * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
    * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
-  private request(batch: { text?: string }[]): string | null {
-    const fresh = this.unquoted();
+  private request(batch: { text?: string; line: number }[]): string | null {
+    const fresh = this.unquoted(this.turnStart(batch[0]!.line));
     const callerWords = tidy(
       fresh
         .filter((l) => l.who === "caller")
-        .slice(-4)
         .map((l) => l.text)
         .join(" ")
     );
@@ -411,9 +414,26 @@ export class LiveSession {
     return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
   }
 
-  /** What was said since the last handoff (a line still being spoken counts from where that one stopped). */
-  private unquoted(): Line[] {
-    const fresh = this.lines.slice(this.quoted.line).map((line, i) => (i === 0 ? { ...line, text: line.text.slice(this.quoted.chars) } : line));
+  /**
+   * Where the caller's turn behind a delegation starts: its line, and lines before it that only a backchannel ("mm-hmm")
+   * split off. Earlier conversation isn't part of the request, and nothing before the last handoff's quote is.
+   */
+  private turnStart(line: number): number {
+    if (line < 0) return this.quoted.line;
+    let start = line;
+    for (let i = line - 1; i >= this.quoted.line; i--) {
+      const l = this.lines[i]!;
+      if (l.who === "assistant" && !BACKCHANNEL.test(tidy(l.text))) break;
+      if (l.who === "caller") start = i;
+    }
+    return Math.max(start, this.quoted.line);
+  }
+
+  /** What was said from line `from` on, past the last handoff's quote (a line still being spoken counts from there). */
+  private unquoted(from: number): Line[] {
+    const fresh = this.lines
+      .slice(from)
+      .map((line, i) => (from + i === this.quoted.line ? { ...line, text: line.text.slice(this.quoted.chars) } : line));
     const last = this.lines.at(-1);
     this.quoted = last ? { line: this.lines.length - 1, chars: last.text.length } : { line: 0, chars: 0 };
     return fresh.filter((line) => line.text.trim());

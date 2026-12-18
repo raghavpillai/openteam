@@ -232,6 +232,39 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a request is the caller's turn it came from, not earlier conversation", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Remember saxophone 534."));
+    t.socket.emit(voice("Okay, I'll remember that."));
+    t.socket.emit(caller("What's two plus three?"));
+    t.socket.emit(voice("Five."));
+    t.socket.emit(caller("Now post fig 9 in the chat."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Now post fig 9 in the chat."]);
+    // The exchange still gives the agent the context.
+    expect(t.delegated[0]).toContain("Caller: What's two plus three?");
+    t.socket.emit(voice("Posting fig 9 now, and I'll tell you when it's up."));
+    t.socket.emit(caller("What's two plus two?"));
+    t.socket.emit(voice("Four."));
+    t.socket.emit(caller("Okay, that's everything. Thanks, bye."));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(t.delegated).toHaveLength(1); // a goodbye, not a request
+    void t.session.close();
+  });
+
+  test("a turn a backchannel split in two is one request", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Post the phrase"));
+    t.socket.emit(voice("Mm-hmm."));
+    t.socket.emit(caller("golden kiwi 42."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post the phrase golden kiwi 42."]);
+    void t.session.close();
+  });
+
   test("words the caller adds to the same line after a handoff go with the next one", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post fig 9."));

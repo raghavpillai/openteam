@@ -235,6 +235,26 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a new request sends what's held at once; a correction joins it", async () => {
+    const t = setup();
+    t.socket.emit(caller("First, post avocado 844."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Starting there."));
+    t.socket.emit(caller("Second, post umbrella 931."));
+    t.socket.emit(delegation("d2"));
+    await t.tick(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["First, post avocado 844."]);
+    t.socket.emit(voice("Adding the second one."));
+    t.socket.emit(caller("Wait, make it umbrella 932."));
+    t.socket.emit(delegation("d3"));
+    await t.tick(2100);
+    expect(t.delegated.map(withoutCallerWords)).toEqual([
+      "First, post avocado 844.",
+      "Second, post umbrella 931. Wait, make it umbrella 932.",
+    ]);
+    void t.session.close();
+  });
+
   test("each handoff quotes only what the caller said since the last one", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post fig 9."));

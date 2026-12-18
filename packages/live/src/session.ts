@@ -106,6 +106,10 @@ const CALLER_BYE =
 const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
 /** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
 const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
+/** A turn that revises what was just asked rather than asking for something new. */
+const CORRECTION =
+  /\b(wait|actually|instead|change (that|it)|scratch|cancel|never ?mind|not that|make it|sorry|correction|rather|i meant|hold on|don'?t|no,? (no|wait|not|make|change|it'?s))\b|^no\b/i;
+
 /** A voice line that only acknowledges ("Mm-hmm.") while the caller is mid-request. */
 const BACKCHANNEL = /^((m+-?hm+|uh-?huh|mhm|hmm+|yeah|yep|okay|ok|right|sure|got it|go on|i see)[.!,…]*\s*){1,2}$/i;
 
@@ -277,10 +281,24 @@ export class LiveSession {
         this.host.playAudio?.(event.base64);
         return;
       }
-      case "delegation":
-        this.held.push({ id: event.id, at: this.now(), text: event.text, line: this.lastCallerLine() });
+      case "delegation": {
+        const line = this.lastCallerLine();
+        const last = this.held.at(-1);
+        // A new request (a later turn that isn't a correction) sends what's held first, so separate tasks don't wait on
+        // each other; a correction joins what it corrects.
+        if (last && line > last.line) {
+          const start = this.turnStart(line);
+          const said = this.lines
+            .slice(start, line + 1)
+            .filter((l) => l.who === "caller")
+            .map((l) => l.text)
+            .join(" ");
+          if (start > last.line && !CORRECTION.test(tidy(said))) void this.releaseHeld(start);
+        }
+        this.held.push({ id: event.id, at: this.now(), text: event.text, line });
         if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
+      }
       case "closed":
         this.stopTimer();
         if (!this.closing) this.host.closed?.(event.reason);
@@ -367,10 +385,11 @@ export class LiveSession {
     );
   }
 
-  private releaseHeld(): Promise<void> {
+  /** Sends what's held as one request, quoting the transcript up to line `end` (a new request starts there). */
+  private releaseHeld(end = this.lines.length): Promise<void> {
     const batch = this.held.splice(0);
     if (!batch.length) return Promise.resolve();
-    const request = this.request(batch);
+    const request = this.request(batch, end);
     if (!request) {
       if (!this.closed && !this.closing)
         this.send(this.protocol.think("Nothing to hand off there: the caller is only saying thanks or goodbye.", batch.at(-1)!.id));
@@ -390,14 +409,14 @@ export class LiveSession {
 
   /**
    * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
-   * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code" or "the second one" means. Null when it's
-   * only a thank-you or goodbye.
+   * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code"
+   * or "the second one" means. Null when it's only a thank-you or goodbye.
    *
    * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
    * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
-  private request(batch: { text?: string; line: number }[]): string | null {
-    const fresh = this.unquoted(this.turnStart(batch[0]!.line));
+  private request(batch: { text?: string; line: number }[], end: number): string | null {
+    const fresh = this.unquoted(this.turnStart(batch[0]!.line), end);
     const callerWords = tidy(
       fresh
         .filter((l) => l.who === "caller")
@@ -444,12 +463,13 @@ export class LiveSession {
   }
 
   /** What was said from line `from` on, past the last handoff's quote (a line still being spoken counts from there). */
-  private unquoted(from: number): Line[] {
+  private unquoted(from: number, end = this.lines.length): Line[] {
     const fresh = this.lines
-      .slice(from)
+      .slice(from, end)
       .map((line, i) => (from + i === this.quoted.line ? { ...line, text: line.text.slice(this.quoted.chars) } : line));
     const last = this.lines.at(-1);
-    this.quoted = last ? { line: this.lines.length - 1, chars: last.text.length } : { line: 0, chars: 0 };
+    if (end < this.lines.length) this.quoted = { line: end, chars: 0 };
+    else this.quoted = last ? { line: this.lines.length - 1, chars: last.text.length } : { line: 0, chars: 0 };
     return fresh.filter((line) => line.text.trim());
   }
 

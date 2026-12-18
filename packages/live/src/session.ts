@@ -141,6 +141,20 @@ export const isStatusCheck = (text: string) => {
   return words(asked.replace(STATUS_FILLER, " ").replace(/[^\p{L}\p{N}\s]/gu, " ")) === 0;
 };
 
+/** The caller asking for nothing to happen yet, and the go-ahead that lifts it. */
+const WAIT =
+  /\b((don'?t|do not) (do|post|send|start|change|touch) (anything|it|that|this) yet|still don'?t|not yet|hold off|thinking out loud|wait until I say)\b/gi;
+const GO = /\b(go ahead|go for it|do it( now)?|now (post|send|do)|you can (post|send|do) it|okay,? (post|send) it|post it now|send it now)\b/gi;
+
+/** "Don't do anything yet, I'm thinking out loud…" handed off as if it were a request: the agent must not act on it. */
+export const saysWait = (text: string) => {
+  const said = tidy(text);
+  const lastWait = [...said.matchAll(WAIT)].at(-1)?.index ?? -1;
+  if (lastWait < 0) return false;
+  const lastGo = [...said.matchAll(GO)].at(-1)?.index ?? -1;
+  return lastGo < lastWait;
+};
+
 const FASTER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(faster|quicker)\b|\bspeed (it )?up\b|\bpick up the pace\b/i;
 const SLOWER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(slower|more slowly)\b|\bslow (it )?down\b/i;
 const NORMAL = /\b(normal|regular|usual) (speed|pace)\b/i;
@@ -413,7 +427,9 @@ export class LiveSession {
           this.protocol.think(
             request.skipped === "status"
               ? "That was a question about progress, not a new request, so nothing was handed off. Answer it from the agent updates you have; if a result hasn't come back yet, say it's still in progress."
-              : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
+              : request.skipped === "wait"
+                ? "The caller said not to do anything yet, so nothing was handed off. Answer what they asked, and delegate only once they say to go ahead."
+                : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
             batch.at(-1)!.id
           )
         );
@@ -437,12 +453,13 @@ export class LiveSession {
   /**
    * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
    * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code"
-   * or "the second one" means. Skipped when it's only a thank-you or goodbye, or a question about progress.
+   * or "the second one" means. Skipped when it's only a thank-you or goodbye, a question about progress, or the caller
+   * said not to act yet.
    *
    * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
    * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
-  private request(batch: { text?: string; line: number }[], end: number): string | { skipped: "farewell" | "status" } {
+  private request(batch: { text?: string; line: number }[], end: number): string | { skipped: "farewell" | "status" | "wait" } {
     const fresh = this.unquoted(this.turnStart(batch[0]!.line), end);
     const callerWords = tidy(
       fresh
@@ -454,6 +471,7 @@ export class LiveSession {
     let main = callerWords || stated;
     if (main && isFarewell(main)) return { skipped: "farewell" };
     if (main && isStatusCheck(main)) return { skipped: "status" };
+    if (main && saysWait(main)) return { skipped: "wait" };
     if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
     const bot = this.options.botName || "You";

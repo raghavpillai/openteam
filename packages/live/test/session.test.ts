@@ -26,6 +26,7 @@ import {
   isFarewell,
   isStatusCheck,
   postWhenIdle,
+  saysWait,
   withoutCallerWords,
 } from "../src/index";
 
@@ -455,6 +456,30 @@ describe("LiveSession", () => {
     expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d2" });
     expect(t.socket.sent.at(-1).content).toContain("question about progress");
     void t.session.close();
+  });
+
+  test("a turn that says not to act yet isn't handed off; the go-ahead is", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Don't do anything yet, I'm just thinking out loud. If I wanted you to post rainbow 614, how long would that take?"));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(t.delegated).toEqual([]);
+    expect(t.socket.sent.at(-1).content).toContain("not to do anything yet");
+    t.socket.emit(voice("A few seconds. I won't post it until you say."));
+    t.socket.emit(caller("Alright, now go ahead and post it."));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Alright, now go ahead and post it."]);
+    void t.session.close();
+  });
+
+  test("waiting is told apart from going ahead", () => {
+    expect(saysWait("Okay. Still don't post it. What exactly would the message say?")).toBe(true);
+    expect(saysWait("Don't do anything yet. Okay, go ahead and post it.")).toBe(false);
+    expect(saysWait("Post fig 9 in the chat.")).toBe(false);
+    // Corrections and limits aren't waiting.
+    expect(saysWait("Don't post that, post vanilla 688 instead.")).toBe(false);
+    expect(saysWait("Post fig 9 and don't do anything else.")).toBe(false);
   });
 
   test("status questions are told apart from requests", () => {

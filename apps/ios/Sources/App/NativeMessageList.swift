@@ -1603,12 +1603,21 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // Programmatic anchor restoration can end UIKit's deceleration. Its
     // intermediate geometry must not replace the anchor being restored.
     guard !updating, !positioning else { return }
-    if atBottom { following = true }
     // Swiping the transcript to put the keyboard away is not a request to read
     // older messages. Without this, the shorter keyboard inset left the latest
     // messages behind the composer and later replies stopped sliding in.
     let dismissal = keyboardDismissedByDrag
     keyboardDismissedByDrag = nil
+    // A row requested while a fling coasts ends the coast from inside its own
+    // scroll (scrollToRow stops UIKit's deceleration) before the offset moves,
+    // or glides from wherever the coast stops. That motion owns the position:
+    // the coast ending near the latest message is not the reader resting there.
+    if scrollingToTarget {
+      feedback.end()
+      dragDirection = 0
+      return
+    }
+    if atBottom { following = true }
     // A dismissal swipe moves the transcript about a keyboard's height; a
     // longer drag back through history is reading and keeps its position.
     if !following, followingAtDragStart, let dismissal,

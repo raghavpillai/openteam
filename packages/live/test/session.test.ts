@@ -244,6 +244,8 @@ describe("LiveSession", () => {
     t.socket.emit(delegation("d2"));
     await t.tick(0);
     expect(t.delegated.map(withoutCallerWords)).toEqual(["First, post avocado 844."]);
+    // The next request isn't quoted in this one's exchange, or the agent does it from here too.
+    expect(t.delegated[0]).not.toContain("umbrella");
     t.socket.emit(voice("Adding the second one."));
     t.socket.emit(caller("Wait, make it umbrella 932."));
     t.socket.emit(delegation("d3"));

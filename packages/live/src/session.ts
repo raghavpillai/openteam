@@ -429,7 +429,9 @@ export class LiveSession {
     if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
     const bot = this.options.botName || "You";
+    // Only up to `end`: the turn after it is the next request, and quoting it here gets it done twice.
     let exchange = this.lines
+      .slice(0, end)
       .slice(-EXCHANGE_LINES)
       .map((l) => `${l.who === "caller" ? "Caller" : bot}: ${tidy(l.text)}`)
       .filter((l) => !l.endsWith(": "))

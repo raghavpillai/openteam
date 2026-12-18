@@ -19,6 +19,8 @@ export const COMPUTER_API_PATHS = {
   turnCancel: (runId: string) => `/v1/turns/${encodeURIComponent(runId)}/cancel`,
   backgroundShellsStop: (botId: string) => `/v1/bots/${encodeURIComponent(botId)}/background-shells/stop`,
   agentStore: (ownerId: string) => `/v1/agent-stores/${encodeURIComponent(ownerId)}`,
+  /** Starts a Live call on ChatGPT's voice with the ChatGPT sign-in: `{ sdp, session }` → `{ sdp }`. */
+  liveChatgptCall: "/v1/live/chatgpt-call",
 } as const;
 
 export const HOST_BRIDGE_PATHS = {

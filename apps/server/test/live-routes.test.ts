@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
+import { ApiError } from "@openteam/contracts";
 import { Effect } from "effect";
 import type { RouteContext } from "../src/routes/context";
 import { liveRoutes } from "../src/routes/live";
 
 const BOT_ID = "11111111-2222-4333-8444-555555555555";
+const OFFER = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n";
 const bot = {
   id: BOT_ID,
   name: "Relay",
@@ -18,15 +20,20 @@ afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
+type ChatgptCall = { sdp: string; session: any };
+
 const context = (
   path: string,
-  credentials: { provider: string; apiKey: string | null } = { provider: "openai", apiKey: "sk-test" },
-  extra: Record<string, unknown> = {}
+  options: {
+    credentials?: { provider: string; apiKey: string | null };
+    body?: Record<string, unknown>;
+    chatgpt?: (sdp: string, session: unknown) => Promise<string>;
+  } = {}
 ) => {
   const request = new Request(`http://localhost${path}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ timeZone: "America/Los_Angeles", callerName: "Sam", ...extra }),
+    body: JSON.stringify({ sdp: OFFER, timeZone: "America/Los_Angeles", callerName: "Sam", ...options.body }),
   });
   return {
     path,
@@ -46,7 +53,9 @@ const context = (
           total: 2,
           limit: 1000,
         }),
-      transcription: { store: { credentials: async () => credentials } },
+      transcription: {
+        store: { credentials: async () => options.credentials ?? { provider: "openai", apiKey: "sk-test" } },
+      },
       channelHistory: () =>
         Effect.succeed({
           messages: [
@@ -54,29 +63,45 @@ const context = (
             { sender: "bot", content: "ping", metadata: { toAgent: { name: "Worker" } } },
           ],
         }),
+      startChatgptLiveCall:
+        options.chatgpt ??
+        (async () => {
+          throw new ApiError(409, "live_requires_openai", "no sign-in");
+        }),
     },
   } as unknown as RouteContext;
 };
 
-test("mints a short-lived secret with the bot's session fixed in it", async () => {
-  let sent: { url: string; headers: Headers; body: any } | null = null;
-  globalThis.fetch = (async (url: string, init: RequestInit) => {
-    sent = { url: String(url), headers: new Headers(init.headers), body: JSON.parse(String(init.body)) };
-    return Response.json({ value: "ek_123", expires_at: 1_900_000_000 });
-  }) as typeof fetch;
+const openaiAnswer = () =>
+  (async (url: string, init: RequestInit) => {
+    sent.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(String(init.body)) });
+    return Response.json({ session: { id: "live_123" }, transport: { type: "webrtc", sdp: "v=0 answer" } }, { status: 201 });
+  }) as unknown as typeof fetch;
+let sent: { url: string; headers: Headers; body: any }[] = [];
+
+test("starts an OpenAI Live call from the offer, with the bot's session fixed in it", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
   const response = await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`));
   expect(response?.status).toBe(200);
   expect(await response!.json()).toEqual({
-    clientSecret: "ek_123",
-    expiresAt: 1_900_000_000,
-    model: expect.any(String),
+    provider: "openai",
+    sdp: "v=0 answer",
+    sessionId: "live_123",
+    model: "gpt-live-1.2",
     conversationId: "conv-1",
   });
-  expect(sent!.url).toBe("https://api.openai.com/v1/realtime/client_secrets");
-  expect(sent!.headers.get("authorization")).toBe("Bearer sk-test");
-  expect(sent!.body.expires_after).toEqual({ anchor: "created_at", seconds: 120 });
-  const session = sent!.body.session;
-  expect(session.tools.map((t: { name: string }) => t.name)).toEqual(["delegate", "keep_listening", "search_chat", "set_speed", "end_call"]);
+  expect(sent[0]!.url).toBe("https://api.openai.com/v1/live/sessions");
+  expect(sent[0]!.headers.get("authorization")).toBe("Bearer sk-test");
+  expect(sent[0]!.body.transport).toEqual({ type: "webrtc", sdp: OFFER });
+  const session = sent[0]!.body.session;
+  expect(session).toMatchObject({
+    model: "gpt-live-1.2",
+    audio: { output: { voice: "marin" } },
+    delegation: { type: "client", acknowledgement_delay_ms: 800 },
+    store: false,
+  });
+  expect(session.tools).toBeUndefined();
   expect(session.instructions).toContain("You are Relay, on a live voice call with Sam");
   expect(session.instructions).toContain("Caller: the code is A1");
   expect(session.instructions).toContain("Relay → Worker: ping");
@@ -85,33 +110,51 @@ test("mints a short-lived secret with the bot's session fixed in it", async () =
   expect(session.instructions).not.toContain("nightly digest");
 });
 
-test("the caller's voice choice is used only when it's a known voice", async () => {
-  const voices: string[] = [];
-  globalThis.fetch = (async (_url: string, init: RequestInit) => {
-    voices.push(JSON.parse(String(init.body)).session.audio.output.voice);
-    return Response.json({ value: "ek_123", expires_at: 1_900_000_000 });
-  }) as typeof fetch;
-  const openai = { provider: "openai", apiKey: "sk-test" };
-  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, openai, { voice: "cedar" }));
-  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, openai, { voice: "../etc" }));
-  expect(voices).toEqual(["cedar", "marin"]);
+test("the caller's voice is used only when it's a known voice; a pace in range becomes an instruction", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { body: { voice: "cedar", speed: 1.15 } }));
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { body: { voice: "../etc", speed: 9 } }));
+  expect(sent.map((s) => s.body.session.audio.output.voice)).toEqual(["cedar", "marin"]);
+  expect(sent[0]!.body.session.instructions).toContain("talk a bit faster than usual");
+  expect(sent[1]!.body.session.instructions).not.toContain("faster than usual");
 });
 
-test("a speaking rate in range is used; anything else is normal speed", async () => {
-  const speeds: unknown[] = [];
-  globalThis.fetch = (async (_url: string, init: RequestInit) => {
-    speeds.push(JSON.parse(String(init.body)).session.audio.output.speed);
-    return Response.json({ value: "ek_123", expires_at: 1_900_000_000 });
-  }) as typeof fetch;
-  const openai = { provider: "openai", apiKey: "sk-test" };
-  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, openai, { speed: 1.15 }));
-  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, openai, { speed: 9 }));
-  expect(speeds).toEqual([1.15, undefined]);
+test("a call needs a WebRTC offer", async () => {
+  for (const sdp of [undefined, "hello", `v=0${"x".repeat(30_000)}`])
+    await expect(liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { body: { sdp } }))).rejects.toMatchObject({
+      status: 400,
+      code: "invalid_live_offer",
+    });
 });
 
-test("needs Voice notes on OpenAI with a key", async () => {
-  const route = liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { provider: "deepgram", apiKey: "k" }));
-  await expect(route).rejects.toMatchObject({ status: 409, code: "live_requires_openai" });
+test("without an OpenAI key, the call runs on ChatGPT's voice through the sign-in", async () => {
+  const calls: ChatgptCall[] = [];
+  const response = await liveRoutes(
+    context(`/api/bots/${BOT_ID}/live-session`, {
+      credentials: { provider: "deepgram", apiKey: "k" },
+      chatgpt: async (sdp, session) => {
+        calls.push({ sdp, session });
+        return "v=0 chatgpt";
+      },
+    })
+  );
+  expect(await response!.json()).toEqual({
+    provider: "chatgpt",
+    sdp: "v=0 chatgpt",
+    sessionId: null,
+    model: "chatgpt-voice",
+    conversationId: "conv-1",
+  });
+  expect(calls[0]!.sdp).toBe(OFFER);
+  expect(calls[0]!.session.delegation).toEqual({ type: "client" });
+  expect(calls[0]!.session.instructions).toContain("You are Relay");
+});
+
+test("with neither an OpenAI key nor a ChatGPT sign-in, it says what's needed", async () => {
+  await expect(
+    liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { credentials: { provider: "openai", apiKey: null } }))
+  ).rejects.toMatchObject({ status: 409, code: "live_requires_openai", message: expect.stringContaining("Sign in with ChatGPT") });
 });
 
 test("unknown bots and other paths", async () => {
@@ -122,9 +165,9 @@ test("unknown bots and other paths", async () => {
 });
 
 test("an OpenAI failure is a 502, not a leaked error body", async () => {
-  globalThis.fetch = (async () => Response.json({ error: { message: "bad key sk-test" } }, { status: 401 })) as unknown as typeof fetch;
-  await expect(liveRoutes(context(`/api/bots/${BOT_ID}/live-session`))).rejects.toMatchObject({
-    status: 502,
-    code: "live_session_failed",
-  });
+  globalThis.fetch = (async () =>
+    Response.json({ error: { message: "bad key sk-test" } }, { status: 401 })) as unknown as typeof fetch;
+  const error = await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`)).catch((e) => e as ApiError);
+  expect(error).toMatchObject({ status: 502, code: "live_session_failed" });
+  expect((error as ApiError).message).not.toContain("sk-test");
 });

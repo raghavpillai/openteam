@@ -6,14 +6,14 @@ import {
   LIVE_GREETING,
   LiveChatFeed,
   liveCallNotes,
+  liveProtocol,
   LiveSession,
+  type LiveSocket,
   type LiveTranscriptLine,
   postWhenIdle,
-  searchChat,
 } from "@openteam/live";
 import { api } from "../../client/openteam-api";
 import { microphoneErrorMessage, openMicrophone } from "../microphone";
-import { LiveAudio } from "./audio";
 
 export type LiveCallStatus = "idle" | "connecting" | "live" | "error";
 
@@ -42,6 +42,12 @@ const IDLE: LiveCallState = {
 };
 
 const POLL_MS = 400;
+/** How long the WebRTC offer waits for ICE candidates before going out with what it has. */
+const ICE_GATHER_MS = 1500;
+/** How long the call waits for the voice to come up once connected. */
+const START_TIMEOUT_MS = 15_000;
+/** Remote audio louder than this counts as the assistant talking. */
+const SPEAKING_LEVEL = 0.01;
 
 let state = IDLE;
 const listeners = new Set<() => void>();
@@ -60,9 +66,11 @@ type Call = {
   id: number;
   abort: AbortController;
   bot: Pick<BotView, "id" | "name" | "dmChannelId" | "conversationId">;
-  socket?: WebSocket;
+  stream?: MediaStream;
+  peer?: RTCPeerConnection;
+  player?: HTMLAudioElement;
+  meter?: AudioContext;
   session?: LiveSession;
-  audio?: LiveAudio;
   poll?: ReturnType<typeof setInterval>;
   speakingTimer?: ReturnType<typeof setInterval>;
 };
@@ -70,17 +78,8 @@ type Call = {
 let call: Call | null = null;
 let nextId = 0;
 
-// A session minted when the pointer reaches the call button, so the click only has to open the socket. Client secrets
-// live two minutes; one older than a minute is minted again.
-const PREFETCH_TTL_MS = 60_000;
-let prefetched: {
-  botId: string;
-  voice: string;
-  at: number;
-  session: ReturnType<typeof mintSession>;
-} | null = null;
-
 const VOICE_KEY = "openteam.live.voice";
+const SPEED_KEY = "openteam.live.speed";
 const ENDED_KEY = (botId: string) => `openteam.live.ended.${botId}`;
 
 /** When this device's last call with the bot ended, so the next call can lead with what landed since. */
@@ -102,9 +101,14 @@ export function liveVoice(): string {
   return DEFAULT_LIVE_CONFIG.voice;
 }
 
-const SPEED_KEY = "openteam.live.speed";
+export function setLiveVoice(voice: string) {
+  if (!isLiveVoice(voice)) return;
+  try {
+    localStorage.setItem(VOICE_KEY, voice);
+  } catch {}
+}
 
-/** How fast the voice talks on this device (1 is normal). */
+/** The pace Live calls keep on this device (1 is normal). */
 export function liveSpeed(): number {
   try {
     const saved = Number(localStorage.getItem(SPEED_KEY));
@@ -118,54 +122,7 @@ export function setLiveSpeed(speed: number) {
   try {
     localStorage.setItem(SPEED_KEY, String(speed));
   } catch {}
-  prefetched = null;
 }
-
-export function setLiveVoice(voice: string) {
-  if (!isLiveVoice(voice)) return;
-  try {
-    localStorage.setItem(VOICE_KEY, voice);
-  } catch {}
-  // A warmed-up call has its voice fixed in it.
-  prefetched = null;
-}
-
-const mintSession = (botId: string, signal?: AbortSignal) =>
-  api.startLiveSession(
-    botId,
-    {
-      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      voice: liveVoice(),
-      speed: liveSpeed(),
-      lastCallEndedAt: lastCallEndedAt(botId),
-    },
-    signal
-  );
-
-/** Warm up a call with this bot (hover or focus on the call button). */
-export function prefetchLiveCall(botId: string) {
-  const voice = liveVoice();
-  if (
-    call ||
-    (prefetched?.botId === botId &&
-      prefetched.voice === voice &&
-      Date.now() - prefetched.at < PREFETCH_TTL_MS)
-  )
-    return;
-  const session = mintSession(botId);
-  session.catch(() => {
-    if (prefetched?.session === session) prefetched = null;
-  });
-  prefetched = { botId, voice, at: Date.now(), session };
-}
-
-const takeSession = (botId: string, signal: AbortSignal) => {
-  const warm = prefetched;
-  prefetched = null;
-  if (warm?.botId === botId && warm.voice === liveVoice() && Date.now() - warm.at < PREFETCH_TTL_MS)
-    return warm.session.catch(() => mintSession(botId, signal));
-  return mintSession(botId, signal);
-};
 
 const sequenceAfter = (a: string, b: string) => {
   try {
@@ -175,10 +132,32 @@ const sequenceAfter = (a: string, b: string) => {
   }
 };
 
+/** Resolves once the peer has its ICE candidates (or after `ms`, sending what it has). */
+const iceGathered = (peer: RTCPeerConnection, ms: number) =>
+  new Promise<void>((resolve) => {
+    if (peer.iceGatheringState === "complete") return resolve();
+    const done = () => {
+      if (peer.iceGatheringState !== "complete") return;
+      peer.removeEventListener("icegatheringstatechange", done);
+      resolve();
+    };
+    peer.addEventListener("icegatheringstatechange", done);
+    setTimeout(resolve, ms);
+  });
+
+const timeout = <T>(promise: Promise<T>, ms: number, message: string) =>
+  Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(message)), ms))]);
+
 const teardown = (current: Call) => {
   current.abort.abort();
   if (current.poll) clearInterval(current.poll);
   if (current.speakingTimer) clearInterval(current.speakingTimer);
+  const release = () => {
+    current.stream?.getTracks().forEach((track) => track.stop());
+    current.peer?.close();
+    if (current.player) current.player.srcObject = null;
+    void current.meter?.close().catch(() => {});
+  };
   if (current.session) {
     // The call ends once what it handed off has been posted: anything the bot posts after that is news next call.
     void current.session.close().finally(() => {
@@ -187,8 +166,11 @@ const teardown = (current: Call) => {
       } catch {}
     });
     recordCall(current.session, current.bot);
-  }
-  void current.audio?.close();
+    // session.close() tells the voice first; the connection goes once it has finalized.
+    setTimeout(release, 1200);
+    current.stream?.getTracks().forEach((track) => (track.enabled = false));
+    current.player?.pause();
+  } else release();
 };
 
 // What was only said on the call (preferences, plans, answers) would be gone when the call ends, so the transcript
@@ -228,18 +210,41 @@ export function dismissLiveCallError() {
 }
 
 export function setLiveCallMuted(muted: boolean) {
-  if (call?.audio) call.audio.muted = muted;
+  call?.stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
   set({ muted });
 }
 
+const closedMessage = (reason: string) =>
+  reason === "expired"
+    ? "The call reached its time limit."
+    : reason === "content"
+      ? "The call was stopped by a safety filter."
+      : "The call dropped.";
+
+/** Measures the assistant's audio for the voice indicator and the goodbye hang-up. */
+function meter(stream: MediaStream): { context: AudioContext; level: () => number } {
+  const context = new AudioContext();
+  const analyser = context.createAnalyser();
+  analyser.fftSize = 1024;
+  context.createMediaStreamSource(stream).connect(analyser);
+  const samples = new Float32Array(analyser.fftSize);
+  return {
+    context,
+    level: () => {
+      analyser.getFloatTimeDomainData(samples);
+      let sum = 0;
+      for (const v of samples) sum += v * v;
+      return Math.sqrt(sum / samples.length);
+    },
+  };
+}
+
 /**
- * Start a Live call with a bot: the server mints a short-lived realtime secret with the bot's identity and recent
- * chat; the voice talks to OpenAI directly; anything that needs doing is posted into the bot's chat for its agent,
- * and what the agent posts back is spoken at the next quiet moment.
+ * Start a Live call with a bot: a WebRTC connection straight to the full-duplex voice (the server only exchanges the
+ * offer, fixing the bot's identity and recent chat into the session). Anything that needs doing is posted into the
+ * bot's chat for its agent, and what the agent posts back is told to the caller.
  */
-export async function startLiveCall(
-  bot: Pick<BotView, "id" | "name" | "dmChannelId" | "conversationId">
-) {
+export async function startLiveCall(bot: Pick<BotView, "id" | "name" | "dmChannelId" | "conversationId">) {
   if (call) endLiveCall();
   const current: Call = { id: ++nextId, abort: new AbortController(), bot };
   call = current;
@@ -247,13 +252,13 @@ export async function startLiveCall(
   listeners.forEach((listener) => listener());
   const alive = () => call?.id === current.id;
   try {
-    const [{ stream }, minted, recent] = await Promise.all([
+    const [{ stream }, recent] = await Promise.all([
       openMicrophone({ signal: current.abort.signal }).catch((error) => {
         throw new Error(microphoneErrorMessage(error));
       }),
-      takeSession(bot.id, current.abort.signal),
       api.channelHistory(bot.dmChannelId, { limit: 20, signal: current.abort.signal }),
     ]);
+    current.stream = stream;
     if (!alive()) {
       stream.getTracks().forEach((track) => track.stop());
       return;
@@ -266,63 +271,78 @@ export async function startLiveCall(
     const sentByCall = new Set<string>();
     const feed = new LiveChatFeed((m) => !!m.clientId && sentByCall.has(m.clientId));
 
-    const socket = new WebSocket(
-      `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(minted.model)}`,
-      ["realtime", `openai-insecure-api-key.${minted.clientSecret}`]
+    const peer = new RTCPeerConnection();
+    current.peer = peer;
+    for (const track of stream.getAudioTracks()) peer.addTrack(track, stream);
+    // Events ride a data channel next to the audio; it must exist before the offer.
+    const events = peer.createDataChannel("oai-events");
+    const player = new Audio();
+    player.autoplay = true;
+    current.player = player;
+    let level = () => 0;
+    peer.addEventListener("track", (event) => {
+      const remote = event.streams[0] ?? new MediaStream([event.track]);
+      player.srcObject = remote;
+      void player.play().catch(() => {});
+      const measured = meter(remote);
+      current.meter = measured.context;
+      level = measured.level;
+    });
+    await peer.setLocalDescription(await peer.createOffer());
+    await iceGathered(peer, ICE_GATHER_MS);
+    if (!alive()) return;
+    const speed = liveSpeed();
+    const started = await api.startLiveSession(
+      bot.id,
+      {
+        sdp: peer.localDescription!.sdp,
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        voice: liveVoice(),
+        speed,
+        lastCallEndedAt: lastCallEndedAt(bot.id),
+      },
+      current.abort.signal
     );
-    current.socket = socket;
-    const audio = new LiveAudio(stream, (chunk) => current.session?.appendAudio(chunk));
-    current.audio = audio;
+    if (!alive()) return;
+
     const session = new LiveSession(
-      socket,
+      events as unknown as LiveSocket,
+      liveProtocol(started.provider),
       {
         delegate: async (request) => {
           const clientId = crypto.randomUUID();
           sentByCall.add(clientId);
-          await api.sendMessage(minted.conversationId, request, [], undefined, { clientId });
+          await api.sendMessage(started.conversationId, request, [], undefined, { clientId });
         },
-        search: (query) =>
-          searchChat(query, {
-            channelId: bot.dmChannelId,
-            botName: bot.name,
-            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-            deps: {
-              search: async (q) => (await api.search(q, "messages", current.abort.signal)).results,
-              message: async (id) => {
-                const context = await api.messageContext(id, { before: 0, after: 0 }, current.abort.signal);
-                return context.messages.find((m) => m.id === context.targetMessageId) ?? null;
-              },
-              recent: async () =>
-                (await api.channelHistory(bot.dmChannelId, { limit: 300, signal: current.abort.signal }))
-                  .messages,
-            },
-          }),
         heard: (lines) => {
           if (alive()) set({ transcript: lines });
         },
-        playAudio: (base64, itemId) => audio.play(base64, itemId),
-        stopAudio: () => audio.stop(),
-        playedMs: (itemId) => audio.playedMs(itemId),
+        speaking: () => level() > SPEAKING_LEVEL,
         // "Talk faster" on the call sticks, like picking it in settings.
         speed: (value) => setLiveSpeed(value),
         ended: () => {
           if (alive()) endLiveCall();
         },
+        closed: (reason) => {
+          if (alive()) endLiveCall(reason === "close_requested" ? null : closedMessage(reason));
+        },
         error: (message) => console.warn("[live]", message),
       },
-      { greeting: LIVE_GREETING, speed: liveSpeed() }
+      { greeting: LIVE_GREETING, speed, botName: bot.name }
     );
     current.session = session;
-    socket.addEventListener("close", () => {
-      if (alive()) endLiveCall(state.status === "live" ? null : "The call couldn't connect.");
+    peer.addEventListener("connectionstatechange", () => {
+      if (alive() && (peer.connectionState === "failed" || peer.connectionState === "closed"))
+        endLiveCall(state.status === "live" ? closedMessage("connection_lost") : "The call couldn't connect.");
     });
-    // The audio graph comes up while the socket handshakes; audio sent before it opens is dropped.
-    await Promise.all([session.opened, audio.start()]);
+    await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
+    await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't connect.");
     if (!alive()) return;
     set({ status: "live", startedAt: Date.now() });
 
     current.speakingTimer = setInterval(() => {
-      if (alive() && state.speaking !== audio.speaking) set({ speaking: audio.speaking });
+      const speaking = session.speaking();
+      if (alive() && state.speaking !== speaking) set({ speaking });
     }, 150);
 
     let polling = false;

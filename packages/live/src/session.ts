@@ -1,16 +1,26 @@
 /**
- * The client side of a Live call: one realtime socket, tool calls, barge-in truncation, and agent updates pushed into
- * the conversation at the next quiet moment. Transport-agnostic (browser WebSocket or Bun's), audio-agnostic (the host
- * captures and plays PCM16 24 kHz), so the desktop app and the eval driver run the same loop.
+ * The client side of a Live call. The voice model is full duplex: it decides when to talk, waits through pauses, takes
+ * backchannels and stops for interruptions on its own, so this loop only does what the model can't:
+ *
+ * - keeps the transcript (both sides arrive as fragments with no turn boundaries),
+ * - turns the voice's delegations into requests for the bot's agent, held for a quiet moment so a correction said
+ *   right after the readback travels with the request,
+ * - pushes what the agent posts back into the call (spoken results, silent context),
+ * - hangs up after a goodbye and keeps a pace the caller asked for.
+ *
+ * Transport-agnostic: a WebRTC data channel (the desktop app; audio on the media track) or a primary WebSocket (the eval
+ * driver; PCM16 24 kHz in events), with the protocol (OpenAI Live or ChatGPT voice) passed in.
  */
-import { LIVE_SPEEDS, LIVE_TOOL_NAMES, nextLiveSpeed } from "./config";
+import { LIVE_SPEEDS, livePace, nextLiveSpeed } from "./config";
 import type { LiveTranscriptLine } from "./messages";
+import type { LiveEvent, LiveProtocol } from "./protocol";
 
-/** The subset of WebSocket the session needs. */
+/** The subset of WebSocket / RTCDataChannel the session needs. */
 export interface LiveSocket {
-  readyState: number;
+  /** 1 or "open" when open (WebSocket and RTCDataChannel). */
+  readonly readyState: number | string;
   send(data: string): void;
-  close(code?: number, reason?: string): void;
+  close(): void;
   addEventListener(type: "open" | "close" | "error", listener: () => void): void;
   addEventListener(type: "message", listener: (event: { data: unknown }) => void): void;
 }
@@ -18,19 +28,17 @@ export interface LiveSocket {
 export interface LiveHost {
   /** Hand a request to the bot's agent (post it into the bot's chat). Resolves when accepted. */
   delegate(request: string): Promise<void>;
-  /** Search the bot's chat history (search_chat). Resolves to the text the voice reads. */
-  search?(query: string): Promise<string>;
-  /** Assistant audio to play (base64 PCM16 24 kHz). */
-  playAudio?(base64: string, itemId: string): void;
-  /** The caller talked over the assistant: stop playback now. */
-  stopAudio?(): void;
-  /** Milliseconds of `itemId` actually played so far. Defaults to a modeled real-time playhead. */
-  playedMs?(itemId: string): number;
-  /** The caller had the voice change its speaking speed (set_speed), to keep for later calls. */
+  /** Assistant audio to play, on a WebSocket transport (base64 PCM16 24 kHz). */
+  playAudio?(base64: string): void;
+  /** Whether the assistant is audible now (WebRTC hosts measure the media track; otherwise modeled from audio events). */
+  speaking?(): boolean;
+  /** The caller asked for a different pace, to keep for later calls. */
   speed?(value: number): void;
-  /** The assistant ended the call (end_call tool). */
+  /** The call should hang up: the caller and the voice said goodbye. */
   ended?(): void;
-  /** The call's transcript changed (a caller turn was transcribed or an assistant turn finished). */
+  /** The session closed from the far end (expired, dropped, a safety stop). */
+  closed?(reason: string): void;
+  /** The call's transcript changed. */
   heard?(lines: LiveTranscriptLine[]): void;
   /** Every wire event, for transcripts and evals. Audio appends are not tapped. */
   frame?(direction: "in" | "out", event: any): void;
@@ -38,529 +46,345 @@ export interface LiveHost {
 }
 
 export type LiveSessionOptions = {
-  /** Sent once the socket opens, when the session wasn't fully configured by the client secret. */
-  session?: unknown;
-  /** A cue for an opening line once connected (the greeting), read with the session instructions. Omit to wait for the caller. */
+  /** Primary WebSocket only: the `session.start` config, sent once the socket opens. WebRTC sessions start over HTTP. */
+  start?: unknown;
+  /** A cue for an opening line once the session starts (the greeting). Omit to wait for the caller. */
   greeting?: string;
   /**
-   * How long handoffs wait for a quiet moment (caller and assistant both silent) before going to the agent, so a
-   * correction or cancel said right after the readback travels with the request instead of chasing it. 0 sends at once.
+   * How long a handoff waits for a quiet moment (no caller words, no new delegation) before going to the agent, so a
+   * correction or cancel said right after the readback travels with the request. 0 sends at once.
    */
   holdMs?: number;
-  /** The speaking speed the session was minted with, for set_speed to step from. Default 1. */
+  /** The pace the session started with (1 is normal), for "talk faster" to step from. */
   speed?: number;
+  /** The bot's name, for the exchange quoted in handoffs. */
+  botName?: string;
   now?: () => number;
 };
 
-type PlayItem = { startMs: number; audioMs: number };
+type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
 
-const SAMPLE_RATE = 24_000;
-const AUTO_RESPONSE_WAIT_MS = 1500;
-// The caller gets about two seconds after the readback to correct it before the work goes out.
 export const DEFAULT_HOLD_MS = 2000;
-/** After this long, a held handoff goes as soon as the current turn is answered, without waiting for a quiet beat. */
+/** After this long, a held handoff goes as soon as the caller pauses, even mid-conversation. */
 const MAX_HOLD_MS = 10_000;
-/** When the voice keeps listening through an unfinished sentence and the caller doesn't go on, it answers after this. */
-export const KEEP_LISTENING_MS = 1500;
-const CALLER_WORDS_TURNS = 3;
-/** Starts the speech-to-text note added after each caller turn (the instructions refer to it). */
-export const HEARD_PREFIX = "Speech-to-text of the caller's last turn:";
-/** Starts the caller's-words note appended to a handoff (for the agent; the chat can hide it). */
+/** The caller counts as mid-sentence for this long after their last transcribed words. */
+const CALLER_PAUSE_MS = 700;
+/** A goodbye hangs up once the voice has been quiet this long. */
+const GOODBYE_QUIET_MS = 1200;
+/** A caller line is settled (checked for a pace request) once no words have arrived for this long. */
+const SETTLED_MS = 1200;
+const TICK_MS = 100;
+const REQUEST_MAX = 900;
+const EXCHANGE_LINES = 8;
+const EXCHANGE_MAX = 1600;
+
+/** Starts the call note appended to a handoff (for the agent; the chat hides it, see withoutCallerWords). */
+export const CALL_NOTE_PREFIX = "(From the live call";
+/** Starts the note the half-duplex Live appended to handoffs; still hidden in older chats. */
 export const CALLER_WORDS_PREFIX = "(The caller's own words, from speech-to-text";
 
 /** A handoff as the caller should see it in the chat: without the note meant for the agent. */
 export const withoutCallerWords = (text: string) => {
-  const at = text.indexOf(`\n\n${CALLER_WORDS_PREFIX}`);
-  return at >= 0 ? text.slice(0, at) : text;
+  const at = [CALL_NOTE_PREFIX, CALLER_WORDS_PREFIX]
+    .map((prefix) => text.indexOf(`\n\n${prefix}`))
+    .filter((i) => i >= 0)
+    .sort((a, b) => a - b)[0];
+  return at === undefined ? text : text.slice(0, at);
 };
-const CALLER_WORDS_MAX = 600;
 
-type Listening = "unfinished" | "away";
+const words = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
+const tidy = (text: string) => text.replace(/\s+/g, " ").trim();
+
+const CALLER_BYE =
+  /\b(bye|goodbye|good night|talk (to you )?(later|soon|tomorrow)|see (you|ya)|hang up|that'?s (all|it) for (now|today)|that'?s all|got(ta| to) go)\b/i;
+const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
+/** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
+const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
+const FASTER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(faster|quicker)\b|\bspeed (it )?up\b|\bpick up the pace\b/i;
+const SLOWER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(slower|more slowly)\b|\bslow (it )?down\b/i;
+const NORMAL = /\b(normal|regular|usual) (speed|pace)\b/i;
 
 export class LiveSession {
-  private responseActive = false;
-  private callerSpeaking = false;
-  private awaitingAutoResponseUntil = 0;
-  private pendingUpdates: string[] = [];
-  private pendingToolOutputs = false;
-  private responseSpoke = false;
-  private held: { request: string; at: number }[] = [];
-  private holdTimer: ReturnType<typeof setInterval> | null = null;
-  private quietSince = 0;
-  /** The caller has spoken since the last handoff was held. */
-  private callerTurnSinceHold = false;
-  private responseDelegated = false;
-  /** A tool result (a search) arrived during a response that may have spoken already: answer it after this one. */
-  private answerAfterResponse = false;
-  /** A speed change waiting for the current response to finish (the server only takes it between turns). */
-  private pendingSpeed: number | null = null;
-  private speed: number;
-  /** The caller moved on: a turn after the hold was answered without another handoff. */
-  private movedOn = false;
-  /** The current response chose to keep listening, and why. */
-  private responseListened: Listening | null = null;
-  /** Waiting silently for the caller: to finish a sentence, or to come back after "hold on" or a side conversation. */
-  private listening: Listening | null = null;
-  private listenUntil = 0;
-  private listenTimer: ReturnType<typeof setInterval> | null = null;
-  /** The voice was already prompted to answer an unfinished turn; it shouldn't wait on it again. */
-  private nudged = false;
-  /** The last caller line already attached to a handoff. */
-  private wordsSentThrough = -1;
-  /** What was said, keyed by conversation item so lines sort in conversation order. */
-  private said = new Map<string, LiveTranscriptLine & { seq: number }>();
-  private itemSeq = new Map<string, number>();
-  private items = new Map<string, PlayItem>();
-  private order: string[] = [];
+  private lines: Line[] = [];
+  private lastCallerAt = 0;
+  private lastAssistantAt = 0;
+  private held: { id: string; at: number; text?: string }[] = [];
+  /** Lines before this index were already quoted in a handoff. */
+  private quotedThrough = 0;
+  /** Delegations handed to the agent whose result hasn't come back. */
+  private awaiting: string[] = [];
+  private timer: ReturnType<typeof setInterval> | null = null;
   private playEnd = 0;
+  private speed: number;
+  private started = false;
+  private closing = false;
   private closed = false;
   private readonly now: () => number;
+  private onStarted: () => void = () => {};
   readonly opened: Promise<void>;
 
   constructor(
     private socket: LiveSocket,
+    private protocol: LiveProtocol,
     private host: LiveHost,
     private options: LiveSessionOptions = {}
   ) {
     this.now = options.now ?? (() => performance.now());
     this.speed = options.speed ?? 1;
-    this.quietSince = this.now();
+    let resolveOpened!: () => void;
+    let rejectOpened!: (error: Error) => void;
     this.opened = new Promise((resolve, reject) => {
-      const onOpen = () => {
-        if (options.session) this.send({ type: "session.update", session: options.session });
-        // A cue in the conversation, not response instructions: those would replace the session's (who the bot is,
-        // the chat, what landed since the last call) for the greeting.
-        if (options.greeting) {
-          this.note(options.greeting);
-          this.send({ type: "response.create" });
-        }
-        resolve();
-      };
-      if (socket.readyState === 1) onOpen();
-      else socket.addEventListener("open", onOpen);
-      socket.addEventListener("error", () => reject(new Error("realtime socket error")));
+      resolveOpened = resolve;
+      rejectOpened = reject;
     });
+    // A call that never started is reported through `opened` to whoever awaits it, not as an unhandled rejection.
+    this.opened.catch(() => {});
+    this.onStarted = () => {
+      resolveOpened();
+      if (options.greeting) this.send(protocol.instruct(options.greeting));
+    };
+    const onOpen = () => {
+      if (options.start) this.send([{ type: "session.start", session: options.start }]);
+    };
+    if (this.isOpen()) onOpen();
+    else socket.addEventListener("open", onOpen);
+    socket.addEventListener("error", () => rejectOpened(new Error("Live connection error")));
     socket.addEventListener("message", (event) => {
+      let message: unknown;
       try {
-        this.onEvent(JSON.parse(String(event.data)));
+        message = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      this.host.frame?.("in", message);
+      try {
+        for (const e of protocol.parse(message)) this.onEvent(e);
       } catch (error) {
         this.host.error?.(`event: ${(error as Error).message}`);
       }
     });
     socket.addEventListener("close", () => {
+      if (!this.started) rejectOpened(new Error("Live connection closed before the session started"));
+      this.stopTimer();
+      if (!this.closed && !this.closing) this.host.closed?.("connection_lost");
       this.closed = true;
     });
+    this.timer = setInterval(() => this.tick(), TICK_MS);
   }
 
-  /** Caller audio, base64 PCM16 24 kHz mono. */
+  /** Caller audio on a WebSocket transport, base64 PCM16 24 kHz mono. */
   appendAudio(base64: string) {
-    if (this.closed || this.socket.readyState !== 1) return;
-    this.socket.send(JSON.stringify({ type: "input_audio_buffer.append", audio: base64 }));
+    if (this.closed || !this.isOpen() || !this.started) return;
+    this.socket.send(JSON.stringify(this.protocol.audio(base64)));
   }
 
-  /** Something the agent did or said (a chat post, a teammate's reply relayed). Spoken at the next quiet moment. */
+  /** Something the agent did or said (a result, a teammate's reply relayed): the voice tells the caller. */
   deliver(text: string) {
-    this.pendingUpdates.push(text);
-    this.flush();
+    if (this.closed) return;
+    // A single outstanding handoff is what this answers; with several, it's general context the voice matches up.
+    const delegation = this.awaiting.length === 1 ? this.awaiting[0]! : null;
+    if (delegation) this.awaiting = [];
+    this.send(this.protocol.speak(text, delegation));
   }
 
   /** Context the voice should know without saying anything now (what the caller typed, replies they can read). */
   note(text: string) {
     if (this.closed) return;
-    this.send({
-      type: "conversation.item.create",
-      item: { type: "message", role: "system", content: [{ type: "input_text", text }] },
-    });
+    this.send(this.protocol.think(text, null));
   }
 
-  /** The call so far, caller and assistant lines in conversation order (for the notes posted after the call). */
+  /** The call so far, caller and assistant lines in order (for the call bar and the notes posted after the call). */
   transcript(): LiveTranscriptLine[] {
-    return [...this.said.values()]
-      .sort((a, b) => a.seq - b.seq)
-      .map(({ who, text }) => ({ who, text }));
+    return this.lines.map(({ who, text }) => ({ who, text: tidy(text) })).filter((l) => l.text);
   }
 
-  private sequence(itemId: string) {
-    let seq = this.itemSeq.get(itemId);
-    if (seq === undefined) this.itemSeq.set(itemId, (seq = this.itemSeq.size));
-    return seq;
-  }
-
-  /** Whether the assistant's audio is still playing (modeled unless the host reports playback). */
+  /** Whether the assistant is audible (the host's measurement, else modeled from WebSocket audio). */
   speaking(): boolean {
-    return this.now() < this.playEnd;
+    return this.host.speaking ? this.host.speaking() : this.now() < this.playEnd;
   }
 
   /** Hang up. Resolves once any held handoffs have gone to the agent (hanging up never drops work asked for). */
   close(): Promise<void> {
     const released = this.releaseHeld();
-    this.stopListening(false);
+    this.stopTimer();
+    if (!this.closed && !this.closing) {
+      this.closing = true;
+      this.send([this.protocol.close()]);
+      // Give the far end a moment to finalize (session.closed) before dropping the connection.
+      setTimeout(() => this.drop(), 1000);
+    }
+    return released;
+  }
+
+  private drop() {
     this.closed = true;
     try {
       this.socket.close();
     } catch {}
-    return released;
   }
 
-  private send(event: Record<string, unknown>) {
-    if (this.closed || this.socket.readyState !== 1) return;
-    this.host.frame?.("out", event);
-    this.socket.send(JSON.stringify(event));
+  private isOpen() {
+    return this.socket.readyState === 1 || this.socket.readyState === "open";
   }
 
-  private played(itemId: string): number {
-    if (this.host.playedMs) return this.host.playedMs(itemId);
-    const item = this.items.get(itemId);
-    if (!item) return 0;
-    return Math.max(0, Math.min(item.audioMs, this.now() - item.startMs));
+  private send(events: object[]) {
+    if (this.closed || !this.isOpen()) return;
+    for (const event of events) {
+      this.host.frame?.("out", event);
+      this.socket.send(JSON.stringify(event));
+    }
   }
 
-  private onEvent(event: any) {
-    this.host.frame?.("in", event);
+  private onEvent(event: LiveEvent) {
     switch (event.type) {
-      case "conversation.item.added":
-      case "conversation.item.created":
-        if (event.item?.id) this.sequence(event.item.id);
+      case "started":
+        if (this.started) return;
+        this.started = true;
+        this.onStarted();
         return;
-      case "conversation.item.input_audio_transcription.completed":
-        if (event.item_id && event.transcript?.trim()) {
-          const text = event.transcript.trim();
-          this.said.set(event.item_id, { who: "caller", text, seq: this.sequence(event.item_id) });
-          this.host.heard?.(this.transcript());
-          // The transcription model is the steadier reader of codes and numbers; the voice can check what it heard
-          // against it from here on.
-          this.note(`${HEARD_PREFIX} "${text}"`);
-        }
+      case "transcript":
+        this.heard(event.who, event.delta);
         return;
-      case "response.output_audio_transcript.done":
-      case "response.audio_transcript.done":
-        if (event.item_id && event.transcript?.trim()) {
-          this.said.set(event.item_id, {
-            who: "assistant",
-            text: event.transcript.trim(),
-            seq: this.sequence(event.item_id),
-          });
-          this.host.heard?.(this.transcript());
-        }
-        return;
-      case "input_audio_buffer.speech_started":
-        this.callerSpeaking = true;
-        this.nudged = false;
-        this.stopListening(false);
-        this.bargeIn();
-        return;
-      case "input_audio_buffer.speech_stopped":
-        this.callerSpeaking = false;
-        this.quietSince = this.now();
-        if (this.held.length) this.callerTurnSinceHold = true;
-        this.awaitingAutoResponseUntil = this.now() + AUTO_RESPONSE_WAIT_MS;
-        setTimeout(() => this.flush(), AUTO_RESPONSE_WAIT_MS + 10);
-        return;
-      case "response.created":
-        this.responseActive = true;
-        this.responseSpoke = false;
-        this.responseDelegated = false;
-        this.responseListened = null;
-        this.awaitingAutoResponseUntil = 0;
-        return;
-      case "response.output_audio.delta":
-      case "response.audio.delta": {
-        const id = event.item_id as string;
-        const ms = (Math.floor(((event.delta?.length ?? 0) * 3) / 4) / 2 / SAMPLE_RATE) * 1000;
-        let item = this.items.get(id);
-        if (!item) {
-          item = { startMs: Math.max(this.now(), this.playEnd), audioMs: 0 };
-          this.items.set(id, item);
-          this.order.push(id);
-          if (this.order.length > 50) this.items.delete(this.order.shift()!);
-        }
-        item.audioMs += ms;
-        this.responseSpoke = true;
-        this.playEnd = Math.max(this.playEnd, item.startMs + item.audioMs);
-        this.host.playAudio?.(event.delta, id);
+      case "audio": {
+        const ms = (Math.floor((event.base64.length * 3) / 4) / 2 / 24_000) * 1000;
+        this.playEnd = Math.max(this.now(), this.playEnd) + ms;
+        this.lastAssistantAt = this.now();
+        this.host.playAudio?.(event.base64);
         return;
       }
-      case "response.output_item.done": {
-        const item = event.item;
-        if (item?.type === "function_call")
-          this.toolCall(item.name, item.call_id, item.arguments ?? "{}");
+      case "delegation":
+        this.held.push({ id: event.id, at: this.now(), text: event.text });
+        if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
-      }
-      case "response.done":
-        this.responseActive = false;
-        this.quietSince = Math.max(this.now(), this.playEnd);
-        if (this.responseListened && !this.responseSpoke) {
-          // Nothing was answered, so this turn neither moves on from held work nor makes room for updates. If the
-          // caller already went on, their new turn gets its own answer.
-          const cancelled = (event.response?.status ?? "completed") === "cancelled";
-          if (!this.callerSpeaking && !cancelled) this.startListening(this.responseListened);
-          return;
-        }
-        if (
-          this.held.length &&
-          this.callerTurnSinceHold &&
-          !this.responseDelegated &&
-          (event.response?.status ?? "completed") === "completed"
-        )
-          this.movedOn = true;
-        if (this.pendingSpeed !== null) this.applySpeed();
-        if (this.answerAfterResponse) {
-          this.answerAfterResponse = false;
-          this.pendingToolOutputs = false;
-          if (!this.callerSpeaking && (event.response?.status ?? "completed") !== "cancelled") {
-            this.send({ type: "response.create" });
-            return;
-          }
-        }
-        if (this.pendingToolOutputs) {
-          this.pendingToolOutputs = false;
-          // A response that already spoke its acknowledgement needs no second turn just to answer the tool.
-          if (!this.responseSpoke) {
-            this.send({ type: "response.create" });
-            return;
-          }
-        }
-        this.flush();
+      case "closed":
+        this.stopTimer();
+        if (!this.closing) this.host.closed?.(event.reason);
+        this.closed = true;
         return;
       case "error":
-        // Cancelling a response that already finished is routine during barge-in.
-        if (event.error?.code !== "response_cancel_not_active")
-          this.host.error?.(JSON.stringify(event.error ?? event).slice(0, 300));
+        this.host.error?.(`${event.code ? `${event.code}: ` : ""}${event.message}`.slice(0, 300));
         return;
     }
   }
 
-  /** The caller started talking over the assistant: cut playback and tell the server what was actually heard. */
-  private bargeIn() {
-    if (!this.speaking()) return;
-    const current = [...this.order].reverse().find((id) => {
-      const item = this.items.get(id)!;
-      return this.now() < item.startMs + item.audioMs;
-    });
-    this.host.stopAudio?.();
-    if (current) {
-      const audio_end_ms = Math.round(this.played(current));
-      this.send({
-        type: "conversation.item.truncate",
-        item_id: current,
-        content_index: 0,
-        audio_end_ms,
-      });
-      const item = this.items.get(current)!;
-      item.audioMs = audio_end_ms;
-    }
-    this.playEnd = this.now();
-  }
-
-  private applySpeed() {
-    this.send({
-      type: "session.update",
-      session: { type: "realtime", audio: { output: { speed: this.pendingSpeed } } },
-    });
-    this.pendingSpeed = null;
-  }
-
-  private toolCall(name: string, callId: string, rawArgs: string) {
-    let args: Record<string, unknown> = {};
-    try {
-      args = JSON.parse(rawArgs || "{}");
-    } catch {}
-    if (name === LIVE_TOOL_NAMES.endCall) {
-      this.send({
-        type: "conversation.item.create",
-        item: { type: "function_call_output", call_id: callId, output: "Call ended." },
-      });
-      // Let the goodbye finish playing before hanging up.
-      const wait = Math.max(0, this.playEnd - this.now()) + 300;
-      setTimeout(() => this.host.ended?.(), wait);
-      return;
-    }
-    if (name === LIVE_TOOL_NAMES.keepListening) {
-      // An update with nothing new needs no answer at all; nothing to wait for either.
-      if (args.why === "nothing_new") {
-        this.send({
-          type: "conversation.item.create",
-          item: { type: "function_call_output", call_id: callId, output: "OK." },
-        });
-        return;
-      }
-      const why: Listening = args.why === "away" ? "away" : "unfinished";
-      // Prompted once already and still waiting on the same unfinished turn: the caller is waiting, so answer.
-      const answer = why === "unfinished" && this.nudged;
-      this.send({
-        type: "conversation.item.create",
-        item: {
-          type: "function_call_output",
-          call_id: callId,
-          output: answer
-            ? "The caller has stopped talking and is waiting for you. Answer them now."
-            : "Listening.",
-        },
-      });
-      if (answer) this.pendingToolOutputs = true;
-      else this.responseListened = why;
-      return;
-    }
-    if (name === LIVE_TOOL_NAMES.setSpeed) {
-      const change = args.change === "slower" || args.change === "normal" ? args.change : "faster";
-      const speed = nextLiveSpeed(this.speed, change);
-      const label = LIVE_SPEEDS.find((s) => s.value === speed)?.label.toLowerCase() ?? `${speed}x`;
-      const output =
-        speed === this.speed
-          ? `Already at ${change === "normal" ? "normal speed" : `the ${label} speed`}; nothing changed. Tell the caller in a few words.`
-          : `Speaking speed set to ${label} for the rest of this call and later calls. Confirm it in a few words.`;
-      this.send({ type: "conversation.item.create", item: { type: "function_call_output", call_id: callId, output } });
-      if (speed !== this.speed) {
-        this.speed = speed;
-        this.pendingSpeed = speed;
-        this.host.speed?.(speed);
-      }
-      // The confirmation is its own turn, spoken at the new speed.
-      if (this.responseActive) this.answerAfterResponse = true;
-      else {
-        if (this.pendingSpeed !== null) this.applySpeed();
-        if (!this.callerSpeaking) this.send({ type: "response.create" });
-      }
-      return;
-    }
-    if (name === LIVE_TOOL_NAMES.searchChat) {
-      const query = String(args.query ?? "").trim();
-      const search = this.host.search
-        ? this.host.search(query)
-        : Promise.resolve("Search isn't available on this call. Delegate the question instead.");
-      search
-        .catch((error) => `Search failed (${(error as Error).message}). Delegate the question instead.`)
-        .then((output) => {
-          if (this.closed) return;
-          this.send({
-            type: "conversation.item.create",
-            item: { type: "function_call_output", call_id: callId, output },
-          });
-          // The results always need their own answer, even if this response already said something. If the caller
-          // is talking, their turn's response will see them.
-          if (this.responseActive) this.answerAfterResponse = true;
-          else if (!this.callerSpeaking) this.send({ type: "response.create" });
-        });
-      return;
-    }
-    if (name === LIVE_TOOL_NAMES.delegate) {
-      const request = String(args.request ?? "").trim();
-      // Answer the tool at once so the voice can acknowledge without waiting on the post; a failed post comes back
-      // as an agent update.
-      this.send({
-        type: "conversation.item.create",
-        item: {
-          type: "function_call_output",
-          call_id: callId,
-          output: request
-            ? "Handed off. The result will arrive as a system message; don't say it's done before then."
-            : "Nothing was handed off: the request was empty.",
-        },
-      });
-      this.pendingToolOutputs = true;
-      this.responseDelegated = true;
-      if (request) {
-        // A separate task means nothing held was corrected by this turn: it can go now. A change (or an unlabeled
-        // request) joins the held batch so it travels with what it corrects.
-        if (args.kind === "new") this.releaseHeld();
-        this.hold(request);
-      }
-      return;
-    }
-    this.send({
-      type: "conversation.item.create",
-      item: { type: "function_call_output", call_id: callId, output: `Unknown tool ${name}.` },
-    });
-    this.pendingToolOutputs = true;
-  }
-
-  /** Queue a handoff until the next quiet moment; requests said in the same breath go out as one message. */
-  private hold(request: string) {
-    this.held.push({ request, at: this.now() });
-    this.callerTurnSinceHold = false;
-    this.movedOn = false;
-    const holdMs = this.options.holdMs ?? DEFAULT_HOLD_MS;
-    if (holdMs <= 0) return this.releaseHeld();
-    this.holdTimer ??= setInterval(() => this.releaseWhenQuiet(), 50);
-  }
-
-  private releaseWhenQuiet() {
-    if (!this.held.length || this.closed) return;
+  private heard(who: Line["who"], delta: string) {
     const now = this.now();
-    const holdMs = this.options.holdMs ?? DEFAULT_HOLD_MS;
-    // Whatever the caller just said has been answered, including any correction it handed off.
-    const settled =
-      !this.callerSpeaking && !this.responseActive && now >= this.awaitingAutoResponseUntil;
-    const quiet = settled && now >= this.playEnd + holdMs && now >= this.quietSince + holdMs;
-    // A long back-and-forth with no quiet beat still lets the work go, but never mid-turn.
-    // Counted from the latest addition: a chain of corrections keeps the batch open while it's still changing.
-    const overdue = settled && now - this.held.at(-1)!.at >= MAX_HOLD_MS;
-    if (quiet || overdue || (settled && this.movedOn)) this.releaseHeld();
+    if (who === "caller") this.lastCallerAt = now;
+    else this.lastAssistantAt = now;
+    const last = this.lines.at(-1);
+    if (last?.who === who) {
+      last.text += delta;
+      last.lastAt = now;
+      last.checked = false;
+    } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now });
+    this.host.heard?.(this.transcript());
+  }
+
+  private tick() {
+    if (this.closed) return;
+    const now = this.now();
+    // Held handoffs go at the first quiet moment after the latest addition, or once they've waited long enough.
+    if (this.held.length) {
+      const holdMs = this.options.holdMs ?? DEFAULT_HOLD_MS;
+      const callerQuiet = now - this.lastCallerAt;
+      const quiet = callerQuiet >= holdMs && now - this.held.at(-1)!.at >= holdMs;
+      const overdue = now - this.held[0]!.at >= MAX_HOLD_MS && callerQuiet >= CALLER_PAUSE_MS;
+      if (quiet || overdue) void this.releaseHeld();
+    }
+    // A caller line that has settled: did they ask for another pace?
+    for (const line of this.lines) {
+      if (line.who !== "caller" || line.checked || now - line.lastAt < SETTLED_MS) continue;
+      line.checked = true;
+      this.checkPace(line.text);
+    }
+    if (this.saidGoodbye() && now - this.lastAssistantAt >= GOODBYE_QUIET_MS && !this.speaking()) {
+      this.stopTimer();
+      this.host.ended?.();
+    }
+  }
+
+  /** The caller said goodbye, the voice said it back, and nobody has said anything since. */
+  private saidGoodbye(): boolean {
+    const voice = this.lines.at(-1);
+    const caller = this.lines.at(-2);
+    if (voice?.who !== "assistant" || caller?.who !== "caller") return false;
+    const said = tidy(caller.text);
+    return (
+      CALLER_BYE.test(said) &&
+      words(said) <= 14 &&
+      !REQUEST_VERB.test(said) &&
+      VOICE_BYE.test(voice.text) &&
+      this.now() - this.lastCallerAt >= GOODBYE_QUIET_MS
+    );
+  }
+
+  private checkPace(text: string) {
+    const said = tidy(text);
+    if (words(said) > 16) return;
+    const change = NORMAL.test(said) ? "normal" : FASTER.test(said) ? "faster" : SLOWER.test(said) ? "slower" : null;
+    if (!change) return;
+    const next = nextLiveSpeed(this.speed, change);
+    if (next === this.speed) return;
+    this.speed = next;
+    this.host.speed?.(next);
+    const label = LIVE_SPEEDS.find((s) => s.value === next)?.label.toLowerCase() ?? `${next}x`;
+    this.send(
+      this.protocol.think(
+        `${livePace(next) ?? "The caller wants your normal pace again."} Keep this pace for the rest of the call (it's saved as "${label}" for later calls too).`,
+        null
+      )
+    );
   }
 
   private releaseHeld(): Promise<void> {
-    if (this.holdTimer) clearInterval(this.holdTimer);
-    this.holdTimer = null;
-    this.movedOn = false;
-    this.callerTurnSinceHold = false;
-    const batch = this.held.splice(0).map((h) => h.request);
+    const batch = this.held.splice(0);
     if (!batch.length) return Promise.resolve();
-    return this.host.delegate(batch.join("\n\n") + this.callerWords()).catch((error) => {
-      this.deliver(
-        `Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`
-      );
-    });
+    const request = this.request(batch);
+    this.awaiting.push(batch.at(-1)!.id);
+    return this.host
+      .delegate(request)
+      .then(() => {
+        if (!this.closed && !this.closing)
+          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update.", batch.at(-1)!.id));
+      })
+      .catch((error) => {
+        this.deliver(`Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`);
+      });
   }
 
   /**
-   * The caller's own recent words, from the separate input transcription, attached to a handoff. The voice model
-   * sometimes mishears a value the transcription got right ("fixture row scarecrow" became "rose-carrot"), and the
-   * agent can only catch that with a second reading.
+   * The request for the agent: the task as the voice stated it (when the protocol says it) or the caller's own words
+   * since the last handoff, plus the recent exchange so the agent knows what "that code" or "the second one" means.
    */
-  private callerWords(): string {
-    const lines = [...this.said.values()]
-      .filter((l) => l.who === "caller" && l.seq > this.wordsSentThrough)
-      .sort((a, b) => a.seq - b.seq)
-      .slice(-CALLER_WORDS_TURNS);
-    if (!lines.length) return "";
-    this.wordsSentThrough = lines.at(-1)!.seq;
-    let words = lines.map((l) => l.text).join(" ");
-    if (words.length > CALLER_WORDS_MAX) words = `…${words.slice(-CALLER_WORDS_MAX)}`;
-    return `\n\n${CALLER_WORDS_PREFIX}, which reads names and codes more reliably than the voice: "${words}" Where a value differs from the request above, go with the caller's words.)`;
+  private request(batch: { text?: string }[]): string {
+    const fresh = this.lines.slice(this.quotedThrough);
+    this.quotedThrough = this.lines.length;
+    const callerWords = tidy(
+      fresh
+        .filter((l) => l.who === "caller")
+        .slice(-4)
+        .map((l) => l.text)
+        .join(" ")
+    );
+    const stated = batch.map((h) => h.text?.trim()).filter(Boolean).join("\n\n");
+    let main = stated || callerWords;
+    if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
+    if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
+    const bot = this.options.botName || "You";
+    let exchange = this.lines
+      .slice(-EXCHANGE_LINES)
+      .map((l) => `${l.who === "caller" ? "Caller" : bot}: ${tidy(l.text)}`)
+      .filter((l) => !l.endsWith(": "))
+      .join("\n");
+    if (exchange.length > EXCHANGE_MAX) exchange = `…${exchange.slice(-EXCHANGE_MAX)}`;
+    const source = stated
+      ? "The request above is the voice's summary; the caller's words are below"
+      : "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard";
+    return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
   }
 
-  private startListening(why: Listening) {
-    this.listening = why;
-    if (why === "away") return;
-    // An unfinished sentence gets a moment to go on; then the voice answers what it has.
-    this.listenUntil = this.now() + KEEP_LISTENING_MS;
-    this.listenTimer ??= setInterval(() => {
-      if (this.callerSpeaking) this.stopListening(false);
-      else if (this.now() >= this.listenUntil) this.stopListening(true);
-    }, 50);
-  }
-
-  private stopListening(answer: boolean) {
-    if (this.listenTimer) clearInterval(this.listenTimer);
-    this.listenTimer = null;
-    if (!this.listening) return;
-    this.listening = null;
-    if (!answer || this.closed) return;
-    this.nudged = true;
-    if (this.pendingUpdates.length) this.flush();
-    else this.send({ type: "response.create" });
-  }
-
-  /** Push queued agent updates when nobody is talking and no response is coming. */
-  private flush() {
-    if (!this.pendingUpdates.length || this.closed || this.listening) return;
-    if (this.responseActive || this.callerSpeaking || this.now() < this.awaitingAutoResponseUntil)
-      return;
-    for (const text of this.pendingUpdates.splice(0))
-      this.send({
-        type: "conversation.item.create",
-        item: { type: "message", role: "system", content: [{ type: "input_text", text }] },
-      });
-    this.send({ type: "response.create" });
+  private stopTimer() {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
   }
 }

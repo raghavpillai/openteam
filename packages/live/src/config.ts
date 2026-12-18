@@ -1,31 +1,37 @@
 /**
- * OpenTeam Live: a realtime voice front end for a bot. The voice model answers conversational turns itself and hands
- * real work to the bot's own agent (the same agent the chat uses), so corrections, cancels and status questions reach
- * the agent that is doing the work instead of a separate, unrecallable task.
+ * OpenTeam Live: a full-duplex voice front end for a bot. The voice model listens and talks at the same time and decides
+ * turn-taking itself (when to answer, wait through a pause, backchannel, or stop for an interruption). It answers
+ * conversation on its own and delegates real work to the bot's own agent (the same agent the chat uses), so corrections,
+ * cancels and status questions reach the agent doing the work instead of a separate, unrecallable task.
  *
- * Everything here is pure: the server uses it to mint a client secret, the desktop renderer and the eval driver use it
- * to configure a session, so what we evaluate is what ships.
+ * Everything here is pure: the server uses it to start a session, the desktop renderer and the eval driver use it to
+ * configure one, so what we evaluate is what ships.
  */
-
+import type { MediaSessionConfig, SessionConfig } from "openai/resources/live/live";
 import { isLiveNotes } from "./messages";
 
-export type LiveVad =
-  | { type: "server_vad"; silenceMs: number; threshold?: number; prefixPaddingMs?: number }
-  | { type: "semantic_vad"; eagerness: "low" | "medium" | "high" | "auto" };
+/** Who runs the voice: OpenAI's Live API (an API key), or ChatGPT's voice through the user's ChatGPT sign-in. */
+export type LiveProvider = "openai" | "chatgpt";
+export const isLiveProvider = (value: unknown): value is LiveProvider =>
+  value === "openai" || value === "chatgpt";
+
+export type LiveSpeechEagerness = "low" | "medium" | "high";
 
 export type LiveConfig = {
+  /** OpenAI Live model (gpt-live-1.2, gpt-live-1.1). */
   model: string;
   voice: string;
-  vad: LiveVad;
-  /** Caller transcription model (for the chat transcript and evals). Empty disables it. */
-  transcriptionModel: string;
   /** Recent chat messages included in the instructions. */
   historyLimit: number;
-  /** Speaking rate, 1 is normal (OpenAI allows 0.25 to 1.5). */
+  /** The caller's pace preference, 1 is normal. Live has no rate control, so it becomes an instruction. */
   speed?: number;
+  /** How readily the voice starts a reply (Live's own turn-taking; "low" gives callers more time). Default medium. */
+  speechEagerness?: LiveSpeechEagerness;
+  /** How long Live waits before its automatic spoken acknowledgement of a handoff. */
+  acknowledgementDelayMs: number;
 };
 
-/** OpenAI Realtime voices a caller can pick (marin and cedar are the most natural on gpt-realtime). */
+/** Live voices a caller can pick (marin and cedar are the most natural). */
 export const LIVE_VOICES = [
   "marin",
   "cedar",
@@ -42,7 +48,7 @@ export type LiveVoice = (typeof LIVE_VOICES)[number];
 export const isLiveVoice = (value: unknown): value is LiveVoice =>
   typeof value === "string" && (LIVE_VOICES as readonly string[]).includes(value);
 
-/** Speaking rates a caller can pick. */
+/** Paces a caller can pick. */
 export const LIVE_SPEEDS = [
   { value: 0.9, label: "Slower" },
   { value: 1, label: "Normal" },
@@ -60,14 +66,22 @@ export function nextLiveSpeed(current: number, change: "slower" | "faster" | "no
   return [...values].reverse().find((v) => v < current - 0.001) ?? Math.min(current, values[0]!);
 }
 
+/** The pace instruction for a speed preference, or null at normal speed. */
+export function livePace(speed: number | undefined): string | null {
+  if (!speed || Math.abs(speed - 1) < 0.01) return null;
+  if (speed >= 1.25) return "The caller wants you to talk much faster than usual: brisk, with short pauses.";
+  if (speed > 1) return "The caller wants you to talk a bit faster than usual.";
+  return "The caller wants you to talk a bit slower than usual, with clear pauses.";
+}
+
 export const DEFAULT_LIVE_CONFIG: LiveConfig = {
-  model: "gpt-realtime-2.1",
+  model: "gpt-live-1.2",
   voice: "marin",
-  // Chosen by live-call evals: 2.1 holds corrections and handoffs that the mini models drop, and
-  // 200 ms of silence trims ~90 ms of endpointing against 300 ms with no extra false endpoints on the subset.
-  vad: { type: "server_vad", silenceMs: 200, threshold: 0.5, prefixPaddingMs: 300 },
-  transcriptionModel: "gpt-transcribe",
-  historyLimit: 30,
+  // The full-duplex instructions can hold far more than the old 30 messages (16k tokens), so recall of the recent chat
+  // is instant instead of a handoff.
+  historyLimit: 80,
+  // OpenAI's recommended delay: the voice's own acknowledgement usually comes first.
+  acknowledgementDelayMs: 800,
 };
 
 export type LiveHistoryEntry = {
@@ -89,101 +103,23 @@ export type LiveContext = {
   memories?: string[];
   now: Date;
   timeZone?: string;
+  /** The caller's pace preference (see livePace). */
+  speed?: number;
 };
 
-export const LIVE_TOOL_NAMES = {
-  delegate: "delegate",
-  endCall: "end_call",
-  keepListening: "keep_listening",
-  searchChat: "search_chat",
-  setSpeed: "set_speed",
-} as const;
-
-/** The opening line's instructions: greet, and lead with any result that landed since the caller last looked. */
+/** The opening cue: greet, and lead with any result that landed since the caller last looked. */
 export const LIVE_GREETING =
-  "Greet the caller in a few words. If your instructions list work that landed since their last call, catch them up in the same breath the way a colleague would, in the first person, quoting any codes or names as they are. Otherwise ask what they need.";
+  "The call just connected and the caller is listening. Greet them in a few words now. If your instructions list work that landed since their last call, catch them up in the same breath the way a colleague would, in the first person, quoting any codes or names as they are. Otherwise ask what they need.";
 
-export const LIVE_TOOLS = [
-  {
-    type: "function",
-    name: LIVE_TOOL_NAMES.delegate,
-    description:
-      "Hand work to your agent: the full you in the chat, with tools, files, the web, a computer, and teammates it can message. Use it for anything that needs doing beyond talking: posting in the chat, messaging a teammate, looking something up, changing or creating something. Also use it, right away, for corrections, cancellations and additions to work already handed off.",
-    parameters: {
-      type: "object",
-      properties: {
-        request: {
-          type: "string",
-          description:
-            "The caller's whole request in their terms, with every exact value verbatim (codes, numbers, names, the exact text to post) and any follow-up they asked for (like reporting back when someone replies). For a correction or cancellation, say what it replaces.",
-        },
-        kind: {
-          type: "string",
-          enum: ["new", "change"],
-          description:
-            "new: a separate task. change: corrects, cancels or adds to something the caller asked for earlier in this call.",
-        },
-      },
-      required: ["request", "kind"],
-    },
-  },
-  {
-    type: "function",
-    name: LIVE_TOOL_NAMES.keepListening,
-    description:
-      "Say nothing and keep listening. Call it alone, with no speech, when the caller isn't done or isn't talking to you, or when an agent update has nothing new for them.",
-    parameters: {
-      type: "object",
-      properties: {
-        why: {
-          type: "string",
-          enum: ["unfinished", "away", "nothing_new"],
-          description:
-            "unfinished: they stopped mid-sentence, before the detail they were leading up to. away: they said hold on, or the speech is a side conversation or background talk. nothing_new: an agent update only says work is still underway, or repeats a result you already reported.",
-        },
-      },
-      required: ["why"],
-    },
-  },
-  {
-    type: "function",
-    name: LIVE_TOOL_NAMES.searchChat,
-    description:
-      "Search this chat's full history, including notes from earlier calls, for something the caller or you said that isn't in the recent chat. Returns dated snippets in under a second.",
-    parameters: {
-      type: "object",
-      properties: {
-        query: {
-          type: "string",
-          description:
-            "Two to four distinctive words the message would contain (a name, a code word, the topic), not a question.",
-        },
-      },
-      required: ["query"],
-    },
-  },
-  {
-    type: "function",
-    name: LIVE_TOOL_NAMES.setSpeed,
-    description:
-      "Change how fast you talk when the caller asks (talk faster, slow down, back to normal). Call it right away, saying nothing first; it applies from your next reply and stays for later calls. Your voice itself can't change on a call: if they want a different voice, say it's in Settings, under Voice notes, Live calls.",
-    parameters: {
-      type: "object",
-      properties: { change: { type: "string", enum: ["slower", "faster", "normal"] } },
-      required: ["change"],
-    },
-  },
-  {
-    type: "function",
-    name: LIVE_TOOL_NAMES.endCall,
-    description:
-      "End the call, only after the caller has clearly said goodbye or asked to hang up. Say your goodbye out loud in the same response first; if work you handed off hasn't reported back, the goodbye says you'll post the result in the chat.",
-    parameters: { type: "object", properties: {} },
-  },
-] as const;
+/** Starts every result pushed into the call (the instructions refer to it, and the voice never says it). */
+export const AGENT_UPDATE_PREFIX = "Agent update:";
 
-const clip = (text: string, max: number) =>
-  text.length > max ? `${text.slice(0, max - 1)}…` : text;
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
+
+/** Rough token count for budgeting the instructions (Live allows 16,384 tokens). */
+const tokens = (text: string) => Math.ceil(text.length / 4);
+const HISTORY_TOKENS = 7000;
+const MEMORY_CHARS = 2500;
 
 export function liveInstructions(ctx: LiveContext): string {
   const when = ctx.now.toLocaleString("en-US", {
@@ -200,35 +136,40 @@ export function liveInstructions(ctx: LiveContext): string {
   ];
   if (ctx.botDescription?.trim()) lines.push(clip(ctx.botDescription.trim(), 400));
   if (ctx.botInstructions?.trim())
-    lines.push(
-      `Your standing instructions from the chat:\n${clip(ctx.botInstructions.trim(), 1500)}`
-    );
+    lines.push(`Your standing instructions from the chat:\n${clip(ctx.botInstructions.trim(), 1500)}`);
+  const pace = livePace(ctx.speed);
   lines.push(
     `How to talk:
-- Speak naturally and briefly, usually one or two short sentences. No lists, markdown or emoji.
-- Answer conversation, quick facts, arithmetic, and anything said earlier in this call or the chat yourself, right away.
+- Speak warmly and naturally, usually one or two short sentences. No lists, markdown or emoji.${pace ? `\n- ${pace}` : ""}
+- Answer conversation, quick facts, arithmetic, and anything said earlier in this call or in the chat below yourself, right away.
 - When you act on a code, number, name or list, say the exact value back.
-- If you didn't catch a value clearly, ask instead of guessing.
-- After each caller turn, a system note gives a speech-to-text of it. It reads codes, numbers and spelled-out letters more reliably than your hearing: where the two differ on one of those, use its value from then on. For people's names, keep what you heard unless you weren't sure.
-- If the caller stops mid-sentence, before the detail they're leading up to ("the code is…", "post the phrase…"), call keep_listening (unfinished) and say nothing. Never fill in a value they haven't said.
-- If they say "hold on", or the speech isn't meant for you (a side conversation, background talk), call keep_listening (away) and say nothing until they talk to you again.`,
-    `Getting things done:
-- Talking about a task doesn't do it. Whenever the caller asks for something to be done (posting in the chat, messaging a teammate, looking something up, changing something), call delegate in that same turn, with exact values verbatim. Delegate runs your own agent in the chat, so speak as yourself, never "the agent".
-- Corrections, cancellations and changes also go through delegate immediately (kind "change") and say what they replace. Your agent sees the whole chat.
-- If the caller says not to do anything yet, wait until they say go.
-- While delegating, acknowledge in under eight words, with the exact value, saying what you're doing now, not that it's done.
-- Never say what someone replied, or that something is done, sent or posted, until an agent update in this call says so. Replies in the earlier chat are old.
-- Results arrive as system messages starting "Agent update:". Never say "agent update" out loud; tell the caller what happened in one short sentence with the exact values. A result that shows something got done, or a reply that arrived, is news even when you already said the value: confirm it in a few words. Call keep_listening (nothing_new) only for an update that says the work is still underway, or a result you've already reported.
-- For status questions, answer from the results you have. Don't delegate again just to check.
-- If a result lands while you and the caller are on a different topic, first say in a few words which earlier request it's about, give it, then go back to the topic you were on. Right after the request, just give the result.
-- If the caller says goodbye while work you handed off hasn't reported back, say in your goodbye that you'll post the result in the chat, then call end_call.`,
-    `Remembering:
-- If the caller asks about something said in the chat or on an earlier call that isn't in the recent chat or saved facts below, call search_chat right away, saying nothing first, then answer from what it finds. Don't guess, and don't say you don't remember before searching.
-- Whether something got done, and word from anyone else, isn't in the chat history: delegate those.`
+- If you didn't catch a value clearly, ask instead of guessing. Never fill in a value the caller hasn't said yet.`,
+    `Backchannel policy:
+- While the caller is talking you may make brief listening sounds ("mm-hm", "yeah") at natural pauses, but don't take the turn while they're still going, including when they pause mid-sentence, say "um", or are leading up to a detail ("the code is…").
+- If they say "hold on", or they're talking to someone else, stay quiet until they talk to you again.
+- Silence alone is not a reason to speak up.`,
+    `Interruption policy:
+- If the caller talks over you with a correction, a question or a new request, stop right away and respond to their latest words. Don't resume an answer they've replaced.
+- A brief "yeah", "mm-hm" or "okay" from them while you talk isn't an interruption: keep going.`,
+    `Delegation policy:
+- Your backend is your agent: the full you in the chat, with tools, files, the web, a computer, and teammates it can message. It gets the caller's own words from this call.
+- Delegate to it when the caller asks for something to be done: posting in the chat, messaging a teammate, looking something up, changing or creating something. Also delegate corrections, cancellations and additions to work already handed off, right away, and questions about the chat or earlier calls that the recent chat below doesn't answer.
+- Do not delegate conversation, quick facts, arithmetic, or anything this call or the recent chat below already answers. If the caller says not to do anything yet, wait until they say go.
+- Delegate before giving an answer that depends on your agent's work, in the same turn as the request. Talking about a task doesn't do it.
+- When you delegate, acknowledge in under eight words with the exact value, saying what you're doing now, not that it's done ("Posting 'blue falcon' now.").
+- Never say that something is done, sent or posted, or what someone replied, until a result in this call says so. Do not guess the result while waiting. Replies in the earlier chat are old.
+- Speak as yourself: never mention an agent, a backend or delegating.`,
+    `Results:
+- Your agent's results reach you as context starting "${AGENT_UPDATE_PREFIX}". Never say "agent update" out loud. Tell the caller what happened in one short sentence with the exact values, at the next natural moment, without talking over them.
+- A result that shows something got done, or a reply that arrived, is news even when you already said the value: confirm it in a few words. An update that only says work is underway, or repeats what you already reported, needs nothing said.
+- If a result lands while you and the caller are on a different topic, first say in a few words which earlier request it's about, give it, then go back to the topic. Right after the request, just give the result.
+- For status questions, answer from the results you have; don't delegate again just to check.`,
+    `Ending the call:
+- When the caller says goodbye, say a short goodbye. If work you handed off hasn't reported back, say you'll post the result in the chat. The call hangs up after your goodbye.`
   );
   const memories = (ctx.memories ?? []).map((m) => m.replace(/\s+/g, " ").trim()).filter(Boolean);
   if (memories.length) {
-    let budget = 2500;
+    let budget = MEMORY_CHARS;
     const kept: string[] = [];
     // Newest facts first when trimming: they are the most likely to still be true.
     for (const m of [...memories].reverse()) {
@@ -247,55 +188,58 @@ export function liveInstructions(ctx: LiveContext): string {
         .join("\n")}`
     );
   const history = ctx.history.filter((h) => h.text.trim());
-  if (history.length)
+  if (history.length) {
+    // Newest messages first when trimming to the budget: they're the latest word on anything they mention.
+    let budget = HISTORY_TOKENS;
+    const kept: string[] = [];
+    for (const h of [...history].reverse()) {
+      const line = `${h.author}: ${clip(h.text.replace(/\s+/g, " ").trim(), isLiveNotes(h.text) ? 3000 : 600)}`;
+      if ((budget -= tokens(line)) < 0) break;
+      kept.unshift(line);
+    }
     lines.push(
-      `Recent chat, oldest first (the newest message is the latest word on anything it mentions):\n${history
-        .map(
-          (h) =>
-            `${h.author}: ${clip(h.text.replace(/\s+/g, " ").trim(), isLiveNotes(h.text) ? 3000 : 500)}`
-        )
-        .join("\n")}`
+      `Recent chat, oldest first (the newest message is the latest word on anything it mentions):\n${kept.join("\n")}`
     );
+  }
   return lines.join("\n\n");
 }
 
-/** The realtime session object, for `session.update` or `POST /v1/realtime/client_secrets` ({ session }). */
-export function liveSession(config: LiveConfig, ctx: LiveContext) {
-  const turn_detection =
-    config.vad.type === "semantic_vad"
-      ? {
-          type: "semantic_vad",
-          eagerness: config.vad.eagerness,
-          create_response: true,
-          interrupt_response: true,
-        }
-      : {
-          type: "server_vad",
-          silence_duration_ms: config.vad.silenceMs,
-          threshold: config.vad.threshold ?? 0.5,
-          prefix_padding_ms: config.vad.prefixPaddingMs ?? 300,
-          create_response: true,
-          interrupt_response: true,
-        };
-  return {
-    type: "realtime",
+/**
+ * The OpenAI Live session for one call: `POST /v1/live/sessions` `{ session, transport }` over WebRTC, or the
+ * `session.start` event on a primary WebSocket (which also takes the PCM format; WebRTC negotiates its own).
+ */
+export function liveSession(config: LiveConfig, ctx: LiveContext, transport: "webrtc"): MediaSessionConfig;
+export function liveSession(config: LiveConfig, ctx: LiveContext, transport: "websocket"): SessionConfig;
+export function liveSession(
+  config: LiveConfig,
+  ctx: LiveContext,
+  transport: "webrtc" | "websocket"
+): MediaSessionConfig | SessionConfig {
+  const session = {
     model: config.model,
-    instructions: liveInstructions(ctx),
-    tools: LIVE_TOOLS,
-    tool_choice: "auto",
-    audio: {
-      input: {
-        format: { type: "audio/pcm", rate: 24000 },
-        turn_detection,
-        ...(config.transcriptionModel
-          ? { transcription: { model: config.transcriptionModel } }
-          : {}),
-      },
-      output: {
-        format: { type: "audio/pcm", rate: 24000 },
-        voice: config.voice,
-        ...(config.speed && config.speed !== 1 ? { speed: config.speed } : {}),
-      },
-    },
+    instructions: liveInstructions({ ...ctx, speed: ctx.speed ?? config.speed }),
+    delegation: { type: "client", acknowledgement_delay_ms: config.acknowledgementDelayMs },
+    store: false,
+    // Not in the SDK's types yet (added with gpt-live-1.2): omitted means medium.
+    ...(config.speechEagerness && config.speechEagerness !== "medium"
+      ? { speech_eagerness: config.speechEagerness }
+      : {}),
+  } as const;
+  if (transport === "websocket")
+    return {
+      ...session,
+      audio: { format: { type: "audio/pcm", rate: 24000 }, output: { voice: config.voice } },
+    } satisfies SessionConfig;
+  return { ...session, audio: { output: { voice: config.voice } } } satisfies MediaSessionConfig;
+}
+
+/**
+ * The session for a call on ChatGPT's voice (the user's ChatGPT sign-in, the way Codex starts voice): the same
+ * instructions; the voice is ChatGPT's own and handoffs come back as client delegations.
+ */
+export function chatgptLiveSession(config: LiveConfig, ctx: LiveContext) {
+  return {
+    instructions: liveInstructions({ ...ctx, speed: ctx.speed ?? config.speed }),
+    delegation: { type: "client" as const },
   };
 }

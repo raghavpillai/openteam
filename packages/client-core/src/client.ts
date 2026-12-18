@@ -213,7 +213,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         body: audio,
         signal,
       }),
-    startLiveSession: (botId: string, input: LiveSessionInput = {}, signal?: AbortSignal) =>
+    startLiveSession: (botId: string, input: LiveSessionInput, signal?: AbortSignal) =>
       transport.request<LiveSessionView>(`/api/v0/bots/${encodeURIComponent(botId)}/live-session`, {
         method: "POST",
         body: JSON.stringify(input),

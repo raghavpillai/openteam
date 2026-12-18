@@ -6,7 +6,6 @@ import {
   dismissLiveCallError,
   endLiveCall,
   liveCallState,
-  prefetchLiveCall,
   setLiveCallMuted,
   startLiveCall,
   subscribeLiveCall,
@@ -31,8 +30,6 @@ export function LiveCallButton({ bot }: { bot: BotView }) {
           )}
           data-live-call-button=""
           onClick={() => (here ? endLiveCall() : void startLiveCall(bot))}
-          onFocus={() => prefetchLiveCall(bot.id)}
-          onPointerEnter={() => prefetchLiveCall(bot.id)}
           size="icon-sm"
           variant="ghost"
         >

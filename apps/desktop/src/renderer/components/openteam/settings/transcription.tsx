@@ -519,7 +519,7 @@ function LiveVoiceRow() {
     <SettingsRow
       title="Voice"
       stackControl
-      description="Live calls use OpenAI Realtime. The new voice applies from the next call."
+      description="Live calls use OpenAI Live with the key above, or ChatGPT's voice with your ChatGPT sign-in (which has its own voice). The new voice applies from the next call."
       control={
         <Select
           value={voice}

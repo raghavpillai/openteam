@@ -1,6 +1,6 @@
 {
   "name": "@openteam/live",
-  "version": "0.0.21",
+  "version": "0.0.22",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
@@ -10,5 +10,8 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test --pass-with-no-tests"
+  },
+  "devDependencies": {
+    "openai": "7.77.0"
   }
 }

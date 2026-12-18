@@ -3,6 +3,7 @@ import { ApnsSettingsStore } from "@openteam/db/apns-settings";
 import { MachineService } from "./services/machine-service";
 import { RoutineWebhooksService } from "./services/routine-webhooks";
 import { ApiError, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
+import { COMPUTER_API_PATHS } from "@openteam/contracts/service-protocol";
 import { createPrismaClient, Prisma, type PrismaClient } from "@openteam/db";
 import {
   AgentDataStore,
@@ -645,6 +646,23 @@ export class AppService {
     const response = await this.computerFetch("/v1/browser-network/egress", { method: "POST", body: "{}" });
     if (!response.ok) throw new ApiError(503, "network_egress_unavailable", "Could not check browser exit connection");
     return await response.json() as import("@openteam/contracts/browser-network").NetworkEgress;
+  }
+
+  /**
+   * Starts a Live call on ChatGPT's voice through the computer, which holds the ChatGPT sign-in, and returns the WebRTC
+   * answer. 409 when there's no usable sign-in.
+   */
+  async startChatgptLiveCall(sdp: string, session: unknown): Promise<string> {
+    const response = await this.computerFetch(COMPUTER_API_PATHS.liveChatgptCall, {
+      method: "POST",
+      body: JSON.stringify({ sdp, session }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    const body = (await response.json().catch(() => ({}))) as { sdp?: unknown; error?: unknown };
+    if (response.ok && typeof body.sdp === "string") return body.sdp;
+    const message = typeof body.error === "string" ? body.error : "ChatGPT's voice didn't start the call.";
+    if (response.status === 409) throw new ApiError(409, "live_requires_openai", message);
+    throw new ApiError(response.status === 429 ? 429 : 502, "live_session_failed", message);
   }
 
   private computerFetch(path: string, init: RequestInit): Promise<Response> {

@@ -3,21 +3,25 @@
  * desktop call can be tested end to end without redeploying the shared stack. Everything else is proxied unchanged.
  *
  *   OPENAI_API_KEY=… bun apps/server/scripts/live-dev-proxy.ts [--port=8788] [--upstream=http://127.0.0.1:8787]
+ *   CHATGPT_ACCESS_TOKEN=… bun apps/server/scripts/live-dev-proxy.ts   # ChatGPT's voice, with a ChatGPT sign-in token
  *
  * The route runs as shipped (apps/server/src/routes/live.ts); only its app service is stood in for by REST calls made
- * with the caller's own token, and the OpenAI key comes from the environment instead of the Voice notes settings.
+ * with the caller's own token. The OpenAI key comes from the environment instead of the Voice notes settings, and the
+ * ChatGPT call is made here with the given token instead of by the computer (same code: apps/computer's chatgpt-voice).
  */
 import { ApiError } from "@openteam/contracts";
 import { Effect } from "effect";
 import type { RouteContext } from "../src/routes/context";
 import { liveRoutes } from "../src/routes/live";
+import { ChatgptVoiceError, parseChatgptVoiceCall, startChatgptVoiceCall } from "../../computer/src/chatgpt-voice";
 
 const arg = (name: string, fallback: string) =>
   process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 const port = Number(arg("port", "8788"));
 const upstream = arg("upstream", "http://127.0.0.1:8787");
-const apiKey = process.env.OPENAI_API_KEY;
-if (!apiKey) throw new Error("Set OPENAI_API_KEY");
+const apiKey = process.env.OPENAI_API_KEY ?? null;
+const chatgptToken = process.env.CHATGPT_ACCESS_TOKEN ?? null;
+if (!apiKey && !chatgptToken) throw new Error("Set OPENAI_API_KEY, or CHATGPT_ACCESS_TOKEN for ChatGPT's voice");
 
 const cors = (response: Response, origin: string | null, allowHeaders?: string | null) => {
   const headers = new Headers(response.headers);
@@ -58,6 +62,16 @@ Bun.serve({
         listBotMemories: (botId: string) =>
           Effect.promise(() => upstreamJson(`/api/bots/${botId}/memories`, auth)),
         transcription: { store: { credentials: async () => ({ provider: "openai", apiKey }) } },
+        startChatgptLiveCall: async (sdp: string, session: unknown) => {
+          if (!chatgptToken) throw new ApiError(409, "live_requires_openai", "No ChatGPT token");
+          try {
+            return await startChatgptVoiceCall(parseChatgptVoiceCall({ sdp, session }), chatgptToken);
+          } catch (error) {
+            if (error instanceof ChatgptVoiceError)
+              throw new ApiError(error.status === 409 ? 409 : 502, "live_session_failed", error.message);
+            throw error;
+          }
+        },
         channelHistory: (channelId: string, _before: null, limit: number) =>
           Effect.promise(() =>
             upstreamJson(`/api/channels/${channelId}/history?limit=${limit}`, auth)

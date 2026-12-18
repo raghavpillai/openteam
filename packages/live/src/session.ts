@@ -32,6 +32,11 @@ export interface LiveHost {
   playAudio?(base64: string): void;
   /** Whether the assistant is audible now (WebRTC hosts measure the media track; otherwise modeled from audio events). */
   speaking?(): boolean;
+  /**
+   * Whether the caller's mic picks up speech now (its level). The caller's words are transcribed a second or so behind
+   * their voice, so without this a held handoff can go just after they start a correction.
+   */
+  callerSpeaking?(): boolean;
   /** The caller asked for a different pace, to keep for later calls. */
   speed?(value: number): void;
   /** The call should hang up: the caller and the voice said goodbye. */
@@ -125,6 +130,8 @@ export class LiveSession {
   private lastAssistantAt = 0;
   /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
   private lastHeardVoiceAt = 0;
+  /** When the caller's mic last picked up speech (ahead of the transcript). */
+  private lastCallerSoundAt = 0;
   /** `line`: the caller's latest line when the delegation came (the turn it was for), -1 if none. */
   private held: { id: string; at: number; text?: string; line: number }[] = [];
   /** How far handoffs have quoted the transcript: lines before `line` fully, line `line` up to `chars`. */
@@ -271,7 +278,7 @@ export class LiveSession {
         return;
       }
       case "delegation":
-        this.held.push({ id: event.id, at: this.now(), text: event.text, line: this.lines.findLastIndex((l) => l.who === "caller") });
+        this.held.push({ id: event.id, at: this.now(), text: event.text, line: this.lastCallerLine() });
         if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
       case "closed":
@@ -302,15 +309,17 @@ export class LiveSession {
     if (this.closed) return;
     const now = this.now();
     if (this.speaking()) this.lastHeardVoiceAt = now;
+    if (this.host.callerSpeaking?.()) this.lastCallerSoundAt = now;
     // Held handoffs go once both sides have been quiet for the hold since the latest addition (so a correction said
     // just after the voice's readback goes with them), or once they've waited long enough and the caller pauses.
     if (this.held.length) {
       const holdMs = this.options.holdMs ?? DEFAULT_HOLD_MS;
-      const callerQuiet = now - this.lastCallerAt;
+      const callerQuiet = now - Math.max(this.lastCallerAt, this.lastCallerSoundAt);
       const voiceQuiet = now - Math.max(this.lastAssistantAt, this.lastHeardVoiceAt);
       const latest = now - this.held.at(-1)!.at;
       const quiet = callerQuiet >= holdMs && voiceQuiet >= holdMs && latest >= holdMs;
-      const overdue = latest >= MAX_HOLD_MS && callerQuiet >= CALLER_PAUSE_MS;
+      // By transcript only, so a noisy room can't hold work forever.
+      const overdue = latest >= MAX_HOLD_MS && now - this.lastCallerAt >= CALLER_PAUSE_MS;
       if (quiet || overdue) void this.releaseHeld();
     }
     // A caller line that has settled: did they ask for another pace?
@@ -412,6 +421,11 @@ export class LiveSession {
         ? "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard"
         : "The request above is the voice's last words; the caller's are below";
     return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
+  }
+
+  private lastCallerLine(): number {
+    for (let i = this.lines.length - 1; i >= 0; i--) if (this.lines[i]!.who === "caller") return i;
+    return -1;
   }
 
   /**

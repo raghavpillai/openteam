@@ -219,6 +219,22 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("the caller's mic holds a handoff before their words are transcribed", async () => {
+    let talking = false;
+    const t = setup({ host: { callerSpeaking: () => talking } });
+    t.socket.emit(caller("Post escalator 982 in our chat."));
+    t.socket.emit(delegation("d1"));
+    await t.tick(1500);
+    talking = true; // a correction starts; no transcript yet
+    await t.tick(1000);
+    expect(t.delegated).toEqual([]);
+    talking = false;
+    t.socket.emit(caller(" Wait, make it vanilla 688."));
+    await t.tick(2100);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post escalator 982 in our chat. Wait, make it vanilla 688."]);
+    void t.session.close();
+  });
+
   test("each handoff quotes only what the caller said since the last one", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post fig 9."));

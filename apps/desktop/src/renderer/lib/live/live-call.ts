@@ -48,6 +48,8 @@ const ICE_GATHER_MS = 1500;
 const START_TIMEOUT_MS = 15_000;
 /** Remote audio louder than this counts as the assistant talking. */
 const SPEAKING_LEVEL = 0.01;
+/** The caller's mic level that counts as speech (room noise sits well below; echo cancellation removes the voice). */
+const CALLER_SPEECH_LEVEL = 0.02;
 
 let state = IDLE;
 const listeners = new Set<() => void>();
@@ -70,6 +72,7 @@ type Call = {
   peer?: RTCPeerConnection;
   player?: HTMLAudioElement;
   meter?: AudioContext;
+  micMeter?: AudioContext;
   session?: LiveSession;
   poll?: ReturnType<typeof setInterval>;
   speakingTimer?: ReturnType<typeof setInterval>;
@@ -157,6 +160,7 @@ const teardown = (current: Call) => {
     current.peer?.close();
     if (current.player) current.player.srcObject = null;
     void current.meter?.close().catch(() => {});
+    void current.micMeter?.close().catch(() => {});
   };
   if (current.session) {
     // The call ends once what it handed off has been posted: anything the bot posts after that is news next call.
@@ -221,7 +225,7 @@ const closedMessage = (reason: string) =>
       ? "The call was stopped by a safety filter."
       : "The call dropped.";
 
-/** Measures the assistant's audio for the voice indicator and the goodbye hang-up. */
+/** Measures a stream's level: the assistant's (voice indicator, goodbye hang-up) or the caller's (handoff holds). */
 function meter(stream: MediaStream): { context: AudioContext; level: () => number } {
   const context = new AudioContext();
   const analyser = context.createAnalyser();
@@ -271,6 +275,8 @@ export async function startLiveCall(bot: Pick<BotView, "id" | "name" | "dmChanne
     const sentByCall = new Set<string>();
     const feed = new LiveChatFeed((m) => !!m.clientId && sentByCall.has(m.clientId));
 
+    const mic = meter(stream);
+    current.micMeter = mic.context;
     const peer = new RTCPeerConnection();
     current.peer = peer;
     for (const track of stream.getAudioTracks()) peer.addTrack(track, stream);
@@ -318,6 +324,7 @@ export async function startLiveCall(bot: Pick<BotView, "id" | "name" | "dmChanne
           if (alive()) set({ transcript: lines });
         },
         speaking: () => level() > SPEAKING_LEVEL,
+        callerSpeaking: () => !state.muted && mic.level() > CALLER_SPEECH_LEVEL,
         // "Talk faster" on the call sticks, like picking it in settings.
         speed: (value) => setLiveSpeed(value),
         ended: () => {

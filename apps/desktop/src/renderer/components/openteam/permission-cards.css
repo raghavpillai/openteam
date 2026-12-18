@@ -190,7 +190,8 @@
   --question-danger: #ff6463;
 }
 /* A question that arrives live waits for its motion to place the tiles. */
-.message-row[data-enter="new"] [data-rich-widget-frame]:not([data-live]) :is(.widget-option, .question-footer) {
+.message-row[data-enter="new"] [data-rich-widget-frame]:not([data-live])
+  :is(.widget-option, .question-footer) {
   opacity: 0;
 }
 .question-prompt {
@@ -803,45 +804,111 @@ button.widget-option[aria-pressed="true"] .question-control svg path {
   color: var(--permission-secondary);
 }
 
-/* Motion. The field being typed in gets a soft ring; an error eases in; and a
-   form answered here settles into its receipt: the card eases to its new
-   height (see user-form-card.tsx), the receipt fades up, and the check pops.
-   Receipts loaded from history appear as they are. */
+/* Motion. The field being typed in gets a soft ring and an error eases in. The
+   seal (user-form-seal.ts) draws over the card while it is held or landing:
+   the fields' text gives way to its beads, and the tile holds the green. */
+.user-form-card {
+  --user-form-green: #00a35c;
+  position: relative;
+}
+[data-theme="dark"] .user-form-card {
+  --user-form-green: #2cc985;
+}
 .user-form-card .permission-input {
   transition:
     border-color 150ms,
-    box-shadow 150ms;
+    box-shadow 150ms,
+    color 80ms;
 }
 .user-form-card .permission-input:focus {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--permission-text) 7%, transparent);
 }
-.user-form-error,
-.user-form-card[data-settled] > * {
-  animation: user-form-in 240ms ease-out backwards;
+.user-form-card[data-seal] .permission-input {
+  color: transparent;
+  caret-color: transparent;
 }
-.user-form-card[data-settled] > * {
-  animation-delay: 80ms;
-}
-.user-form-card.permission-receipt[data-settled] {
-  animation: none;
-}
-.user-form-card[data-settled] > .user-form-tile,
-.user-form-card[data-settled] .user-form-check {
-  animation: user-form-in 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 60ms backwards;
-  --user-form-from: scale(0.5);
+.user-form-error {
+  animation: user-form-in 200ms ease-out backwards;
 }
 @keyframes user-form-in {
   from {
     opacity: 0;
-    transform: var(--user-form-from, translateY(3px));
+    transform: translateY(3px);
   }
+}
+.user-form-tile {
+  position: relative;
+  overflow: hidden;
+}
+.user-form-tile > svg {
+  position: relative;
+}
+/* Filled: the green the seal poured in, with a white check. It stays plain until
+   the seal has finished pouring it. */
+.user-form-tile[data-done] {
+  border-color: transparent;
+  background: var(--user-form-green);
+  color: #fff;
+}
+.user-form-card[data-seal] .user-form-tile[data-done] {
+  border-color: var(--permission-border);
+  background: var(--permission-input);
+  color: var(--permission-secondary);
+}
+/* The receipt's tile sits where the form's did, so it doesn't move across the change. */
+.user-form-card > .permission-receipt {
+  gap: 10px;
+}
+.permission-receipt > .user-form-tile {
+  align-self: flex-start;
+  margin-top: 4px;
+}
+.user-form-seal,
+.user-form-seal-beads,
+.user-form-seal-ghost,
+.user-form-seal-goo {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.user-form-seal {
+  z-index: 1;
+}
+.user-form-seal-ghost {
+  overflow: hidden;
+  border-radius: inherit;
+}
+.user-form-seal-goo {
+  filter: url(#user-form-goo);
+}
+/* Unseen until its animation places it. */
+.user-form-seal-blob {
+  transform: scale(0);
+  position: absolute;
+  top: -10px;
+  left: -10px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+.user-form-seal-fill {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  width: 64px;
+  height: 64px;
+  border-radius: 42%;
+}
+.user-form-tile > .user-form-seal-key {
+  position: absolute;
+  inset: 0;
+  margin: auto;
 }
 @media (prefers-reduced-motion: reduce) {
   .user-form-card .permission-button:active:not(:disabled) {
     transform: none;
   }
-  .user-form-card :is(.user-form-error, .user-form-tile, .user-form-check),
-  .user-form-card[data-settled] > * {
-    --user-form-from: none;
+  .user-form-error {
+    animation-name: dialog-overlay-in;
   }
 }

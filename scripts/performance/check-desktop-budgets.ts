@@ -153,9 +153,9 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
 // from 1,416,872 B.
 // v0.0.22 chat send and scroll updates with routine and plugin navigation measure 1,432,534 B.
-// The user-form card redesign (site header, pill actions, and its settle motion: the card
-// easing to its receipt's height, focus rings, the check popping in) measures 1,436,755 B
-// on that base (+4,221). Its buttons reuse the permission-button styles.
+// The user-form card redesign (site header, pill actions, focus rings, and the hooks and
+// styles its lazily loaded seal motion needs) measures 1,437,827 B on that base (+5,293).
+// Its buttons reuse the permission-button styles.
 else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_438_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
@@ -267,7 +267,8 @@ atMost("renderer bytes", result.renderer.bytes, 18_000_000);
 // v0.0.21 QA: remembered workspace and Marketplace layouts, provider-aware voice note
 // settings and view delta handling bring the production build to 4,518,322 B gzip.
 // v0.0.22 measures 4,535,475 B after isolating routine types, webhook settings and plugin Select.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_537_000);
+// The user-form card redesign and its lazily loaded seal motion: 4,538,097 B.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_539_000);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -307,8 +308,8 @@ if (result.renderer.violations.wasm.length > 0) {
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
-  // redesign and its motion, 853,059 B.
-  workspace: 854_000,
+  // redesign and its motion, 854,131 B.
+  workspace: 855_000,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,
@@ -337,6 +338,9 @@ const lazyBudgets: Record<string, number> = {
   questionMotion: 23_000,
   // The draft card's Send/Discard flight loads on the first press: measured 7,655 B.
   draftSendFlight: 8_000,
+  // The user-form card's seal (the typed characters gathered into a drop that lands in the
+  // tile) loads on the first press: measured 9,763 B.
+  userFormSeal: 10_500,
   asyncTasks: 20_000,
   desktopDialogs: 25_000,
   // forms.tsx no longer has a caller or manifest entry in the baseline build.

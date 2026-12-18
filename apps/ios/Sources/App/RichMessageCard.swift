@@ -47,6 +47,10 @@ struct RichMessageCard: View {
   @State private var draftRevisionEditing = false
   @FocusState private var draftBodyFocused: Bool
   @FocusState private var focusedFormField: String?
+  /// The user form's seal under way, from this device's own press.
+  @State private var formSeal: FormSeal?
+  /// Counts the drop's hits on the tile, which nudge the card.
+  @State private var formSealHits = 0
   @State private var busy = false
   @State private var importID = UUID().uuidString
   @State private var failure: String?
@@ -158,6 +162,8 @@ struct RichMessageCard: View {
           if value != "pending" && value != "sending" { draftSending = false }
         }
         if isDraftLike, value == "sent" || value == "dismissed" { failure = nil }
+        // Answered by a live update before the response: the seal plays from that.
+        if type == "user-form", value != "pending", formSeal != nil { Task { await answerFormSeal(meta) } }
         advanceDraftSendOff()
       }
       .onChange(of: draftSending) { _, _ in advanceDraftSendOff() }
@@ -169,6 +175,7 @@ struct RichMessageCard: View {
       .onDisappear {
         secret = ""
         formValues = [:]
+        formSeal = nil
         leaveDraftSendOff()
       }
     }
@@ -264,7 +271,27 @@ struct RichMessageCard: View {
             removal: .opacity.animation(.easeOut(duration: 0.1))))
       } else {
         formPending(form, fields: fields, anyRequired: anyRequired)
+          .background(alignment: .topLeading) { if !reduceMotion { FormSealWarmUp() } }
           .transition(.opacity.animation(.easeOut(duration: 0.1)))
+      }
+    }
+    .overlayPreferenceValue(FormSealAnchors.self) { anchors in
+      GeometryReader { proxy in
+        if let seal = formSeal {
+          FormSealEffect(
+            seal: seal, fields: anchors.filter { $0.key != "tile" }.mapValues { proxy[$0] },
+            tile: anchors["tile"].map { proxy[$0] }, size: proxy.size
+          ).id(seal.pressed)
+        }
+      }
+    }
+    // The card gives a little as the drop hits it.
+    .keyframeAnimator(initialValue: CGFloat(0), trigger: formSealHits) { content, push in
+      content.offset(y: push)
+    } keyframes: { _ in
+      KeyframeTrack {
+        SpringKeyframe(1.5, duration: 0.08, spring: .snappy)
+        SpringKeyframe(0, duration: 0.3, spring: .bouncy)
       }
     }
   }
@@ -312,16 +339,23 @@ struct RichMessageCard: View {
     let kind = secure ? "Secure form" : "Form"
     let domain = form["domain"].string
     return HStack(spacing: 12) {
-      RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DraftPalette.panel)
+      RoundedRectangle(cornerRadius: 10, style: .continuous).fill(done ? DraftPalette.sealGreen : DraftPalette.panel)
         .overlay {
-          RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DraftPalette.outline, lineWidth: 1)
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(done ? Color.clear : DraftPalette.outline, lineWidth: 1)
         }
         .overlay {
           Image(systemName: done ? "checkmark" : secure ? "key.horizontal" : "list.bullet.rectangle")
-            .font(.system(size: 15, weight: .medium)).foregroundStyle(DraftPalette.iconSecondary)
+            .font(.system(size: 15, weight: done ? .semibold : .medium))
+            .foregroundStyle(done ? Color.white : DraftPalette.iconSecondary)
             .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace.downUp.byLayer))
         }
-        .frame(width: 38, height: 38).accessibilityHidden(true)
+        .frame(width: 38, height: 38)
+        .anchorPreference(key: FormSealAnchors.self, value: .bounds) { ["tile": $0] }
+        // From the confirmation the seal draws the tile, ending on this one.
+        .opacity(formSeal?.confirmed == nil ? 1 : 0)
+        .animation(.easeOut(duration: 0.2), value: done)
+        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 2) {
         Text(form["title"].string).font(.body.weight(.semibold)).foregroundStyle(DraftPalette.text)
           .fixedSize(horizontal: false, vertical: true)
@@ -374,7 +408,12 @@ struct RichMessageCard: View {
                     ? .phonePad : field["type"].string == "number" ? .decimalPad : .default)
           }
         }
+        // While sealing, the characters are the beads.
+        .foregroundStyle(
+          formSeal.map { !$0.textBack && $0.fields.contains { $0.id == id } } ?? false
+            ? AnyShapeStyle(Color.clear) : AnyShapeStyle(.primary))
         .padding(.horizontal, 12).frame(minHeight: 44)
+        .anchorPreference(key: FormSealAnchors.self, value: .bounds) { [id: $0] }
         .background(DraftPalette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
           // The field being typed in gets a firmer edge.
@@ -389,6 +428,7 @@ struct RichMessageCard: View {
   }
   private var formEscalateButton: some View {
     Button {
+      pressFormSeal(seals: false)
       act("user-form", body: ["action": .string("dismiss"), "mode": .string("escalated")], clearSecrets: true)
     } label: {
       Label("Do it on the computer", systemImage: "display").font(.footnote)
@@ -397,10 +437,12 @@ struct RichMessageCard: View {
   }
   @ViewBuilder private var formActionButtons: some View {
     Button("Dismiss") {
+      pressFormSeal(seals: false)
       act("user-form", body: ["action": .string("dismiss")], clearSecrets: true)
     }.buttonStyle(DraftButtonStyle(primary: false, sending: false, pressScales: true)).lineLimit(1)
-      .disabled(formSubmitting)
+      .disabled(formSubmitting || formSeal != nil)
     Button {
+      pressFormSeal(seals: true)
       act(
         "user-form",
         body: [
@@ -417,12 +459,75 @@ struct RichMessageCard: View {
         }
     }
     .buttonStyle(DraftButtonStyle(primary: true, sending: formSubmitting, pressScales: true)).lineLimit(1)
-    .disabled(!formValid || formSubmitting)
+    .disabled(!formValid || formSubmitting || formSeal != nil)
     .accessibilityLabel(formSubmitting ? "Submitting" : "Submit")
     .animation(.easeOut(duration: 0.15), value: formSubmitting)
     .animation(.easeOut(duration: 0.15), value: formValid)
   }
-  private var formSubmitting: Bool { busy && lastAction == "user-form:submit:" }
+  private var formSubmitting: Bool { busy && lastAction == "user-form:submit:" && formSeal == nil }
+  /// Starts the seal from what was typed: how many characters in each text field, never what.
+  private func pressFormSeal(seals: Bool) {
+    guard !busy, !reduceMotion, state == "pending" else { return }
+    let fields = meta["form"]["fields"].array.compactMap { field -> FormSeal.Field? in
+      let type = field["type"].string
+      guard type != "checkbox", type != "select", let value = formValues[field["id"].string]?.string,
+        !value.isEmpty
+      else { return nil }
+      return FormSeal.Field(id: field["id"].string, count: value.count, secret: Self.isSecretField(field))
+    }
+    guard !fields.isEmpty else { return }
+    focusedFormField = nil
+    NativeHaptics.play(.light, source: "user-form.press")
+    formSeal = FormSeal(seals: seals, pressed: Date(), fields: fields)
+  }
+  /// Holds the answer until the drop is whole, then sends it on its way: into the tile when the
+  /// form was filled, giving way otherwise. The row resizes as the card folds behind it.
+  /// The first answer to arrive, the response or a live update, is the one played.
+  private func answerFormSeal(_ answer: JSON) async {
+    guard var heard = formSeal, !heard.answered, heard.reverted == nil else { return }
+    let pressed = heard.pressed
+    let seals = heard.seals
+    heard.answered = true
+    formSeal = heard
+    let wait = (seals ? FormSeal.hold : FormSeal.evaporate * 0.55) - Date().timeIntervalSince(pressed)
+    if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+    guard var seal = formSeal, seal.pressed == pressed else { return }
+    if seals {
+      let filled = answer["cardState"].string == "submitted"
+        && !UserFormOutcome(answer).needsRecovery
+      if filled { seal.confirmed = Date() } else { seal.popped = Date() }
+      formSeal = seal
+      if filled {
+        Task { @MainActor in
+          try? await Task.sleep(for: .seconds(FormSeal.hit))
+          guard formSeal?.pressed == pressed else { return }
+          formSealHits += 1
+          NativeHaptics.play(.success, source: "user-form.sealed")
+        }
+        try? await Task.sleep(for: .seconds(FormSeal.fold))
+      }
+    }
+    let left = (seal.confirmed != nil ? FormSeal.end : seals ? FormSeal.pop : FormSeal.evaporate) + 0.05
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(left))
+      if formSeal?.pressed == pressed { formSeal = nil }
+    }
+  }
+  /// The answer failed: the drop splits back into the characters.
+  private func revertFormSeal() {
+    guard var seal = formSeal, seal.reverted == nil, seal.confirmed == nil, seal.popped == nil else { return }
+    // Characters that evaporated just come back.
+    guard seal.seals else { formSeal = nil; return }
+    let pressed = seal.pressed
+    seal.reverted = Date()
+    formSeal = seal
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(FormSeal.revert * 0.75))
+      formSeal?.textBack = true
+      try? await Task.sleep(for: .seconds(FormSeal.revert * 0.3))
+      if formSeal?.pressed == pressed { formSeal = nil }
+    }
+  }
   var formValid: Bool {
     do {
       try FormValidation.userForm(meta["form"], values: formValues)
@@ -1139,6 +1244,8 @@ struct RichMessageCard: View {
       defer {
         busy = false
         draftSending = false
+        // An answer the seal never heard (no card came back with it) leaves nothing drawn.
+        if let seal = formSeal, !seal.answered, seal.reverted == nil { formSeal = nil }
         if draftOut { store.draftPresses[message.id] = nil }
       }
       do {
@@ -1150,6 +1257,7 @@ struct RichMessageCard: View {
           let currentState = current?.metadata["cardState"].string ?? "pending"
           let settled = !currentState.isEmpty && currentState != "pending" && currentState != "sending"
           // A response can arrive after another device's terminal update.
+          if suffix == "user-form" { await answerFormSeal(updated.metadata) }
           if suffix != "external-draft" || !settled {
             store.merge([updated], channel: updated.channelId)
             store.persist()
@@ -1159,6 +1267,7 @@ struct RichMessageCard: View {
         guard suffix == "external-draft" || suffix == "imessage-send"
           || WidgetMutationReceipt.accepted(result, action: suffix, clientID: payload["clientId"]?.string ?? "", value: payload["value"] ?? .null) else {
           NativeHaptics.play(.error, source: "rich-action.result")
+          revertFormSeal()
           failure = "This action is no longer available. The card has been refreshed."
           return
         }
@@ -1184,6 +1293,7 @@ struct RichMessageCard: View {
           // The response may be lost after its live update already confirmed success.
           failure = nil
         } else {
+          revertFormSeal()
           NativeHaptics.failure(error, source: "rich-action.result")
           failure = UserFacingError.message(error)
           // The row may have been replaced since the press; the failure is the card's, not the row's.
@@ -1228,6 +1338,8 @@ enum DraftPalette {
   static let panel = color("ffffff", "242424")
   static let divider = color("1c1c1c14", "f5f5f50f")
   static let outline = color("1c1c1c1f", "f5f5f51a")
+  /// A filled form's tile, the desktop card's green.
+  static let sealGreen = color("00a35c", "2cc985")
   static let fill = color("1c1c1c0f", "f5f5f50a")
   static let fillPressed = color("1c1c1c1a", "f5f5f514")
   static let fillFaint = color("1c1c1c0a", "f5f5f505")

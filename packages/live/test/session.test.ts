@@ -199,6 +199,26 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("the hold waits out the voice's readback, so a correction right after it goes with the request", async () => {
+    let audible = false;
+    const t = setup({ host: { speaking: () => audible } });
+    t.socket.emit(caller("Post escalator 982 in our chat."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Got it, posting escalator 982."));
+    audible = true;
+    await t.tick(2500); // the caller has been quiet 2.5 s, but the readback is still playing
+    expect(t.delegated).toEqual([]);
+    audible = false;
+    await t.tick(1000);
+    t.socket.emit(caller("Wait, make it vanilla 688."));
+    t.socket.emit(delegation("d2"));
+    await t.tick(1500);
+    expect(t.delegated).toEqual([]);
+    await t.tick(600);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post escalator 982 in our chat. Wait, make it vanilla 688."]);
+    void t.session.close();
+  });
+
   test("each handoff quotes only what the caller said since the last one", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post fig 9."));
@@ -239,24 +259,31 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
-  test("ChatGPT's delegations carry the task, which leads the request", async () => {
+  test("ChatGPT's delegations carry a transcript tail that can be cut short; the caller's words lead", async () => {
     const t = setup({ protocol: chatgptLiveProtocol, holdMs: 0 });
-    t.socket.emit({ type: "input_transcript.added", item: { text: "Post the phrase" } });
-    t.socket.emit({ type: "input_transcript.added", item: { text: " blue falcon." } });
+    t.socket.emit({ type: "input_transcript.added", item: { text: "Second, post telescope" } });
+    t.socket.emit({ type: "input_transcript.added", item: { text: " seven four nine." } });
+    // As seen on the wire: the delegation carried only the last word.
     t.socket.emit({
       type: "delegation.created",
-      item: { id: "item_1", type: "delegation", target: "client", content: [{ type: "input_text", text: "Post 'blue falcon' in the team channel" }] },
+      item: { id: "item_1", type: "delegation", target: "client", content: [{ type: "input_text", text: "nine" }] },
     });
     await Bun.sleep(0);
-    expect(withoutCallerWords(t.delegated[0]!)).toBe("Post 'blue falcon' in the team channel");
-    expect(t.delegated[0]).toContain("The request above is the voice's summary");
-    expect(t.delegated[0]).toContain("Caller: Post the phrase blue falcon.");
+    expect(withoutCallerWords(t.delegated[0]!)).toBe("Second, post telescope seven four nine.");
+    expect(t.delegated[0]).toContain("The request above is the caller's own words");
     expect(t.socket.sent.at(-1)).toEqual({
       type: "delegation.context.append",
       delegation_item_id: "item_1",
       channel: "commentary",
       content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update." }],
     });
+    // With no transcript of its own (none arrived yet), the delegation's text is the request.
+    t.socket.emit({
+      type: "delegation.created",
+      item: { id: "item_2", type: "delegation", target: "client", content: [{ type: "input_text", text: "Post blue falcon" }] },
+    });
+    await Bun.sleep(0);
+    expect(withoutCallerWords(t.delegated[1]!)).toBe("Post blue falcon");
     void t.session.close();
   });
 
@@ -330,7 +357,7 @@ describe("LiveSession", () => {
   });
 
   test("farewells are told apart from requests that mention one", () => {
-    for (const text of ["Okay, that's everything. Thanks, bye.", "Thank you!", "Bye.", "Great, that's all for now, take care.", "Alright, gotta go. See ya."])
+    for (const text of ["Okay, that's everything. Thanks, bye.", "Okay, that\u2019s everything. Thanks\u2014bye", "Thank you!", "Bye.", "Great, that's all for now, take care.", "Alright, gotta go. See ya."])
       expect([text, isFarewell(text)]).toEqual([text, true]);
     // A cancellation is work for the agent even with a thank-you on it.
     for (const text of ["Thanks, can you look up the weather?", "Post bye for now in the chat.", "Okay, cancel it. Thanks.", "Okay."])

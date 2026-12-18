@@ -5,7 +5,8 @@
  * - `openai`: OpenAI's Live API (`/v1/live/sessions`, gpt-live). Delegations carry only an ID; the task is built from
  *   the transcript. Results go back as commentary (spoken) or thinking (silent), 500 tokens per append.
  * - `chatgpt`: ChatGPT's voice through the user's ChatGPT sign-in (the protocol Codex uses; the same Live backend
- *   under older event names). Delegations carry the task text; context goes back in appends of at most 500 bytes.
+ *   under older event names). Delegations carry the caller's transcript since the previous handoff (sometimes cut to
+ *   the last word); context goes back in appends of at most 500 bytes.
  *   The voice wakes on the caller's speech, so it can't greet first.
  */
 import type { ClientEvent } from "openai/resources/live/live";
@@ -16,7 +17,7 @@ export type LiveEvent =
   | { type: "transcript"; who: "caller" | "assistant"; delta: string }
   /** Assistant audio on a primary WebSocket (base64 PCM16 24 kHz). WebRTC plays it on the media track. */
   | { type: "audio"; base64: string }
-  /** The voice handed work off. `text` is the task when the protocol says it. */
+  /** The voice handed work off. `text`: what the protocol attached (ChatGPT: the caller's words since the last one). */
   | { type: "delegation"; id: string; text?: string }
   | { type: "closed"; reason: string }
   | { type: "error"; message: string; code?: string };

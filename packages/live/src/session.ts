@@ -51,8 +51,8 @@ export type LiveSessionOptions = {
   /** A cue for an opening line once the session starts (the greeting). Omit to wait for the caller. */
   greeting?: string;
   /**
-   * How long a handoff waits for a quiet moment (no caller words, no new delegation) before going to the agent, so a
-   * correction or cancel said right after the readback travels with the request. 0 sends at once.
+   * How long a handoff waits for a quiet moment (neither side talking, no new delegation) before going to the agent, so
+   * a correction or cancel said right after the readback travels with the request. 0 sends at once.
    */
   holdMs?: number;
   /** The pace the session started with (1 is normal), for "talk faster" to step from. */
@@ -65,7 +65,7 @@ export type LiveSessionOptions = {
 type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
 
 export const DEFAULT_HOLD_MS = 2000;
-/** After this long, a held handoff goes as soon as the caller pauses, even mid-conversation. */
+/** After this long since the latest addition, a held handoff goes as soon as the caller pauses, even mid-conversation. */
 const MAX_HOLD_MS = 10_000;
 /** The caller counts as mid-sentence for this long after their last transcribed words. */
 const CALLER_PAUSE_MS = 700;
@@ -93,7 +93,8 @@ export const withoutCallerWords = (text: string) => {
 };
 
 const words = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
-const tidy = (text: string) => text.replace(/\s+/g, " ").trim();
+/** One line of plain text: spaces collapsed, curly apostrophes straightened (transcripts use both). */
+const tidy = (text: string) => text.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim();
 
 const CALLER_BYE =
   /\b(bye|goodbye|good night|talk (to you )?(later|soon|tomorrow)|see (you|ya)|hang up|that'?s (all|it) for (now|today)|that'?s all|got(ta| to) go)\b/i;
@@ -119,6 +120,8 @@ export class LiveSession {
   private lines: Line[] = [];
   private lastCallerAt = 0;
   private lastAssistantAt = 0;
+  /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
+  private lastHeardVoiceAt = 0;
   private held: { id: string; at: number; text?: string }[] = [];
   /** How far handoffs have quoted the transcript: lines before `line` fully, line `line` up to `chars`. */
   private quoted = { line: 0, chars: 0 };
@@ -294,12 +297,16 @@ export class LiveSession {
   private tick() {
     if (this.closed) return;
     const now = this.now();
-    // Held handoffs go at the first quiet moment after the latest addition, or once they've waited long enough.
+    if (this.speaking()) this.lastHeardVoiceAt = now;
+    // Held handoffs go once both sides have been quiet for the hold since the latest addition (so a correction said
+    // just after the voice's readback goes with them), or once they've waited long enough and the caller pauses.
     if (this.held.length) {
       const holdMs = this.options.holdMs ?? DEFAULT_HOLD_MS;
       const callerQuiet = now - this.lastCallerAt;
-      const quiet = callerQuiet >= holdMs && now - this.held.at(-1)!.at >= holdMs;
-      const overdue = now - this.held[0]!.at >= MAX_HOLD_MS && callerQuiet >= CALLER_PAUSE_MS;
+      const voiceQuiet = now - Math.max(this.lastAssistantAt, this.lastHeardVoiceAt);
+      const latest = now - this.held.at(-1)!.at;
+      const quiet = callerQuiet >= holdMs && voiceQuiet >= holdMs && latest >= holdMs;
+      const overdue = latest >= MAX_HOLD_MS && callerQuiet >= CALLER_PAUSE_MS;
       if (quiet || overdue) void this.releaseHeld();
     }
     // A caller line that has settled: did they ask for another pace?
@@ -369,9 +376,12 @@ export class LiveSession {
   }
 
   /**
-   * The request for the agent: the task as the voice stated it (when the protocol says it) or the caller's own words
-   * since the last handoff, plus the recent exchange so the agent knows what "that code" or "the second one" means.
-   * Null when it's only a thank-you or goodbye.
+   * The request for the agent: the caller's own words since the last handoff (or, with none, the text the delegation
+   * carried), plus the recent exchange so the agent knows what "that code" or "the second one" means. Null when it's
+   * only a thank-you or goodbye.
+   *
+   * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
+   * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
   private request(batch: { text?: string }[]): string | null {
     const fresh = this.unquoted();
@@ -382,8 +392,8 @@ export class LiveSession {
         .map((l) => l.text)
         .join(" ")
     );
-    const stated = batch.map((h) => h.text?.trim()).filter(Boolean).join("\n\n");
-    let main = stated || callerWords;
+    const stated = tidy(batch.map((h) => h.text?.trim()).filter(Boolean).join(" "));
+    let main = callerWords || stated;
     if (main && isFarewell(main)) return null;
     if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
@@ -394,9 +404,10 @@ export class LiveSession {
       .filter((l) => !l.endsWith(": "))
       .join("\n");
     if (exchange.length > EXCHANGE_MAX) exchange = `…${exchange.slice(-EXCHANGE_MAX)}`;
-    const source = stated
-      ? "The request above is the voice's summary; the caller's words are below"
-      : "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard";
+    const source =
+      callerWords || stated
+        ? "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard"
+        : "The request above is the voice's last words; the caller's are below";
     return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
   }
 

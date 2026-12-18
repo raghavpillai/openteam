@@ -27,7 +27,7 @@ export interface LiveSocket {
 
 export interface LiveHost {
   /** Hand a request to the bot's agent (post it into the bot's chat). Resolves when accepted. */
-  delegate(request: string): Promise<void>;
+  delegate(request: string, delegationIds: string[]): Promise<void>;
   /** Assistant audio to play, on a WebSocket transport (base64 PCM16 24 kHz). */
   playAudio?(base64: string): void;
   /** Whether the assistant is audible now (WebRTC hosts measure the media track; otherwise modeled from audio events). */
@@ -421,7 +421,10 @@ export class LiveSession {
     }
     this.awaiting.push(batch.at(-1)!.id);
     return this.host
-      .delegate(request)
+      .delegate(
+        request,
+        batch.map((h) => h.id)
+      )
       .then(() => {
         if (!this.closed && !this.closing)
           this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update; if the caller leaves before it does, tell them in your goodbye that it will be in the chat.", batch.at(-1)!.id));

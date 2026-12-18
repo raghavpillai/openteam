@@ -110,8 +110,11 @@ const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
 const CORRECTION =
   /\b(wait|actually|instead|change (that|it)|scratch|cancel|never ?mind|not that|make it|sorry|correction|rather|i meant|hold on|don'?t|no,? (no|wait|not|make|change|it'?s))\b|^no\b/i;
 
-/** A voice line that only acknowledges ("Mm-hmm.") while the caller is mid-request. */
-const BACKCHANNEL = /^((m+-?hm+|uh-?huh|mhm|hmm+|yeah|yep|okay|ok|right|sure|got it|go on|i see)[.!,…]*\s*){1,2}$/i;
+/**
+ * A voice line that only keeps the caller going ("Mm-hmm.") mid-request. "Got it", "okay" and "sure" acknowledge a
+ * finished request, so the caller's next words are a new turn.
+ */
+const BACKCHANNEL = /^((m+-?hm+|uh-?huh|mhm|hmm+|mm+|go on)[.!,…]*\s*){1,2}$/i;
 
 /** What a goodbye or a thank-you is made of; a line that's nothing else is small talk, not a task. */
 const FAREWELL_WORDS =

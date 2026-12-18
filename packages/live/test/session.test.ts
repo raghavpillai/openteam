@@ -293,6 +293,20 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a goodbye after the voice acknowledged a request is its own turn", async () => {
+    const t = setup();
+    t.socket.emit(caller("What was the latest code Relay sent you?"));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Got it."));
+    t.socket.emit(caller("Okay, that's everything. Thanks, bye."));
+    t.socket.emit(delegation("d2"));
+    await t.tick(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["What was the latest code Relay sent you?"]);
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    void t.session.close();
+  });
+
   test("a turn a backchannel split in two is one request", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post the phrase"));

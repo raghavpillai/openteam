@@ -52,7 +52,7 @@ test("a refused sign-in asks to sign in again; other failures don't echo ChatGPT
     (async () => new Response(`secret detail ${token}`, { status })) as unknown as typeof fetch;
   await expect(startChatgptVoiceCall(call, token, failing(401))).rejects.toMatchObject({ status: 409 });
   await expect(startChatgptVoiceCall(call, token, failing(429))).rejects.toMatchObject({ status: 429 });
-  const error = await startChatgptVoiceCall(call, token, failing(500)).catch((e) => e as Error);
+  const error = (await startChatgptVoiceCall(call, token, failing(500)).catch((e: unknown) => e)) as Error;
   expect(error.message).toBe("ChatGPT didn't start the voice call (500)");
   await expect(startChatgptVoiceCall(call, jwt({}), failing(200))).rejects.toMatchObject({ status: 409 });
 });

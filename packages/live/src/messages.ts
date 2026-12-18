@@ -42,9 +42,10 @@ export function liveUpdate(m: LiveChatMessage, text = m.content): string | null 
   // The agent's acknowledgement of earlier call notes isn't news.
   if (m.sender !== "user" && /^noted\.?$/i.test(text.trim())) return null;
   if (m.sender === "user" && !md.fromAgent) return null;
+  // Say what happened, not just the text: "VOLCANO 773" alone left the voice unsure whether anything had gone up.
   return md.fromAgent
     ? `Agent update: ${md.fromAgent.name ?? "A teammate"} replied: ${text}`
-    : `Agent update: ${text}`;
+    : `Agent update: posted in the chat: ${text}`;
 }
 
 /**
@@ -60,7 +61,7 @@ export function landedSince(messages: LiveChatMessage[], endedAt: number | undef
     if (!(at > endedAt)) continue;
     if (m.sender === "user" && !relay(m).fromAgent && !isLiveNotes(m.content)) return [];
     const update = liveUpdate(m);
-    if (update) landed.push(update.replace(/^Agent update: /, ""));
+    if (update) landed.push(update.replace(/^Agent update: (posted in the chat: )?/, ""));
   }
   return landed.slice(-max);
 }

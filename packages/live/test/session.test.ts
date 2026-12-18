@@ -514,7 +514,7 @@ describe("protocols", () => {
 
 describe("messages", () => {
   test("agent posts and teammate replies become updates; the bot's own relays and caller posts don't", () => {
-    expect(liveUpdate({ sender: "bot", content: "maple 472" })).toBe("Agent update: maple 472");
+    expect(liveUpdate({ sender: "bot", content: "maple 472" })).toBe("Agent update: posted in the chat: maple 472");
     expect(liveUpdate({ sender: "user", content: "hi", metadata: { fromAgent: { name: "Worker" } } })).toBe(
       "Agent update: Worker replied: hi"
     );
@@ -525,13 +525,13 @@ describe("messages", () => {
   test("the feed speaks results of the call's handoffs, and keeps typed messages and their replies silent", () => {
     const feed = new LiveChatFeed((m) => m.clientId === "call-1");
     expect(feed.next({ sender: "user", content: "Post maple 472", clientId: "call-1" })).toBeNull();
-    expect(feed.next({ sender: "bot", content: "maple 472" })).toEqual({ speak: true, text: "Agent update: maple 472" });
+    expect(feed.next({ sender: "bot", content: "maple 472" })).toEqual({ speak: true, text: "Agent update: posted in the chat: maple 472" });
     const typed = feed.next({ sender: "user", content: "Reply CHAT-ONLY-64 here, don't read it aloud." });
     expect(typed?.speak).toBe(false);
     expect(typed?.text).toContain("The caller typed in the chat: Reply CHAT-ONLY-64");
     const reply = feed.next({ sender: "bot", content: "CHAT-ONLY-64" });
     expect(reply?.speak).toBe(false);
-    expect(reply?.text).toContain("Agent update: CHAT-ONLY-64");
+    expect(reply?.text).toContain("Agent update: posted in the chat: CHAT-ONLY-64");
     expect(feed.next({ sender: "user", content: "Notes from a live call, for the record." })).toBeNull();
     expect(feed.next({ sender: "user", content: "Post fig 9", clientId: "call-1" })).toBeNull();
     expect(feed.next({ sender: "bot", content: "fig 9" })?.speak).toBe(true);
@@ -546,7 +546,7 @@ describe("messages", () => {
     expect(feed.next({ sender: "bot", content: "Worker replied: WORKER-ACK ROSE-29" })?.speak).toBe(true);
     expect(feed.next({ sender: "bot", content: "WORKER-ACK ROSE-29" })).toEqual({
       speak: false,
-      text: "Agent update: WORKER-ACK ROSE-29\n(The caller has already heard this.)",
+      text: "Agent update: posted in the chat: WORKER-ACK ROSE-29\n(The caller has already heard this.)",
     });
     expect(feed.next({ sender: "bot", content: "Worker also said ROSE-30 is free." })?.speak).toBe(true);
   });

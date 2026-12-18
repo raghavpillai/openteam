@@ -153,7 +153,10 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
 // from 1,416,872 B.
 // v0.0.22 chat send and scroll updates with routine and plugin navigation measure 1,432,534 B.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_434_000);
+// The user-form card redesign (site header, pill actions, and its settle motion: the card
+// easing to its receipt's height, focus rings, the check popping in) measures 1,436,755 B
+// on that base (+4,221). Its buttons reuse the permission-button styles.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_438_000);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -303,8 +306,9 @@ if (result.renderer.violations.wasm.length > 0) {
 // Measured shell/initial: 19,493 / 54,628 B; microphone stays below its unchanged
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
-  // Live bot avatars measure 834,003 B.
-  workspace: 850_000,
+  // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
+  // redesign and its motion, 853,059 B.
+  workspace: 854_000,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,

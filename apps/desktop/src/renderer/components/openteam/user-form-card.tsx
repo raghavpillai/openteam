@@ -10,9 +10,10 @@ import {
   type UserForm,
   type UserFormField,
 } from "@openteam/contracts/user-forms";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { api } from "../../client/openteam-api";
 import { LoadingOrb } from "../ui/loading-orb";
+import { ListChecks, Monitor } from "lucide-react";
 
 export function UserFormCard({ message, form }: { message: ChannelMessageView; form: UserForm }) {
   const inFlight = useRef(false);
@@ -24,8 +25,14 @@ export function UserFormCard({ message, form }: { message: ChannelMessageView; f
   const outcome = userFormOutcome(form, localMetadata);
   const [values, setValues] = useState<Record<string, string | boolean>>({});
   const titleId = useId();
+  const secure = form.fields.some(formFieldIsSecret);
+  const anyRequired = form.fields.some((field) => field.required);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  // Answered here, the card settles into its receipt; one already answered just appears.
+  const answeredHere = useRef(state === "pending");
+  const shell = useRef<HTMLElement | null>(null);
+  const cardHeight = useRef(0);
   useEffect(() => {
     setLocalMetadata(metadata);
     if (metadata.cardState && metadata.cardState !== "pending") {
@@ -119,15 +126,46 @@ export function UserFormCard({ message, form }: { message: ChannelMessageView; f
               ? "Expired"
               : "Dismissed";
   const card =
-    "permission-surface rich-message-card w-full max-w-[520px] min-w-0 rounded-2xl bg-[#eeeeee] p-3 dark:bg-[#262626]";
-  if (status !== "pending")
+    "permission-surface rich-message-card user-form-card w-full max-w-[520px] min-w-0 rounded-2xl bg-[#eeeeee] p-3 dark:bg-[#262626]";
+  const open = status === "pending";
+  if (open) answeredHere.current = true;
+  // The card's last height, so a change of state (form to receipt, sending to
+  // submitted) eases to the new size rather than snapping.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The form and its receipt are different elements; opening or closing swaps the one to observe.
+  useEffect(() => {
+    const element = shell.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      cardHeight.current = element.getBoundingClientRect().height;
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [open]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Each change of state may resize the card; the height to ease from is in a ref.
+  useLayoutEffect(() => {
+    const element = shell.current;
+    const from = cardHeight.current;
+    if (open || !element || !from || !answeredHere.current) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const to = element.getBoundingClientRect().height;
+    cardHeight.current = to;
+    if (Math.abs(from - to) < 1) return;
+    element.animate([{ height: `${from}px` }, { height: `${to}px` }], {
+      duration: 320,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    });
+  }, [open, status]);
+  if (!open)
     return (
       <section
         className={`${card} permission-receipt`}
         aria-labelledby={titleId}
         aria-busy={status === "sending"}
+        data-settled={answeredHere.current || undefined}
+        ref={shell}
         role="region"
       >
+        <UserFormTile secure={secure} />
         <span className="permission-receipt-copy">
           <span className="permission-title" id={titleId}>
             {form.title}
@@ -138,7 +176,7 @@ export function UserFormCard({ message, form }: { message: ChannelMessageView; f
         </span>
         <span className="permission-pill">
           {status === "submitted" && (
-            <PermissionIcon name="check" className="size-3" />
+            <PermissionIcon name="check" className="user-form-check size-3" />
           )}
           {status === "sending" && <LoadingOrb aria-hidden size={12} />}
           <span className="permission-pill-label">{label}</span>
@@ -147,22 +185,38 @@ export function UserFormCard({ message, form }: { message: ChannelMessageView; f
     );
   return (
     <form
-      className={`${card} flex flex-col gap-2.5`}
+      className={`${card} flex flex-col gap-3`}
       aria-labelledby={titleId}
+      ref={(element) => {
+        shell.current = element;
+      }}
       autoComplete="on"
       onSubmit={(event) => {
         event.preventDefault();
         if (valid) void submit();
       }}
     >
-      <div className="flex min-w-0 flex-col">
-        <span className="permission-title" id={titleId}>
-          {form.title}
+      <div className="user-form-header">
+        <UserFormTile secure={secure} />
+        <span className="flex min-w-0 flex-col">
+          <span className="permission-title" id={titleId}>
+            {form.title}
+          </span>
+          <span className="user-form-subtitle">
+            {form.domain ? `${form.domain} · ` : ""}
+            {secure ? "Secure form" : "Form"}
+          </span>
         </span>
-        <span className="permission-copy">{form.instruction}</span>
       </div>
+      {form.instruction && <span className="permission-copy">{form.instruction}</span>}
       {form.fields.map((field) => {
-        const label = `${field.label}${field.required ? " *" : ""}`;
+        const optional = anyRequired && !field.required;
+        const label = (
+          <>
+            {field.label}
+            {optional && <span className="user-form-optional"> Optional</span>}
+          </>
+        );
         return field.type === "checkbox" ? (
           <label className="flex min-w-0 items-center gap-2" key={field.id}>
             <input
@@ -226,38 +280,54 @@ export function UserFormCard({ message, form }: { message: ChannelMessageView; f
         </p>
       )}
       {error && (
-        <p role="alert" className="text-[13px] leading-[18px] text-red-600">
+        <p role="alert" className="user-form-error text-[13px] leading-[18px] text-red-600">
           {error}
         </p>
       )}
       <div className="permission-actions">
-        <ButtonPrimitive
-          className="permission-button permission-button-primary"
-          disabled={pending || !valid}
-          type="submit"
-        >
-          Continue
-        </ButtonPrimitive>
         {message.senderBotId && (
-          <ButtonPrimitive
-            className="permission-button"
+          <button
+            className="permission-button permission-button-ghost user-form-escalate"
             disabled={pending}
             onClick={() => void submit("escalated")}
             type="button"
           >
-            Open the screen
-          </ButtonPrimitive>
+            <Monitor aria-hidden className="size-3.5" strokeWidth={1.75} />
+            Do it on the computer
+          </button>
         )}
-        <ButtonPrimitive
-          className="permission-button permission-button-ghost"
-          disabled={pending}
-          onClick={() => void submit("dismissed")}
-          type="button"
-        >
-          Dismiss
-        </ButtonPrimitive>
+        <span className="user-form-buttons">
+          <ButtonPrimitive
+            className="permission-button permission-button-outline user-form-pill"
+            disabled={pending}
+            onClick={() => void submit("dismissed")}
+            type="button"
+          >
+            Dismiss
+          </ButtonPrimitive>
+          <ButtonPrimitive
+            className="permission-button permission-button-primary user-form-pill"
+            disabled={pending || !valid}
+            type="submit"
+          >
+            Submit
+          </ButtonPrimitive>
+        </span>
       </div>
     </form>
+  );
+}
+
+/** The card's mark: a key for forms that take secrets, a list for the rest. */
+function UserFormTile({ secure }: { secure: boolean }) {
+  return (
+    <span aria-hidden className="user-form-tile">
+      {secure ? (
+        <PermissionIcon name="key" className="size-4" />
+      ) : (
+        <ListChecks className="size-4" strokeWidth={1.5} />
+      )}
+    </span>
   );
 }
 

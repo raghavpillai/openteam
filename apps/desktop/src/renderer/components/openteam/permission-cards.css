@@ -741,3 +741,107 @@ button.widget-option[aria-pressed="true"] .question-control svg path {
 [data-theme="dark"] .cookie-checkbox input:checked:disabled {
   background: #00c97252;
 }
+
+/* User forms: a site header, plain field labels, and pill actions with the
+   computer handoff as a quiet link. */
+.user-form-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.user-form-tile {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--permission-border);
+  border-radius: 8px;
+  background: var(--permission-input);
+  color: var(--permission-secondary);
+}
+.user-form-subtitle {
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--permission-faded);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-form-optional {
+  color: var(--permission-faded);
+}
+.user-form-buttons {
+  display: inline-flex;
+  gap: 8px;
+  margin-left: auto;
+}
+.user-form-card .permission-button {
+  transition:
+    background-color 0.14s,
+    opacity 0.14s,
+    transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.user-form-card .permission-button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+.user-form-pill {
+  padding: 0 14px;
+  border-radius: 9999px;
+}
+.user-form-escalate {
+  height: auto;
+  padding: 0;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--permission-faded);
+}
+.user-form-escalate:hover:not(:disabled) {
+  background: none;
+  color: var(--permission-secondary);
+}
+
+/* Motion. The field being typed in gets a soft ring; an error eases in; and a
+   form answered here settles into its receipt: the card eases to its new
+   height (see user-form-card.tsx), the receipt fades up, and the check pops.
+   Receipts loaded from history appear as they are. */
+.user-form-card .permission-input {
+  transition:
+    border-color 150ms,
+    box-shadow 150ms;
+}
+.user-form-card .permission-input:focus {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--permission-text) 7%, transparent);
+}
+.user-form-error,
+.user-form-card[data-settled] > * {
+  animation: user-form-in 240ms ease-out backwards;
+}
+.user-form-card[data-settled] > * {
+  animation-delay: 80ms;
+}
+.user-form-card.permission-receipt[data-settled] {
+  animation: none;
+}
+.user-form-card[data-settled] > .user-form-tile,
+.user-form-card[data-settled] .user-form-check {
+  animation: user-form-in 340ms cubic-bezier(0.34, 1.56, 0.64, 1) 60ms backwards;
+  --user-form-from: scale(0.5);
+}
+@keyframes user-form-in {
+  from {
+    opacity: 0;
+    transform: var(--user-form-from, translateY(3px));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .user-form-card .permission-button:active:not(:disabled) {
+    transform: none;
+  }
+  .user-form-card :is(.user-form-error, .user-form-tile, .user-form-check),
+  .user-form-card[data-settled] > * {
+    --user-form-from: none;
+  }
+}

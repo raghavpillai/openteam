@@ -46,6 +46,7 @@ struct RichMessageCard: View {
   @State private var draftHistoryExpanded = false
   @State private var draftRevisionEditing = false
   @FocusState private var draftBodyFocused: Bool
+  @FocusState private var focusedFormField: String?
   @State private var busy = false
   @State private var importID = UUID().uuidString
   @State private var failure: String?
@@ -86,6 +87,10 @@ struct RichMessageCard: View {
       }.padding(type == "widget" ? 0 : isDraftLike ? 12 : 16).background(
         type == "widget" ? Color.clear : NativePalette.surface, in: RoundedRectangle(cornerRadius: isDraftLike ? 16 : 18)
       )
+      // An answered form collapses, background and all, in step with its row's 0.24s resize.
+      .animation(
+        type != "user-form" ? nil : reduceMotion ? .easeOut(duration: 0.15) : .easeOut(duration: 0.24),
+        value: type == "user-form" ? state : "")
       // The card gives as the blob lets go, and takes the hit when it lands.
       .keyframeAnimator(initialValue: CGFloat.zero, trigger: draftSlings) { card, shift in
         card.offset(x: shift)
@@ -231,56 +236,137 @@ struct RichMessageCard: View {
   }
   @ViewBuilder var form: some View {
     let form = meta["form"]
-    Text(form["title"].string).font(.headline)
-    if state != "pending" {
-      let outcome = UserFormOutcome(meta)
-      Text(outcome.summary).font(.subheadline).foregroundStyle(NativePalette.muted)
-      ForEach(outcome.fields) { field in
-        HStack {
-          Text(field.label)
-          Spacer()
-          Text(field.status).foregroundStyle(NativePalette.muted)
-        }.font(.footnote).accessibilityElement(children: .combine)
-      }
-      if outcome.needsRecovery || state == "escalated" {
-        Button("Open computer", systemImage: "display") { presentComputer() }
-      }
-    } else {
-      Text(form["instruction"].string).font(.subheadline)
-      if !form["domain"].string.isEmpty {
-        Label(form["domain"].string, systemImage: "lock.shield").font(.caption)
-      }
-      ForEach(Array(form["fields"].array.enumerated()), id: \.offset) { _, field in
-        let id = field["id"].string
-        let binding = Binding<String>(
-          get: { formValues[id]?.string ?? "" }, set: { formValues[id] = .string($0) })
-        VStack(alignment: .leading, spacing: 6) {
-          if field["type"].string != "checkbox" {
-            Text(field["label"].string + (field["required"].bool ? " *" : "")).font(.subheadline)
+    let fields = form["fields"].array
+    let secure = fields.contains { Self.isSecretField($0) }
+    let anyRequired = fields.contains { $0["required"].bool }
+    let outcome = UserFormOutcome(meta)
+    VStack(alignment: .leading, spacing: 13) {
+      formHeader(form, secure: secure, done: state == "submitted" && !outcome.needsRecovery)
+      if state != "pending" {
+        VStack(alignment: .leading, spacing: 13) {
+          Text(outcome.summary).font(.subheadline).foregroundStyle(DraftPalette.secondary)
+          ForEach(outcome.fields) { field in
+            HStack {
+              Text(field.label)
+              Spacer()
+              Text(field.status).foregroundStyle(NativePalette.muted)
+            }.font(.footnote).accessibilityElement(children: .combine)
           }
-          if field["type"].string == "checkbox" {
-            Toggle(
-              field["label"].string,
-              isOn: Binding(
-                get: { formValues[id]?.bool ?? false }, set: { formValues[id] = .bool($0) }))
-          } else if field["type"].string == "select" {
+          if outcome.needsRecovery || state == "escalated" {
+            Button("Open computer", systemImage: "display") { presentComputer() }
+              .buttonStyle(DraftButtonStyle(primary: false, sending: false, pressScales: true))
+          }
+        }.transition(
+          // The form clears out before the result fades in, so the two never overlap.
+          .asymmetric(
+            insertion: (reduceMotion ? AnyTransition.opacity : .opacity.combined(with: .offset(y: 4)))
+              .animation(.easeOut(duration: 0.2).delay(0.1)),
+            removal: .opacity.animation(.easeOut(duration: 0.1))))
+      } else {
+        formPending(form, fields: fields, anyRequired: anyRequired)
+          .transition(.opacity.animation(.easeOut(duration: 0.1)))
+      }
+    }
+  }
+  @ViewBuilder private func formPending(_ form: JSON, fields: [JSON], anyRequired: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 13) {
+      if !form["instruction"].string.isEmpty {
+        Text(form["instruction"].string).font(.subheadline).foregroundStyle(DraftPalette.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      VStack(alignment: .leading, spacing: 12) {
+        ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
+          formField(field, markOptional: anyRequired)
+        }
+      }
+      if fields.contains(where: { !Self.isSecretField($0) }) {
+        Toggle("Save nonsecret info for future forms", isOn: $saveToVault).font(.footnote)
+          .foregroundStyle(DraftPalette.secondary)
+      }
+      if form["submitAfterFill"].bool {
+        Text("After filling, this presses Enter on \(form["domain"].string).").font(.footnote)
+          .foregroundStyle(NativePalette.muted)
+      }
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) {
+          formEscalateButton
+          Spacer(minLength: 8)
+          formActionButtons
+        }
+        VStack(alignment: .leading, spacing: 10) {
+          HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            formActionButtons
+          }
+          formEscalateButton
+        }
+      }.padding(.top, 2)
+    }
+  }
+  private static func isSecretField(_ field: JSON) -> Bool {
+    field["secret"].bool || ["password", "otp"].contains(field["type"].string)
+  }
+  /// The site and what the card is, as one row: tile, title, then "domain · Secure form".
+  /// Once filled in, the tile's mark turns into a check.
+  private func formHeader(_ form: JSON, secure: Bool, done: Bool) -> some View {
+    let kind = secure ? "Secure form" : "Form"
+    let domain = form["domain"].string
+    return HStack(spacing: 12) {
+      RoundedRectangle(cornerRadius: 10, style: .continuous).fill(DraftPalette.panel)
+        .overlay {
+          RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(DraftPalette.outline, lineWidth: 1)
+        }
+        .overlay {
+          Image(systemName: done ? "checkmark" : secure ? "key.horizontal" : "list.bullet.rectangle")
+            .font(.system(size: 15, weight: .medium)).foregroundStyle(DraftPalette.iconSecondary)
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace.downUp.byLayer))
+        }
+        .frame(width: 38, height: 38).accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(form["title"].string).font(.body.weight(.semibold)).foregroundStyle(DraftPalette.text)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(domain.isEmpty ? kind : domain + " · " + kind).font(.footnote)
+          .foregroundStyle(DraftPalette.tertiary).lineLimit(1).truncationMode(.middle)
+      }
+      Spacer(minLength: 0)
+    }.accessibilityElement(children: .combine)
+  }
+  @ViewBuilder private func formField(_ field: JSON, markOptional: Bool) -> some View {
+    let id = field["id"].string
+    let binding = Binding<String>(
+      get: { formValues[id]?.string ?? "" }, set: { formValues[id] = .string($0) })
+    if field["type"].string == "checkbox" {
+      Toggle(
+        field["label"].string,
+        isOn: Binding(get: { formValues[id]?.bool ?? false }, set: { formValues[id] = .bool($0) })
+      ).font(.subheadline)
+    } else {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 4) {
+          Text(field["label"].string).foregroundStyle(DraftPalette.secondary)
+          if markOptional && !field["required"].bool {
+            Text("Optional").foregroundStyle(DraftPalette.quaternary)
+          }
+        }.font(.footnote.weight(.medium))
+        Group {
+          if field["type"].string == "select" {
             Picker("Choose", selection: binding) {
               Text("Select…").tag("")
               ForEach(Array(field["options"].array.enumerated()), id: \.offset) { _, option in
                 Text(option["label"].string).tag(option["value"].string)
               }
-            }
-          } else if field["secret"].bool || ["password", "otp"].contains(field["type"].string) {
-            SecureField(field["placeholder"].string, text: binding).accessibilityIdentifier(
-              "form-field-" + id
-            ).accessibilityLabel(field["label"].string).textFieldStyle(.roundedBorder)
+            }.labelsHidden().tint(DraftPalette.text).frame(maxWidth: .infinity, alignment: .leading)
+          } else if Self.isSecretField(field) {
+            SecureField(field["placeholder"].string, text: binding)
+              .focused($focusedFormField, equals: id)
+              .accessibilityIdentifier("form-field-" + id).accessibilityLabel(field["label"].string)
+              .textContentType(field["type"].string == "otp" ? .oneTimeCode : .password)
               .textInputAutocapitalization(.never)
           } else {
             TextField(field["placeholder"].string, text: binding, axis: .vertical)
+              .focused($focusedFormField, equals: id)
               .accessibilityIdentifier("form-field-" + id).accessibilityLabel(field["label"].string)
-              .textFieldStyle(
-                .roundedBorder
-              ).textInputAutocapitalization(.never)
+              .textInputAutocapitalization(.never)
               .keyboardType(
                 field["type"].string == "email"
                   ? .emailAddress
@@ -288,35 +374,55 @@ struct RichMessageCard: View {
                     ? .phonePad : field["type"].string == "number" ? .decimalPad : .default)
           }
         }
-      }
-      if form["fields"].array.contains(where: {
-        !$0["secret"].bool && !["password", "otp"].contains($0["type"].string)
-      }) {
-        Toggle("Save nonsecret info for future forms", isOn: $saveToVault).font(.footnote)
-      }
-      if form["submitAfterFill"].bool {
-        Text("After filling, this presses Enter on \(form["domain"].string).").font(.footnote)
-          .foregroundStyle(NativePalette.muted)
-      }
-      Button("Do this on the computer", systemImage: "display") {
-        act("user-form", body: ["action": .string("dismiss"), "mode": .string("escalated")], clearSecrets: true)
-      }.accessibilityIdentifier("form-escalate")
-      HStack {
-        Button("Dismiss") {
-          act("user-form", body: ["action": .string("dismiss")], clearSecrets: true)
+        .padding(.horizontal, 12).frame(minHeight: 44)
+        .background(DraftPalette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+          // The field being typed in gets a firmer edge.
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(
+              focusedFormField == id ? DraftPalette.text.opacity(0.4) : DraftPalette.outline,
+              lineWidth: focusedFormField == id ? 1.5 : 1)
         }
-        Spacer()
-        Button("Submit") {
-          act(
-            "user-form",
-            body: [
-              "action": .string("submit"), "values": .object(formValues),
-              "saveToVault": .bool(saveToVault),
-            ], clearSecrets: true)
-        }.disabled(!formValid)
+        .animation(.easeOut(duration: 0.15), value: focusedFormField == id)
       }
     }
   }
+  private var formEscalateButton: some View {
+    Button {
+      act("user-form", body: ["action": .string("dismiss"), "mode": .string("escalated")], clearSecrets: true)
+    } label: {
+      Label("Do it on the computer", systemImage: "display").font(.footnote)
+        .foregroundStyle(DraftPalette.tertiary).lineLimit(1)
+    }.buttonStyle(.plain).accessibilityIdentifier("form-escalate")
+  }
+  @ViewBuilder private var formActionButtons: some View {
+    Button("Dismiss") {
+      act("user-form", body: ["action": .string("dismiss")], clearSecrets: true)
+    }.buttonStyle(DraftButtonStyle(primary: false, sending: false, pressScales: true)).lineLimit(1)
+      .disabled(formSubmitting)
+    Button {
+      act(
+        "user-form",
+        body: [
+          "action": .string("submit"), "values": .object(formValues),
+          "saveToVault": .bool(saveToVault),
+        ], clearSecrets: true)
+    } label: {
+      // Waiting on the fill, the label gives way to a spinner at the same width.
+      Text("Submit").opacity(formSubmitting ? 0 : 1)
+        .overlay {
+          if formSubmitting {
+            ProgressView().controlSize(.small).tint(DraftPalette.quaternary).transition(.opacity)
+          }
+        }
+    }
+    .buttonStyle(DraftButtonStyle(primary: true, sending: formSubmitting, pressScales: true)).lineLimit(1)
+    .disabled(!formValid || formSubmitting)
+    .accessibilityLabel(formSubmitting ? "Submitting" : "Submit")
+    .animation(.easeOut(duration: 0.15), value: formSubmitting)
+    .animation(.easeOut(duration: 0.15), value: formValid)
+  }
+  private var formSubmitting: Bool { busy && lastAction == "user-form:submit:" }
   var formValid: Bool {
     do {
       try FormValidation.userForm(meta["form"], values: formValues)
@@ -1268,7 +1374,10 @@ private struct DraftHeightReader: View {
 private struct DraftButtonStyle: ButtonStyle {
   let primary: Bool
   let sending: Bool
+  /// Gives a little under the finger. The draft cards keep their own send-off instead.
+  var pressScales = false
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .font(.system(size: 15))
@@ -1281,6 +1390,8 @@ private struct DraftButtonStyle: ButtonStyle {
         in: Capsule())
       .overlay { if !primary { Capsule().strokeBorder(DraftPalette.outline, lineWidth: 1) } }
       .opacity(isEnabled || sending ? 1 : 0.56)
+      .scaleEffect(pressScales && !reduceMotion && configuration.isPressed ? 0.96 : 1)
+      .animation(pressScales ? .spring(duration: 0.2, bounce: 0.3) : nil, value: configuration.isPressed)
   }
 }
 

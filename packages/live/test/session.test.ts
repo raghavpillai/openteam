@@ -361,7 +361,7 @@ describe("LiveSession", () => {
       type: "delegation.context.append",
       delegation_item_id: "item_1",
       channel: "commentary",
-      content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update." }],
+      content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update; if the caller leaves before it does, tell them in your goodbye that it will be in the chat." }],
     });
     // With no transcript of its own (none arrived yet), the delegation's text is the request.
     t.socket.emit({

@@ -424,7 +424,7 @@ export class LiveSession {
       .delegate(request)
       .then(() => {
         if (!this.closed && !this.closing)
-          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update.", batch.at(-1)!.id));
+          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update; if the caller leaves before it does, tell them in your goodbye that it will be in the chat.", batch.at(-1)!.id));
       })
       .catch((error) => {
         this.deliver(`Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`);

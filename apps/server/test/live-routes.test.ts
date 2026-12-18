@@ -171,3 +171,23 @@ test("an OpenAI failure is a 502, not a leaked error body", async () => {
   expect(error).toMatchObject({ status: 502, code: "live_session_failed" });
   expect((error as ApiError).message).not.toContain("sk-test");
 });
+
+test("OpenAI's refusals say what to fix: a bad key, no credits, or busy", async () => {
+  const cases: [number, unknown, number, string][] = [
+    [401, { error: { message: "Incorrect API key provided: sk-test", type: "invalid_request_error" } }, 502, "rejected the Voice notes key"],
+    [
+      429,
+      { error: { message: "You have no credits remaining.", type: "insufficient_quota", code: "credit_balance_exhausted" } },
+      502,
+      "out of credits",
+    ],
+    [429, { error: { message: "Rate limit reached", type: "requests", code: "rate_limit_exceeded" } }, 429, "busy"],
+    [500, { error: { message: "boom" } }, 502, "didn't start the Live call"],
+  ];
+  for (const [status, body, expected, words] of cases) {
+    globalThis.fetch = (async () => Response.json(body, { status })) as unknown as typeof fetch;
+    const error = (await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`)).catch((e) => e)) as ApiError;
+    expect([status, error.status, error.message.includes(words)]).toEqual([status, expected, true]);
+    expect(error.message).not.toContain("sk-test");
+  }
+});

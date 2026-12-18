@@ -15,6 +15,15 @@ import { type RouteContext, run } from "./context";
 const OPENAI_LIVE_SESSIONS = "https://api.openai.com/v1/live/sessions";
 const MAX_SDP_LENGTH = 20_000;
 
+/** What went wrong starting an OpenAI Live call, in words the caller can act on (never OpenAI's raw error body). */
+export function openaiLiveError(status: number, error?: { type?: string; code?: string }): ApiError {
+  if (status === 401) return new ApiError(502, "live_session_failed", "OpenAI rejected the Voice notes key.");
+  if (error?.type === "insufficient_quota")
+    return new ApiError(502, "live_session_failed", "The OpenAI account for the Voice notes key is out of credits.");
+  if (status === 429) return new ApiError(429, "live_session_failed", "OpenAI is busy. Try the call again in a moment.");
+  return new ApiError(502, "live_session_failed", "OpenAI didn't start the Live call. Check the Voice notes key.");
+}
+
 /**
  * POST /api/bots/:id/live-session { sdp, … } → { provider, sdp, sessionId, model, conversationId }
  *
@@ -79,9 +88,9 @@ export async function liveRoutes({ app, request, path }: RouteContext): Promise<
     const started = (await response.json().catch(() => null)) as {
       session?: { id?: string };
       transport?: { sdp?: string };
+      error?: { type?: string; code?: string };
     } | null;
-    if (!response.ok || typeof started?.transport?.sdp !== "string")
-      throw new ApiError(502, "live_session_failed", "OpenAI didn't start the Live call. Check the Voice notes key.");
+    if (!response.ok || typeof started?.transport?.sdp !== "string") throw openaiLiveError(response.status, started?.error);
     const view: LiveSessionView = {
       provider: "openai",
       sdp: started.transport.sdp,

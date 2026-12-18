@@ -100,6 +100,17 @@ const CALLER_BYE =
 const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
 /** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
 const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
+/** What a goodbye or a thank-you is made of; a line that's nothing else is small talk, not a task. */
+const FAREWELL_WORDS =
+  /\b(good ?bye|bye( bye| now| for now)?|good ?night|thanks?( you)?( so much| very much| a lot| again)?|cheers|that'?s (all|it|everything)( for (now|today))?|that'?ll be (all|it)|nothing else|(i'?m|we'?re) (done|good|all set)|see (you|ya)( later| soon| tomorrow)?|talk (to you )?(later|soon|tomorrow)|take care|have a (good|great|nice) (one|day|night|evening|weekend)|got(ta| to) go|okay|ok|alright|all right|great|cool|perfect|awesome|sounds good|yeah|yes|no|nope|so|well|um|uh)\b/gi;
+
+/** "Okay, that's everything, thanks. Bye." A voice can hand that off like a request; the agent has nothing to do. */
+export const isFarewell = (text: string) => {
+  const said = tidy(text);
+  if (!said || words(said) > 14 || !(CALLER_BYE.test(said) || /\bthank/i.test(said))) return false;
+  return words(said.replace(FAREWELL_WORDS, " ").replace(/[^\p{L}\p{N}\s]/gu, " ")) === 0;
+};
+
 const FASTER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(faster|quicker)\b|\bspeed (it )?up\b|\bpick up the pace\b/i;
 const SLOWER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(slower|more slowly)\b|\bslow (it )?down\b/i;
 const NORMAL = /\b(normal|regular|usual) (speed|pace)\b/i;
@@ -109,8 +120,8 @@ export class LiveSession {
   private lastCallerAt = 0;
   private lastAssistantAt = 0;
   private held: { id: string; at: number; text?: string }[] = [];
-  /** Lines before this index were already quoted in a handoff. */
-  private quotedThrough = 0;
+  /** How far handoffs have quoted the transcript: lines before `line` fully, line `line` up to `chars`. */
+  private quoted = { line: 0, chars: 0 };
   /** Delegations handed to the agent whose result hasn't come back. */
   private awaiting: string[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -340,6 +351,11 @@ export class LiveSession {
     const batch = this.held.splice(0);
     if (!batch.length) return Promise.resolve();
     const request = this.request(batch);
+    if (!request) {
+      if (!this.closed && !this.closing)
+        this.send(this.protocol.think("Nothing to hand off there: the caller is only saying thanks or goodbye.", batch.at(-1)!.id));
+      return Promise.resolve();
+    }
     this.awaiting.push(batch.at(-1)!.id);
     return this.host
       .delegate(request)
@@ -355,10 +371,10 @@ export class LiveSession {
   /**
    * The request for the agent: the task as the voice stated it (when the protocol says it) or the caller's own words
    * since the last handoff, plus the recent exchange so the agent knows what "that code" or "the second one" means.
+   * Null when it's only a thank-you or goodbye.
    */
-  private request(batch: { text?: string }[]): string {
-    const fresh = this.lines.slice(this.quotedThrough);
-    this.quotedThrough = this.lines.length;
+  private request(batch: { text?: string }[]): string | null {
+    const fresh = this.unquoted();
     const callerWords = tidy(
       fresh
         .filter((l) => l.who === "caller")
@@ -368,6 +384,7 @@ export class LiveSession {
     );
     const stated = batch.map((h) => h.text?.trim()).filter(Boolean).join("\n\n");
     let main = stated || callerWords;
+    if (main && isFarewell(main)) return null;
     if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
     const bot = this.options.botName || "You";
@@ -381,6 +398,14 @@ export class LiveSession {
       ? "The request above is the voice's summary; the caller's words are below"
       : "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard";
     return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
+  }
+
+  /** What was said since the last handoff (a line still being spoken counts from where that one stopped). */
+  private unquoted(): Line[] {
+    const fresh = this.lines.slice(this.quoted.line).map((line, i) => (i === 0 ? { ...line, text: line.text.slice(this.quoted.chars) } : line));
+    const last = this.lines.at(-1);
+    this.quoted = last ? { line: this.lines.length - 1, chars: last.text.length } : { line: 0, chars: 0 };
+    return fresh.filter((line) => line.text.trim());
   }
 
   private stopTimer() {

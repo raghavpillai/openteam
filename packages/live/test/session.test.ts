@@ -23,6 +23,7 @@ import {
   nextLiveSpeed,
   openaiLiveProtocol,
   parseLiveCallNotes,
+  isFarewell,
   postWhenIdle,
   withoutCallerWords,
 } from "../src/index";
@@ -211,6 +212,18 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("words the caller adds to the same line after a handoff go with the next one", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Post fig 9."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    t.socket.emit(caller(" Also post fig 10."));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post fig 9.", "Also post fig 10."]);
+    void t.session.close();
+  });
+
   test("a caller who keeps talking still gets the work sent once they pause, after the maximum hold", async () => {
     const t = setup();
     t.socket.emit(caller("Post fig 9."));
@@ -290,6 +303,38 @@ describe("LiveSession", () => {
     expect(t.socket.types()).toContain("session.close");
     // No "handed off" note into a session that's closing.
     expect(t.socket.types()).not.toContain("session.thinking.append");
+  });
+
+  test("a delegated thank-you or goodbye isn't handed to the agent, even at hang-up", async () => {
+    const t = setup({ protocol: chatgptLiveProtocol });
+    t.socket.emit({ type: "input_transcript.added", item: { text: "Okay, that's everything, thanks. Bye." } });
+    t.socket.emit({
+      type: "delegation.created",
+      item: { id: "item_1", type: "delegation", target: "client", content: [{ type: "input_text", text: "Okay, that's everything, thanks. Bye." }] },
+    });
+    await t.session.close();
+    expect(t.delegated).toEqual([]);
+
+    const u = setup({ holdMs: 0 });
+    u.socket.emit(caller("Thanks so much, talk to you later!"));
+    u.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(u.delegated).toEqual([]);
+    expect(u.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d1" });
+    // A request that ends with a goodbye is still a request.
+    u.socket.emit(caller("Post fig 9 in the chat, thanks, bye."));
+    u.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(u.delegated.map(withoutCallerWords)).toEqual(["Post fig 9 in the chat, thanks, bye."]);
+    void u.session.close();
+  });
+
+  test("farewells are told apart from requests that mention one", () => {
+    for (const text of ["Okay, that's everything. Thanks, bye.", "Thank you!", "Bye.", "Great, that's all for now, take care.", "Alright, gotta go. See ya."])
+      expect([text, isFarewell(text)]).toEqual([text, true]);
+    // A cancellation is work for the agent even with a thank-you on it.
+    for (const text of ["Thanks, can you look up the weather?", "Post bye for now in the chat.", "Okay, cancel it. Thanks.", "Okay."])
+      expect([text, isFarewell(text)]).toEqual([text, false]);
   });
 
   test("the call hangs up once both sides said goodbye and the voice has gone quiet", async () => {

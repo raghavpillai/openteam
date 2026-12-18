@@ -154,7 +154,7 @@ export function liveInstructions(ctx: LiveContext): string {
     `Delegation policy:
 - Your backend is your agent: the full you in the chat, with tools, files, the web, a computer, and teammates it can message. It gets the caller's own words from this call.
 - Delegate to it when the caller asks for something to be done: posting in the chat, messaging a teammate, looking something up, changing or creating something. Also delegate corrections, cancellations and additions to work already handed off, right away, and questions about the chat or earlier calls that the recent chat below doesn't answer.
-- Do not delegate conversation, quick facts, arithmetic, or anything this call or the recent chat below already answers. If the caller says not to do anything yet, wait until they say go.
+- Do not delegate conversation, thanks or goodbyes, quick facts, arithmetic, or anything this call or the recent chat below already answers. If the caller says not to do anything yet, wait until they say go.
 - Delegate before giving an answer that depends on your agent's work, in the same turn as the request. Talking about a task doesn't do it.
 - When you delegate, acknowledge in under eight words with the exact value, saying what you're doing now, not that it's done ("Posting 'blue falcon' now.").
 - Never say that something is done, sent or posted, or what someone replied, until a result in this call says so. Do not guess the result while waiting. Replies in the earlier chat are old.

@@ -10,7 +10,9 @@ import {
 } from "@openteam/contracts/transcription";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { LIVE_SPEEDS, LIVE_VOICES } from "@openteam/live";
 import { api } from "../../../client/openteam-api";
+import { liveSpeed, liveVoice, setLiveSpeed, setLiveVoice } from "../../../lib/live/live-call";
 import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import {
   MODEL_TEST_DEADLINE_MS,
@@ -468,6 +470,11 @@ function TranscriptionSettingsPanel() {
               }
             />
           </SettingsGroup>
+          <SectionLabel>Live calls</SectionLabel>
+          <SettingsGroup>
+            <LiveVoiceRow />
+            <LiveSpeedRow />
+          </SettingsGroup>
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-2">
             <Button
               size="xs"
@@ -502,5 +509,68 @@ function TranscriptionSettingsPanel() {
         </fieldset>
       )}
     </div>
+  );
+}
+
+/** The voice Live calls speak with. Saved on this device and used from the next call. */
+function LiveVoiceRow() {
+  const [voice, setVoice] = useState(liveVoice);
+  return (
+    <SettingsRow
+      title="Voice"
+      stackControl
+      description="Live calls use OpenAI Live with the key above, or ChatGPT's voice with your ChatGPT sign-in (which has its own voice). The new voice applies from the next call."
+      control={
+        <Select
+          value={voice}
+          onValueChange={(value) => {
+            setLiveVoice(value);
+            setVoice(liveVoice());
+          }}
+        >
+          <SelectTrigger aria-label="Live call voice" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {LIVE_VOICES.map((name) => (
+              <SelectItem key={name} value={name}>
+                {name[0]!.toUpperCase() + name.slice(1)}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
+}
+
+/** How fast Live calls talk. Saved on this device and used from the next call. */
+function LiveSpeedRow() {
+  const [speed, setSpeed] = useState(liveSpeed);
+  return (
+    <SettingsRow
+      title="Speed"
+      stackControl
+      control={
+        <Select
+          value={String(speed)}
+          onValueChange={(value) => {
+            setLiveSpeed(Number(value));
+            setSpeed(liveSpeed());
+          }}
+        >
+          <SelectTrigger aria-label="Live call speed" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {LIVE_SPEEDS.map((option) => (
+              <SelectItem key={option.value} value={String(option.value)}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
   );
 }

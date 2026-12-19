@@ -22,6 +22,7 @@ import { api } from "./client/openteam-api";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
+import { LiveCallBar } from "./components/openteam/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
 import { Sidebar } from "./components/openteam/sidebar";
@@ -1429,10 +1430,12 @@ export default function App() {
                       }
                     : undefined
                 }
+                liveCallAvailable={snapshot.runtime.transcription === "configured"}
                 selected={selected}
                 selectedBot={selectedBot}
               />
             )}
+            <LiveCallBar />
 
             <VersionMismatchBanner />
             <ModelStatusBanner

@@ -8,6 +8,7 @@ import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
 import { installPerformanceMonitoring } from "./lib/performance";
 import { initializeTheme } from "./lib/theme";
 import { installWindowVisibility } from "./lib/window-visibility";
+import { WORKSPACE_OPEN_KEY } from "./lib/workspace-open";
 import { WindowResourceActivity } from "./hooks/resource-activity";
 import "./styles.css";
 
@@ -16,7 +17,6 @@ import "./styles.css";
 // when the window last closed on the workspace: this launch almost always opens it
 // again, so its code loads while the server confirms the sign-in. Signing out
 // unmounts the workspace and clears the mark.
-const WORKSPACE_OPEN_KEY = "openteam:workspace-open";
 const loadWorkspace = () => import("./App");
 if (localStorage.getItem(WORKSPACE_OPEN_KEY)) void loadWorkspace().catch(() => undefined);
 

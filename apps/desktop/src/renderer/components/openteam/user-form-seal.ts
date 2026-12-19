@@ -281,6 +281,7 @@ export function press(card: HTMLElement, seal: boolean): Seal {
 
   let ghost: HTMLElement | null = null;
   let finished = false;
+  let landing = false;
   // Timed on the animation clock rather than with timers, so the steps stay in
   // step with the motion whatever its rate.
   const after = (delay: number, run: () => void) =>
@@ -294,7 +295,9 @@ export function press(card: HTMLElement, seal: boolean): Seal {
     for (const animation of animations) animation.cancel();
     layer.remove();
     delete card.dataset.seal;
-    card.querySelector(".user-form-seal-key")?.remove();
+    // The flood and the turning key live in the tile; the tile's own done state replaces them.
+    for (const part of card.querySelectorAll(".user-form-seal-key, .user-form-seal-fill"))
+      part.remove();
   };
 
   return {
@@ -329,6 +332,9 @@ export function press(card: HTMLElement, seal: boolean): Seal {
       card.dataset.formHeight = String(card.offsetHeight);
     },
     land(sealed, done) {
+      // Once: a status that changes again while it lands (a later update) doesn't start it over.
+      if (landing) return;
+      landing = true;
       if (finished) return done();
       const from = Number(card.dataset.formHeight) || card.offsetHeight;
       delete card.dataset.formHeight;

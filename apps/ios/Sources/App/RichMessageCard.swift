@@ -507,7 +507,10 @@ struct RichMessageCard: View {
         try? await Task.sleep(for: .seconds(FormSeal.fold))
       }
     }
-    let left = (seal.confirmed != nil ? FormSeal.end : seals ? FormSeal.pop : FormSeal.evaporate) + 0.05
+    // Counted from where each ending starts, so nothing is drawn after it has finished.
+    let started = seal.confirmed ?? seal.popped ?? pressed
+    let length = seal.confirmed != nil ? FormSeal.end : seals ? FormSeal.pop : FormSeal.evaporate
+    let left = max(0, length - Date().timeIntervalSince(started)) + 0.05
     Task { @MainActor in
       try? await Task.sleep(for: .seconds(left))
       if formSeal?.pressed == pressed { formSeal = nil }
@@ -523,7 +526,8 @@ struct RichMessageCard: View {
     formSeal = seal
     Task { @MainActor in
       try? await Task.sleep(for: .seconds(FormSeal.revert * 0.75))
-      formSeal?.textBack = true
+      // Not a newer press's seal: its characters stay beads.
+      if formSeal?.pressed == pressed { formSeal?.textBack = true }
       try? await Task.sleep(for: .seconds(FormSeal.revert * 0.3))
       if formSeal?.pressed == pressed { formSeal = nil }
     }

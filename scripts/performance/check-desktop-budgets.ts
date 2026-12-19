@@ -156,7 +156,9 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // The user-form card redesign (site header, pill actions, focus rings, and the hooks and
 // styles its lazily loaded seal motion needs) measures 1,437,827 B on that base (+5,293).
 // Its buttons reuse the permission-button styles.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_438_000);
+// Loading the Markdown renderers and common plugins with the first snapshot, and the
+// early workspace import, measure 1,438,218 B on that base (+391).
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_438_600);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);

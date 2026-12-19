@@ -105,6 +105,36 @@ describe("shared authentication protocol", () => {
     expect(await assessOpenTeamAuthSession({ client: rejected, loadToken: async () => "session-token" })).toMatchObject({ status: "signed-out", clearCredentials: true });
   });
 
+  test("checks a saved session in the same round trip as the auth mode", async () => {
+    const order: string[] = [];
+    let releaseMode!: (response: Response) => void;
+    const client = createOpenTeamAuthClient({
+      baseUrl: "https://openteam.test",
+      fetch: async (input) => {
+        const path = new URL(String(input)).pathname;
+        order.push(path);
+        if (path === "/api/auth/config") return new Promise<Response>((resolve) => { releaseMode = resolve; });
+        return Response.json({ session: { id: "session" }, user: { id: "user", name: "Owner" } });
+      },
+    });
+    const assessment = assessOpenTeamAuthSession({ client, loadToken: async () => "session-token" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(order.sort()).toEqual(["/api/auth/config", "/api/auth/get-session"]);
+    releaseMode(Response.json({ mode: "required" }));
+    expect(await assessment).toMatchObject({ status: "authenticated", connection: "online", clearCredentials: false });
+  });
+
+  test("ignores a saved session when sign-in is off", async () => {
+    const client = createOpenTeamAuthClient({
+      baseUrl: "https://openteam.test",
+      fetch: async (input) => new URL(String(input)).pathname === "/api/auth/config"
+        ? Response.json({ mode: "disabled" })
+        : new Response(null, { status: 401 }),
+    });
+    expect(await assessOpenTeamAuthSession({ client, loadToken: async () => "stale-token" }))
+      .toMatchObject({ status: "authenticated", mode: "disabled", user: null, clearCredentials: true });
+  });
+
   test("a rejected sign-out cannot silently claim session revocation", async () => {
     const client = createOpenTeamAuthClient({ baseUrl: "https://auth-qa.test", fetch: async () => new Response(null, { status: 503 }) });
     await expect(client.signOut("test-token")).rejects.toMatchObject({ code: "sign_out_failed", status: 503 });

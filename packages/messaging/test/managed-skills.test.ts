@@ -65,6 +65,18 @@ test("the routines skill lists exactly the trigger shapes the UpdateRoutine pars
   expect(skill("routines")).toContain(`Trigger shapes:\n${AUTOMATION_TRIGGER_SHAPE_LINES.join("\n")}\n`);
 });
 
+test("travel bookings make the approved final click themselves instead of handing it to the user", () => {
+  for (const id of ["accommodation-booking", "flight-booking"]) {
+    const paying = skill(id).split("## Paying and confirming")[1]!.split("\n## ")[0]!;
+    expect(paying).toContain("have the subagent click the final");
+    expect(paying).toContain("never hand it back to them with `request_box_help`");
+    expect(paying).not.toMatch(/hand the (?:confirm|pay)[^.]*click to the user/);
+    // An extra the checkout ticked for them is named in the confirmation, not dropped silently.
+    expect(paying).toContain("pre-selected and you unticked, with its price so they can add it back");
+    expect(skill(id)).toContain("untick one the checkout pre-selected unless the user asked for it");
+  }
+});
+
 test("syncing materializes every skill and catalogs it by path, without injecting bodies", async () => {
   await store.syncPluginSkillCache([]);
   const cache = await readCache();

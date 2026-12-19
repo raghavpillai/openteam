@@ -390,6 +390,10 @@ private struct MarkdownDocument: UIViewRepresentable {
     DocumentPool.shared.prewarm()
     DocumentMeasurer.shared.prewarm()
   }
+  /// A document built now gets a loaded renderer, and WebKit isn't loading
+  /// another. The history builds rows ahead of the screen only then, so those
+  /// don't take the renderers the screen's own documents need next.
+  static var renderersIdle: Bool { DocumentPool.shared.idle }
   static func clear() {
     MessageTextCache.clear()
     AttachmentPreviewCache.clear()
@@ -422,6 +426,7 @@ private struct MarkdownDocument: UIViewRepresentable {
     guard bounds.width > 0, let height = knownHeight?(bounds.width) else { return false }
     return abs(bounds.height - height) <= 1
   }
+  var historyContentPainted: Bool { !participatesInHistoryLayout || rendered }
   let diagrams: Bool
   let poolEpoch: UUID
   init(diagrams: Bool, epoch: UUID, dataStore: WKWebsiteDataStore) {
@@ -557,6 +562,8 @@ private struct MarkdownDocument: UIViewRepresentable {
     view.navigationDelegate = warmer
     views.append(view)
   }
+  /// No renderer page is loading, and a text renderer is loaded and idle.
+  var idle: Bool { warming == nil && views.contains { !$0.diagrams && $0.rendererReady } }
   func clear() {
     epoch = UUID()
     views = []

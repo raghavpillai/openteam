@@ -283,7 +283,7 @@ struct ChatView: View {
       hash.combine(unreadBoundary == row.scrollID)
       switch row.content {
       case .confirmed(let entry):
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
         hash.combine(entry.message)
         hash.combine(entry.showsReplyContext)
       case .pending(let pending):
@@ -766,8 +766,8 @@ struct MessageRow: View {
             MessageReplyQuote(replyID: reply, channelID: channel.id, ownerID: message.id,
               onOpen: onReplyContext.map { action in { action(reply) } })
           }
-          // Draft and approval cards show their own title; their text is only the chat-list preview.
-          if !message.displayContent.isEmpty, !["external-draft", "imessage-send"].contains(message.metadata["type"].string),
+          // Draft, approval and form cards show their own title; their text is only the chat-list preview.
+          if !message.displayContent.isEmpty, !["external-draft", "imessage-send", "user-form"].contains(message.metadata["type"].string),
             !(message.metadata["type"].string == "presentation" && PresentationPayload.parse(message.metadata["presentation"]) != nil) {
             Group {
               if RichMarkdownView.required(message.displayContent) {
@@ -1448,7 +1448,7 @@ struct ThreadPage: View {
       switch row.content {
       case .confirmed(let entry):
         hash.combine(entry.message)
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
       case .pending(let send):
         hash.combine(send.input.content); hash.combine(send.failure)
         hash.combine(send.deliveryUnconfirmed)

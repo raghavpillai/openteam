@@ -62,7 +62,7 @@ import { IdleProviderConnections, InferenceProviderConnections } from "./runtime
 import { untrustedResultsExtension } from "./runtime/untrusted-results";
 import { extendModelRetries, streamDeadlines } from "./runtime/stream-deadlines";
 import { directDynamicToolsExtension } from "./runtime/direct-dynamic-tools";
-import { enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder } from "./runtime/prompt-context";
+import { endsOnUndeliveredWork, enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder, reportedRequestComplete } from "./runtime/prompt-context";
 import { endTurnHoldExtension } from "./runtime/end-turn-hold";
 import { prepareDynamicToolCatalog } from "./runtime/catalog-snapshot";
 import { pinUserInfo } from "./runtime/user-info-snapshot";
@@ -84,6 +84,12 @@ import { ScreenBroker } from "./screen-broker";
 export const REPLY_NUDGE_PROMPT = SEND_TO_USER_REPLY_NUDGE_PROMPT;
 export const FINAL_REPLY_REMINDER =
   "<system_reminder>Private assistant text does not reach the user. If your last response contains a result or follow-up the user is still waiting for, deliver it now with SendToUser. If everything they need was already delivered, finish quietly.</system_reminder>";
+/** The turn acknowledged the user, did more work, then stopped without saying what came of it. */
+export const UNDELIVERED_WORK_REMINDER =
+  "<system_reminder>Your turn stopped after work the user has not heard about. Your last SendToUser came before that work, and an acknowledgement does not deliver its result. If the user is waiting on what it found or did, deliver that now with SendToUser. If they already have everything they need, finish quietly.</system_reminder>";
+/** A background wake closed its request without telling anyone; later completion wakes for it no longer run. */
+export const COMPLETED_REQUEST_REMINDER =
+  "<system_reminder>You marked this request complete, but this turn sent the user nothing, and once a request is complete later notices about it no longer reach you. If the user has not been told this outcome yet, tell them now with SendToUser, leading with the concrete result. If they already know, or a routine's delivery instruction says to stay quiet, finish quietly.</system_reminder>";
 
 /** Reply nudges a turn that delivered nothing gets before it settles anyway. */
 export const MAX_REPLY_NUDGES = 3;
@@ -890,8 +896,12 @@ export class ComputerRuntime {
       if (isDeliveryOwed(active.requestSource)) {
         const final = session.messages.findLast(message => message.role === "assistant");
         if (active.sentMessageCount > 0 && settledNormally() && active.lastStopReason === "stop" &&
-            !graphicalReport && final && textFromContent(final.content).trim()) {
-          await session.prompt(FINAL_REPLY_REMINDER, { source: "rpc", expandPromptTemplates: false });
+            !graphicalReport && final) {
+          if (textFromContent(final.content).trim())
+            await session.prompt(FINAL_REPLY_REMINDER, { source: "rpc", expandPromptTemplates: false });
+          // An empty stop after a progress send and further work leaves the result undelivered.
+          else if (endsOnUndeliveredWork(session.messages as BotMessage[]))
+            await session.prompt(UNDELIVERED_WORK_REMINDER, { source: "rpc", expandPromptTemplates: false });
         }
         for (let attempt = 0; attempt < MAX_REPLY_NUDGES && active.sentMessageCount === 0 && settledNormally(); attempt++) {
           await session.prompt(REPLY_NUDGE_PROMPT, {
@@ -899,6 +909,12 @@ export class ComputerRuntime {
             expandPromptTemplates: false,
           });
         }
+      } else if (active.requestSource === "background-revival" && !active.subagentType &&
+          active.sentMessageCount === 0 && settledNormally() && active.lastStopReason === "stop" &&
+          reportedRequestComplete(session.messages as BotMessage[])) {
+        // Completing the request fences off the task's own completion wake, so this turn is
+        // the last one that can deliver the result.
+        await session.prompt(COMPLETED_REQUEST_REMINDER, { source: "rpc", expandPromptTemplates: false });
       }
       await checkDraftFollowupDelivery(active, session);
       if (!active.pluginAbortController?.signal.aborted && active.lastStopReason !== "aborted" && active.lastStopReason !== "error") {

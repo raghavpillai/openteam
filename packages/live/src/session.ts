@@ -805,7 +805,7 @@ export class LiveSession {
       .map((r) => `"${tidy(r).slice(0, REQUEST_MAX)}"`)
       .join(" then ");
     const summary = summed ? ` On the call, the job was summed up as ${summed}.` : "";
-    return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}.${summary} Where a value differs, go with what the caller said. They're listening, not reading: a result to look at (a picture, chart, table, map or long list) goes in the chat in its richest form, with one sentence on what it shows. The latest exchange:\n${exchange})`;
+    return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}.${summary} Where a value differs, go with what the caller said. They're listening, not reading: a result to look at (a picture, chart, table, map or long list) goes in the chat in its richest form, with one sentence on what it shows. The call already told them you're on it, so don't send an acknowledgement or a note that you've started: send the result, or a question or blocker you can't go on without. The latest exchange:\n${exchange})`;
   }
 
   /** The caller's next turn after line `line` (once the voice has replied to them, not just backchanneled), or null. */

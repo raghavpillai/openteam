@@ -39,7 +39,7 @@ export function liveHistoryEntry(m: LiveChatMessage, botName: string): LiveHisto
 export function liveUpdate(m: LiveChatMessage, text = m.content): string | null {
   const md = relay(m);
   if (md.toAgent || !text.trim()) return null;
-  // The agent's acknowledgement of earlier call notes isn't news.
+  // An agent that answers call notes with "Noted." (as they were once told to) has no news.
   if (m.sender !== "user" && /^noted\.?$/i.test(text.trim())) return null;
   if (m.sender === "user" && !md.fromAgent) return null;
   // Say what happened, not just the text: "VOLCANO 773" alone left the voice unsure whether anything had gone up.
@@ -167,7 +167,7 @@ export function liveCallNotes(
     .map((l) => `${l.who === "caller" ? "Caller" : botName}: ${l.text.replace(/\s+/g, " ").trim()}`)
     .join("\n");
   if (body.length > maxChars) body = `…${body.slice(-maxChars)}`;
-  return `${LIVE_NOTES_PREFIX}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise just reply "Noted."\n\n${body}`;
+  return `${LIVE_NOTES_PREFIX}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise send no reply: react to this message with 👍 (ReactToMessage) to show you have it, so the chat only gets messages worth reading.\n\n${body}`;
 }
 
 /**

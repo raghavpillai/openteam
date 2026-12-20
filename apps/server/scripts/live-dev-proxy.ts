@@ -3,25 +3,31 @@
  * desktop call can be tested end to end without redeploying the shared stack. Everything else is proxied unchanged.
  *
  *   OPENAI_API_KEY=… bun apps/server/scripts/live-dev-proxy.ts [--port=8788] [--upstream=http://127.0.0.1:8787]
- *   CHATGPT_ACCESS_TOKEN=… bun apps/server/scripts/live-dev-proxy.ts   # ChatGPT's voice, with a ChatGPT sign-in token
+ *   LIVE_PROVIDER=gemini GEMINI_API_KEY=… bun apps/server/scripts/live-dev-proxy.ts
+ *
+ * LIVE_HISTORY_LIMIT=10 shrinks the recent chat the call starts with, to try the in-call history search without
+ * seeding a long chat.
  *
  * The route runs as shipped (apps/server/src/routes/live.ts); only its app service is stood in for by REST calls made
- * with the caller's own token. The OpenAI key comes from the environment instead of the Voice notes settings, and the
- * ChatGPT call is made here with the given token instead of by the computer (same code: apps/computer's chatgpt-voice).
+ * with the caller's own token. The keys come from the environment instead of the server's settings.
  */
 import { ApiError } from "@openteam/contracts";
+import { DEFAULT_GEMINI_LIVE_CONFIG, DEFAULT_LIVE_CONFIG } from "@openteam/live";
 import { Effect } from "effect";
 import type { RouteContext } from "../src/routes/context";
 import { liveRoutes } from "../src/routes/live";
-import { ChatgptVoiceError, parseChatgptVoiceCall, startChatgptVoiceCall } from "../../computer/src/chatgpt-voice";
 
 const arg = (name: string, fallback: string) =>
   process.argv.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ?? fallback;
 const port = Number(arg("port", "8788"));
 const upstream = arg("upstream", "http://127.0.0.1:8787");
 const apiKey = process.env.OPENAI_API_KEY ?? null;
-const chatgptToken = process.env.CHATGPT_ACCESS_TOKEN ?? null;
-if (!apiKey && !chatgptToken) throw new Error("Set OPENAI_API_KEY, or CHATGPT_ACCESS_TOKEN for ChatGPT's voice");
+const provider = process.env.LIVE_PROVIDER === "gemini" ? "gemini" : "openai";
+const geminiKey = process.env.GEMINI_API_KEY ?? null;
+if (provider === "openai" && !apiKey) throw new Error("Set OPENAI_API_KEY");
+if (provider === "gemini" && !geminiKey) throw new Error("Set GEMINI_API_KEY");
+if (process.env.LIVE_HISTORY_LIMIT)
+  for (const config of [DEFAULT_LIVE_CONFIG, DEFAULT_GEMINI_LIVE_CONFIG]) config.historyLimit = Number(process.env.LIVE_HISTORY_LIMIT);
 
 const cors = (response: Response, origin: string | null, allowHeaders?: string | null) => {
   const headers = new Headers(response.headers);
@@ -55,23 +61,23 @@ Bun.serve({
         request.headers.get("access-control-request-headers")
       );
     const path = url.pathname.replace(/^\/api\/v0(?=\/|$)/, "/api");
-    if (request.method === "POST" && /^\/api\/bots\/[\da-f-]{36}\/live-session$/i.test(path)) {
+    if (
+      (request.method === "POST" && /^\/api\/bots\/[\da-f-]{36}\/live-session$/i.test(path)) ||
+      (request.method === "GET" && path === "/api/server-settings/live")
+    ) {
       const auth = request.headers.get("authorization");
       const app = {
         listBots: () => Effect.promise(() => upstreamJson("/api/bots", auth)),
         listBotMemories: (botId: string) =>
           Effect.promise(() => upstreamJson(`/api/bots/${botId}/memories`, auth)),
         transcription: { store: { credentials: async () => ({ provider: "openai", apiKey }) } },
-        startChatgptLiveCall: async (sdp: string, session: unknown) => {
-          if (!chatgptToken) throw new ApiError(409, "live_requires_openai", "No ChatGPT token");
-          try {
-            return await startChatgptVoiceCall(parseChatgptVoiceCall({ sdp, session }), chatgptToken);
-          } catch (error) {
-            if (error instanceof ChatgptVoiceError)
-              throw new ApiError(error.status === 409 ? 409 : 502, "live_session_failed", error.message);
-            throw error;
-          }
+        live: {
+          provider: async () => provider,
+          geminiKey: async () => geminiKey,
+          view: async (openaiReady: boolean) => ({ provider, hasGeminiKey: !!geminiKey, geminiKeySuffix: null, openaiReady }),
         },
+        channelClientState: (channelId: string) =>
+          Effect.promise(() => upstreamJson(`/api/channels/${channelId}/client-state`, auth)),
         channelHistory: (channelId: string, _before: null, limit: number) =>
           Effect.promise(() =>
             upstreamJson(`/api/channels/${channelId}/history?limit=${limit}`, auth)
@@ -86,7 +92,7 @@ Bun.serve({
           authMode: "required",
           authenticatedSessionId: "proxy",
         } as unknown as RouteContext);
-        console.log(`live-session ${response?.status}`);
+        console.log(`${path} ${response?.status}`);
         return cors(response ?? new Response("not found", { status: 404 }), origin);
       } catch (error) {
         const status = error instanceof ApiError ? error.status : 500;

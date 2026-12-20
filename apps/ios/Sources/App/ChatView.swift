@@ -225,6 +225,7 @@ struct ChatView: View {
           if sideChrome?.holdsAllControls == true { titleBar } else { header }
         }
         MessageRefreshStatus(channelID: channel.id).padding(.horizontal, 20)
+        LiveCallBanner()
       }
     }, bottom: {
       if !showsLoadError {
@@ -241,6 +242,9 @@ struct ChatView: View {
     .toolbar {
       if usesNativeInboxChrome {
         ToolbarItem(id: InboxChrome.title, placement: .principal) { titleButton }.inboxHorizontalTitle()
+        if let bot = store.bot(for: channel) {
+          ToolbarItem(id: "live-call", placement: .topBarTrailing) { LiveCallButton(bot: bot) }
+        }
         ToolbarItem(id: InboxChrome.secondaryAction, placement: .topBarTrailing) { moreMenu }
       }
     }
@@ -345,6 +349,9 @@ struct ChatView: View {
         if message.metadata["event"]["type"].string == "name-changed" {
           Label("Renamed to " + message.metadata["event"]["to"].string, systemImage: "pencil")
             .font(.system(size: 12)).foregroundStyle(NativePalette.muted).frame(maxWidth: .infinity)
+        } else if let lines = message.liveCallLines {
+          LiveCallRecordRow(lines: lines)
+            .accessibilityIdentifier("live-call-record-" + message.id)
         } else if message.isInterruptedNotice {
           Text(message.content).font(.system(size: 12)).foregroundStyle(NativePalette.muted)
             .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.horizontal, 24)
@@ -483,6 +490,9 @@ struct ChatView: View {
   private var moreMenu: some View {
     Menu {
       Button("Conversation details", systemImage: "info.circle") { details = true }
+      if let bot = store.bot(for: channel), let api = store.api {
+        Button("Call", systemImage: "phone") { LiveCallEngine.shared.start(bot, api: api) }
+      }
       if let bot = store.computerBot(for: channel) {
         Button("Computer", systemImage: "display") { computerBot = bot }
       }
@@ -517,6 +527,7 @@ struct ChatView: View {
           leadingButton.frame(width: 44, height: 44)
         }
         titleButton.frame(maxWidth: .infinity)
+        if let bot = store.bot(for: channel) { LiveCallButton(bot: bot) }
         moreMenu.frame(width: 44, height: 44)
       }.padding(.horizontal, 14).padding(.trailing, topBarTrailingInset)
         .modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
@@ -528,10 +539,15 @@ struct ChatView: View {
         } else {
           Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
         }
+        // A call button on the right gets an empty twin on the left, so the title stays centered.
+        if store.bot(for: channel) != nil, sideChrome == nil {
+          Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+        }
         titleButton.frame(maxWidth: .infinity)
         // Equal side slots keep the pill on the screen's center, including groups
         // without a Computer action. Long names truncate within the middle slot.
         // Beside a side region, Computer sits in it, below the status bar.
+        if let bot = store.bot(for: channel), sideChrome == nil { LiveCallButton(bot: bot) }
         Group {
           if sideChrome == nil {
             moreMenu
@@ -808,7 +824,7 @@ struct MessageRow: View {
           }
           Button("Start a thread", systemImage: "bubble.left.and.bubble.right", action: onThread)
           Button("Copy", systemImage: "square.on.square") {
-            UIPasteboard.general.string = message.content
+            UIPasteboard.general.string = message.displayContent
             NativeHaptics.play(.light, source: "message.copy")
           }
           Button("Mark as unread", systemImage: "bubble.left") { Task { await markUnread() } }
@@ -901,7 +917,7 @@ struct MessageRow: View {
         modals.dismissSheet()
       },
       onCopy: {
-        UIPasteboard.general.string = message.content
+        UIPasteboard.general.string = message.displayContent
         NativeHaptics.play(.light, source: "message.copy")
         modals.dismissSheet()
       },

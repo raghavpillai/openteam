@@ -5,7 +5,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./call": "./src/call.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

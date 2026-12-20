@@ -78,6 +78,8 @@ import type {
   TranscriptionResult,
   LiveSessionInput,
   LiveSessionView,
+  LiveSettingsInput,
+  LiveSettingsView,
 } from "@openteam/contracts/transcription";
 import type { RoutineWebhookAddress, RoutineWebhookMode, RoutineWebhookView } from "@openteam/contracts";
 import {
@@ -212,6 +214,13 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         headers: { "content-type": audio.type || "audio/wav" },
         body: audio,
         signal,
+      }),
+    liveSettings: (signal?: AbortSignal) =>
+      transport.request<LiveSettingsView>("/api/v0/server-settings/live", { signal }),
+    updateLiveSettings: (input: LiveSettingsInput) =>
+      transport.request<LiveSettingsView>("/api/v0/server-settings/live", {
+        method: "PUT",
+        body: JSON.stringify(input),
       }),
     startLiveSession: (botId: string, input: LiveSessionInput, signal?: AbortSignal) =>
       transport.request<LiveSessionView>(`/api/v0/bots/${encodeURIComponent(botId)}/live-session`, {

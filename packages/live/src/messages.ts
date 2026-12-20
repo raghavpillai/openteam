@@ -136,7 +136,7 @@ export function parseLiveCallNotes(text: string): { who: string; text: string }[
     .filter((line) => line.text.trim());
 }
 
-const FILLER = /^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?-]*)+/i;
+const FILLER = /^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?\-—–]*)+/i;
 
 /** A short title for a call record: the caller's first real request, as they said it. */
 export function liveCallTitle(lines: { who: string; text: string }[], maxChars = 60): string | null {

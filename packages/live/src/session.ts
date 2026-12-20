@@ -9,11 +9,12 @@
  * - hangs up after a goodbye and keeps a pace the caller asked for.
  *
  * Transport-agnostic: a WebRTC data channel (the desktop app; audio on the media track) or a primary WebSocket (the eval
- * driver; PCM16 24 kHz in events), with the protocol (OpenAI Live or ChatGPT voice) passed in.
+ * driver; PCM16 24 kHz in events), with the protocol passed in.
  */
 import { LIVE_SPEEDS, livePace, nextLiveSpeed } from "./config";
 import type { LiveTranscriptLine } from "./messages";
-import type { LiveEvent, LiveProtocol } from "./protocol";
+import { GEMINI_TOOLS, type LiveEvent, type LiveProtocol } from "./protocol";
+import type { LiveSearchResult } from "./search";
 
 /** The subset of WebSocket / RTCDataChannel the session needs. */
 export interface LiveSocket {
@@ -37,10 +38,21 @@ export interface LiveHost {
    * their voice, so without this a held handoff can go just after they start a correction.
    */
   callerSpeaking?(): boolean;
+  /**
+   * Search the bot's chat (earlier calls' notes included) for what the caller asked about. Questions about something
+   * older than the recent chat in the instructions are answered from the matches in well under a second, instead of a
+   * lookup by the agent.
+   */
+  search?(question: string): Promise<LiveSearchResult>;
   /** The caller asked for a different pace, to keep for later calls. */
   speed?(value: number): void;
   /** The call should hang up: the caller and the voice said goodbye. */
   ended?(): void;
+  /**
+   * Put the caller through to another of their bots (the voice asked to, on the caller's request): resolves with the
+   * bot's name once the transfer is set up, or rejects with what to tell the caller.
+   */
+  transfer?(bot: string): Promise<string>;
   /** The session closed from the far end (expired, dropped, a safety stop). */
   closed?(reason: string): void;
   /** The call's transcript changed. */
@@ -64,6 +76,8 @@ export type LiveSessionOptions = {
   speed?: number;
   /** The bot's name, for the exchange quoted in handoffs. */
   botName?: string;
+  /** The caller's other bots, which the call can put them through to (with `host.transfer`). */
+  bots?: string[];
   now?: () => number;
 };
 
@@ -74,8 +88,21 @@ export const DEFAULT_HOLD_MS = 2000;
 const MAX_HOLD_MS = 10_000;
 /** The caller counts as mid-sentence for this long after their last transcribed words. */
 const CALLER_PAUSE_MS = 700;
+/** How soon a speaker's next words can still carry on their sentence after the other side cut in (transcript only). */
+const LINE_GAP_MS = 2000;
+/** How soon the rest of a sentence cut off mid-phrase arrives when it's the same stretch of speech. */
+const CUT_GAP_MS = 800;
+/** A pause this long within one side's speech starts a new stretch of it (worth a space if the words don't bring one). */
+const NEW_SENTENCE_MS = 1500;
+/** What a session taking over the call is told about results that came back before it (silently). */
+const RECAP_NOTE =
+  "Results that came back earlier on this call, before the line moved to you. The caller already heard them, and they count as results in this call: answer questions about that work from them, and don't repeat them unprompted.";
+const RECAP_RESULTS = 6;
+const RECAP_CHARS = 700;
 /** A goodbye hangs up once the voice has been quiet this long. */
 const GOODBYE_QUIET_MS = 1200;
+/** Longest a hang-up waits for the voice's goodbye to finish. */
+const HANGUP_MAX_MS = 15_000;
 /** A caller line is settled (checked for a pace request) once no words have arrived for this long. */
 const SETTLED_MS = 1200;
 const TICK_MS = 100;
@@ -98,8 +125,19 @@ export const withoutCallerWords = (text: string) => {
 };
 
 const words = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
-/** One line of plain text: spaces collapsed, curly apostrophes straightened (transcripts use both). */
-const tidy = (text: string) => text.replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, " ").trim();
+/**
+ * One line of plain text: spaces collapsed, curly apostrophes straightened (transcripts use both), and punctuation
+ * spaced as written (speech-to-text gives "people ,and" and "thanks .Bye.").
+ */
+const tidy = (text: string) =>
+  text
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/\s+/g, " ")
+    .replace(/ ([,.!?;:])/g, "$1")
+    .replace(/ ([—–])(?=[\p{L}\p{N}])/gu, "$1")
+    .replace(/([,;:])(?=\p{L})/gu, "$1 ")
+    .replace(/(\p{Ll})([.!?])(?=\p{Lu}\p{Ll})/gu, "$1$2 ")
+    .trim();
 
 const CALLER_BYE =
   /\b(bye|goodbye|good night|talk (to you )?(later|soon|tomorrow)|see (you|ya)|hang up|that'?s (all|it) for (now|today)|that'?s all|got(ta| to) go)\b/i;
@@ -159,9 +197,51 @@ export const saysWait = (text: string) => {
   return lastGo < lastWait;
 };
 
+/** Asks about something said or shared before: a value, a decision, what someone said. */
+const RECALL =
+  /\b(remind me|do you (remember|recall)|(did|have|had) (i|we|you) (ever )?(tell|told|give|gave|send|sent|say|said|mention|mentioned|share|shared|post|posted|ask|asked|decide|decided|agree|agreed|pick|picked|choose|chose)|(i|we|you) (told|gave|sent|said|mentioned|shared|posted|asked|decided|agreed|picked|chose|saved)|what (was|were)|what('?s| is| are) (my|our))\b/i;
+/** Asks for something to be done (with the value, maybe): that's the agent's, even when it refers back. */
+const ACTION =
+  /(^|[.,;!?]\s*|\b(please|can you|could you|would you|will you|and|then|now)\s+)(post|send|message|write|put|reply|book|schedule|create|add|delete|remove|change|update|set|cancel|buy|order|email|text|forward|share|tell (?!me\b)|remind (?!me\b))/i;
+
+/** "What was the gate code I gave you last week?" Answered from the chat history; a request that uses it isn't. */
+export const isRecallQuestion = (text: string) => {
+  const said = tidy(text);
+  return RECALL.test(said) && !ACTION.test(said);
+};
+
+/** Asking to be put through to someone: "put me through to", "transfer me to", "let me talk to". */
+const TRANSFER =
+  /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this( call)?|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
+
+/** The bot a turn asks to be put through to (one of `bots`, named in the turn), or null. */
+export function transferTarget(text: string, bots: readonly string[]): string | null {
+  const said = tidy(text);
+  if (!TRANSFER.test(said)) return null;
+  const lower = ` ${said.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ")} `;
+  const named = bots.filter((b) => {
+    const name = b.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    return name && lower.includes(` ${name} `);
+  });
+  // The longest name wins ("Atlas Two" over "Atlas").
+  return named.sort((a, b) => b.length - a.length)[0] ?? null;
+}
+
+/** Introduces chat history matches for a question the voice handed off. */
+const HISTORY_NOTE =
+  "From the chat history, the messages matching what the caller just asked, newest first (the newest is the latest word). Answer them now from these, with the exact values, as something you both know, and never mention searching. If none of these answers it, delegate the question to your agent instead, without saying nothing turned up:";
+/** Longest a history search may take before the question goes to the agent instead. */
+const SEARCH_TIMEOUT_MS = 2500;
+/** A history search (the voice's own tool) that turned up nothing. */
+const SEARCH_MISS =
+  "Nothing in the chat history matched. Don't say so, and don't say you don't have it: hand the question to your agent with send_task now, which has more places to look.";
+
 const FASTER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(faster|quicker)\b|\bspeed (it )?up\b|\bpick up the pace\b/i;
 const SLOWER = /\b(talk|speak|go|read)\b[^.?!]{0,24}\b(slower|more slowly)\b|\bslow (it )?down\b/i;
 const NORMAL = /\b(normal|regular|usual) (speed|pace)\b/i;
+/** A turn that only asks for another pace: the call handles it, so there's nothing in it for the agent. */
+const isPaceAsk = (said: string) =>
+  words(said) <= 16 && !REQUEST_VERB.test(said) && (FASTER.test(said) || SLOWER.test(said) || NORMAL.test(said));
 
 export class LiveSession {
   private lines: Line[] = [];
@@ -171,21 +251,37 @@ export class LiveSession {
   private lastHeardVoiceAt = 0;
   /** When the caller's mic last picked up speech (ahead of the transcript). */
   private lastCallerSoundAt = 0;
-  /** `line`: the caller's latest line when the delegation came (the turn it was for), -1 if none. */
-  private held: { id: string; at: number; text?: string; line: number }[] = [];
+  /**
+   * `line`: the caller's latest line when the delegation came (the turn it was for), -1 if none. `request`: the voice's
+   * own wording of the job, when its API gives one.
+   */
+  private held: { id: string; at: number; line: number; request?: string }[] = [];
+  /** Turns (by their first line) whose question was looked up in the chat history; asked again, it goes to the agent. */
+  private searched = new Set<number>();
   /** How far handoffs have quoted the transcript: lines before `line` fully, line `line` up to `chars`. */
   private quoted = { line: 0, chars: 0 };
   /** Delegations handed to the agent whose result hasn't come back. */
   private awaiting: string[] = [];
+  /** Delegations from a session before a reconnect: the current one doesn't know them. */
+  private stale = new Set<string>();
+  /** The results told to the caller so far, so a new session taking over the call knows what came back. */
+  private delivered: string[] = [];
+  /** A new session took over: catch it up on those once it starts. */
+  private recap = false;
+  /** A new session took over: its first words start a new stretch of the voice's speech, wherever the old one stopped. */
+  private newVoice = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private playEnd = 0;
+  /** When the voice hung up with its end-call tool: the call ends once it's quiet. */
+  private hangupAt = 0;
   private speed: number;
   private started = false;
   private closing = false;
   private closed = false;
   private readonly now: () => number;
   private onStarted: () => void = () => {};
-  readonly opened: Promise<void>;
+  /** Resolves once the session has started (rejects if the connection fails first); a reconnect makes a new one. */
+  opened!: Promise<void>;
 
   constructor(
     private socket: LiveSocket,
@@ -195,6 +291,42 @@ export class LiveSession {
   ) {
     this.now = options.now ?? (() => performance.now());
     this.speed = options.speed ?? 1;
+    this.attach(socket, options.greeting);
+  }
+
+  /**
+   * The connection dropped (or the session hit its time limit) and a new session picked the call up, started with this
+   * call's transcript: carry on over `socket`, cued with `cue`. Held handoffs stay held and go when it's quiet again;
+   * results for handoffs made before the drop reach the new session as general context.
+   */
+  reconnect(socket: LiveSocket, cue?: string, options: { fresh?: boolean } = {}) {
+    if (this.closing) return;
+    this.socket = socket;
+    this.started = false;
+    this.closed = false;
+    // A new session doesn't know the old one's delegations or open tool calls; a reattached one still does.
+    if (options.fresh !== false) {
+      for (const id of [...this.awaiting, ...this.held.map((h) => h.id)]) this.stale.add(id);
+      this.awaiting = [];
+      this.protocol.reset?.();
+      this.recap = this.delivered.length > 0;
+      this.newVoice = true;
+    }
+    this.playEnd = 0;
+    this.attach(socket, cue);
+  }
+
+  /** Ends the current session at the voice's end before a new one replaces it (a voice switch), keeping the call. */
+  retire() {
+    if (this.closed || this.closing || !this.isOpen()) return;
+    const events = this.protocol.close();
+    for (const event of events) {
+      this.host.frame?.("out", event);
+      this.socket.send(JSON.stringify(event));
+    }
+  }
+
+  private attach(socket: LiveSocket, cue: string | undefined) {
     let resolveOpened!: () => void;
     let rejectOpened!: (error: Error) => void;
     this.opened = new Promise((resolve, reject) => {
@@ -203,17 +335,28 @@ export class LiveSession {
     });
     // A call that never started is reported through `opened` to whoever awaits it, not as an unhandled rejection.
     this.opened.catch(() => {});
+    // A replaced connection's late events are ignored.
+    const current = () => this.socket === socket;
     this.onStarted = () => {
       resolveOpened();
-      if (options.greeting) this.send(protocol.instruct(options.greeting));
+      // Before the cue, so what it says first already knows them.
+      if (this.recap) {
+        this.recap = false;
+        this.send(this.protocol.think(`${RECAP_NOTE}\n${this.delivered.slice(-RECAP_RESULTS).map((r) => `- ${r}`).join("\n")}`, null));
+      }
+      if (cue) this.send(this.protocol.instruct(cue));
     };
     const onOpen = () => {
-      if (options.start) this.send([{ type: "session.start", session: options.start }]);
+      if (!current()) return;
+      if (this.options.start) this.send([{ type: "session.start", session: this.options.start }]);
+      // Some voices send no start event over WebRTC: the open event channel is the start.
+      if (this.protocol.startsOnOpen) this.onEvent({ type: "started" });
     };
     if (this.isOpen()) onOpen();
     else socket.addEventListener("open", onOpen);
     socket.addEventListener("error", () => rejectOpened(new Error("Live connection error")));
     socket.addEventListener("message", (event) => {
+      if (!current()) return;
       let message: unknown;
       try {
         message = JSON.parse(String(event.data));
@@ -222,17 +365,21 @@ export class LiveSession {
       }
       this.host.frame?.("in", message);
       try {
-        for (const e of protocol.parse(message)) this.onEvent(e);
+        for (const e of this.protocol.parse(message)) this.onEvent(e);
+        // A tool call can be answerable right away (an update was waiting for it).
+        this.send(this.protocol.due(this.now()));
       } catch (error) {
         this.host.error?.(`event: ${(error as Error).message}`);
       }
     });
     socket.addEventListener("close", () => {
       if (!this.started) rejectOpened(new Error("Live connection closed before the session started"));
+      if (!current()) return;
       this.stopTimer();
       if (!this.closed && !this.closing) this.host.closed?.("connection_lost");
       this.closed = true;
     });
+    this.stopTimer();
     this.timer = setInterval(() => this.tick(), TICK_MS);
   }
 
@@ -248,7 +395,19 @@ export class LiveSession {
     // A single outstanding handoff is what this answers; with several, it's general context the voice matches up.
     const delegation = this.awaiting.length === 1 ? this.awaiting[0]! : null;
     if (delegation) this.awaiting = [];
+    this.delivered.push(text.length > RECAP_CHARS ? `${text.slice(0, RECAP_CHARS)}…` : text);
     this.send(this.protocol.speak(text, delegation));
+  }
+
+  /** The caller picked a pace in settings during the call: it applies from now on. */
+  setSpeed(value: number) {
+    if (this.closed || value === this.speed) return;
+    this.pace(value);
+  }
+
+  /** The caller muted or unmuted their mic (the host also stops sending it). */
+  mute(muted: boolean) {
+    this.send(this.protocol.mute(muted));
   }
 
   /** Context the voice should know without saying anything now (what the caller typed, replies they can read). */
@@ -257,9 +416,37 @@ export class LiveSession {
     this.send(this.protocol.think(text, null));
   }
 
-  /** The call so far, caller and assistant lines in order (for the call bar and the notes posted after the call). */
+  /**
+   * The call so far, caller and assistant lines in order (for the call bar and the notes posted after the call). Both
+   * sides talk at once, so one sentence can arrive in pieces around the other side's words ("…send me the" / "Mm-hmm." /
+   * "list here"): a piece that carries on a sentence joins it.
+   */
   transcript(): LiveTranscriptLine[] {
-    return this.lines.map(({ who, text }) => ({ who, text: tidy(text) })).filter((l) => l.text);
+    const merged: { who: Line["who"]; text: string; lastAt: number }[] = [];
+    for (const line of this.lines) {
+      const text = line.text.trim();
+      if (!text) continue;
+      let own = -1;
+      for (let i = merged.length - 1; i >= 0; i--)
+        if (merged[i]!.who === line.who) {
+          own = i;
+          break;
+        }
+      const prior = merged[own];
+      const between = merged.slice(own + 1);
+      const joins =
+        prior &&
+        (own === merged.length - 1 ||
+          !/[\p{L}\p{N}]/u.test(text) ||
+          (line.at - prior.lastAt < CUT_GAP_MS && !/[.!?…]["”')\]]*$/.test(prior.text)) ||
+          (line.at - prior.lastAt < LINE_GAP_MS &&
+            (/^[a-z—–,;:)]/.test(text) || between.every((l) => BACKCHANNEL.test(tidy(l.text))))));
+      if (joins) {
+        prior.text += /^[—–,;:.!?…)]/.test(text) || /[—–(]$/.test(prior.text) ? text : ` ${text}`;
+        prior.lastAt = line.lastAt;
+      } else merged.push({ who: line.who, text, lastAt: line.lastAt });
+    }
+    return merged.map(({ who, text }) => ({ who, text: tidy(text) })).filter((l) => l.text);
   }
 
   /** Whether the assistant is audible (the host's measurement, else modeled from WebSocket audio). */
@@ -273,7 +460,7 @@ export class LiveSession {
     this.stopTimer();
     if (!this.closed && !this.closing) {
       this.closing = true;
-      this.send([this.protocol.close()]);
+      this.send(this.protocol.close());
       // Give the far end a moment to finalize (session.closed) before dropping the connection.
       setTimeout(() => this.drop(), 1000);
     }
@@ -327,16 +514,37 @@ export class LiveSession {
             .join(" ")
         );
         const farewell = isFarewell(said);
+        // "Put me through to Atlas": the call moves to that bot; nothing for this one's agent.
+        const target = this.host.transfer && this.options.bots?.length ? transferTarget(said, this.options.bots) : null;
+        if (target) {
+          void this.releaseHeld(start);
+          void this.transfer(event.id, target);
+          return;
+        }
         const last = this.held.at(-1);
         // A new request (a later turn that isn't a correction) sends what's held first, so separate tasks don't wait on
         // each other; a correction joins what it corrects. A goodbye sends it at once: the caller is leaving.
         if (last && line > last.line && start > last.line && (farewell || !CORRECTION.test(said))) void this.releaseHeld(start);
-        this.held.push({ id: event.id, at: this.now(), text: event.text, line });
+        if (this.host.search && line >= 0 && !this.searched.has(start) && !isStatusCheck(said) && isRecallQuestion(said)) {
+          this.searched.add(start);
+          void this.recall(event.id, line, said);
+          return;
+        }
+        this.held.push({ id: event.id, at: this.now(), line, ...(event.request?.trim() ? { request: event.request.trim() } : {}) });
         if (!farewell && !isStatusCheck(said) && !saysWait(said))
           this.send(this.protocol.think(HANDOFF_NOTE, event.id));
         if ((this.options.holdMs ?? DEFAULT_HOLD_MS) <= 0) void this.releaseHeld();
         return;
       }
+      case "search":
+        void this.lookUp(event.id, event.query);
+        return;
+      case "hangup":
+        this.hangupAt ||= this.now();
+        return;
+      case "transfer":
+        void this.transfer(event.id, event.bot);
+        return;
       case "closed":
         this.stopTimer();
         if (!this.closing) this.host.closed?.(event.reason);
@@ -353,8 +561,16 @@ export class LiveSession {
     if (who === "caller") this.lastCallerAt = now;
     else this.lastAssistantAt = now;
     const last = this.lines.at(-1);
+    const newVoice = who === "assistant" && this.newVoice;
+    if (who === "assistant") this.newVoice = false;
     if (last?.who === who) {
-      last.text += delta;
+      // A new sentence from the same side can start with no space ("…brisk." then "It's in the chat"), as can a new
+      // voice taking over mid-sentence ("…in the chat" then "My voice is a little different now").
+      const gap =
+        !/\s$/.test(last.text) &&
+        /^[\p{L}\p{N}]/u.test(delta) &&
+        (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || now - last.lastAt > NEW_SENTENCE_MS);
+      last.text += gap ? ` ${delta}` : delta;
       last.lastAt = now;
       last.checked = false;
     } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now });
@@ -364,6 +580,7 @@ export class LiveSession {
   private tick() {
     if (this.closed) return;
     const now = this.now();
+    this.send(this.protocol.due(now));
     if (this.speaking()) this.lastHeardVoiceAt = now;
     if (this.host.callerSpeaking?.()) this.lastCallerSoundAt = now;
     // Held handoffs go once both sides have been quiet for the hold since the latest addition (so a correction said
@@ -376,11 +593,14 @@ export class LiveSession {
       const quiet = callerQuiet >= holdMs && voiceQuiet >= holdMs && latest >= holdMs;
       // By transcript only, so a noisy room can't hold work forever.
       const overdue = latest >= MAX_HOLD_MS && now - this.lastCallerAt >= CALLER_PAUSE_MS;
-      // A voice that answers progress questions and goodbyes itself sends no delegation for them, so nothing else
-      // would send what's held before the next quiet moment. Such a turn adds nothing to the request: send it up to there.
+      // A voice that answers progress questions, goodbyes and pace asks itself sends no delegation for them, so nothing
+      // else would send what's held before the next quiet moment. Such a turn adds nothing to the request: send it up
+      // to there.
       const next = this.nextTurn(this.held.at(-1)!.line);
       const movedOn =
-        next && now - next.lastAt >= CALLER_PAUSE_MS && (isStatusCheck(next.said) || isFarewell(next.said));
+        next &&
+        now - next.lastAt >= CALLER_PAUSE_MS &&
+        (isStatusCheck(next.said) || isFarewell(next.said) || isPaceAsk(next.said));
       if (movedOn) void this.releaseHeld(next.start);
       else if (quiet || overdue) void this.releaseHeld();
     }
@@ -390,7 +610,12 @@ export class LiveSession {
       line.checked = true;
       this.checkPace(line.text);
     }
-    if (this.saidGoodbye() && now - this.lastAssistantAt >= GOODBYE_QUIET_MS && !this.speaking()) {
+    // The voice hung up (its tool), or the goodbyes were said: end once its goodbye has played out.
+    const hungUp =
+      this.hangupAt > 0 &&
+      ((now - Math.max(this.lastAssistantAt, this.lastHeardVoiceAt, this.hangupAt) >= GOODBYE_QUIET_MS && !this.speaking()) ||
+        now - this.hangupAt >= HANGUP_MAX_MS);
+    if (hungUp || (this.saidGoodbye() && now - this.lastAssistantAt >= GOODBYE_QUIET_MS && !this.speaking())) {
       this.stopTimer();
       this.host.ended?.();
     }
@@ -398,17 +623,18 @@ export class LiveSession {
 
   /** The caller said goodbye, the voice said it back, and nobody has said anything since. */
   private saidGoodbye(): boolean {
-    const voice = this.lines.at(-1);
-    const caller = this.lines.at(-2);
-    if (voice?.who !== "assistant" || caller?.who !== "caller") return false;
-    const said = tidy(caller.text);
-    return (
-      CALLER_BYE.test(said) &&
-      words(said) <= 14 &&
-      !REQUEST_VERB.test(said) &&
-      VOICE_BYE.test(voice.text) &&
-      this.now() - this.lastCallerAt >= GOODBYE_QUIET_MS
-    );
+    // As sentences, not raw fragments: the caller's final "." often lands after the voice's goodbye has begun.
+    const lines = this.transcript();
+    const last = lines.at(-1);
+    const before = lines.at(-2);
+    if (!last || !before || last.who === before.who) return false;
+    const bye = (said: string) => CALLER_BYE.test(said) && words(said) <= 14 && !REQUEST_VERB.test(said);
+    // Either order: "…bye" then the voice's goodbye, or "thanks", the voice's goodbye, then just "bye" back.
+    const goodbyes =
+      last.who === "assistant"
+        ? bye(tidy(before.text)) && VOICE_BYE.test(last.text)
+        : VOICE_BYE.test(before.text) && CALLER_BYE.test(tidy(last.text)) && isFarewell(last.text);
+    return goodbyes && this.now() - this.lastCallerAt >= GOODBYE_QUIET_MS;
   }
 
   private checkPace(text: string) {
@@ -418,8 +644,12 @@ export class LiveSession {
     if (!change) return;
     const next = nextLiveSpeed(this.speed, change);
     if (next === this.speed) return;
-    this.speed = next;
     this.host.speed?.(next);
+    this.pace(next);
+  }
+
+  private pace(next: number) {
+    this.speed = next;
     const label = LIVE_SPEEDS.find((s) => s.value === next)?.label.toLowerCase() ?? `${next}x`;
     this.send(
       this.protocol.think(
@@ -429,15 +659,85 @@ export class LiveSession {
     );
   }
 
+  /**
+   * A question about something said before: the chat history's matches go straight to the voice, which answers from
+   * them in a second or two. With no match, or if the voice hands the question off again, it goes to the agent, which
+   * has more places to look.
+   */
+  private async recall(id: string, line: number, question: string) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), SEARCH_TIMEOUT_MS)));
+    const result = await Promise.race([this.host.search!(question).catch(() => null), timeout]);
+    clearTimeout(timer);
+    if (this.closed || this.closing) return;
+    if (result?.found) {
+      this.send(this.protocol.speak(`${HISTORY_NOTE}\n${result.text}`, this.current(id)));
+      return;
+    }
+    this.held.push({ id, at: this.now(), line });
+    this.send(this.protocol.think(HANDOFF_NOTE, this.current(id)));
+  }
+
+  /** The voice searched the chat history itself (a tool call): the matches, or word to hand the question off. */
+  private async lookUp(id: string, query: string) {
+    const result = query.trim() && this.host.search ? await this.withTimeout(this.host.search(query)) : null;
+    if (this.closed || this.closing) return;
+    this.send(
+      this.protocol.answer(
+        id,
+        GEMINI_TOOLS.searchHistory,
+        result?.found
+          ? { found: result.found, matches: `${HISTORY_NOTE}\n${result.text}` }
+          : { found: 0, note: SEARCH_MISS }
+      )
+    );
+  }
+
+  /**
+   * Put the caller through to another bot: asked with the voice's tool (Gemini), or handed off as a request that names
+   * one (gpt-live, which has no tools). The host moves the call once the voice's line has played.
+   */
+  private async transfer(id: string, bot: string) {
+    const tool = this.protocol.provider === "gemini";
+    const reply = (result: Record<string, unknown>, note: string) =>
+      this.send(tool ? this.protocol.answer(id, GEMINI_TOOLS.transferCall, result) : this.protocol.skip(note, this.current(id)));
+    if (!this.host.transfer) {
+      reply({ error: "Transfers aren't available on this call." }, "Transfers aren't available on this call: tell the caller.");
+      return;
+    }
+    try {
+      const name = await this.host.transfer(bot);
+      const note = `Say in one short line that you're putting them through to ${name}. Nothing else.`;
+      reply({ transferred_to: name, note }, note);
+    } catch (error) {
+      const message = (error as Error).message;
+      reply({ error: message }, `That transfer didn't go through: ${message} Tell the caller.`);
+    }
+  }
+
+  private async withTimeout<T>(promise: Promise<T>): Promise<T | null> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => (timer = setTimeout(() => resolve(null), SEARCH_TIMEOUT_MS)));
+    const result = await Promise.race([promise.catch(() => null), timeout]);
+    clearTimeout(timer);
+    return result;
+  }
+
+  /** A delegation ID the session knows, or null for one from before a reconnect (context goes in session-wide). */
+  private current(id: string): string | null {
+    return this.stale.has(id) ? null : id;
+  }
+
   /** Sends what's held as one request, quoting the transcript up to line `end` (a new request starts there). */
   private releaseHeld(end = this.lines.length): Promise<void> {
     const batch = this.held.splice(0);
     if (!batch.length) return Promise.resolve();
     const request = this.request(batch, end);
+    const last = this.current(batch.at(-1)!.id);
     if (typeof request !== "string") {
       if (!this.closed && !this.closing)
         this.send(
-          this.protocol.think(
+          this.protocol.skip(
             request.skipped === "status"
               ? "That was a question about progress, not a new request, so nothing was handed off. Answer it from the agent updates you have; if a result hasn't come back yet, say it's still in progress."
               : request.skipped === "wait"
@@ -445,12 +745,12 @@ export class LiveSession {
                 : request.skipped === "repeat"
                   ? "Nothing new to hand off: the caller hasn't asked for anything since your agent got their last request. Its result will arrive as an agent update; until then, it's still in progress."
                   : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
-            batch.at(-1)!.id
+            last
           )
         );
       return Promise.resolve();
     }
-    this.awaiting.push(batch.at(-1)!.id);
+    if (last) this.awaiting.push(last);
     return this.host
       .delegate(
         request,
@@ -458,7 +758,7 @@ export class LiveSession {
       )
       .then(() => {
         if (!this.closed && !this.closing)
-          this.send(this.protocol.think("Your agent has the request now, but it isn't done yet: only an agent update saying so means it is.", batch.at(-1)!.id));
+          this.send(this.protocol.think("Your agent has the request now, but it isn't done yet: only an agent update saying so means it is.", last));
       })
       .catch((error) => {
         this.deliver(`Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`);
@@ -467,27 +767,22 @@ export class LiveSession {
 
   /**
    * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
-   * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code"
-   * or "the second one" means. Skipped when the caller said nothing new since the last handoff, or only thanks or
-   * goodbye, a question about progress, or not to act yet.
-   *
-   * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
-   * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
+   * hold, plus the recent exchange so the agent knows what "that code" or "the second one" means. Skipped when the
+   * caller said nothing new since the last handoff, or only thanks or goodbye, a question about progress, or not to
+   * act yet.
    */
   private request(
-    batch: { text?: string; line: number }[],
+    batch: { line: number; request?: string }[],
     end: number
   ): string | { skipped: "farewell" | "status" | "wait" | "repeat" } {
     const fresh = this.unquoted(this.turnStart(batch[0]!.line), end);
-    const callerWords = tidy(
+    let main = tidy(
       fresh
         .filter((l) => l.who === "caller")
         .map((l) => l.text)
         .join(" ")
     );
-    const stated = tidy(batch.map((h) => h.text?.trim()).filter(Boolean).join(" "));
-    let main = callerWords || stated;
-    // The voice handing off again with nothing new from the caller (OpenAI Live does when an update seems to leave the
+    // The voice handing off again with nothing new from the caller (gpt-live does when an update seems to leave the
     // request open): the agent already has it, and posting it again gets it done twice.
     if (!main) return { skipped: "repeat" };
     if (isFarewell(main)) return { skipped: "farewell" };
@@ -504,7 +799,13 @@ export class LiveSession {
       .join("\n");
     if (exchange.length > EXCHANGE_MAX) exchange = `…${exchange.slice(-EXCHANGE_MAX)}`;
     const source = "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard";
-    return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
+    const summed = batch
+      .map((h) => h.request)
+      .filter((r): r is string => !!r)
+      .map((r) => `"${tidy(r).slice(0, REQUEST_MAX)}"`)
+      .join(" then ");
+    const summary = summed ? ` On the call, the job was summed up as ${summed}.` : "";
+    return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}.${summary} Where a value differs, go with what the caller said. They're listening, not reading: a result to look at (a picture, chart, table, map or long list) goes in the chat in its richest form, with one sentence on what it shows. The latest exchange:\n${exchange})`;
   }
 
   /** The caller's next turn after line `line` (once the voice has replied to them, not just backchanneled), or null. */

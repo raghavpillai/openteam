@@ -49,6 +49,6 @@ resolved = json.loads((root / 'OpenTeamNative.xcodeproj/project.xcworkspace/xcsh
 locked = {pin['location']: pin['state'].get('revision') for pin in resolved['pins']}
 for url, kind, revision in pins:
     assert kind == 'revision' and locked.get(url) == revision, f'Package.resolved disagrees with the pinned {url}'
-for name in ['MessageRenderer.html', 'TextDocumentRenderer.html', 'ComputerVNC.html']:
+for name in ['MessageRenderer.html', 'TextDocumentRenderer.html', 'ComputerVNC.html', 'LiveCall.html']:
     assert (root / 'Sources/App/Resources' / name).is_file(), f'Missing generated renderer: {name}'
 print(f'iOS native configuration passes (version {release["version"]}, build {release["buildNumber"]}).')

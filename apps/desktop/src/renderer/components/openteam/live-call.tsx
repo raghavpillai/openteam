@@ -18,7 +18,8 @@ export const useLiveCall = () => useSyncExternalStore(subscribeLiveCall, liveCal
 /** Starts (or ends) a Live voice call with this bot. */
 export function LiveCallButton({ bot }: { bot: BotView }) {
   const call = useLiveCall();
-  const here = call.botId === bot.id && (call.status === "connecting" || call.status === "live");
+  const here =
+    call.botId === bot.id && (call.status === "connecting" || call.status === "live" || call.status === "reconnecting");
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -49,7 +50,10 @@ const elapsed = (ms: number) => {
 /** The call so far, newest at the bottom, under the pill. */
 function LiveTranscript({ botName, lines }: { botName: string; lines: { who: string; text: string }[] }) {
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: "end" }), [lines.length]);
+  useEffect(() => {
+    // A block body: newer Chromium returns a promise from scrollIntoView, which an effect mustn't return.
+    end.current?.scrollIntoView({ block: "end" });
+  }, [lines.length]);
   return (
     <div
       className="pointer-events-auto mt-2 max-h-64 w-[min(28rem,100%)] overflow-y-auto rounded-2xl border-[0.5px] border-border bg-[var(--conversation-surface)] px-3 py-2 text-[13px] leading-snug shadow-[var(--conversation-pill-shadow)]"
@@ -110,20 +114,26 @@ export function LiveCallBar() {
               aria-hidden
               className={cn(
                 "size-2 shrink-0 rounded-full",
-                call.status === "connecting"
+                call.status === "connecting" || call.status === "reconnecting"
                   ? "animate-pulse bg-amber-400"
                   : call.speaking
                     ? "animate-pulse bg-emerald-500"
-                    : "bg-emerald-500/70"
+                    : call.listening
+                      ? "bg-sky-500"
+                      : "bg-emerald-500/70"
               )}
             />
             <span className="min-w-0 truncate font-medium">{call.botName}</span>
             <span className="shrink-0 tabular-nums text-foreground-tertiary">
-              {call.status === "connecting"
-                ? "Connecting…"
-                : call.startedAt
-                  ? elapsed(now - call.startedAt)
-                  : ""}
+              {call.note
+                ? call.note
+                : call.status === "connecting"
+                  ? "Connecting…"
+                  : call.status === "reconnecting"
+                    ? "Reconnecting…"
+                    : call.startedAt
+                      ? elapsed(now - call.startedAt)
+                      : ""}
             </span>
             <Button
               aria-label={showTranscript ? "Hide transcript" : "Show transcript"}

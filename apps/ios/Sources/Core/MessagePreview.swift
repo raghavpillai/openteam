@@ -410,6 +410,7 @@ extension Message {
       let prompt = metadata["widget"]["prompt"].string
       if !MessagePreview.trim(prompt).isEmpty { return MessagePreview.text(prompt) }
     }
-    return isAttachmentOnly ? MessagePreview.attachments(attachments) : MessagePreview.text(content)
+    if liveCallLines != nil { return "Live call" }
+    return isAttachmentOnly ? MessagePreview.attachments(attachments) : MessagePreview.text(displayContent)
   }
 }

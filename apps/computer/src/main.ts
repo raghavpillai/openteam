@@ -1,4 +1,3 @@
-import { ChatgptVoiceError } from "./chatgpt-voice";
 import { FormPreparationError } from "./user-form-host";
 import { startBrowserNetwork } from "./browser-network";
 import { ComputerDisplaySettings } from "./display-settings";
@@ -328,15 +327,6 @@ const server = Bun.serve({
       if (request.method === "DELETE" && authSessionMatch?.[1]) {
         await runtime.cancelInferenceProviderAuth(decodeURIComponent(authSessionMatch[1]));
         return json({ ok: true });
-      }
-
-      if (request.method === "POST" && url.pathname === COMPUTER_API_PATHS.liveChatgptCall) {
-        try {
-          return json({ sdp: await runtime.startChatgptVoiceCall(await request.json().catch(() => null)) });
-        } catch (error) {
-          if (error instanceof ChatgptVoiceError) return json({ error: error.message }, error.status);
-          throw error;
-        }
       }
 
       if (request.method === "POST" && url.pathname === "/v1/web-providers/check") {

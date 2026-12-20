@@ -1,4 +1,3 @@
-import { ChatgptVoiceError, parseChatgptVoiceCall, startChatgptVoiceCall } from "./chatgpt-voice";
 import { createModelRuntime } from "./model-runtime";
 import { providerIdleFetch } from "./runtime/provider-idle-fetch";
 import { checkDraftFollowupDelivery } from "./runtime/draft-followup";
@@ -81,9 +80,6 @@ import { RuntimeTools } from "./runtime/tools";
 import { pluginComponentsExtension } from "./runtime/plugin-components";
 import type { ActiveTurn, RuntimeImage, TurnStatus } from "./runtime/types";
 import { ScreenBroker } from "./screen-broker";
-
-/** The inference provider that holds the ChatGPT sign-in. */
-const CHATGPT_SIGN_IN_PROVIDER = "openai-codex";
 
 export const REPLY_NUDGE_PROMPT = SEND_TO_USER_REPLY_NUDGE_PROMPT;
 export const FINAL_REPLY_REMINDER =
@@ -262,17 +258,6 @@ export class ComputerRuntime {
   async inferenceProviderAuthSession(sessionId: string) {
     await this.start();
     return this.inferenceProviders.authSession(sessionId);
-  }
-
-  /** Starts a Live call on ChatGPT's voice with the ChatGPT sign-in and returns ChatGPT's WebRTC answer. */
-  async startChatgptVoiceCall(input: unknown): Promise<string> {
-    const call = parseChatgptVoiceCall(input);
-    await this.start();
-    // getAuth refreshes an expired sign-in, as it does for inference.
-    const auth = await this.requireModelRuntime().getAuth(CHATGPT_SIGN_IN_PROVIDER).catch(() => undefined);
-    const token = auth?.auth.apiKey;
-    if (!token) throw new ChatgptVoiceError(409, "Sign in with ChatGPT to use ChatGPT's voice for Live calls");
-    return startChatgptVoiceCall(call, token);
   }
 
   async respondToInferenceProviderAuth(sessionId: string, promptId: string, value: string) {

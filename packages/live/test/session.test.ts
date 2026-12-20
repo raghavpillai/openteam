@@ -1,18 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   CALL_NOTE_PREFIX,
-  chatgptLiveProtocol,
-  chatgptLiveSession,
   chunkText,
   DEFAULT_LIVE_CONFIG,
   LIVE_GREETING,
+  LIVE_RESUMED,
   landedSince,
   liveCallNotes,
   liveCallTitle,
   LiveChatFeed,
   liveInstructions,
   livePace,
-  liveProtocol,
   LiveSession,
   liveSession,
   type LiveHost,
@@ -24,10 +22,23 @@ import {
   openaiLiveProtocol,
   parseLiveCallNotes,
   isFarewell,
+  isRecallQuestion,
   isStatusCheck,
+  type LiveSearchHit,
   postWhenIdle,
+  searchChat,
+  searchTerms,
+  snippet,
   saysWait,
   withoutCallerWords,
+  geminiLiveProtocol,
+  geminiInteraction,
+  geminiTools,
+  DEFAULT_GEMINI_LIVE_CONFIG,
+  GEMINI_RECEIPT_MS,
+  GEMINI_CHECK_MS,
+  transferTarget,
+  LIVE_VOICE_CHANGED,
 } from "../src/index";
 
 class FakeSocket implements LiveSocket {
@@ -163,6 +174,74 @@ describe("LiveSession", () => {
     ]);
     const notes = liveCallNotes(t.session.transcript(), "Relay")!;
     expect(notes).toContain("Caller: The test marker is zebra lantern 543.\nRelay: Zebra lantern 543.");
+    void t.session.close();
+  });
+
+  test("the transcript spaces punctuation as written", () => {
+    const t = setup();
+    t.socket.emit(caller("A list for six people ,and send it at 10:30 for 1,000 people. That's perfect,thanks .Bye. I like it —is it ready — or not?"));
+    expect(t.session.transcript()[0]!.text).toBe(
+      "A list for six people, and send it at 10:30 for 1,000 people. That's perfect, thanks. Bye. I like it—is it ready — or not?"
+    );
+    void t.session.close();
+  });
+
+  test("a new sentence from the same side gets its space", () => {
+    const voiceSwitch = setup();
+    voiceSwitch.socket.emit(voice("I posted the list in chat"));
+    voiceSwitch.clock.now = 4000;
+    voiceSwitch.socket.emit(voice("My voice is a little different now."));
+    expect(voiceSwitch.session.transcript()[0]!.text).toBe("I posted the list in chat My voice is a little different now.");
+    void voiceSwitch.session.close();
+    // A voice switch cuts the old voice off mid-word, and the new one can start talking within a second.
+    const cut = setup();
+    cut.socket.emit(voice("It's about three"));
+    const next = new FakeSocket();
+    cut.session.reconnect(next);
+    next.open();
+    cut.clock.now = 600;
+    next.emit(voice("This new voice sounds warmer."));
+    expect(cut.session.transcript()[0]!.text).toBe("It's about three This new voice sounds warmer.");
+    void cut.session.close();
+    const t = setup();
+    t.socket.emit(voice("Sure, I'll keep it brisk"));
+    t.socket.emit(voice("."));
+    t.socket.emit(voice("It’s in the chat: a 3"));
+    t.socket.emit(voice(".5-day list."));
+    expect(t.session.transcript()).toEqual([{ who: "assistant", text: "Sure, I'll keep it brisk. It's in the chat: a 3.5-day list." }]);
+    void t.session.close();
+  });
+
+  test("the transcript keeps a sentence whole when the other side cuts in mid-way", () => {
+    const t = setup();
+    const at = (ms: number) => (t.clock.now = ms);
+    // As a full-duplex call delivers it: the caller's request around a backchannel, the voice's answer around "thanks".
+    at(0);
+    t.socket.emit(caller("Hey, can you find three coffee shops and send me the"));
+    at(300);
+    t.socket.emit(voice("Mm-hmm."));
+    at(600);
+    t.socket.emit(caller("list here"));
+    at(4800);
+    t.socket.emit(voice("I'll find three near Union Square, San"));
+    at(5000);
+    t.socket.emit(caller("Thanks"));
+    at(5150);
+    t.socket.emit(voice("Francisco"));
+    t.socket.emit(caller("—oh, and could you talk a little faster"));
+    t.socket.emit(voice("—"));
+    t.socket.emit(caller("?"));
+    at(9000);
+    t.socket.emit(voice("Absolutely."));
+    at(12000);
+    t.socket.emit(caller("Great."));
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "Hey, can you find three coffee shops and send me the list here" },
+      { who: "assistant", text: "Mm-hmm. I'll find three near Union Square, San Francisco—" },
+      { who: "caller", text: "Thanks—oh, and could you talk a little faster?" },
+      { who: "assistant", text: "Absolutely." },
+      { who: "caller", text: "Great." },
+    ]);
     void t.session.close();
   });
 
@@ -362,34 +441,6 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
-  test("ChatGPT's delegations carry a transcript tail that can be cut short; the caller's words lead", async () => {
-    const t = setup({ protocol: chatgptLiveProtocol, holdMs: 0 });
-    t.socket.emit({ type: "input_transcript.added", item: { text: "Second, post telescope" } });
-    t.socket.emit({ type: "input_transcript.added", item: { text: " seven four nine." } });
-    // As seen on the wire: the delegation carried only the last word.
-    t.socket.emit({
-      type: "delegation.created",
-      item: { id: "item_1", type: "delegation", target: "client", content: [{ type: "input_text", text: "nine" }] },
-    });
-    await Bun.sleep(0);
-    expect(withoutCallerWords(t.delegated[0]!)).toBe("Second, post telescope seven four nine.");
-    expect(t.delegated[0]).toContain("The request above is the caller's own words");
-    expect(t.socket.sent.at(-1)).toEqual({
-      type: "delegation.context.append",
-      delegation_item_id: "item_1",
-      channel: "commentary",
-      content: [{ type: "input_text", text: "Your agent has the request now, but it isn't done yet: only an agent update saying so means it is." }],
-    });
-    // With no transcript of its own (none arrived yet), the delegation's text is the request.
-    t.socket.emit({
-      type: "delegation.created",
-      item: { id: "item_2", type: "delegation", target: "client", content: [{ type: "input_text", text: "Post blue falcon" }] },
-    });
-    await Bun.sleep(0);
-    expect(withoutCallerWords(t.delegated[1]!)).toBe("Post blue falcon");
-    void t.session.close();
-  });
-
   test("a result answers the one outstanding handoff; with several it's general context", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Post fig 9."));
@@ -436,12 +487,9 @@ describe("LiveSession", () => {
   });
 
   test("a delegated thank-you or goodbye isn't handed to the agent, even at hang-up", async () => {
-    const t = setup({ protocol: chatgptLiveProtocol });
-    t.socket.emit({ type: "input_transcript.added", item: { text: "Okay, that's everything, thanks. Bye." } });
-    t.socket.emit({
-      type: "delegation.created",
-      item: { id: "item_1", type: "delegation", target: "client", content: [{ type: "input_text", text: "Okay, that's everything, thanks. Bye." }] },
-    });
+    const t = setup();
+    t.socket.emit(caller("Okay, that's everything, thanks. Bye."));
+    t.socket.emit(delegation("d1"));
     await t.session.close();
     expect(t.delegated).toEqual([]);
 
@@ -457,6 +505,68 @@ describe("LiveSession", () => {
     await Bun.sleep(0);
     expect(u.delegated.map(withoutCallerWords)).toEqual(["Post fig 9 in the chat, thanks, bye."]);
     void u.session.close();
+  });
+
+  test("a question about something said before is answered from the chat history, not handed off", async () => {
+    const asked: string[] = [];
+    const t = setup({
+      holdMs: 0,
+      host: {
+        search: async (question) => {
+          asked.push(question);
+          return { found: 1, text: "- Tue, Dec 9, 3:04 PM, Caller: my gate code is origami five one nine" };
+        },
+      },
+    });
+    t.socket.emit(caller("What was the gate code I gave you last week?"));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(asked).toEqual(["What was the gate code I gave you last week?"]);
+    expect(t.delegated).toEqual([]);
+    const sent = t.socket.sent.at(-1);
+    expect(sent).toMatchObject({ type: "session.commentary.append", delegation_id: "d1" });
+    expect(sent.content).toContain("origami five one nine");
+    expect(sent.content).toContain("delegate the question to your agent instead");
+    // The matches didn't answer it, so the voice hands the question off again: now it goes to the agent.
+    t.socket.emit(voice("Let me check on that."));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["What was the gate code I gave you last week?"]);
+    expect(asked).toHaveLength(1);
+    void t.session.close();
+  });
+
+  test("a history question with no match, or a slow search, goes to the agent", async () => {
+    const t = setup({ holdMs: 0, host: { search: async () => ({ found: 0, text: "" }) } });
+    t.socket.emit(caller("Remind me what Mia's flight number was."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    await t.tick(0);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Remind me what Mia's flight number was."]);
+    expect(t.socket.sent.some((e) => e.type === "session.commentary.append")).toBe(false);
+
+    const u = setup({ holdMs: 0, host: { search: () => Promise.reject(new Error("offline")) } });
+    u.socket.emit(caller("Do you remember my storage locker code?"));
+    u.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    await u.tick(0);
+    expect(u.delegated).toHaveLength(1);
+    void t.session.close();
+    void u.session.close();
+  });
+
+  test("a request that uses an earlier value goes to the agent without a search", async () => {
+    const asked: string[] = [];
+    const t = setup({
+      holdMs: 0,
+      host: { search: async (q) => (asked.push(q), { found: 1, text: "- x" }) },
+    });
+    t.socket.emit(caller("Post the gate code I gave you yesterday in the chat."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    expect(asked).toEqual([]);
+    expect(t.delegated).toHaveLength(1);
+    void t.session.close();
   });
 
   test("status questions aren't handed off again; the voice answers from its results", async () => {
@@ -498,6 +608,18 @@ describe("LiveSession", () => {
     await bye.tick(800);
     expect(bye.delegated.map(withoutCallerWords)).toEqual(["Post dolphin 688."]);
     void bye.session.close();
+
+    // A pace ask is the call's own business: the voice changes pace, and the agent gets the request without it.
+    const pace = setup();
+    pace.socket.emit(caller("Make a packing list for Chicago and send it to me here"));
+    pace.socket.emit(delegation("d1"));
+    pace.socket.emit(voice("I'll put a packing list in the chat."));
+    pace.socket.emit(caller("Thanks—oh, and could you talk a little"));
+    pace.socket.emit(voice("Absolutely"));
+    pace.socket.emit(caller(" faster?"));
+    await pace.tick(800);
+    expect(pace.delegated.map(withoutCallerWords)).toEqual(["Make a packing list for Chicago and send it to me here"]);
+    void pace.session.close();
 
     // Anything else the caller adds might be part of the request: it waits for the quiet moment and goes with it.
     const more = setup();
@@ -610,6 +732,37 @@ describe("LiveSession", () => {
     expect(t.ended).toBe(1);
   });
 
+  test("the goodbyes hang up even when the caller's last word lands inside the voice's", async () => {
+    const t = setup();
+    t.socket.emit(caller("Perfect, that's all I needed. Thanks—bye"));
+    t.socket.emit(voice(" You’re"));
+    t.socket.emit(caller("."));
+    t.socket.emit(voice(" welcome, bye!"));
+    await t.tick(1300);
+    expect(t.ended).toBe(1);
+  });
+
+  test("the goodbyes hang up when the caller's bye comes after the voice's", async () => {
+    const t = setup();
+    t.socket.emit(caller("That's perfect—thanks"));
+    t.clock.now = 500;
+    t.socket.emit(voice("You're welcome. Bye!"));
+    t.clock.now = 1800;
+    t.socket.emit(caller(".Bye."));
+    await t.tick(1300);
+    expect(t.ended).toBe(1);
+    // But not when what comes after the voice's goodbye is more than a goodbye.
+    const more = setup();
+    more.socket.emit(caller("Thanks"));
+    more.clock.now = 500;
+    more.socket.emit(voice("You're welcome. Bye!"));
+    more.clock.now = 2500;
+    more.socket.emit(caller("Wait, before bye, can you check fig 9?"));
+    await more.tick(1300);
+    expect(more.ended).toBe(0);
+    void more.session.close();
+  });
+
   test("a goodbye inside a request, or one the voice doesn't return, doesn't hang up", async () => {
     const t = setup();
     t.socket.emit(caller("Post bye for now in the team chat."));
@@ -639,6 +792,63 @@ describe("LiveSession", () => {
     t.socket.emit(caller("Tell the design team that the new carousel should scroll faster on mobile and slow down on desktop."));
     await t.tick(1300);
     expect(t.speeds).toEqual([1.15, 1]);
+    // Picked in settings mid-call: the pace changes now, and it isn't reported back as the caller's ask.
+    t.session.setSpeed(1.3);
+    expect(t.socket.sent.at(-1).content).toContain("much faster");
+    expect(t.speeds).toEqual([1.15, 1]);
+    void t.session.close();
+  });
+
+  test("a session taking over the call hears the results that came back before it, ahead of its cue", async () => {
+    const t = setup();
+    t.socket.emit({ type: "session.started", session: { id: "s1" } });
+    t.session.deliver("Agent update: posted in the chat: Taco night grocery list for 6");
+    const next = new FakeSocket();
+    t.session.reconnect(next, LIVE_VOICE_CHANGED);
+    next.emit({ type: "session.started", session: { id: "s2" } });
+    expect(next.sent[0]).toMatchObject({ type: "session.thinking.append", delegation_id: null });
+    expect(next.sent[0].content).toContain("Taco night grocery list for 6");
+    expect(next.sent[1]).toEqual({ type: "session.instructions.append", content: LIVE_VOICE_CHANGED, delegation_id: null });
+    // A reattached session still has them; nothing to repeat.
+    const same = new FakeSocket();
+    t.session.reconnect(same, undefined, { fresh: false });
+    same.emit({ type: "session.started", session: { id: "s2" } });
+    expect(same.sent).toEqual([]);
+    void t.session.close();
+  });
+
+  test("a dropped call picks up on a new connection: held work still goes, old delegations become session-wide", async () => {
+    const t = setup();
+    t.socket.emit({ type: "session.started", session: { id: "s1" } });
+    t.socket.emit(caller("Post fig 9."));
+    t.socket.emit(delegation("d1"));
+    // The connection drops before the hold is over.
+    const old = t.socket;
+    old.close();
+    expect(t.closedWith).toEqual(["connection_lost"]);
+    const next = new FakeSocket();
+    t.session.reconnect(next, LIVE_RESUMED);
+    let opened = false;
+    void t.session.opened.then(() => (opened = true));
+    next.emit({ type: "session.started", session: { id: "s2" } });
+    await Bun.sleep(0);
+    expect(opened).toBe(true);
+    expect(next.sent[0]).toEqual({ type: "session.instructions.append", content: LIVE_RESUMED, delegation_id: null });
+    // The old connection's late events are ignored.
+    old.emit(caller(" and fig 10"));
+    expect(t.session.transcript().map((l) => l.text)).toEqual(["Post fig 9."]);
+    await t.tick(2100);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post fig 9."]);
+    // The new session doesn't know d1, so its notes and result go in session-wide.
+    expect(next.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: null });
+    t.session.deliver("Agent update: posted in the chat: fig 9");
+    expect(next.sent.at(-1)).toMatchObject({ type: "session.commentary.append", delegation_id: null });
+    // New delegations on the new session are its own.
+    next.emit(voice("Done."));
+    next.emit(caller("Now post fig 11."));
+    next.emit(delegation("d2"));
+    expect(next.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d2" });
+    expect(t.closedWith).toEqual(["connection_lost"]);
     void t.session.close();
   });
 
@@ -662,7 +872,112 @@ describe("LiveSession", () => {
   });
 });
 
-describe("protocols", () => {
+describe("history questions and search", () => {
+  test("what counts as a question about something said before", () => {
+    for (const said of [
+      "What was the gate code I gave you last week?",
+      "Remind me what Mia's flight number was.",
+      "Do you remember my storage locker code?",
+      "What did we decide about the offsite?",
+      "What's my locker code again?",
+      "Did I tell you where the spare key is?",
+    ])
+      expect([said, isRecallQuestion(said)]).toEqual([said, true]);
+    for (const said of [
+      "Post the gate code I gave you yesterday in the chat.",
+      "Can you send me the code I gave you?",
+      "Tell Worker the locker code I told you.",
+      "What's the weather in Paris?",
+      "Look up flights to Denver.",
+    ])
+      expect([said, isRecallQuestion(said)]).toEqual([said, false]);
+  });
+
+  const hit = (id: string, channelId: string, createdAt: string, title = ""): LiveSearchHit => ({
+    channelId,
+    messageId: id,
+    createdAt,
+    title,
+  });
+  const messages: Record<string, { sender: string; content: string }> = {
+    m1: { sender: "user", content: "My locker code is MINT-98, keep it for later." },
+    m2: { sender: "bot", content: "Got it: locker code MINT-98." },
+    m3: { sender: "user", content: "Other bot's locker code is PLUM-11." },
+    m4: { sender: "user", content: `Notes from a live call, for the record.\n\nCaller: ${"filler ".repeat(100)}the parcel is in bay seven ${"more ".repeat(100)}` },
+  };
+  const deps = (results: (q: string) => LiveSearchHit[]) => ({
+    search: async (q: string) => results(q),
+    message: async (id: string) => messages[id] ?? null,
+  });
+
+  test("filler words don't reach the AND query", () => {
+    expect(searchTerms("What was the locker code I told you?")).toEqual(["locker", "code"]);
+    expect(searchTerms("What was the gate code I gave you last week?")).toEqual(["gate", "code"]);
+  });
+
+  test("only this chat, newest first, with authors", async () => {
+    const out = await searchChat("locker code", {
+      channelId: "dm",
+      botName: "Relay",
+      timeZone: "UTC",
+      deps: deps(() => [
+        hit("m1", "dm", "2026-12-01T10:00:00Z"),
+        hit("m3", "other", "2026-12-02T10:00:00Z"),
+        hit("m2", "dm", "2026-12-01T10:01:00Z"),
+      ]),
+    });
+    expect(out.found).toBe(2);
+    expect(out.text).not.toContain("PLUM");
+    expect(out.text.indexOf("Relay: Got it")).toBeLessThan(out.text.indexOf("Caller: My locker code"));
+  });
+
+  test("no message with every word falls back to each word, best match first", async () => {
+    const out = await searchChat("parcel bay", {
+      channelId: "dm",
+      botName: "Relay",
+      deps: deps((q) => (q === "parcel bay" ? [] : q === "bay" ? [hit("m4", "dm", "2026-12-03T10:00:00Z")] : [])),
+    });
+    expect(out.text).toContain("Notes from an earlier call");
+    expect(out.text).toContain("the parcel is in bay seven");
+  });
+
+  test("this chat's latest messages beat other chats crowding the server's results, and notes that repeat old values", async () => {
+    const out = await searchChat("storage locker code", {
+      channelId: "dm",
+      botName: "Relay",
+      max: 2,
+      deps: {
+        search: async () => [
+          hit("x1", "other", "2026-12-03T10:00:00Z"),
+          hit("n1", "dm", "2026-12-02T10:00:00Z", "Notes from a live call… storage locker code is walrus 998"),
+        ],
+        message: async (id) =>
+          id === "n1" ? { sender: "user", content: "Notes from a live call, for the record.\n\nRelay: Your storage locker code is walrus 998." } : null,
+        recent: async () => [
+          { id: "m9", sender: "user", content: "Please remember: my storage locker code is tangerine 456.", createdAt: "2026-12-03T09:00:00Z" },
+          { id: "m10", sender: "bot", content: "Saved: storage locker code tangerine 456.", createdAt: "2026-12-03T09:00:05Z" },
+        ],
+      },
+    });
+    expect(out.text).toContain("tangerine 456");
+    expect(out.text).not.toContain("walrus");
+  });
+
+  test("nothing found, or nothing to search for, finds nothing", async () => {
+    expect(await searchChat("zebra", { channelId: "dm", botName: "Relay", deps: deps(() => []) })).toEqual({ found: 0, text: "" });
+    expect(await searchChat("what was it again?", { channelId: "dm", botName: "Relay", deps: deps(() => []) })).toEqual({ found: 0, text: "" });
+  });
+
+  test("snippets center on the match", () => {
+    const text = `${"a ".repeat(400)}needle ${"b ".repeat(400)}`;
+    const s = snippet(text, ["needle"], 50);
+    expect(s).toContain("needle");
+    expect(s.length).toBeLessThan(120);
+    expect(s.startsWith("…") && s.endsWith("…")).toBe(true);
+  });
+});
+
+describe("protocol", () => {
   test("OpenAI Live events normalize; other delegation targets are server-side", () => {
     const p = openaiLiveProtocol;
     expect(p.parse({ type: "session.started", session: { id: "s" } })).toEqual([{ type: "started", sessionId: "s" }]);
@@ -672,28 +987,18 @@ describe("protocols", () => {
       { type: "error", message: "bad", code: "x" },
     ]);
     expect(p.parse({ type: "session.usage.updated" })).toEqual([]);
+    expect([...p.mute(true), ...p.mute(false)]).toEqual([
+      { type: "session.input_audio.mute" },
+      { type: "session.input_audio.unmute" },
+    ]);
   });
 
-  test("long context is split to the protocol's append limit", () => {
+  test("long context is split to the append limit", () => {
     const long = "word ".repeat(1000).trim();
     const openai = openaiLiveProtocol.speak(long, null) as { content: string }[];
     expect(openai.length).toBe(3);
     expect(openai.map((e) => e.content).join("")).toBe(long);
-    const chatgpt = chatgptLiveProtocol.think(long, null) as { content: { text: string }[] }[];
-    expect(chatgpt.every((e) => new TextEncoder().encode(e.content[0]!.text).length <= 500)).toBe(true);
-    expect(chatgpt.map((e) => e.content[0]!.text).join("")).toBe(long);
     expect(chunkText("héllo wörld", 6).join("")).toBe("héllo wörld");
-  });
-
-  test("ChatGPT context: speakable results, quiet commentary for notes, session-wide without a delegation", () => {
-    expect(chatgptLiveProtocol.speak("fig 9 posted", null)).toEqual([
-      { type: "session.context.append", channel: "speakable", content: [{ type: "input_text", text: "fig 9 posted" }] },
-    ]);
-    expect(chatgptLiveProtocol.think("typed", null)).toEqual([
-      { type: "session.context.append", channel: "commentary", content: [{ type: "input_text", text: "typed" }] },
-    ]);
-    expect(liveProtocol("chatgpt")).toBe(chatgptLiveProtocol);
-    expect(liveProtocol("openai")).toBe(openaiLiveProtocol);
   });
 });
 
@@ -767,6 +1072,9 @@ describe("call notes", () => {
       ])
     ).toBe("Ask Mia whether the walrus deck is ready for Friday's board…");
     expect(liveCallTitle([{ who: "Caller", text: "Remember my gate code." }])).toBe("Remember my gate code");
+    expect(liveCallTitle([{ who: "Caller", text: "Hi — could you make a grocery list for six" }])).toBe(
+      "Could you make a grocery list for six"
+    );
     expect(liveCallTitle([{ who: "Caller", text: "Hello?" }, { who: "Relay", text: "Post it now please" }])).toBeNull();
   });
 
@@ -867,16 +1175,28 @@ describe("config", () => {
     expect("speech_eagerness" in session).toBe(false);
   });
 
+  test("a reconnecting call's session starts with the call so far, newest kept", () => {
+    const resume = [
+      { who: "caller" as const, text: "Post fig 9." },
+      { who: "assistant" as const, text: "Posting fig 9 now." },
+      { who: "caller" as const, text: "  " },
+    ];
+    const session = liveSession(DEFAULT_LIVE_CONFIG, { ...ctx, resume }, "webrtc");
+    expect(session.input).toEqual([
+      { type: "message", role: "user", content: [{ type: "input_text", text: "Post fig 9." }] },
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "Posting fig 9 now." }] },
+    ]);
+    expect(liveSession(DEFAULT_LIVE_CONFIG, ctx, "webrtc").input).toBeUndefined();
+    const long = Array.from({ length: 300 }, (_, i) => ({ who: "caller" as const, text: `line ${i} ${"word ".repeat(20)}` }));
+    const items = liveSession(DEFAULT_LIVE_CONFIG, { ...ctx, resume: long }, "webrtc").input!;
+    expect(items.length).toBeLessThanOrEqual(128);
+    expect(JSON.stringify(items.at(-1))).toContain("line 299");
+  });
+
   test("a WebSocket session also fixes the PCM format; eagerness is passed when not the default", () => {
     const session = liveSession({ ...DEFAULT_LIVE_CONFIG, speechEagerness: "low" }, ctx, "websocket");
     expect(session.audio).toEqual({ format: { type: "audio/pcm", rate: 24000 }, output: { voice: "marin" } });
     expect((session as unknown as Record<string, unknown>).speech_eagerness).toBe("low");
-  });
-
-  test("ChatGPT's session is the same instructions with client delegation", () => {
-    const session = chatgptLiveSession(DEFAULT_LIVE_CONFIG, ctx);
-    expect(session.delegation).toEqual({ type: "client" });
-    expect(session.instructions).toBe(liveInstructions(ctx));
   });
 
   test("instructions follow the full-duplex policies and carry the caller's pace", () => {
@@ -905,5 +1225,210 @@ describe("config", () => {
     const text = liveInstructions({ ...ctx, memories });
     expect(text).toContain("fact 29");
     expect(text).not.toContain("fact 0 ");
+  });
+});
+
+// Gemini Live duplex: the voice acts through functions, and results ride their results.
+const gCaller = (id: string, text: string) => [
+  { event_type: "output.transcript.start", transcript_id: id, source: "user" },
+  { event_type: "output.transcript.delta", transcript_id: id, transcription_type: "final", text },
+  { event_type: "output.transcript.stop", transcript_id: id },
+];
+const gVoice = (id: string, text: string) => [
+  { event_type: "output.transcript.start", transcript_id: id, source: "model" },
+  { event_type: "output.transcript.delta", transcript_id: id, transcription_type: "interim", text: "ignored " },
+  { event_type: "output.transcript.delta", transcript_id: id, transcription_type: "final", text },
+  { event_type: "output.transcript.stop", transcript_id: id },
+];
+const gCall = (call_id: string, name: string, args: Record<string, unknown> = {}) => ({
+  event_type: "function_call",
+  call_id,
+  name,
+  arguments: args,
+});
+const results = (socket: FakeSocket) => socket.sent.filter((e) => e.event_type === "function_result");
+
+describe("Gemini Live duplex", () => {
+  test("the open event channel starts the call; transcripts use committed text only", async () => {
+    const t = setup({ protocol: geminiLiveProtocol(), greeting: "Greet them." });
+    let opened = false;
+    void t.session.opened.then(() => (opened = true));
+    await Bun.sleep(0);
+    expect(opened).toBe(true);
+    // No text turns mid-session: the greeting is in the system instruction, so nothing is sent for it.
+    expect(t.socket.sent).toEqual([]);
+    for (const e of [...gCaller("t1", "Hi there."), ...gVoice("t2", "Hey!"), ...gCaller("t3", "How are you?")]) t.socket.emit(e);
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "Hi there." },
+      { who: "assistant", text: "Hey!" },
+      { who: "caller", text: "How are you?" },
+    ]);
+    void t.session.close();
+    expect(t.socket.sent.at(-1)).toEqual({ event_type: "interaction.complete" });
+  });
+
+  test("a quick result rides send_task's own result, with the voice's summary in the handoff", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Post blue falcon in the chat.")) t.socket.emit(e);
+    t.socket.emit(gCall("c1", "send_task", { request: "Post 'blue falcon' in the chat" }));
+    // Nothing answers the call yet: the handoff note waits for the receipt.
+    expect(results(t.socket)).toEqual([]);
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    expect(withoutCallerWords(t.delegated[0]!)).toBe("Post blue falcon in the chat.");
+    expect(t.delegated[0]).toContain(`summed up as "Post 'blue falcon' in the chat"`);
+    t.session.deliver("Agent update: posted blue falcon in the chat.");
+    const [result] = results(t.socket);
+    expect(result).toMatchObject({ call_id: "c1", name: "send_task", is_error: false });
+    expect(JSON.parse(result.result)).toEqual({ status: "done", update: "Agent update: posted blue falcon in the chat." });
+    void t.session.close();
+  });
+
+  test("a slow job's call returns that it's still working; the result rides an open check_work", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Book the 7pm table.")) t.socket.emit(e);
+    t.socket.emit(gCall("c1", "send_task", { request: "Book the 7pm table" }));
+    await t.tick(2100);
+    await t.tick(GEMINI_RECEIPT_MS);
+    const receipt = JSON.parse(results(t.socket)[0].result);
+    expect(receipt.status).toBe("working");
+    expect(receipt.note).toContain("check_work");
+    // The voice keeps a check open; with nothing new it returns empty after a while.
+    t.socket.emit(gCall("k1", "check_work"));
+    await t.tick(GEMINI_CHECK_MS);
+    expect(JSON.parse(results(t.socket)[1].result)).toMatchObject({ updates: [] });
+    t.socket.emit(gCall("k2", "check_work"));
+    await t.tick(1000);
+    t.session.deliver("Agent update: booked 7pm at Nopa.");
+    const last = results(t.socket).at(-1);
+    expect(last.call_id).toBe("k2");
+    expect(JSON.parse(last.result)).toEqual({ updates: ["Agent update: booked 7pm at Nopa."] });
+    void t.session.close();
+  });
+
+  test("updates with no open call wait for the next one; context rides along unspoken", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    t.session.note("The caller typed in the chat: lunch is at noon");
+    t.session.deliver("Agent update: Sam replied yes.");
+    expect(results(t.socket)).toEqual([]);
+    t.socket.emit(gCall("k1", "check_work"));
+    expect(JSON.parse(results(t.socket)[0].result)).toEqual({
+      updates: ["Agent update: Sam replied yes."],
+      context: ["The caller typed in the chat: lunch is at noon"],
+    });
+    void t.session.close();
+  });
+
+  test("a progress question handed off answers at once, without reaching the agent", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Is it done yet?")) t.socket.emit(e);
+    t.socket.emit(gCall("c1", "send_task", { request: "Check whether it's done" }));
+    await t.tick(2100);
+    expect(t.delegated).toEqual([]);
+    const result = JSON.parse(results(t.socket)[0].result);
+    expect(result.status).toBe("not handed off");
+    expect(result.note).toContain("question about progress");
+    void t.session.close();
+  });
+
+  test("search_history answers from the chat, or says to hand the question off", async () => {
+    const search = async (q: string) =>
+      q.includes("gate") ? { found: 1, text: "- (Dec 2) Caller: the gate code is 4417" } : { found: 0, text: "" };
+    const t = setup({ protocol: geminiLiveProtocol(), host: { search } });
+    t.socket.emit(gCall("s1", "search_history", { query: "gate code" }));
+    t.socket.emit(gCall("s2", "search_history", { query: "boat name" }));
+    await Bun.sleep(10);
+    const [hit, miss] = results(t.socket).map((r) => JSON.parse(r.result));
+    expect(hit.found).toBe(1);
+    expect(hit.matches).toContain("4417");
+    expect(miss).toMatchObject({ found: 0 });
+    expect(miss.note).toContain("send_task");
+    void t.session.close();
+  });
+
+  test("end_call hangs up once the goodbye has played out", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Thanks, that's all.")) t.socket.emit(e);
+    for (const e of gVoice("t2", "Bye now!")) t.socket.emit(e);
+    t.socket.emit(gCall("e1", "end_call"));
+    await t.tick(500);
+    expect(t.ended).toBe(0);
+    await t.tick(1300);
+    expect(t.ended).toBe(1);
+  });
+
+  test("a reattached interaction keeps its open calls; a new one forgets them", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Post fig 9.")) t.socket.emit(e);
+    t.socket.emit(gCall("c1", "send_task", { request: "Post fig 9" }));
+    await t.tick(2100);
+    const same = new FakeSocket();
+    t.session.reconnect(same, undefined, { fresh: false });
+    t.session.deliver("Agent update: posted fig 9.");
+    expect(results(same)[0]).toMatchObject({ call_id: "c1" });
+    const fresh = new FakeSocket();
+    t.session.reconnect(fresh, LIVE_VOICE_CHANGED);
+    t.session.deliver("Agent update: posted fig 10.");
+    expect(results(fresh)).toEqual([]);
+    fresh.emit(gCall("k1", "check_work"));
+    const body = JSON.parse(results(fresh)[0].result);
+    expect(body.updates).toEqual(["Agent update: posted fig 10."]);
+    // The new interaction is caught up, silently, on what came back before it.
+    expect(body.context.join("\n")).toContain("Agent update: posted fig 9.");
+    void t.session.close();
+  });
+
+  test("the interaction carries the tools, the opening cue and a picked-up call's transcript", () => {
+    const ctx = { botName: "Relay", history: [], now: new Date(0), bots: ["Relay", "Atlas"] };
+    const fresh = geminiInteraction(DEFAULT_GEMINI_LIVE_CONFIG, ctx);
+    expect(fresh.system_instruction).toContain("When the call connects: The call just connected");
+    expect(fresh.system_instruction).toContain('other bots: "Atlas"');
+    expect(fresh.tools.map((t) => t.name)).toContain("transfer_call");
+    const resumed = geminiInteraction(DEFAULT_GEMINI_LIVE_CONFIG, {
+      ...ctx,
+      resume: [{ who: "caller", text: "Post fig 9." }],
+    });
+    expect(resumed.system_instruction).toContain("The line dropped");
+    expect(resumed).toMatchObject({ input_mode: "silent", input: [{ type: "user_input" }] });
+    expect(geminiTools({ botName: "Relay", bots: ["Relay"] }).map((t) => t.name)).not.toContain("transfer_call");
+  });
+});
+
+describe("putting a call through", () => {
+  test("a turn asking to be put through names one of the caller's bots", () => {
+    const bots = ["Atlas", "Atlas Two", "Ledger"];
+    expect(transferTarget("Can you put me through to Atlas Two?", bots)).toBe("Atlas Two");
+    expect(transferTarget("Let me talk to Ledger please", bots)).toBe("Ledger");
+    expect(transferTarget("Transfer me over to atlas.", bots)).toBe("Atlas");
+    expect(transferTarget("Tell Atlas the meeting moved", bots)).toBeNull();
+    expect(transferTarget("Put me through to Bob", bots)).toBeNull();
+  });
+
+  test("on gpt-live, a handoff that asks for another bot moves the call instead of reaching the agent", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Put me through to Atlas."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(5);
+    expect(asked).toEqual(["Atlas"]);
+    await t.tick(2100);
+    expect(t.delegated).toEqual([]);
+    expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d1" });
+    expect(t.socket.sent.at(-1).content).toContain("putting them through to Atlas");
+    void t.session.close();
+  });
+
+  test("on Gemini, transfer_call's result says the line is moving, or why not", async () => {
+    const t = setup({
+      protocol: geminiLiveProtocol(),
+      host: { transfer: async (bot) => (bot === "Atlas" ? bot : Promise.reject(new Error(`There's no bot called ${bot}.`))) },
+    });
+    t.socket.emit(gCall("x1", "transfer_call", { bot: "Atlas" }));
+    t.socket.emit(gCall("x2", "transfer_call", { bot: "Zed" }));
+    await Bun.sleep(5);
+    const [ok, no] = results(t.socket).map((r) => JSON.parse(r.result));
+    expect(ok.transferred_to).toBe("Atlas");
+    expect(no.error).toContain("no bot called Zed");
+    void t.session.close();
   });
 });

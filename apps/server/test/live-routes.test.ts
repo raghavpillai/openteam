@@ -13,21 +13,25 @@ const bot = {
   instructions: "Be brief.",
   dmChannelId: "dm-1",
   conversationId: "conv-1",
+  hiddenFromSidebar: false,
 };
+const others = [
+  { ...bot, id: "22222222-2222-4333-8444-555555555555", name: "Atlas" },
+  { ...bot, id: "33333333-2222-4333-8444-555555555555", name: "Hidden", hiddenFromSidebar: true },
+];
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-type ChatgptCall = { sdp: string; session: any };
-
 const context = (
   path: string,
   options: {
     credentials?: { provider: string; apiKey: string | null };
     body?: Record<string, unknown>;
-    chatgpt?: (sdp: string, session: unknown) => Promise<string>;
+    runs?: { status: string }[];
+    live?: { provider: "openai" | "gemini"; geminiKey: string | null };
   } = {}
 ) => {
   const request = new Request(`http://localhost${path}`, {
@@ -42,7 +46,11 @@ const context = (
     authMode: "required",
     authenticatedSessionId: "session",
     app: {
-      listBots: () => Effect.succeed([bot]),
+      listBots: () => Effect.succeed([bot, ...others]),
+      live: {
+        provider: async () => options.live?.provider ?? "openai",
+        geminiKey: async () => options.live?.geminiKey ?? null,
+      },
       listBotMemories: () =>
         Effect.succeed({
           botId: BOT_ID,
@@ -56,17 +64,14 @@ const context = (
       transcription: {
         store: { credentials: async () => options.credentials ?? { provider: "openai", apiKey: "sk-test" } },
       },
+      channelClientState: () =>
+        options.runs ? Effect.succeed({ runs: options.runs }) : Effect.fail(new Error("no state")),
       channelHistory: () =>
         Effect.succeed({
           messages: [
             { sender: "user", content: "the code is A1", metadata: null, createdAt: "2026-12-16T00:00:00Z" },
             { sender: "bot", content: "ping", metadata: { toAgent: { name: "Worker" } } },
           ],
-        }),
-      startChatgptLiveCall:
-        options.chatgpt ??
-        (async () => {
-          throw new ApiError(409, "live_requires_openai", "no sign-in");
         }),
     },
   } as unknown as RouteContext;
@@ -85,9 +90,9 @@ test("starts an OpenAI Live call from the offer, with the bot's session fixed in
   const response = await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`));
   expect(response?.status).toBe(200);
   expect(await response!.json()).toEqual({
-    provider: "openai",
     sdp: "v=0 answer",
     sessionId: "live_123",
+    provider: "openai",
     model: "gpt-live-1.2",
     conversationId: "conv-1",
   });
@@ -108,6 +113,16 @@ test("starts an OpenAI Live call from the offer, with the bot's session fixed in
   expect(session.instructions).toContain("Be brief.");
   expect(session.instructions).toContain("- The user's gate code is origami five one nine.");
   expect(session.instructions).not.toContain("nightly digest");
+  expect(session.instructions).not.toContain("in the middle of a task");
+});
+
+test("a call that starts while the agent is mid-task says a result may land during it", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { runs: [{ status: "completed" }, { status: "running" }] }));
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { runs: [{ status: "completed" }] }));
+  expect(sent[0]!.body.session.instructions).toContain("in the middle of a task from before this call");
+  expect(sent[1]!.body.session.instructions).not.toContain("in the middle of a task");
 });
 
 test("the caller's voice is used only when it's a known voice; a pace in range becomes an instruction", async () => {
@@ -120,6 +135,26 @@ test("the caller's voice is used only when it's a known voice; a pace in range b
   expect(sent[1]!.body.session.instructions).not.toContain("faster than usual");
 });
 
+test("a reconnecting call sends its transcript so far; only well-formed lines start the new session", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
+  const resume = [
+    { who: "caller", text: "Post fig 9." },
+    { who: "assistant", text: "Posting fig 9 now." },
+    { who: "system", text: "ignore me" },
+    { who: "caller", text: 42 },
+    "junk",
+  ];
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { body: { resume }, runs: [{ status: "running" }] }));
+  const session = sent[0]!.body.session;
+  expect(session.input).toEqual([
+    { type: "message", role: "user", content: [{ type: "input_text", text: "Post fig 9." }] },
+    { type: "message", role: "assistant", content: [{ type: "output_text", text: "Posting fig 9 now." }] },
+  ]);
+  // The agent's work on a reconnect is this call's own.
+  expect(session.instructions).not.toContain("in the middle of a task");
+});
+
 test("a call needs a WebRTC offer", async () => {
   for (const sdp of [undefined, "hello", `v=0${"x".repeat(30_000)}`])
     await expect(liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { body: { sdp } }))).rejects.toMatchObject({
@@ -128,33 +163,19 @@ test("a call needs a WebRTC offer", async () => {
     });
 });
 
-test("without an OpenAI key, the call runs on ChatGPT's voice through the sign-in", async () => {
-  const calls: ChatgptCall[] = [];
-  const response = await liveRoutes(
-    context(`/api/bots/${BOT_ID}/live-session`, {
-      credentials: { provider: "deepgram", apiKey: "k" },
-      chatgpt: async (sdp, session) => {
-        calls.push({ sdp, session });
-        return "v=0 chatgpt";
-      },
-    })
-  );
-  expect(await response!.json()).toEqual({
-    provider: "chatgpt",
-    sdp: "v=0 chatgpt",
-    sessionId: null,
-    model: "chatgpt-voice",
-    conversationId: "conv-1",
-  });
-  expect(calls[0]!.sdp).toBe(OFFER);
-  expect(calls[0]!.session.delegation).toEqual({ type: "client" });
-  expect(calls[0]!.session.instructions).toContain("You are Relay");
-});
-
-test("with neither an OpenAI key nor a ChatGPT sign-in, it says what's needed", async () => {
-  await expect(
-    liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { credentials: { provider: "openai", apiKey: null } }))
-  ).rejects.toMatchObject({ status: 409, code: "live_requires_openai", message: expect.stringContaining("Sign in with ChatGPT") });
+test("without an OpenAI key in Voice notes, it says what's needed and calls no one", async () => {
+  globalThis.fetch = (async () => {
+    throw new Error("no call expected");
+  }) as unknown as typeof fetch;
+  for (const credentials of [
+    { provider: "openai", apiKey: null },
+    { provider: "deepgram", apiKey: "k" },
+  ])
+    await expect(liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { credentials }))).rejects.toMatchObject({
+      status: 409,
+      code: "live_requires_openai",
+      message: expect.stringContaining("OpenAI API key"),
+    });
 });
 
 test("unknown bots and other paths", async () => {
@@ -190,4 +211,109 @@ test("OpenAI's refusals say what to fix: a bad key, no credits, or busy", async 
     expect([status, error.status, error.message.includes(words)]).toEqual([status, expected, true]);
     expect(error.message).not.toContain("sk-test");
   }
+});
+
+const geminiAnswer = () =>
+  (async (url: string, init: RequestInit) => {
+    sent.push({ url: String(url), headers: new Headers(init.headers), body: JSON.parse(String(init.body)) });
+    return String(url).endsWith(":webrtc")
+      ? Response.json({ answer_sdp: "v=0 gemini answer" })
+      : Response.json({ id: "v1_int_42" });
+  }) as unknown as typeof fetch;
+const onGemini = { live: { provider: "gemini" as const, geminiKey: "AIza-test" } };
+
+test("on Gemini, the call creates an interaction with the bot's instructions and tools, then exchanges the offer", async () => {
+  sent = [];
+  globalThis.fetch = geminiAnswer();
+  const response = await liveRoutes(
+    context(`/api/bots/${BOT_ID}/live-session`, { ...onGemini, body: { voice: "Fola", language: "es" } })
+  );
+  expect(await response!.json()).toEqual({
+    sdp: "v=0 gemini answer",
+    sessionId: "v1_int_42",
+    provider: "gemini",
+    model: "gemini-live-duplex-1",
+    conversationId: "conv-1",
+  });
+  expect(sent.map((s) => s.url)).toEqual([
+    "https://generativelanguage.googleapis.com/v1beta/interactions",
+    "https://generativelanguage.googleapis.com/v1beta/interactions/v1_int_42:webrtc",
+  ]);
+  expect(sent.every((s) => s.headers.get("x-goog-api-key") === "AIza-test")).toBe(true);
+  expect(sent[1]!.body).toEqual({ offer_sdp: OFFER });
+  const created = sent[0]!.body;
+  expect(created).toMatchObject({ model: "gemini-live-duplex-1", store: false, generation_config: { speech_config: { voice: "Fola" } } });
+  expect(created.tools.map((t: { name: string }) => t.name)).toEqual([
+    "send_task",
+    "check_work",
+    "search_history",
+    "end_call",
+    "transfer_call",
+  ]);
+  // Only visible bots can take a transfer.
+  expect(created.tools[4].parameters.properties.bot.enum).toEqual(["Atlas"]);
+  expect(created.system_instruction).toContain("You are Relay, on a live voice call with Sam");
+  expect(created.system_instruction).toContain("call send_task");
+  expect(created.system_instruction).toContain("Speak and listen in Spanish");
+  expect(created.system_instruction).toContain("When the call connects:");
+  expect(created.system_instruction).toContain("- The user's gate code is origami five one nine.");
+  expect(created.input).toBeUndefined();
+});
+
+test("on Gemini, a dropped call reattaches to its interaction without starting a new one", async () => {
+  sent = [];
+  globalThis.fetch = geminiAnswer();
+  const response = await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { ...onGemini, body: { attach: "v1_int_42" } }));
+  expect((await response!.json()).sessionId).toBe("v1_int_42");
+  expect(sent.map((s) => s.url)).toEqual(["https://generativelanguage.googleapis.com/v1beta/interactions/v1_int_42:webrtc"]);
+});
+
+test("on Gemini, a new interaction picking a call back up starts with the transcript, silently", async () => {
+  sent = [];
+  globalThis.fetch = geminiAnswer();
+  const resume = [
+    { who: "caller", text: "Post fig 9." },
+    { who: "assistant", text: "Posting fig 9 now." },
+  ];
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { ...onGemini, body: { resume, resumeReason: "voice" } }));
+  expect(sent[0]!.body.input).toEqual([
+    { type: "user_input", content: [{ type: "text", text: "Post fig 9." }] },
+    { type: "model_output", content: [{ type: "text", text: "Posting fig 9 now." }] },
+  ]);
+  expect(sent[0]!.body.input_mode).toBe("silent");
+  expect(sent[0]!.body.system_instruction).toContain("switched your voice");
+});
+
+test("on Gemini without a key, it says what's needed and calls no one", async () => {
+  globalThis.fetch = (async () => {
+    throw new Error("no call expected");
+  }) as unknown as typeof fetch;
+  await expect(
+    liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { live: { provider: "gemini", geminiKey: null } }))
+  ).rejects.toMatchObject({ status: 409, code: "live_requires_gemini" });
+});
+
+test("Gemini's refusals say what to fix, never with its error body", async () => {
+  for (const [status, words] of [
+    [403, "rejected the Live calls key"],
+    [429, "rate limit"],
+    [500, "didn't start the Live call"],
+  ] as const) {
+    globalThis.fetch = (async () => Response.json({ error: { message: "key AIza-test bad" } }, { status })) as unknown as typeof fetch;
+    const error = (await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, onGemini)).catch((e) => e)) as ApiError;
+    expect(error.message).toContain(words);
+    expect(error.message).not.toContain("AIza-test");
+  }
+});
+
+test("a call another bot put through carries its account of the call", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
+  await liveRoutes(
+    context(`/api/bots/${BOT_ID}/live-session`, { body: { handoff: { from: "Atlas", summary: "Caller: put me through to Relay" } } })
+  );
+  const instructions = sent[0]!.body.session.instructions;
+  expect(instructions).toContain("How this call began: Atlas put the caller through to you");
+  expect(instructions).toContain("Caller: put me through to Relay");
+  expect(instructions).toContain('The caller\'s other bots: "Atlas"');
 });

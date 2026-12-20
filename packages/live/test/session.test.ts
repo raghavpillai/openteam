@@ -316,6 +316,39 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a handoff held past its wait doesn't go at a pause between the caller's sentences", async () => {
+    const t = setup();
+    t.socket.emit(caller("Prepare a draft titled Launch note with Monday as the send day."));
+    t.socket.emit(delegation("d1"));
+    await t.tick(500);
+    t.socket.emit(voice("Starting the Launch note draft"));
+    await t.tick(1500);
+    t.socket.emit(voice(" with Monday"));
+    await t.tick(1500);
+    t.socket.emit(voice(" as the send day."));
+    // The caller goes on before the line is quiet, so the hold runs past its longest wait.
+    await t.tick(1500);
+    t.socket.emit(caller(" Actually, use Friday"));
+    await t.tick(1500);
+    t.socket.emit(caller(" instead of Monday"));
+    await t.tick(1500);
+    t.socket.emit(caller(" as the send day."));
+    await t.tick(1400);
+    t.socket.emit(caller(" Keep the same draft."));
+    // Most of a second between their sentences: still their turn, so nothing goes yet.
+    await t.tick(900);
+    expect(t.delegated).toEqual([]);
+    t.socket.emit(caller(" Finalize it here in this chat."));
+    t.socket.emit(delegation("d2"));
+    await t.tick(300);
+    t.socket.emit(voice("Switching it to Friday and finalizing it here."));
+    await t.tick(2100);
+    expect(t.delegated.map(withoutCallerWords)).toEqual([
+      "Prepare a draft titled Launch note with Monday as the send day. Actually, use Friday instead of Monday as the send day. Keep the same draft. Finalize it here in this chat.",
+    ]);
+    void t.session.close();
+  });
+
   test("a new request sends what's held at once; a correction joins it", async () => {
     const t = setup();
     t.socket.emit(caller("First, post avocado 844."));
@@ -426,7 +459,7 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
-  test("a caller who keeps talking still gets the work sent once they pause, after the maximum hold", async () => {
+  test("a caller who keeps talking still gets the work sent once they really pause, after the maximum hold", async () => {
     const t = setup();
     t.socket.emit(caller("Post fig 9."));
     t.socket.emit(delegation("d1"));
@@ -436,7 +469,10 @@ describe("LiveSession", () => {
     }
     await t.tick(0);
     expect(t.delegated).toEqual([]);
+    // A pause between sentences isn't one: they may still be adding to the request.
     await t.tick(800);
+    expect(t.delegated).toEqual([]);
+    await t.tick(1300);
     expect(t.delegated).toHaveLength(1);
     void t.session.close();
   });

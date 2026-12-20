@@ -591,8 +591,9 @@ export class LiveSession {
       const voiceQuiet = now - Math.max(this.lastAssistantAt, this.lastHeardVoiceAt);
       const latest = now - this.held.at(-1)!.at;
       const quiet = callerQuiet >= holdMs && voiceQuiet >= holdMs && latest >= holdMs;
-      // By transcript only, so a noisy room can't hold work forever.
-      const overdue = latest >= MAX_HOLD_MS && now - this.lastCallerAt >= CALLER_PAUSE_MS;
+      // By transcript only, so a noisy room can't hold work forever. Still a full hold's pause: gpt-live's transcript
+      // often stops for most of a second between two sentences of one turn, and going there splits the turn in two.
+      const overdue = latest >= MAX_HOLD_MS && now - this.lastCallerAt >= holdMs;
       // A voice that answers progress questions, goodbyes and pace asks itself sends no delegation for them, so nothing
       // else would send what's held before the next quiet moment. Such a turn adds nothing to the request: send it up
       // to there.
@@ -784,6 +785,8 @@ export class LiveSession {
     );
     // The voice handing off again with nothing new from the caller (gpt-live does when an update seems to leave the
     // request open): the agent already has it, and posting it again gets it done twice.
+    // A request picked up mid-line (after what an earlier handoff quoted) can start with that sentence's end: ". Finalize it".
+    main = main.replace(/^[\s.,;:!?…—–-]+/u, "");
     if (!main) return { skipped: "repeat" };
     if (isFarewell(main)) return { skipped: "farewell" };
     if (isStatusCheck(main)) return { skipped: "status" };

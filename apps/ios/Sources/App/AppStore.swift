@@ -444,6 +444,12 @@ final class AppStore {
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
       try activate(saved)
+      #if canImport(UIKit)
+        // WebKit takes about half a second to start its first renderer. Start it
+        // under the launch cover, so a chat opened as the inbox appears does not
+        // wait behind its loading state for a cold renderer.
+        MessageDocuments.prewarm()
+      #endif
       needsIdentityRefresh = true
       startEvents()
       await routePendingDeepLink()
@@ -967,6 +973,7 @@ final class AppStore {
     #if canImport(UIKit)
       // Start WebKit before the first chat with a table or diagram opens; the
       // chat otherwise waits on a cold renderer behind its loading indicator.
+      // A restored account started it in start(); this covers a new sign-in.
       MessageDocuments.prewarm()
     #endif
   }

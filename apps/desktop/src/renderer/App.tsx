@@ -19,7 +19,7 @@ import type { DesktopNotificationTarget } from "@openteam/contracts/notification
 import { CircleAlert, LoaderCircle, RefreshCw } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./client/openteam-api";
-import { preloadMessageRenderers } from "./components/ai-elements/message";
+import { preloadMarkdownRenderers, preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
 import type { SearchAction } from "./components/openteam/search-dialog";
@@ -627,6 +627,11 @@ export default function App() {
       unsubscribe();
     };
   }, [searchOpen]);
+  // The chat a launch restores is usually full of bot replies, and its rows stay hidden
+  // until their renderer has loaded. Load it alongside the first snapshot, not after.
+  useEffect(() => {
+    void preloadMarkdownRenderers().catch(() => undefined);
+  }, []);
   useEffect(() => {
     if (!appReady) return;
     // Search is frequent enough that evaluating it on the first click is visible,

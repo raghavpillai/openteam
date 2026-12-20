@@ -69,6 +69,12 @@ export const loadAdvancedMessagePlugins = (capabilities: AdvancedMessageCapabili
   return promise;
 };
 
+/** Loads the small plug-ins many bot replies use (code and CJK text), not math or diagrams. */
+export const preloadCommonMessagePlugins = () =>
+  Promise.all(
+    (["cjk", "code"] as const).filter((feature) => !loadedPlugins[feature]).map((f) => loaders[f]())
+  );
+
 /** Loads every rich-message feature in the background after startup. */
 export const preloadAdvancedMessagePlugins = () =>
   Promise.all(FEATURES.filter((feature) => !loadedPlugins[feature]).map((f) => loaders[f]()));

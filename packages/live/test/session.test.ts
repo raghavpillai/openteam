@@ -378,7 +378,7 @@ describe("LiveSession", () => {
       type: "delegation.context.append",
       delegation_item_id: "item_1",
       channel: "commentary",
-      content: [{ type: "input_text", text: "Your agent has the request now. Its result will arrive as an agent update." }],
+      content: [{ type: "input_text", text: "Your agent has the request now, but it isn't done yet: only an agent update saying so means it is." }],
     });
     // With no transcript of its own (none arrived yet), the delegation's text is the request.
     t.socket.emit({
@@ -474,6 +474,60 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a progress question or goodbye the voice answers itself sends what's held, without it", async () => {
+    // gpt-live answers these without a delegation, so no new delegation releases the hold.
+    const t = setup();
+    t.socket.emit(caller("Post dolphin 688 in our chat please."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Posting dolphin 688 now."));
+    t.socket.emit(delegation("d2")); // the same request, handed off again
+    await t.tick(500);
+    t.socket.emit(caller("How's it going?"));
+    await t.tick(300);
+    expect(t.delegated).toHaveLength(0);
+    await t.tick(500);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post dolphin 688 in our chat please."]);
+    expect(t.delegated[0]).not.toContain("How's it going");
+    void t.session.close();
+
+    const bye = setup();
+    bye.socket.emit(caller("Post dolphin 688."));
+    bye.socket.emit(delegation("d1"));
+    bye.socket.emit(voice("Posting it."));
+    bye.socket.emit(caller("Okay, thanks, bye."));
+    await bye.tick(800);
+    expect(bye.delegated.map(withoutCallerWords)).toEqual(["Post dolphin 688."]);
+    void bye.session.close();
+
+    // Anything else the caller adds might be part of the request: it waits for the quiet moment and goes with it.
+    const more = setup();
+    more.socket.emit(caller("Post dolphin 688."));
+    more.socket.emit(delegation("d1"));
+    more.socket.emit(voice("On it."));
+    more.socket.emit(caller("In the general channel."));
+    await more.tick(900);
+    expect(more.delegated).toHaveLength(0);
+    await more.tick(1200);
+    expect(more.delegated.map(withoutCallerWords)).toEqual(["Post dolphin 688. In the general channel."]);
+    void more.session.close();
+  });
+
+  test("handing off again with nothing new from the caller posts nothing", async () => {
+    const t = setup();
+    t.socket.emit(caller("Ask Worker for the flamingo result."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Asking Worker now."));
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    // OpenAI Live does this after an update like "I'll ask Worker" seems to leave the request open.
+    t.socket.emit(delegation("d2"));
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d2" });
+    expect(t.socket.sent.at(-1).content).toContain("Nothing new to hand off");
+    void t.session.close();
+  });
+
   test("a turn that says not to act yet isn't handed off; the go-ahead is", async () => {
     const t = setup({ holdMs: 0 });
     t.socket.emit(caller("Don't do anything yet, I'm just thinking out loud. If I wanted you to post rainbow 614, how long would that take?"));
@@ -498,10 +552,41 @@ describe("LiveSession", () => {
     expect(saysWait("Post fig 9 and don't do anything else.")).toBe(false);
   });
 
+  test("a status question the transcript split around the voice's answer is one turn, and isn't handed off", async () => {
+    const t = setup();
+    t.socket.emit(caller("Ask Worker for the snowflake result."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("Asking Worker now."));
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    // The rest of the caller's sentence can arrive after the voice starts answering; it starts lowercase.
+    t.socket.emit(caller("What has happened so far—has Worker"));
+    t.socket.emit(delegation("d2"));
+    t.socket.emit(voice("The request is out, but Worker hasn't replied yet."));
+    t.socket.emit(caller(" replied?"));
+    t.socket.emit(delegation("d3"));
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d3" });
+    expect(t.socket.sent.at(-1).content).toContain("question about progress");
+    void t.session.close();
+
+    // A request with no end mark, answered, then the next request: two turns, two posts.
+    const two = setup();
+    two.socket.emit(caller("Second, post paintbrush 834"));
+    two.socket.emit(delegation("d1"));
+    two.socket.emit(voice("Posting paintbrush 834 now."));
+    two.socket.emit(caller("Third, post submarine 977"));
+    two.socket.emit(delegation("d2"));
+    await two.tick(2100);
+    expect(two.delegated.map(withoutCallerWords)).toEqual(["Second, post paintbrush 834", "Third, post submarine 977"]);
+    void two.session.close();
+  });
+
   test("status questions are told apart from requests", () => {
-    for (const text of ["How's it going?", "Is it there yet?", "Still waiting?", "Okay, is it done now?", "Did it go up? What exactly did you post?", "Okay. Tell me which ones are posted now.", "How many of those are done?"])
+    for (const text of ["How's it going?", "Is it there yet?", "Still waiting?", "Okay, is it done now?", "Did it go up? What exactly did you post?", "Okay. Tell me which ones are posted now.", "How many of those are done?", "What has happened so far? Has Worker replied?", "Did Mia get back yet?", "Any reply?"])
       expect([text, isStatusCheck(text)]).toEqual([text, true]);
-    for (const text of ["Is it posted in the team channel yet?", "Tell me when Mia replies.", "Now post fig 9.", "Okay."])
+    for (const text of ["Is it posted in the team channel yet?", "Tell me when Mia replies.", "Now post fig 9.", "Okay.", "Has Worker replied? If so, post it in the team channel."])
       expect([text, isStatusCheck(text)]).toEqual([text, false]);
   });
 

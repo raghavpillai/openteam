@@ -133,7 +133,7 @@ export const isFarewell = (text: string) => {
 
 /** What a progress question is made of; a turn that's nothing else asks about work already handed off. */
 const STATUS_WORDS =
-  /\b(how'?s (it|that) (going|coming( along)?)|how is (it|that) going|(is|was) (it|that) (done|there|up|posted|finished|in|sent)( yet| now)?|still waiting|any (news|update|word|luck)( yet)?|did (it|that) (go up|post|go through|work|land)|what (exactly )?did you (post|send)|how many( of (those|them))? (are|have been) (done|posted|up|sent)|which ones?( of (those|them))? (are|is|have been) (done|posted|up|sent)|(has|have) (it|that|they) (posted|gone up|finished|landed|been posted)( yet)?|where are we( at)?( with (that|it|those))?|status( update)?)\b/gi;
+  /\b(how'?s (it|that) (going|coming( along)?)|how is (it|that) going|(is|was) (it|that) (done|there|up|posted|finished|in|sent)( yet| now)?|still waiting|any (news|update|word|luck|reply|response)( yet)?|what('?s| has) happened( so far)?|(has|have) ([\w'-]+ ){1,3}?(replied|responded|answered|written back|got(ten)? back)( yet)?|did ([\w'-]+ ){1,3}?(reply|respond|answer|write back|get back)( yet)?|did (it|that) (go up|post|go through|work|land)|what (exactly )?did you (post|send)|how many( of (those|them))? (are|have been) (done|posted|up|sent)|which ones?( of (those|them))? (are|is|have been) (done|posted|up|sent)|(has|have) (it|that|they) (posted|gone up|finished|landed|been posted)( yet)?|where are we( at)?( with (that|it|those))?|status( update)?)\b/gi;
 const STATUS_FILLER = /\b(tell me|exactly|yet|now|so|okay|ok|and|well|then)\b/gi;
 
 /** "How's it going?", "Is it done now?" A voice can hand that off like a request; it's answered from the results. */
@@ -376,7 +376,13 @@ export class LiveSession {
       const quiet = callerQuiet >= holdMs && voiceQuiet >= holdMs && latest >= holdMs;
       // By transcript only, so a noisy room can't hold work forever.
       const overdue = latest >= MAX_HOLD_MS && now - this.lastCallerAt >= CALLER_PAUSE_MS;
-      if (quiet || overdue) void this.releaseHeld();
+      // A voice that answers progress questions and goodbyes itself sends no delegation for them, so nothing else
+      // would send what's held before the next quiet moment. Such a turn adds nothing to the request: send it up to there.
+      const next = this.nextTurn(this.held.at(-1)!.line);
+      const movedOn =
+        next && now - next.lastAt >= CALLER_PAUSE_MS && (isStatusCheck(next.said) || isFarewell(next.said));
+      if (movedOn) void this.releaseHeld(next.start);
+      else if (quiet || overdue) void this.releaseHeld();
     }
     // A caller line that has settled: did they ask for another pace?
     for (const line of this.lines) {
@@ -436,7 +442,9 @@ export class LiveSession {
               ? "That was a question about progress, not a new request, so nothing was handed off. Answer it from the agent updates you have; if a result hasn't come back yet, say it's still in progress."
               : request.skipped === "wait"
                 ? "The caller said not to do anything yet, so nothing was handed off. Answer what they asked, and delegate only once they say to go ahead."
-                : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
+                : request.skipped === "repeat"
+                  ? "Nothing new to hand off: the caller hasn't asked for anything since your agent got their last request. Its result will arrive as an agent update; until then, it's still in progress."
+                  : "Nothing to hand off there: the caller is only saying thanks or goodbye.",
             batch.at(-1)!.id
           )
         );
@@ -450,7 +458,7 @@ export class LiveSession {
       )
       .then(() => {
         if (!this.closed && !this.closing)
-          this.send(this.protocol.think("Your agent has the request now. Its result will arrive as an agent update.", batch.at(-1)!.id));
+          this.send(this.protocol.think("Your agent has the request now, but it isn't done yet: only an agent update saying so means it is.", batch.at(-1)!.id));
       })
       .catch((error) => {
         this.deliver(`Agent update: the handoff failed (${(error as Error).message}). Tell the caller.`);
@@ -460,13 +468,16 @@ export class LiveSession {
   /**
    * The request for the agent: the caller's words in the turn the delegation was for, plus what they said during the
    * hold (or, with none, the text the delegation carried), plus the recent exchange so the agent knows what "that code"
-   * or "the second one" means. Skipped when it's only a thank-you or goodbye, a question about progress, or the caller
-   * said not to act yet.
+   * or "the second one" means. Skipped when the caller said nothing new since the last handoff, or only thanks or
+   * goodbye, a question about progress, or not to act yet.
    *
    * ChatGPT's delegations carry the caller's transcript since its previous handoff, not a summary, and the server can
    * cut it to the last word or two ("nine" for "post telescope seven four nine"), so this transcript leads.
    */
-  private request(batch: { text?: string; line: number }[], end: number): string | { skipped: "farewell" | "status" | "wait" } {
+  private request(
+    batch: { text?: string; line: number }[],
+    end: number
+  ): string | { skipped: "farewell" | "status" | "wait" | "repeat" } {
     const fresh = this.unquoted(this.turnStart(batch[0]!.line), end);
     const callerWords = tidy(
       fresh
@@ -476,10 +487,12 @@ export class LiveSession {
     );
     const stated = tidy(batch.map((h) => h.text?.trim()).filter(Boolean).join(" "));
     let main = callerWords || stated;
-    if (main && isFarewell(main)) return { skipped: "farewell" };
-    if (main && isStatusCheck(main)) return { skipped: "status" };
-    if (main && saysWait(main)) return { skipped: "wait" };
-    if (!main) main = tidy(fresh.filter((l) => l.who === "assistant").at(-1)?.text ?? "") || "(the caller's request on the call)";
+    // The voice handing off again with nothing new from the caller (OpenAI Live does when an update seems to leave the
+    // request open): the agent already has it, and posting it again gets it done twice.
+    if (!main) return { skipped: "repeat" };
+    if (isFarewell(main)) return { skipped: "farewell" };
+    if (isStatusCheck(main)) return { skipped: "status" };
+    if (saysWait(main)) return { skipped: "wait" };
     if (main.length > REQUEST_MAX) main = `…${main.slice(-REQUEST_MAX)}`;
     const bot = this.options.botName || "You";
     // Only up to `end`: the turn after it is the next request, and quoting it here gets it done twice.
@@ -490,11 +503,38 @@ export class LiveSession {
       .filter((l) => !l.endsWith(": "))
       .join("\n");
     if (exchange.length > EXCHANGE_MAX) exchange = `…${exchange.slice(-EXCHANGE_MAX)}`;
-    const source =
-      callerWords || stated
-        ? "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard"
-        : "The request above is the voice's last words; the caller's are below";
+    const source = "The request above is the caller's own words, from speech-to-text, so a name or code may be misheard";
     return `${main}\n\n${CALL_NOTE_PREFIX}. ${source}. Where a value differs, go with what the caller said. The latest exchange:\n${exchange})`;
+  }
+
+  /** The caller's next turn after line `line` (once the voice has replied to them, not just backchanneled), or null. */
+  private nextTurn(line: number): { start: number; said: string; lastAt: number } | null {
+    let replied = false;
+    let start = -1;
+    const said: string[] = [];
+    let lastAt = 0;
+    for (let i = line + 1; i < this.lines.length; i++) {
+      const l = this.lines[i]!;
+      if (l.who === "assistant") {
+        if (BACKCHANNEL.test(tidy(l.text)) || this.continues(i + 1)) continue;
+        if (start >= 0) break;
+        replied = true;
+      } else if (replied) {
+        if (start < 0) start = i;
+        said.push(l.text);
+        lastAt = Math.max(lastAt, l.lastAt);
+      }
+    }
+    return start < 0 ? null : { start, said: tidy(said.join(" ")), lastAt };
+  }
+
+  /**
+   * A caller line that goes on with their previous one: the rest of a sentence whose transcript arrived after the voice
+   * started answering (the caller's words lag their voice). It starts lowercase; a new utterance starts with a capital.
+   */
+  private continues(i: number): boolean {
+    const l = this.lines[i];
+    return l?.who === "caller" && /^[a-z]/.test(l.text.trim());
   }
 
   private lastCallerLine(): number {
@@ -504,14 +544,15 @@ export class LiveSession {
 
   /**
    * Where the caller's turn behind a delegation starts: its line, and lines before it that only a backchannel ("mm-hmm")
-   * split off. Earlier conversation isn't part of the request, and nothing before the last handoff's quote is.
+   * or a cut-off transcript split off. Earlier conversation isn't part of the request, and nothing before the last
+   * handoff's quote is.
    */
   private turnStart(line: number): number {
     if (line < 0) return this.quoted.line;
     let start = line;
     for (let i = line - 1; i >= this.quoted.line; i--) {
       const l = this.lines[i]!;
-      if (l.who === "assistant" && !BACKCHANNEL.test(tidy(l.text))) break;
+      if (l.who === "assistant" && !BACKCHANNEL.test(tidy(l.text)) && !this.continues(i + 1)) break;
       if (l.who === "caller") start = i;
     }
     return Math.max(start, this.quoted.line);

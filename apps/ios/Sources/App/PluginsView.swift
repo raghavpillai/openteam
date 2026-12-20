@@ -284,38 +284,20 @@ struct PluginListView: View {
 }
 
 /// Shared app-icon treatment for catalog rows, installed counts, and the sidebar.
-/// Preserve each provider's artwork, with optical padding inside a continuous tile.
+/// App-icon artwork fills the mark. Glyphs sit on a lit tile that follows the appearance,
+/// sized by visual weight rather than canvas size, and black glyphs invert in dark mode.
+/// See PluginArtwork for how the artwork is read.
 struct PluginCatalogMark: View {
   let plugin: JSON
   let fallback: JSON?
   let size: CGFloat
   var allowsRemoteArtwork = true
+  /// Reading artwork draws it once at 64 px; keep that out of every body pass.
+  @MainActor private static var analyses: [String: (artwork: PluginArtwork, glyph: UIImage?)] = [:]
   private var key: String {
     [plugin["pluginKey"].string, plugin["key"].string, fallback?["key"].string ?? "", plugin["name"].string]
       .first { !$0.isEmpty }?.lowercased().replacingOccurrences(of: " (managed)", with: "")
       .replacingOccurrences(of: " ", with: "-") ?? ""
-  }
-  private var logoScale: CGFloat {
-    switch key {
-    case "1password": 0.56
-    case "granola": 1
-    case "slack", "slack-stealth": 0.66
-    case "notion", "google-calendar": 0.9
-    case "google-docs", "google-sheets", "google-slides": 0.86
-    default: 0.8
-    }
-  }
-  private var tileColor: Color {
-    switch key {
-    case "1password": Color(hex: "303136")
-    case "granola": Color(hex: "B2C248")
-    case "slack", "slack-stealth": Color(white: 0.965)
-    default: .white
-    }
-  }
-  private func artwork(_ image: Image) -> some View {
-    image.renderingMode(key == "1password" ? .template : .original)
-      .resizable().interpolation(.high).scaledToFit().foregroundStyle(.white)
   }
   private var source: String {
     [plugin["logoUrl"].string, plugin["catalog"]["logoUrl"].string, fallback?["logoUrl"].string ?? ""]
@@ -331,37 +313,102 @@ struct PluginCatalogMark: View {
     }
     return nil
   }
+  private var decoded: UIImage? {
+    guard source.hasPrefix("data:image/"), source.contains(";base64,"),
+      let encoded = source.components(separatedBy: ";base64,").last, encoded.count <= 350_000,
+      let data = Data(base64Encoded: encoded) else { return nil }
+    return UIImage(data: data)
+  }
+  /// The artwork's reading, and for glyphs the artwork cropped to its visible bounds.
+  private func analysis(_ image: UIImage?) -> (artwork: PluginArtwork, glyph: UIImage?) {
+    guard let image, let cgImage = image.cgImage else { return (PluginArtwork(style: .glyph), nil) }
+    let id = key + ":" + String(source.count)
+    if let known = Self.analyses[id] { return known }
+    let artwork = PluginArtwork(cgImage)
+    var glyph = image
+    if artwork.style != .tile {
+      let width = CGFloat(cgImage.width), height = CGFloat(cgImage.height)
+      let crop = CGRect(
+        x: artwork.bounds.minX * width, y: artwork.bounds.minY * height,
+        width: artwork.bounds.width * width, height: artwork.bounds.height * height
+      ).integral
+      if let cropped = cgImage.cropping(to: crop) {
+        glyph = UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+      }
+    }
+    Self.analyses[id] = (artwork, glyph)
+    return (artwork, glyph)
+  }
   var body: some View {
+    // Standard provider artwork ships in Assets.car. Never wait for an image URL (or
+    // decode a duplicate server payload) when the app already has it.
+    let (artwork, glyph) = analysis(bundled ?? decoded)
     let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
     ZStack {
-      shape.fill(tileColor)
-      providerArtwork.frame(width: size * logoScale, height: size * logoScale)
+      if artwork.style != .tile { PluginTileSurface() }
+      if let glyph {
+        drawn(Image(uiImage: glyph), artwork: artwork)
+      } else if allowsRemoteArtwork, let url = URL(string: source), ["https", "http"].contains(url.scheme ?? "") {
+        AsyncImage(url: url) { image in
+          drawn(image, artwork: PluginArtwork(style: .glyph))
+        } placeholder: { placeholder }
+      } else { placeholder }
     }.frame(width: size, height: size).clipShape(shape)
-      .overlay(shape.strokeBorder(.black.opacity(0.08), lineWidth: size < 24 ? 0.3 : 0.5))
+      .overlay(PluginTileRim(size: size, onArtwork: artwork.style == .tile))
       .accessibilityHidden(true)
   }
-  private var providerArtwork: some View {
-    Group {
-      // Standard provider artwork ships in Assets.car. Never wait for an image
-      // URL (or decode a duplicate server payload) when the app already has it.
-      if let bundled {
-        artwork(Image(uiImage: bundled))
-      } else if source.hasPrefix("data:image/"), source.contains(";base64,"),
-        let encoded = source.components(separatedBy: ";base64,").last, encoded.count <= 350_000,
-        let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
-        artwork(Image(uiImage: image))
-      } else if allowsRemoteArtwork, let url = URL(string: source), ["https", "http"].contains(url.scheme ?? "") {
-        AsyncImage(url: url) { image in artwork(image) } placeholder: { placeholder }
-      } else { placeholder }
+  @ViewBuilder private func drawn(_ image: Image, artwork: PluginArtwork) -> some View {
+    let resized = image.resizable().interpolation(.high)
+    if artwork.style == .tile {
+      resized.scaledToFill()
+    } else {
+      resized.scaledToFit()
+        .modifier(DarkInversion(active: artwork.style == .monochromeGlyph))
+        .frame(width: size * artwork.glyphSize.width, height: size * artwork.glyphSize.height)
     }
   }
-  @ViewBuilder private var placeholder: some View {
-    if let bundled {
-      artwork(Image(uiImage: bundled))
+  private var placeholder: some View {
+    Image(systemName: "puzzlepiece.extension.fill")
+      .font(.system(size: size * 0.46)).foregroundStyle(Color(white: 0.56))
+  }
+}
+
+/// The lit tile behind plugin glyphs, matching the sidebar capsule's own gradient.
+struct PluginTileSurface: View {
+  @Environment(\.colorScheme) private var colorScheme
+  var body: some View {
+    LinearGradient(
+      colors: colorScheme == .dark
+        ? [Color(hex: "3A3A3C"), Color(hex: "2A2A2C")] : [.white, Color(hex: "F3F3F5")],
+      startPoint: .top, endPoint: .bottom)
+  }
+}
+
+/// A hairline that defines the tile's edge: a top-lit rim in dark mode, a faint outline in light.
+struct PluginTileRim: View {
+  @Environment(\.colorScheme) private var colorScheme
+  let size: CGFloat
+  var onArtwork = false
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+    let width: CGFloat = size < 24 ? 0.5 : 0.75
+    if colorScheme == .dark {
+      shape.strokeBorder(
+        LinearGradient(
+          colors: [.white.opacity(onArtwork ? 0.2 : 0.16), .white.opacity(onArtwork ? 0.06 : 0.04)],
+          startPoint: .top, endPoint: .bottom), lineWidth: width)
     } else {
-      Image(systemName: "puzzlepiece.extension.fill")
-        .font(.system(size: size * 0.5)).foregroundStyle(Color(white: 0.43))
+      shape.strokeBorder(.black.opacity(onArtwork ? 0.06 : 0.1), lineWidth: width)
     }
+  }
+}
+
+/// Black glyphs (GitHub, Notion) turn light on dark tiles.
+private struct DarkInversion: ViewModifier {
+  @Environment(\.colorScheme) private var colorScheme
+  let active: Bool
+  func body(content: Content) -> some View {
+    if active && colorScheme == .dark { content.colorInvert() } else { content }
   }
 }
 

@@ -879,7 +879,7 @@ final class AppStore {
   /// passes while the message is still being written. Send uses the result; removing the
   /// file or changing account cancels it. Assets no message references are pruned by the
   /// server, so an abandoned upload costs nothing lasting.
-  private func startPreupload(_ file: StagedFile) {
+  private func startPreupload(_ file: StagedFile, voiceNote: Bool = false) {
     guard preuploadsEnabled, phase == .ready, let api, let disk, !connectionUnavailable,
       preuploads[file.id] == nil
     else { return }
@@ -902,8 +902,9 @@ final class AppStore {
       counter.reset()
       let (data, _) = try await api.raw(
         "/api/v0/assets", method: "POST", data: bytes, contentType: file.mimeType,
-        headers: ["x-file-name": Self.assetFileNameHeader(file.fileName)], timeout: timeout,
-        uploadProgress: { counter.record($0) })
+        headers: VoiceNoteUpload.headers(
+          fileName: Self.assetFileNameHeader(file.fileName), voice: voiceNote),
+        timeout: timeout, uploadProgress: { counter.record($0) })
       let asset = try JSONDecoder().decode(Asset.self, from: data)
       if epoch == self.generation, self.preuploads[file.id]?.token == token {
         self.preuploads[file.id]?.finishedAt = Date()
@@ -1818,6 +1819,48 @@ final class AppStore {
         "Your message was not queued because it could not be saved. \(error.localizedDescription)"
     }
   }
+  /// Whether this server transcribes a voice note sent with its message.
+  var voiceNoteMessages: Bool { state.bootstrap?.voiceNoteMessages == true }
+  /// Sends the draft with a recorded voice note as one queued message. The server transcribes
+  /// the recording and appends the transcript, so the composer never waits on the network and
+  /// the note survives going offline or quitting the app like any other queued message.
+  /// The recording is copied into the outbox; the caller may delete its own file afterwards.
+  func sendVoiceNote(
+    fileAt url: URL, duration: TimeInterval, channel: Channel, draftKey: String? = nil,
+    threadRootID: String? = nil, replyRootID: String? = nil
+  ) throws {
+    guard phase == .ready, let disk else {
+      throw APIError("Connect to your server before sending a voice note.")
+    }
+    let key = draftKey ?? channel.id
+    let current = draft(key)
+    let file = try disk.stage(
+      fileAt: url, fileName: VoiceNoteUpload.fileName, mimeType: VoiceNoteUpload.mimeType)
+    let input = SendInput(
+      content: current.text, attachments: current.attachments,
+      replyToMessageId: current.replyTo ?? threadRootID ?? replyRootID,
+      isFork: (current.isFork || threadRootID != nil) ? true : nil)
+    var send = PendingSend(
+      channelId: channel.id, input: input, stagedFiles: (current.stagedFiles ?? []) + [file],
+      draftKey: key)
+    send.voiceNote = PendingVoiceNote(fileID: file.id, duration: duration)
+    if connectionUnavailable { send.composedOfflineAt = send.createdAt }
+    var next = savedSnapshot
+    next.outbox.append(send)
+    var emptyDraft = Draft()
+    emptyDraft.replyTo = threadRootID ?? replyRootID
+    emptyDraft.isFork = threadRootID != nil
+    next.drafts[key] = emptyDraft
+    do {
+      try commit(next)
+    } catch {
+      try? disk.removeFile(file)
+      throw APIError(
+        "Your voice note was not queued because it could not be saved. \(error.localizedDescription)")
+    }
+    startPreupload(file, voiceNote: true)
+    Task { await flush() }
+  }
   /// Forward independently of the recipient's draft, using the durable send queue.
   func forwardAttachment(_ asset: Asset, to channel: Channel) async throws {
     guard phase == .ready, let disk else {
@@ -1867,6 +1910,11 @@ final class AppStore {
       let pending = state.outbox.first(where: { $0.id == id }),
       channel(pending.channelId) == nil, let disk
     else { return false }
+    // A draft cannot hold a recording, and its transcript does not exist yet.
+    guard pending.voiceNote == nil else {
+      error = "A voice note can't be moved to another conversation. Discard it and record it again there."
+      return false
+    }
     var next = savedSnapshot
     var draft = next.drafts[channelID] ?? Draft()
     guard
@@ -2003,7 +2051,9 @@ final class AppStore {
               let (data, _) = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
                 try await api.raw(
                   "/api/v0/assets", method: "POST", data: bytes, contentType: file.mimeType,
-                  headers: ["x-file-name": Self.assetFileNameHeader(file.fileName)],
+                  headers: VoiceNoteUpload.headers(
+                    fileName: Self.assetFileNameHeader(file.fileName),
+                    voice: current.isVoiceRecording(file)),
                   timeout: budget.overallRemaining(),
                   uploadProgress: {
                     budget.uploadProgress(file: file.id, bytes: $0)
@@ -2017,10 +2067,7 @@ final class AppStore {
               let index = state.outbox.firstIndex(where: { $0.id == pending.id })
             else { return }
             var next = savedSnapshot
-            next.outbox[index].input.attachments.append(asset)
-            next.outbox[index].uploadedFileIDs = next.outbox[index].uploadedFileIDs ?? [:]
-            next.outbox[index].uploadedFileIDs?[asset.assetId + ":" + asset.fileName] = file.id
-            next.outbox[index].stagedFiles?.removeAll { $0.id == file.id }
+            next.outbox[index].commitUpload(asset, of: file)
             try commit(next)
             preuploads[file.id] = nil
             finishedUploads.insert(file.id)
@@ -2044,10 +2091,23 @@ final class AppStore {
           var located = committed.input
           located.location = await LocationSharing.shared.locationForSend()
           let input = located
-          let message = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
-            try await api.send(
-              channel: channel, bot: targetBot, input: input,
-              timeout: budget.overallRemaining())
+          if input.voiceNote != nil {
+            // The server transcribes the note before it accepts the message, which sends
+            // nothing back for a while. The indicator sweeps instead of sitting full.
+            budget.allowWait(VoiceNoteUpload.submitTimeout)
+            if sendUploadPlan?.id == pending.id { sendUploadPlan = nil }
+            refreshSendProgress()
+          }
+          let message: Message
+          do {
+            message = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
+              try await api.send(
+                channel: channel, bot: targetBot, input: input,
+                timeout: budget.overallRemaining())
+            }
+          } catch {
+            budget.endWait()
+            throw error
           }
           submitting = false
           #if canImport(UIKit)
@@ -2892,50 +2952,6 @@ final class AppStore {
         self.connectionUnavailable = true
         self.syncUnavailable = true
       }
-    }
-  }
-}
-
-private enum SendPollingError: Error { case awaitingDelivery, deadlineReached }
-
-/// Shared with URLSession's delegate queue. Only increasing bytes per staged file
-/// refresh the stall deadline, so retrying the same upload prefix cannot keep it alive.
-private final class SendProgressBudget: @unchecked Sendable {
-  private let lock = NSLock()
-  private let clock = ContinuousClock()
-  private let stall: Duration
-  private let overallDeadline: ContinuousClock.Instant
-  private var lastProgress: ContinuousClock.Instant
-  private var uploaded: [String: Int64] = [:]
-  init(stall: Duration, overall: Duration) {
-    self.stall = stall
-    self.lastProgress = clock.now
-    self.overallDeadline = clock.now.advanced(by: overall)
-  }
-  var remaining: Duration {
-    lock.withLock {
-      clock.now.duration(to: min(overallDeadline, lastProgress.advanced(by: stall)))
-    }
-  }
-  func check() throws {
-    guard remaining > .zero else { throw SendPollingError.deadlineReached }
-  }
-  func overallRemaining() throws -> TimeInterval {
-    try check()
-    let parts = clock.now.duration(to: overallDeadline).components
-    return max(0.001, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
-  }
-  func progress() {
-    lock.withLock {
-      // A late callback cannot resurrect an already stalled attempt.
-      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
-    }
-  }
-  func uploadProgress(file: String, bytes: Int64) {
-    lock.withLock {
-      guard bytes > (uploaded[file] ?? 0) else { return }
-      uploaded[file] = bytes
-      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
     }
   }
 }

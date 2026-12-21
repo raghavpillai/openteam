@@ -226,6 +226,12 @@ public struct Bootstrap: Codable, Sendable {
   // Older disk snapshots predate background task activity.
   public var subagents: [SubagentActivity]?
   public var runtime: JSON
+  /// Product limits and features the server supports (packages/contracts/src/capabilities.ts).
+  /// Optional: older servers and disk snapshots have none.
+  public var capabilities: JSON?
+  /// The server transcribes a voice note sent with its message (`SendInput.voiceNote`).
+  /// Older servers ignore that field, so the app transcribes first and sends text to them.
+  public var voiceNoteMessages: Bool { capabilities?["voiceNoteMessages"].bool == true }
 }
 public struct History: Codable, Sendable {
   public var channelId: String
@@ -340,9 +346,12 @@ public struct SendInput: Codable, Sendable, Equatable {
   public var timeZone: String
   /// Added when the message is sent, never stored in the outbox.
   public var location: DeviceLocation?
+  /// The uploaded recording of a voice note. The server transcribes it and appends the
+  /// transcript to `content`; the audio itself is not kept on the message.
+  public var voiceNote: Asset?
   public init(
     content: String, clientId: String = UUID().uuidString, attachments: [Asset] = [],
-    replyToMessageId: String? = nil, isFork: Bool? = nil
+    replyToMessageId: String? = nil, isFork: Bool? = nil, voiceNote: Asset? = nil
   ) {
     self.content = content
     self.clientId = clientId
@@ -350,6 +359,7 @@ public struct SendInput: Codable, Sendable, Equatable {
     self.replyToMessageId = replyToMessageId
     self.isFork = isFork
     self.timeZone = TimeZone.current.identifier
+    self.voiceNote = voiceNote
   }
 }
 public struct DeliveryStatus: Decodable, Sendable {

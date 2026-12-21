@@ -99,3 +99,75 @@ public enum SendIndicatorTiming {
     sendStartedAt.addingTimeInterval(revealDelay)
   }
 }
+
+/// Why a send attempt stopped waiting: the server still reports it pending, or its time ran out.
+public enum SendPollingError: Error { case awaitingDelivery, deadlineReached }
+
+/// One send attempt's time limits. Shared with URLSession's delegate queue. Only increasing
+/// bytes per staged file refresh the stall deadline, so retrying the same upload prefix cannot
+/// keep it alive.
+public final class SendProgressBudget: @unchecked Sendable {
+  private let lock = NSLock()
+  private let clock = ContinuousClock()
+  private let stall: Duration
+  private var overallDeadline: ContinuousClock.Instant
+  private var lastProgress: ContinuousClock.Instant
+  /// A request allowed to make no progress until then (a voice note being transcribed).
+  private var waitUntil: ContinuousClock.Instant?
+  private var extended = false
+  private var uploaded: [String: Int64] = [:]
+  public init(stall: Duration, overall: Duration) {
+    self.stall = stall
+    self.lastProgress = clock.now
+    self.overallDeadline = clock.now.advanced(by: overall)
+  }
+  public var remaining: Duration {
+    lock.withLock {
+      var end = lastProgress.advanced(by: stall)
+      if let waitUntil, waitUntil > end { end = waitUntil }
+      return clock.now.duration(to: min(overallDeadline, end))
+    }
+  }
+  public func check() throws {
+    guard remaining > .zero else { throw SendPollingError.deadlineReached }
+  }
+  public func overallRemaining() throws -> TimeInterval {
+    try check()
+    let parts = lock.withLock { clock.now.duration(to: overallDeadline) }.components
+    return max(0.001, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
+  }
+  public func progress() {
+    lock.withLock {
+      // A late callback cannot resurrect an already stalled attempt.
+      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
+    }
+  }
+  public func uploadProgress(file: String, bytes: Int64) {
+    lock.withLock {
+      guard bytes > (uploaded[file] ?? 0) else { return }
+      uploaded[file] = bytes
+      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
+    }
+  }
+  /// The next request may legitimately send nothing back for up to `duration`: the server
+  /// transcribes a voice note before it accepts the message. The first such wait may also move
+  /// the overall cap out to its end; later ones stay within that cap, so retries stay bounded.
+  public func allowWait(_ duration: Duration) {
+    lock.withLock {
+      let until = clock.now.advanced(by: duration)
+      if !extended {
+        extended = true
+        if until > overallDeadline { overallDeadline = until }
+      }
+      waitUntil = min(until, overallDeadline)
+    }
+  }
+  /// The waiting request finished: the stall rule applies again, starting now.
+  public func endWait() {
+    lock.withLock {
+      guard waitUntil != nil else { return }
+      waitUntil = nil
+      lastProgress = clock.now
+    }
+  }
+}

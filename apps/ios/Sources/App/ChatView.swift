@@ -297,6 +297,7 @@ struct ChatView: View {
         hash.combine(pending.input.content)
         hash.combine(pending.input.attachments)
         hash.combine(pending.stagedFiles?.count)
+        hash.combine(pending.voiceNote)
         hash.combine(store.online)
       }
       // Delivery captions grow and collapse with the same native row animation
@@ -1238,7 +1239,10 @@ struct PendingMessageView: View {
               outgoingColors.background,
               in: RoundedRectangle(cornerRadius: 24))
           }
-          if !(pending.stagedFiles ?? []).isEmpty || !pending.input.attachments.isEmpty {
+          if let note = pending.voiceNote {
+            PendingVoiceNotePill(duration: note.duration, colors: outgoingColors)
+          }
+          if !pending.attachmentFiles.isEmpty || !pending.input.attachments.isEmpty {
             PendingAttachments(pending: pending)
           }
         }.contextMenu { Button("Discard", role: .destructive) { store.discard(pending.id) } }
@@ -1246,6 +1250,25 @@ struct PendingMessageView: View {
       }
     }.id(pending.id)
 
+  }
+}
+
+/// A voice note still being sent. Its transcript replaces it once the server accepts it.
+struct PendingVoiceNotePill: View {
+  let duration: TimeInterval
+  var colors = OutgoingMessageColors(botColor: nil, enabled: false)
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "mic.fill").font(.system(size: 13, weight: .semibold))
+      Text("Voice note").font(.body)
+      Text(VoiceMemoText.duration(duration)).font(.body.monospacedDigit()).opacity(0.75)
+    }
+    .padding(.horizontal, 14).padding(.vertical, 9)
+    .foregroundStyle(colors.foreground)
+    .background(colors.background, in: RoundedRectangle(cornerRadius: 24))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Voice note, " + VoiceMemoText.duration(duration))
+    .accessibilityIdentifier("pending-voice-note")
   }
 }
 
@@ -1466,6 +1489,7 @@ struct ThreadPage: View {
         animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
       case .pending(let send):
         hash.combine(send.input.content); hash.combine(send.failure)
+        hash.combine(send.voiceNote)
         hash.combine(send.deliveryUnconfirmed)
         hash.combine(store.activeSendID == send.id)
         hash.combine(store.checkingSendID == send.id)

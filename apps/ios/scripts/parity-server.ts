@@ -3,6 +3,7 @@
  * Unimplemented routes answer 404 `not_implemented_in_fixture`.
  */
 import { CLIENT_CAPABILITIES } from "../../../packages/contracts/src/capabilities";
+import { VOICE_NOTE_UPLOAD_HEADER, appendVoiceTranscript } from "../../../packages/contracts/src/transcription";
 import { chatViewJson } from "../../server/src/chat-view-delta";
 import { assetImagePreview } from "../../server/src/asset-image-preview";
 import { mobileFixture } from "./fixtures/snapshot";
@@ -26,6 +27,9 @@ let dropNextSend = false;
 let deliveryDelayMs = 0;
 let authRequired = false;
 let pagedHistory = false;
+// Answers like a server from before voice notes were sent with their message.
+let legacyVoiceNotes = false;
+const voiceTranscript = "Native voice QA transcription";
 let failures: Record<string, {status?: number; message?: string; count?: number; delayMs?: number; body?: unknown}> = {};
 let serverSetup = new ServerSetupFixture();
 let contentReceipts: any[] = [];
@@ -41,7 +45,7 @@ function reset() {
   snapshot = structuredClone(mobileFixture);
   snapshot.runtime.transcription = "configured";
   sequence = 14; events = []; deliveries.clear(); offline = false; dropNextSend = false; authRequired = false;
-  deliveryDelayMs = 0; pagedHistory = false; requestLog.length = 0; failures = {}; contentReceipts = [];
+  deliveryDelayMs = 0; pagedHistory = false; legacyVoiceNotes = false; requestLog.length = 0; failures = {}; contentReceipts = [];
   serverSetup = new ServerSetupFixture();
   settings = emptySidebar();
 }
@@ -80,7 +84,7 @@ function emit(topic = "channel.message.created", entityId: string | null = null,
 function bootstrap(): ClientBootstrapView {
   return { cursor: String(sequence), workspace: snapshot.workspace, bots: snapshot.bots, channels: snapshot.channels,
     latestMessages: pagedHistory ? snapshot.channelMessages.slice(-60) : snapshot.channelMessages, activeRuns: snapshot.runs,
-    channelRounds: [], subagents: snapshot.subagents, runtime: snapshot.runtime, capabilities: CLIENT_CAPABILITIES };
+    channelRounds: [], subagents: snapshot.subagents, runtime: snapshot.runtime, capabilities: legacyVoiceNotes ? { uploads: CLIENT_CAPABILITIES.uploads } : CLIENT_CAPABILITIES };
 }
 const response = (data: unknown, status = 200) => Response.json(data, { status });
 // A camera-sized photo, so clients ask for the server's preview of it.
@@ -133,6 +137,7 @@ const server = Bun.serve({
       }
       offline = input.offline ?? offline; dropNextSend = input.dropNextSend ?? dropNextSend; authRequired = input.authRequired ?? authRequired;
       deliveryDelayMs = input.deliveryDelayMs ?? deliveryDelayMs;
+      legacyVoiceNotes = input.legacyVoiceNotes ?? legacyVoiceNotes;
       if (input.failures) failures = input.failures;
       emit("snapshot.reset"); return response({ ok: true });
     }
@@ -172,13 +177,14 @@ const server = Bun.serve({
       const fileName = decodeURIComponent(request.headers.get("x-file-name") ?? "File");
       const mimeType = request.headers.get("content-type") ?? "application/octet-stream";
       uploadedAssets.set(assetId, { data: upload, mimeType });
-      contentReceipts.push({ path, fileName, mimeType, byteSize: upload.byteLength, authenticated: request.headers.has("authorization") });
+      contentReceipts.push({ path, fileName, mimeType, byteSize: upload.byteLength, authenticated: request.headers.has("authorization"),
+        voiceNote: request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1" });
       return response({ assetId, fileName, mimeType, byteSize: upload.byteLength,
-        kind: mimeType.startsWith("image/") ? "image" : "file" });
+        kind: mimeType.startsWith("image/") ? "image" : mimeType.startsWith("audio/") ? "audio" : "file" });
     }
     const setupResponse = serverSetup.handle(path, method, input, url);
     if (setupResponse) return setupResponse;
-    if (path === "/api/v0/transcriptions" && method === "POST") return response({ text: "Native voice QA transcription" });
+    if (path === "/api/v0/transcriptions" && method === "POST") return response({ text: voiceTranscript });
     if (path.endsWith("/screen")) return response(screen);
     if (path.endsWith("/avatar")) return fixturePNG();
     if (path.endsWith("/screen/frame")) return new Response(Bun.file(new URL("./fixtures/computer.png", import.meta.url)), { headers: { "Content-Type": "image/png" } });
@@ -227,7 +233,11 @@ const server = Bun.serve({
         const owner = path.split("/")[4];
         const channelId = path.includes("/conversations/") ? snapshot.bots.find(b => b.conversationId === owner)?.dmChannelId : owner;
         if (!channelId) return response({ error: { message: "Unknown conversation" } }, 404);
-        message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content: input.content,
+        // Like the server: the voice note is transcribed into the text and is not attached.
+        if (input.voiceNote && !legacyVoiceNotes && !uploadedAssets.has(input.voiceNote.assetId))
+          return response({ error: { message: "Voice note was not uploaded" } }, 404);
+        const content = input.voiceNote && !legacyVoiceNotes ? appendVoiceTranscript(input.content, voiceTranscript) : input.content;
+        message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content,
           metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() };
         deliveries.set(input.clientId, message); snapshot.channelMessages.push(message); emit("channel.message.created", channelId);
       }

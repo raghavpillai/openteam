@@ -37,6 +37,10 @@ struct OutboxView: View {
       ForEach(store.state.outbox) { pending in
         Section(store.channel(pending.channelId)?.name ?? "Unavailable conversation") {
           if !pending.input.content.isEmpty { Text(pending.input.content).textSelection(.enabled) }
+          if let note = pending.voiceNote {
+            Label("Voice note · " + VoiceMemoText.duration(note.duration), systemImage: "mic.fill")
+              .accessibilityIdentifier("queued-voice-note")
+          }
           PendingAttachments(pending: pending)
           if store.channel(pending.channelId) == nil {
             Button("Recover to a draft") { recovering = pending }
@@ -84,11 +88,17 @@ struct PendingSendStatus: View {
   private var unconfirmed: Bool {
     pending.deliveryUnconfirmed == true && store.activeSendID != pending.id
   }
+  private var label: String {
+    if unconfirmed { return "Delivery unconfirmed" }
+    guard let failure = pending.failure else { return "Sending…" }
+    // A voice note can fail for a reason worth reading, such as no speech in the recording.
+    return pending.voiceNote != nil ? "Not delivered: " + failure : "Not delivered"
+  }
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
       if pending.failure != nil || unconfirmed || showsSending {
-        Text(unconfirmed ? "Delivery unconfirmed" : pending.failure != nil ? "Not delivered" : "Sending…")
-          .foregroundStyle(NativePalette.muted)
+        Text(label).foregroundStyle(NativePalette.muted).lineLimit(3)
+          .accessibilityIdentifier("send-status-" + pending.id)
       }
       if pending.failure != nil || unconfirmed {
         Button {

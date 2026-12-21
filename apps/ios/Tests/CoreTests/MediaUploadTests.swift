@@ -90,6 +90,13 @@ final class MediaUploadTests: XCTestCase {
     XCTAssertEqual(try typeOf(prepared.data), .jpeg)
   }
 
+  func testRenamedForItsEncoding() throws {
+    let prepared = PhotoUpload.prepare(try encode(image(width: 1200, height: 900), as: .heic), type: .heic)
+    XCTAssertEqual(PhotoUpload.fileName("IMG_0001.HEIC", for: prepared), "IMG_0001.jpg")
+    XCTAssertEqual(PhotoUpload.fileName("Trip.v2.heic", for: prepared), "Trip.v2.jpg")
+    XCTAssertEqual(PhotoUpload.fileName("", for: prepared), "Photo.jpg")
+  }
+
   func testLargePhotoShrinksToTheLongEdgeLimit() throws {
     let jpeg = try encode(image(width: 4000, height: 3000, noise: true), as: .jpeg, quality: 1)
     XCTAssertGreaterThan(jpeg.count, PhotoUpload.passthroughBytes)

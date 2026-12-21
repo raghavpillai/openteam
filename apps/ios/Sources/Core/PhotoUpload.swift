@@ -19,6 +19,13 @@ public enum PhotoUpload {
   public static let passthroughBytes = 1_536 * 1024
   public static let jpegQuality = 0.8
 
+  /// `name` with the extension `photo` was encoded as: "IMG_0001.HEIC" sent as JPEG is
+  /// "IMG_0001.jpg".
+  public static func fileName(_ name: String, for photo: PreparedPhoto) -> String {
+    let stem = (name as NSString).deletingPathExtension
+    return (stem.isEmpty ? "Photo" : stem) + "." + photo.fileExtension
+  }
+
   /// Runs on the generic executor: decoding a 48 MP photo must not hold the main actor.
   public static func prepared(_ data: Data, type: UTType?) async -> PreparedPhoto {
     prepare(data, type: type)

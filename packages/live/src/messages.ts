@@ -142,6 +142,24 @@ export function parseLiveCallNotes(text: string): { who: string; text: string }[
     .filter((line) => line.text.trim());
 }
 
+const LEAD_IN =
+  /^(?:(?:hey|hi|ok|okay|so|um|uh|and|also|oh|well|yeah|yes|please|actually|then)[,.!\s]+|(?:can|could|would|will) you (?:please |just |also )*|(?:i need|i want|i'd like|i would like) you to |(?:go ahead and|please) )/i;
+
+/**
+ * A short name for work a call handed off, from the request that went to the agent (the caller's own words lead it):
+ * "Can you put together a packing list for Chicago next week and post it here?" reads "Put together a packing list
+ * for Chicago next…".
+ */
+export function liveWorkTitle(request: string, max = 44): string {
+  let text = (request.split("\n\n")[0] ?? "").replace(/^[\s….,;:!?—–-]+/u, "").replace(/\s+/g, " ").trim();
+  for (let lead = LEAD_IN.exec(text); lead && lead[0].length < text.length; lead = LEAD_IN.exec(text)) text = text.slice(lead[0].length);
+  // The first sentence is the ask; what follows it is detail.
+  const sentence = /^.{12,}?[.?!](?=\s|$)/u.exec(text)?.[0] ?? text;
+  text = sentence.replace(/[\s.,;:!?…]+$/u, "");
+  if (text.length > max) text = `${text.slice(0, max + 1).replace(/\s+\S*$/u, "").replace(/[\s,;:]+$/u, "")}…`;
+  return text ? text[0]!.toUpperCase() + text.slice(1) : "Request";
+}
+
 /** A call's length as a call record shows it: "4:58", "1:02:07". */
 export function liveCallLength(ms: number): string {
   const s = Math.max(0, Math.round(ms / 1000));

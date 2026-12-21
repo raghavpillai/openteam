@@ -25,7 +25,18 @@ import WebKit
     var note: String?
     var provider: String?
     var error: String?
+    /// What the call has handed to the agent so far, oldest first.
+    var work: [Work] = []
     var active: Bool { status == "connecting" || status == "live" || status == "reconnecting" }
+  }
+  struct Work: Decodable, Equatable, Identifiable {
+    let id: String
+    var title: String
+    /// Milliseconds since 1970, like `startedAt`.
+    var startedAt: Double
+    /// When its result landed in the chat (nil while the agent has it), and the message it landed as.
+    var landedAt: Double?
+    var messageId: String?
   }
   /// What the engine offers to pick from (its own lists, so both apps match).
   struct Options: Decodable, Equatable {

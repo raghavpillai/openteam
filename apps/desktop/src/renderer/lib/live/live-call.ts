@@ -5,7 +5,7 @@ import { createLiveCalls, type LiveCallBot } from "@openteam/live/call";
 import { api } from "../../client/openteam-api";
 import { microphoneErrorMessage, openMicrophone } from "../microphone";
 
-export type { LiveCallState, LiveCallStatus } from "@openteam/live/call";
+export type { LiveCallState, LiveCallStatus, LiveCallWork } from "@openteam/live/call";
 
 const VOICE_KEY = (provider: LiveProvider) => (provider === "openai" ? "openteam.live.voice" : `openteam.live.voice.${provider}`);
 const SPEED_KEY = "openteam.live.speed";

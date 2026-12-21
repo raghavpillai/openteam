@@ -9,7 +9,7 @@
  * the caller can be put through to another of their bots, and what was said goes into the chat as notes afterwards.
  */
 import { LIVE_GREETING, LIVE_RESUMED, LIVE_VOICE_CHANGED, liveHandoffGreeting } from "./config";
-import { LiveChatFeed, liveCallNotes, type LiveChatMessage, type LiveTranscriptLine, postWhenIdle } from "./messages";
+import { LiveChatFeed, liveCallNotes, liveWorkTitle, type LiveChatMessage, type LiveTranscriptLine, postWhenIdle } from "./messages";
 import { LIVE_EVENT_CHANNELS, type LiveProvider, liveProtocol } from "./protocol";
 import { type LiveSearchHit, searchChat } from "./search";
 import { LiveSession, type LiveSocket } from "./session";
@@ -32,6 +32,18 @@ export type LiveCallState = {
   note: string | null;
   provider: LiveProvider | null;
   error: string | null;
+  /** What the call has handed to the agent so far, oldest first: a call UI shows it leaving and coming back. */
+  work: LiveCallWork[];
+};
+
+export type LiveCallWork = {
+  id: string;
+  /** The caller's ask, shortened to a name. */
+  title: string;
+  startedAt: number;
+  /** When its result landed in the chat (null while the agent has it), and the message it landed as. */
+  landedAt: number | null;
+  messageId: string | null;
 };
 
 export const IDLE_LIVE_CALL: LiveCallState = {
@@ -46,6 +58,7 @@ export const IDLE_LIVE_CALL: LiveCallState = {
   note: null,
   provider: null,
   error: null,
+  work: [],
 };
 
 export type LiveCallLevels = { voice: number; mic: number };
@@ -506,7 +519,14 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
           delegate: async (request) => {
             const clientId = randomId();
             sentByCall.add(clientId);
-            await api.send(started.conversationId, request, clientId);
+            const work = { id: clientId, title: liveWorkTitle(request), startedAt: Date.now(), landedAt: null, messageId: null };
+            if (alive()) set({ work: [...state.work, work] });
+            try {
+              await api.send(started.conversationId, request, clientId);
+            } catch (error) {
+              if (alive()) set({ work: state.work.filter((w) => w.id !== clientId) });
+              throw error;
+            }
           },
           search: (question) =>
             searchChat(question, {
@@ -579,8 +599,13 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
           for (const m of fresh) {
             seen = m.sequence;
             const item = feed.next(m);
-            if (item?.speak) session.deliver(item.text);
-            else if (item) session.note(item.text);
+            if (item?.speak) {
+              session.deliver(item.text);
+              // Like the session, which settles its oldest open handoff: the result is the oldest open work's.
+              const open = state.work.find((w) => w.landedAt === null);
+              if (open && alive())
+                set({ work: state.work.map((w) => (w === open ? { ...w, landedAt: Date.now(), messageId: m.id ?? null } : w)) });
+            } else if (item) session.note(item.text);
           }
         } catch {
           // A missed poll is picked up by the next one.

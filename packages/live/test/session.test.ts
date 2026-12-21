@@ -18,6 +18,7 @@ import {
   type LiveSessionOptions,
   type LiveSocket,
   liveUpdate,
+  liveWorkTitle,
   nextLiveSpeed,
   openaiLiveProtocol,
   parseLiveCallNotes,
@@ -1166,6 +1167,18 @@ describe("messages", () => {
 });
 
 describe("call notes", () => {
+  test("handed-off work is named from the caller's ask", () => {
+    const note = `\n\n(${CALL_NOTE_PREFIX}. The latest exchange:\nCaller: hi)`;
+    expect(liveWorkTitle(`Can you put together a packing list for Chicago next week and post it here?${note}`)).toBe(
+      "Put together a packing list for Chicago next…"
+    );
+    expect(liveWorkTitle(`Okay, so could you please book the Kimpton. Tuesday through Friday.${note}`)).toBe("Book the Kimpton");
+    expect(liveWorkTitle(`. Finalize it here${note}`)).toBe("Finalize it here");
+    expect(liveWorkTitle(`I need you to email Dana the agenda${note}`)).toBe("Email Dana the agenda");
+    expect(liveWorkTitle("Please")).toBe("Please");
+    expect(liveWorkTitle("")).toBe("Request");
+  });
+
   test("notes parse back into the call's lines for the chat's call record", () => {
     const notes = liveCallNotes(
       [

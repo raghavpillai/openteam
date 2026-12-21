@@ -6,7 +6,7 @@ import { Cause, Option, Runtime, Schema } from "effect";
 export const corsHeaders = {
   "access-control-allow-origin": "*",
   "access-control-allow-headers":
-    "authorization,content-type,idempotency-key,last-event-id,x-file-name",
+    "authorization,content-type,idempotency-key,last-event-id,x-file-name,x-openteam-voice-note",
   "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
   "access-control-expose-headers":
     "content-length,etag,server-timing,set-auth-token,x-openteam-view",

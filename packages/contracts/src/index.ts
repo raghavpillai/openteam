@@ -281,14 +281,22 @@ export const SendMessageInput = Schema.Struct({
   timeZone: Schema.optional(Schema.String.pipe(Schema.minLength(1), Schema.maxLength(100))),
   /** Sent while Share location is on in the app's settings; the newest one is what GetUserLocation returns. */
   location: Schema.optional(DeviceLocation),
+  /**
+   * A recorded voice note, uploaded first as an asset. The server transcribes it and appends
+   * the transcript to `content` (see `appendVoiceTranscript`); the audio is not kept on the
+   * message. Only servers advertising `capabilities.voiceNoteMessages` read this field.
+   */
+  voiceNote: Schema.optional(AssetRef),
 }).pipe(
   Schema.filter(
     (input) =>
-      (input.content.trim().length > 0 || Boolean(input.attachments?.length)) &&
+      (input.content.trim().length > 0 ||
+        Boolean(input.attachments?.length) ||
+        Boolean(input.voiceNote)) &&
       (!input.isFork || Boolean(input.replyToMessageId)),
     {
       message: () =>
-        "A message needs text or an attachment, and a thread reply needs a reply target",
+        "A message needs text, an attachment or a voice note, and a thread reply needs a reply target",
     }
   )
 );

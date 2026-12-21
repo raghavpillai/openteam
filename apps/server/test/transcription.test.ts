@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TranscriptionStore } from "../src/transcription/store";
-import { TranscriptionService } from "../src/transcription/service";
+import { TranscriptionService, sniffAudioFormat } from "../src/transcription/service";
 import { MAX_VOICE_NOTE_BYTES } from "@openteam/contracts/transcription";
 
 const directories: string[] = [];
@@ -297,5 +297,155 @@ describe("provider language options", () => {
       languages: ["en", "fr"],
     });
     expect(await service.languages("openai-compatible", "another")).toEqual({ languages: [] });
+  });
+});
+
+describe("stored voice notes", () => {
+  const m4a = (seed = 0) => { const bytes = new Uint8Array(128).fill(seed); bytes.set([0, 0, 0, 0x1c, 0x66, 0x74, 0x79, 0x70], 0); return bytes; };
+  const webm = () => { const bytes = new Uint8Array(128); bytes.set([0x1a, 0x45, 0xdf, 0xa3]); return bytes; };
+  const fileOf = (init: RequestInit) => (init.body as FormData).get("file") as File;
+
+  test("formats come from the bytes, not from what the asset store filed them as", () => {
+    const wav = new Uint8Array(64); wav.set(new TextEncoder().encode("RIFF\0\0\0\0WAVE"));
+    const ogg = new Uint8Array(64); ogg.set(new TextEncoder().encode("OggS"));
+    const flac = new Uint8Array(64); flac.set(new TextEncoder().encode("fLaC"));
+    const mp3 = new Uint8Array(64); mp3.set(new TextEncoder().encode("ID3"));
+    const frame = new Uint8Array(64); frame.set([0xff, 0xfb]);
+    expect([m4a(), webm(), wav, ogg, flac, mp3, frame, new Uint8Array(64), new Uint8Array(4)].map(sniffAudioFormat)).toEqual([
+      "audio/mp4", "audio/webm", "audio/wav", "audio/ogg", "audio/flac", "audio/mpeg", "audio/mpeg", null, null,
+    ]);
+  });
+
+  test("one provider request per recording: shared while running, remembered after, forgotten on failure", async () => {
+    const config = await store();
+    await config.save(settings);
+    const release: Array<(response: Response) => void> = [];
+    const files: File[] = [];
+    const service = new TranscriptionService(config, fakeFetch((_url, init) => {
+      files.push(fileOf(init));
+      return new Promise((resolve) => release.push(resolve));
+    }));
+    let reads = 0;
+    const read = async () => { reads++; return m4a(); };
+    const first = service.transcribeStored("a".repeat(64), read);
+    const second = service.transcribeStored("a".repeat(64), read);
+    while (release.length < 1) await Bun.sleep(1);
+    release[0]!(Response.json({ text: " First take " }));
+    expect(await Promise.all([first, second])).toEqual(["First take", "First take"]);
+    expect(await service.transcribeStored("a".repeat(64), read)).toBe("First take");
+    expect([reads, files.length, files[0]!.name, files[0]!.type]).toEqual([1, 1, "voice-note.m4a", "audio/mp4"]);
+
+    const failing = service.transcribeStored("b".repeat(64), async () => webm());
+    while (release.length < 2) await Bun.sleep(1);
+    release[1]!(Response.json({ text: "" }));
+    await expect(failing).rejects.toMatchObject({ status: 422, code: "no_speech" });
+    const retry = service.transcribeStored("b".repeat(64), async () => webm());
+    while (release.length < 3) await Bun.sleep(1);
+    release[2]!(Response.json({ text: "Second try" }));
+    expect(await retry).toBe("Second try");
+    expect(files.map((file) => file.name)).toEqual(["voice-note.m4a", "voice-note.webm", "voice-note.webm"]);
+
+    // New settings are a new transcription of the same recording.
+    await config.save({ ...settings, model: "another" });
+    const changed = service.transcribeStored("a".repeat(64), read);
+    while (release.length < 4) await Bun.sleep(1);
+    release[3]!(Response.json({ text: "Other model" }));
+    expect(await changed).toBe("Other model");
+  });
+
+  test("a caller that gives up does not cancel the shared request, and its result serves the retry", async () => {
+    const config = await store();
+    await config.save(settings);
+    const release: Array<() => void> = [];
+    let aborted = false;
+    const service = new TranscriptionService(config, fakeFetch((_url, init) => new Promise((resolve) => {
+      init.signal?.addEventListener("abort", () => { aborted = true; });
+      release.push(() => resolve(Response.json({ text: "Kept" })));
+    })));
+    const caller = new AbortController();
+    const waiting = service.transcribeStored("c".repeat(64), async () => m4a(), caller.signal);
+    while (release.length < 1) await Bun.sleep(1);
+    caller.abort();
+    await expect(waiting).rejects.toMatchObject({ status: 499, code: "transcription_cancelled" });
+    release[0]!();
+    expect(await service.transcribeStored("c".repeat(64), async () => m4a())).toBe("Kept");
+    expect([aborted, release.length]).toEqual([false, 1]);
+  });
+
+  test("busy providers queue stored notes instead of refusing them, while dictation is still told to wait", async () => {
+    const config = await store();
+    await config.save(settings);
+    const release: Array<() => void> = [];
+    const service = new TranscriptionService(config, fakeFetch(() => new Promise((resolve) => release.push(() => resolve(Response.json({ text: "Done" }))))));
+    const notes = [1, 2, 3].map((seed) => service.transcribeStored(String(seed).repeat(64), async () => m4a(seed)));
+    while (release.length < 2) await Bun.sleep(1);
+    await Bun.sleep(10);
+    expect(release).toHaveLength(2);
+    await expect(service.transcribe(audio())).rejects.toMatchObject({ code: "transcription_busy", status: 429 });
+    release[0]!();
+    while (release.length < 3) await Bun.sleep(1);
+    release[1]!();
+    release[2]!();
+    expect(await Promise.all(notes)).toEqual(["Done", "Done", "Done"]);
+    const dictation = service.transcribe(audio());
+    while (release.length < 4) await Bun.sleep(1);
+    release[3]!();
+    expect(await dictation).toEqual({ text: "Done" });
+  });
+
+  test("missing, unreadable, oversized and non-audio recordings never reach the provider", async () => {
+    const config = await store();
+    let called = 0;
+    const service = new TranscriptionService(config, fakeFetch(() => { called++; return Response.json({ text: "bad" }); }));
+    await expect(service.transcribeStored("d".repeat(64), async () => m4a())).rejects.toMatchObject({ code: "transcription_not_configured" });
+    await config.save(settings);
+    await expect(service.transcribeStored("d".repeat(64), async () => { throw new Error("ENOENT"); })).rejects.toMatchObject({ status: 404, code: "voice_note_missing" });
+    await expect(service.transcribeStored("e".repeat(64), async () => new TextEncoder().encode("plain text, not a recording"))).rejects.toMatchObject({ status: 415 });
+    await expect(service.transcribeStored("f".repeat(64), async () => new Uint8Array(MAX_VOICE_NOTE_BYTES + 1))).rejects.toMatchObject({ status: 413 });
+    expect(called).toBe(0);
+  });
+
+  test("prefetching waits for configuration, swallows failures and leaves the result for the message", async () => {
+    const config = await store();
+    const requests: string[] = [];
+    let reply = () => Response.json({ text: "Prefetched" });
+    const service = new TranscriptionService(config, fakeFetch((url) => { requests.push(url); return reply(); }));
+    service.prefetchStored("1".repeat(64), async () => m4a());
+    await Bun.sleep(20);
+    expect(requests).toEqual([]);
+    await config.save(settings);
+    reply = () => new Response(null, { status: 500 });
+    service.prefetchStored("2".repeat(64), async () => m4a());
+    while (requests.length < 1) await Bun.sleep(1);
+    await Bun.sleep(10);
+    reply = () => Response.json({ text: "Prefetched" });
+    expect(await service.transcribeStored("2".repeat(64), async () => m4a())).toBe("Prefetched");
+    service.prefetchStored("3".repeat(64), async () => m4a());
+    while (requests.length < 3) await Bun.sleep(1);
+    expect(await service.transcribeStored("3".repeat(64), async () => m4a())).toBe("Prefetched");
+    expect(requests).toHaveLength(3);
+  });
+
+  test("waiting for a provider slot counts against the time limit and gives the slot back", async () => {
+    const config = await store();
+    await config.save(settings);
+    const release: Array<() => void> = [];
+    // The provider ignores cancellation, so the first two notes hold both slots throughout.
+    const service = new TranscriptionService(config, fakeFetch(() => new Promise((resolve) => {
+      release.push(() => resolve(Response.json({ text: "Done" })));
+    })), 150);
+    const busy = [1, 2].map((seed) => service.transcribeStored(String(seed).repeat(64), async () => m4a(seed)).catch((error: unknown) => error));
+    while (release.length < 2) await Bun.sleep(1);
+    const queued = service.transcribeStored("3".repeat(64), async () => m4a(3));
+    await expect(queued).rejects.toMatchObject({ status: 504, code: "transcription_timeout" });
+    expect(release).toHaveLength(2);
+    // The two running notes ran out of time too, and their slots are free again once they end.
+    release[0]!();
+    release[1]!();
+    expect(await Promise.all(busy)).toMatchObject([{ status: 504 }, { status: 504 }]);
+    const next = service.transcribeStored("4".repeat(64), async () => m4a(4));
+    while (release.length < 3) await Bun.sleep(1);
+    release[2]!();
+    expect(await next).toBe("Done");
   });
 });

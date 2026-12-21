@@ -2,6 +2,7 @@ import { isTranscriptionModel } from "@openteam/contracts/model-kind";
 import { ApiError } from "@openteam/contracts";
 import {
   MAX_VOICE_NOTE_BYTES,
+  VOICE_NOTE_TRANSCRIPTION_TIMEOUT_MS,
   isTranscriptionLanguageCode,
   type TranscriptionCheck,
   type TranscriptionResult,
@@ -27,6 +28,32 @@ const AUDIO_FORMATS: Record<string, string> = {
   "audio/ogg": "ogg",
   "audio/flac": "flac",
 };
+
+const ascii = (bytes: Uint8Array, start: number, end: number) =>
+  String.fromCharCode(...bytes.subarray(start, end));
+
+/**
+ * A stored voice note's format, read from its bytes: the asset store files any `ftyp`
+ * container as video and names WebM by extension, neither of which a provider should see.
+ */
+export function sniffAudioFormat(bytes: Uint8Array): string | null {
+  if (bytes.length < 12) return null;
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3)
+    return "audio/webm";
+  if (ascii(bytes, 4, 8) === "ftyp") return "audio/mp4";
+  if (ascii(bytes, 0, 4) === "OggS") return "audio/ogg";
+  if (ascii(bytes, 0, 4) === "RIFF" && ascii(bytes, 8, 12) === "WAVE") return "audio/wav";
+  if (ascii(bytes, 0, 4) === "fLaC") return "audio/flac";
+  if (ascii(bytes, 0, 3) === "ID3" || (bytes[0] === 0xff && ((bytes[1] ?? 0) & 0xe0) === 0xe0))
+    return "audio/mpeg";
+  return null;
+}
+
+/** Transcripts of stored voice notes stay this long, so a retried message reuses them. */
+const VOICE_NOTE_CACHE_MS = 10 * 60_000;
+const VOICE_NOTE_CACHE_ENTRIES = 64;
+/** Concurrent provider requests; further voice notes wait their turn. */
+const PROVIDER_SLOTS = 2;
 
 type ProviderCredentials = Pick<TranscriptionSettings, "provider"> & { apiKey: string | null };
 const providerHeaders = ({ provider, apiKey }: ProviderCredentials): HeadersInit =>
@@ -130,9 +157,12 @@ const providerFailure = (status: number) =>
 
 export class TranscriptionService {
   private active = 0;
+  private readonly waiting: Array<() => void> = [];
+  private readonly stored = new Map<string, { promise: Promise<string>; settledAt?: number }>();
   constructor(
     readonly store: TranscriptionStore,
-    private readonly fetchImpl: typeof fetch = fetch
+    private readonly fetchImpl: typeof fetch = fetch,
+    private readonly timeoutMs = VOICE_NOTE_TRANSCRIPTION_TIMEOUT_MS
   ) {}
 
   async languages(provider: string, model: string): Promise<{ languages: string[] }> {
@@ -330,9 +360,10 @@ export class TranscriptionService {
     }
   }
 
+  /** Dictation: the recording is the request body and the transcript is the response. */
   async transcribe(request: Request): Promise<TranscriptionResult> {
     const settings = await this.store.credentials();
-    if (this.active >= 2)
+    if (this.active >= PROVIDER_SLOTS || this.waiting.length)
       throw new ApiError(
         429,
         "transcription_busy",
@@ -342,8 +373,7 @@ export class TranscriptionService {
       .split(";")[0]!
       .trim()
       .toLowerCase();
-    const extension = AUDIO_FORMATS[mimeType];
-    if (!extension)
+    if (!AUDIO_FORMATS[mimeType])
       throw new ApiError(
         415,
         "unsupported_audio",
@@ -351,75 +381,157 @@ export class TranscriptionService {
       );
     this.active++;
     try {
-      const signal = AbortSignal.any([request.signal, AbortSignal.timeout(120_000)]);
-      const bytes = await boundedBytes(request, MAX_VOICE_NOTE_BYTES, signal);
-      if (bytes.length < 44)
-        throw new ApiError(
-          400,
-          "empty_audio",
-          "The recording is empty or too short. Try speaking for longer."
-        );
-      request.signal.throwIfAborted();
-      let url = `${settings.baseUrl}/audio/transcriptions`;
-      let body: BodyInit;
-      const headers = new Headers(providerHeaders(settings));
-      if (settings.provider === "deepgram") {
-        const endpoint = new URL(`${settings.baseUrl}/listen`);
-        endpoint.searchParams.set("model", settings.model);
-        endpoint.searchParams.set("smart_format", "true");
-        if (settings.language) endpoint.searchParams.set("language", settings.language);
-        else endpoint.searchParams.set("detect_language", "true");
-        url = endpoint.toString();
-        body = new Blob([bytes as BlobPart], { type: mimeType });
-        headers.set("content-type", mimeType);
-      } else {
-        const form = new FormData();
-        form.append(
-          "file",
-          new Blob([bytes as BlobPart], { type: mimeType }),
-          `voice-note.${extension}`
-        );
-        form.append("model", settings.model);
-        const gptTranscribe =
-          settings.provider === "openai" && /^gpt-transcribe(?:-|$)/.test(settings.model);
-        // GPT Transcribe returns JSON by default and accepts plural language hints.
-        if (!gptTranscribe) form.append("response_format", "json");
-        if (settings.language)
-          form.append(gptTranscribe ? "languages[]" : "language", settings.language);
-        body = form;
-      }
-      const response = await this.fetchImpl(url, {
-        method: "POST",
-        body,
-        headers,
-        redirect: "error",
-        signal,
-      });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw providerFailure(response.status);
-      }
-      const result = JSON.parse(
-        new TextDecoder().decode(await boundedBytes(response, 1024 * 1024, signal))
-      );
-      const transcript =
-        settings.provider === "deepgram"
-          ? result?.results?.channels?.[0]?.alternatives?.[0]?.transcript
-          : result?.text;
-      if (typeof transcript !== "string" || transcript.length > 100_000)
-        throw new ApiError(
-          502,
-          "invalid_transcription_response",
-          "The transcription provider returned an invalid transcript."
-        );
-      const text = transcript.trim();
-      if (!text)
-        throw new ApiError(422, "no_speech", "No speech was detected. Try recording again.");
-      request.signal.throwIfAborted();
+      const signal = AbortSignal.any([
+        request.signal,
+        AbortSignal.timeout(this.timeoutMs),
+      ]);
+      const text = await this.guard(async () => {
+        const bytes = await boundedBytes(request, MAX_VOICE_NOTE_BYTES, signal);
+        const transcript = await this.request(settings, bytes, mimeType, signal);
+        request.signal.throwIfAborted();
+        return transcript;
+      }, request.signal);
       return { text };
+    } finally {
+      this.release();
+    }
+  }
+
+  /**
+   * Transcribes a voice note already stored as an asset. Calls for the same asset and
+   * settings share one provider request, and a finished transcript is kept for a while, so a
+   * message retried after a dropped connection does not transcribe it again. `signal` only
+   * stops this caller waiting; the shared request carries on for the next one.
+   */
+  async transcribeStored(
+    assetId: string,
+    read: () => Promise<Uint8Array>,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const settings = await this.store.credentials();
+    const key = [assetId, settings.provider, settings.baseUrl, settings.model, settings.language].join("\n");
+    let entry = this.stored.get(key);
+    if (!entry) {
+      const created: { promise: Promise<string>; settledAt?: number } = {
+        promise: this.transcribeOnce(settings, read),
+      };
+      entry = created;
+      this.stored.set(key, created);
+      created.promise.then(
+        () => {
+          created.settledAt = Date.now();
+          this.trimStored();
+        },
+        () => {
+          if (this.stored.get(key) === created) this.stored.delete(key);
+        }
+      );
+    } else if (entry.settledAt !== undefined && Date.now() - entry.settledAt > VOICE_NOTE_CACHE_MS) {
+      this.stored.delete(key);
+      return this.transcribeStored(assetId, read, signal);
+    }
+    if (!signal) return entry.promise;
+    signal.throwIfAborted();
+    const { promise, reject } = Promise.withResolvers<never>();
+    const abort = () =>
+      reject(new ApiError(499, "transcription_cancelled", "Voice note cancelled."));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      return await Promise.race([entry.promise, promise]);
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
+  /** Starts transcribing a just-uploaded voice note; failures surface when it is sent. */
+  prefetchStored(assetId: string, read: () => Promise<Uint8Array>): void {
+    void this.store
+      .status()
+      .then((status) =>
+        status === "configured" ? this.transcribeStored(assetId, read) : undefined
+      )
+      .catch(() => undefined);
+  }
+
+  private async transcribeOnce(
+    settings: Awaited<ReturnType<TranscriptionStore["credentials"]>>,
+    read: () => Promise<Uint8Array>
+  ): Promise<string> {
+    const bytes = await read().catch(() => {
+      throw new ApiError(
+        404,
+        "voice_note_missing",
+        "This voice note's recording is no longer on the server. Record it again."
+      );
+    });
+    if (bytes.length > MAX_VOICE_NOTE_BYTES)
+      throw new ApiError(413, "audio_too_large", "Voice notes must be 25 MB or smaller.");
+    const mimeType = sniffAudioFormat(bytes);
+    if (!mimeType)
+      throw new ApiError(
+        415,
+        "unsupported_audio",
+        "Use a WAV, WebM, M4A, MP3, MP4, OGG, or FLAC recording."
+      );
+    // Waiting for a provider slot counts against the same limit, so the server answers within
+    // what clients wait for (VOICE_NOTE_SUBMIT_TIMEOUT_MS).
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    await this.guard(() => this.acquire(deadline));
+    try {
+      return await this.guard(() => this.request(settings, bytes, mimeType, deadline));
+    } finally {
+      this.release();
+    }
+  }
+
+  private trimStored() {
+    const now = Date.now();
+    for (const [key, entry] of this.stored) {
+      if (entry.settledAt !== undefined && now - entry.settledAt > VOICE_NOTE_CACHE_MS)
+        this.stored.delete(key);
+    }
+    // Map order is insertion order: the oldest settled transcripts go first.
+    for (const [key, entry] of this.stored) {
+      if (this.stored.size <= VOICE_NOTE_CACHE_ENTRIES) break;
+      if (entry.settledAt !== undefined) this.stored.delete(key);
+    }
+  }
+
+  private acquire(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    if (this.active < PROVIDER_SLOTS && !this.waiting.length) {
+      this.active++;
+      return Promise.resolve();
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const granted = () => {
+      signal.removeEventListener("abort", expired);
+      resolve();
+    };
+    const expired = () => {
+      const index = this.waiting.indexOf(granted);
+      if (index >= 0) this.waiting.splice(index, 1);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", expired, { once: true });
+    this.waiting.push(granted);
+    return promise;
+  }
+
+  private release() {
+    const next = this.waiting.shift();
+    // The slot passes straight to the next voice note in line.
+    if (next) next();
+    else this.active--;
+  }
+
+  /** Maps anything that is not already an API error to what the client is told. */
+  private async guard<T>(work: () => Promise<T>, cancelled?: AbortSignal): Promise<T> {
+    try {
+      return await work();
     } catch (error) {
       if (error instanceof ApiError) throw error;
-      if (request.signal.aborted)
+      if (cancelled?.aborted)
         throw new ApiError(499, "transcription_cancelled", "Voice note cancelled.");
       if (error instanceof Error && error.name === "TimeoutError")
         throw new ApiError(
@@ -432,8 +544,78 @@ export class TranscriptionService {
         "transcription_unavailable",
         "Transcription failed. Check the provider connection in Voice notes settings and try again."
       );
-    } finally {
-      this.active--;
     }
+  }
+
+  /** One provider request for `bytes`, returning the trimmed, non-empty transcript. */
+  private async request(
+    settings: Awaited<ReturnType<TranscriptionStore["credentials"]>>,
+    bytes: Uint8Array,
+    mimeType: string,
+    signal: AbortSignal
+  ): Promise<string> {
+    if (bytes.length < 44)
+      throw new ApiError(
+        400,
+        "empty_audio",
+        "The recording is empty or too short. Try speaking for longer."
+      );
+    const extension = AUDIO_FORMATS[mimeType] ?? "m4a";
+    let url = `${settings.baseUrl}/audio/transcriptions`;
+    let body: BodyInit;
+    const headers = new Headers(providerHeaders(settings));
+    if (settings.provider === "deepgram") {
+      const endpoint = new URL(`${settings.baseUrl}/listen`);
+      endpoint.searchParams.set("model", settings.model);
+      endpoint.searchParams.set("smart_format", "true");
+      if (settings.language) endpoint.searchParams.set("language", settings.language);
+      else endpoint.searchParams.set("detect_language", "true");
+      url = endpoint.toString();
+      body = new Blob([bytes as BlobPart], { type: mimeType });
+      headers.set("content-type", mimeType);
+    } else {
+      const form = new FormData();
+      form.append(
+        "file",
+        new Blob([bytes as BlobPart], { type: mimeType }),
+        `voice-note.${extension}`
+      );
+      form.append("model", settings.model);
+      const gptTranscribe =
+        settings.provider === "openai" && /^gpt-transcribe(?:-|$)/.test(settings.model);
+      // GPT Transcribe returns JSON by default and accepts plural language hints.
+      if (!gptTranscribe) form.append("response_format", "json");
+      if (settings.language)
+        form.append(gptTranscribe ? "languages[]" : "language", settings.language);
+      body = form;
+    }
+    const response = await this.fetchImpl(url, {
+      method: "POST",
+      body,
+      headers,
+      redirect: "error",
+      signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw providerFailure(response.status);
+    }
+    const result = JSON.parse(
+      new TextDecoder().decode(await boundedBytes(response, 1024 * 1024, signal))
+    );
+    const transcript =
+      settings.provider === "deepgram"
+        ? result?.results?.channels?.[0]?.alternatives?.[0]?.transcript
+        : result?.text;
+    if (typeof transcript !== "string" || transcript.length > 100_000)
+      throw new ApiError(
+        502,
+        "invalid_transcription_response",
+        "The transcription provider returned an invalid transcript."
+      );
+    const text = transcript.trim();
+    if (!text)
+      throw new ApiError(422, "no_speech", "No speech was detected. Try recording again.");
+    return text;
   }
 }

@@ -72,9 +72,15 @@ export const setDesktopSendLiveTransportHealthy = (healthy: boolean): void => {
   }
 };
 
+export interface StageDeliveryOptions {
+  /** The recording of a voice note sent with the message, rather than an attachment. */
+  voiceNote?: boolean;
+}
+
 export const stageDesktopDeliveryFile = async (
   file: Blob,
-  fileName = file instanceof File ? file.name : "attachment"
+  fileName = file instanceof File ? file.name : "attachment",
+  { voiceNote = false }: StageDeliveryOptions = {}
 ): Promise<DurableStagedAttachment> => {
   const rejection = attachmentSizeRejection(fileName, file.size);
   if (rejection) throw new Error(attachmentRejectionMessage(fileName, rejection));
@@ -92,10 +98,13 @@ export const stageDesktopDeliveryFile = async (
   // Offline, the send uploads it later; there is nothing to gain from failing now.
   if (!desktopSendTransportDown()) {
     preuploadAttachment(
-      { stagingId, fileName: normalizedName, mimeType, byteSize: file.size },
+      { stagingId, fileName: normalizedName, mimeType, byteSize: file.size, voiceNote },
       file,
       uploadOwner()
     );
+  }
+  if (voiceNote) {
+    return { stagingId, fileName: normalizedName, mimeType, byteSize: file.size, kind: "audio", voiceNote: true };
   }
   const kind = attachmentAssetKind({ fileName: normalizedName, mimeType });
   const size = kind === "image" ? await imagePixelSize(file) : null;
@@ -176,9 +185,18 @@ const resolveAcceptance = async (record: DurableSendRecord): Promise<MessageDeli
 
 const dispatch = async (record: DurableSendRecord) => {
   const { payload, target } = record;
+  const voiceNote = payload.voiceNote?.asset;
+  if (payload.voiceNote && !voiceNote) {
+    throw Object.assign(new Error("The voice note was not uploaded."), {
+      code: "voice_note_missing",
+      status: 422,
+    });
+  }
   const options = {
-    ...(payload.richText ? { richText: payload.richText } : {}),
+    // The server writes a voice note's message as plain text: typed text, then the transcript.
+    ...(payload.richText && !voiceNote ? { richText: payload.richText } : {}),
     ...(payload.isFork !== undefined ? { isFork: payload.isFork } : {}),
+    ...(voiceNote ? { voiceNote } : {}),
     clientId: record.nonce,
   };
   const accepted = target.conversationId

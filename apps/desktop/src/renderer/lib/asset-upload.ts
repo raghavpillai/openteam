@@ -1,4 +1,5 @@
 import type { AssetRef } from "@openteam/contracts";
+import { VOICE_NOTE_UPLOAD_HEADER } from "@openteam/contracts/transcription";
 import { OpenTeamClientError } from "@openteam/client-core";
 import { expireAuthToken, getAuthToken } from "../client/auth";
 import { API_BASE } from "../client/http";
@@ -8,6 +9,8 @@ export interface AssetUploadOptions {
   signal?: AbortSignal;
   /** Bytes of the body handed to the network so far, out of `total`. */
   onProgress?: (sent: number, total: number) => void;
+  /** A voice note's recording: the server starts transcribing it as soon as it lands. */
+  voiceNote?: boolean;
 }
 
 const abortError = (signal: AbortSignal): unknown =>
@@ -21,7 +24,7 @@ export const uploadAssetWithProgress = (
   file: Blob,
   fileName: string,
   mimeType: string,
-  { signal, onProgress }: AssetUploadOptions = {}
+  { signal, onProgress, voiceNote }: AssetUploadOptions = {}
 ): Promise<AssetRef> =>
   new Promise<AssetRef>((resolve, reject) => {
     if (signal?.aborted) {
@@ -35,6 +38,7 @@ export const uploadAssetWithProgress = (
     request.setRequestHeader("content-type", mimeType || file.type || "application/octet-stream");
     request.setRequestHeader("x-file-name", encodeURIComponent(fileName));
     request.setRequestHeader("accept", "application/json");
+    if (voiceNote) request.setRequestHeader(VOICE_NOTE_UPLOAD_HEADER, "1");
     if (token) request.setRequestHeader("authorization", `Bearer ${token}`);
     const finish = (status: number, failed: boolean) =>
       recordPerformance("api.ttfb", performance.now() - startedAt, {

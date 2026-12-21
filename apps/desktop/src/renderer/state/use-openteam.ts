@@ -82,7 +82,8 @@ const FOCUS_REFRESH_AFTER_MS = 15_000;
 const sameCapabilities = (left: ClientCapabilities, right: ClientCapabilities) =>
   left.uploads.maxAttachmentsPerMessage === right.uploads.maxAttachmentsPerMessage &&
   left.uploads.maxRegularBytes === right.uploads.maxRegularBytes &&
-  left.uploads.maxVideoBytes === right.uploads.maxVideoBytes;
+  left.uploads.maxVideoBytes === right.uploads.maxVideoBytes &&
+  left.voiceNoteMessages === right.voiceNoteMessages;
 
 const sameStringSet = (left: ReadonlySet<string>, right: ReadonlySet<string>) => {
   if (left.size !== right.size) return false;

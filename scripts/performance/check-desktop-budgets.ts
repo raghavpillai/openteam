@@ -232,7 +232,9 @@ atMost("startup CSS bytes", startupCssBytes, 223_000);
 // Live bot avatars on that base: 17,968,276 B / 4,502,509 gzip.
 // The map credit that folds into a button brings the renderer to 17,973,455 bytes.
 // v0.0.20 independent updates and plugin defaults: 17,990,164 B total renderer.
-atMost("renderer bytes", result.renderer.bytes, 18_000_000);
+// Upload-on-attach, send progress and voice notes sent with their message: 18,011,003 B
+// (+14,364 on 34e1142a).
+atMost("renderer bytes", result.renderer.bytes, 18_012_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -310,8 +312,9 @@ if (result.renderer.violations.wasm.length > 0) {
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
-  // redesign and its motion, 854,131 B.
-  workspace: 855_000,
+  // redesign and its motion, 854,131 B. Upload-on-attach, send progress and voice notes
+  // sent with their message, 865,771 B (+11,435 on 34e1142a).
+  workspace: 866_500,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,
@@ -354,8 +357,9 @@ const lazyBudgets: Record<string, number> = {
   mapRenderer: 925_000,
   inspector: 150_000,
   // Conversation attachment index; document parsers remain separately lazy.
-  // Main at f17447de (#315): 6,725, unchanged by this branch.
-  channelLibrary: 7_000,
+  // Main at f17447de (#315): 6,725, unchanged by this branch. Voice notes in the shared
+  // delivery payload: 7,013.
+  channelLibrary: 7_100,
   avatarPicker: 20_000,
   // The main window's half of ScreenBots: Bot list and durable delivery for the overlay.
   screenBotBridge: 3_500,

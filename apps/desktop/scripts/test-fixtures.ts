@@ -7,6 +7,7 @@
 //   notifications  notification taps through the real preload and notification manager
 //   downloads      native attachment downloads through the real main process and file:// renderer
 //   pastedImages   clipboard images through the chat composer, disk staging, and transcript
+//   voiceNotes     voice notes sent with their message: staging, upload, offline, failure, restart
 //   onboarding     the first-run wizard in Chrome via Playwright, against strict setup endpoints
 //   transcription  saved keys and provider-aware language choices in Chrome
 //   modelStatus    transient runtime health failures, confirmed outages, and recovery
@@ -51,6 +52,25 @@ async function pastedImages() {
       await bundle("src/preload/index.ts", directory, "preload.cjs");
       await bundle("src/main/delivery-file-stage.ts", directory, "staging.cjs");
       await bundle("src/main/durable-send-journal-store.ts", directory, "journal.cjs");
+    },
+  });
+}
+
+async function voiceNotes() {
+  await runAndPrint({
+    name: "voice notes",
+    page: "voice-note-chat",
+    driver: "voice-note-chat-driver.cjs",
+    timeoutMs: 120_000,
+    async prepare(directory) {
+      await bundle("src/preload/index.ts", directory, "preload.cjs");
+      await bundle("src/main/delivery-file-stage.ts", directory, "staging.cjs");
+      await bundle("src/main/durable-send-journal-store.ts", directory, "journal.cjs");
+      // Real speech for the recorder when this Mac can synthesize it; a tone otherwise.
+      if (process.platform === "darwin") {
+        await Bun.spawn(["say", "-o", join(directory, "speech.wav"), "--data-format=LEI16@22050",
+          "Remind me to pick up oat milk on the way home, and book the dentist for next Tuesday afternoon."]).exited;
+      }
     },
   });
 }
@@ -325,7 +345,7 @@ async function onboarding() {
 }
 
 const suites = {
-  chat, updates, notifications, downloads, pastedImages, onboarding,
+  chat, updates, notifications, downloads, pastedImages, voiceNotes, onboarding,
   routines: () => runAndPrint({ name: "routines", page: "routine-authoring", timeoutMs: 60_000 }),
   webhooks: () => runAndPrint({ name: "webhook settings", page: "webhook-settings", timeoutMs: 30_000 }),
   transcription: () => import("./test-transcription-settings"),

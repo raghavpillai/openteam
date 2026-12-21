@@ -68,6 +68,18 @@ test("posts the file with auth and a URI-encoded name, reporting progress", asyn
   expect(progress).toEqual([4, 10]);
 });
 
+test("a voice note's recording asks the server to start transcribing on arrival", async () => {
+  const audio = new Blob([new Uint8Array(10)], { type: "audio/webm" });
+  const plain = uploadAssetWithProgress(audio, "clip.weba", "audio/webm");
+  expect(FakeRequest.last.headers["x-openteam-voice-note"]).toBeUndefined();
+  FakeRequest.last.respond(201, { assetId: "b".repeat(64) });
+  await plain;
+  const voice = uploadAssetWithProgress(audio, "voice-note.weba", "audio/webm", { voiceNote: true });
+  expect(FakeRequest.last.headers["x-openteam-voice-note"]).toBe("1");
+  FakeRequest.last.respond(201, { assetId: "c".repeat(64) });
+  expect((await voice).assetId).toBe("c".repeat(64));
+});
+
 test("maps network loss, server errors and expired sessions like the JSON transport", async () => {
   const lost = uploadAssetWithProgress(file, "a.png", "image/png");
   FakeRequest.last.onerror?.();

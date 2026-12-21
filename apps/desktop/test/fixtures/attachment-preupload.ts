@@ -5,6 +5,7 @@ type Call = {
   name: string;
   signal?: AbortSignal;
   progress?: (sent: number, total: number) => void;
+  voiceNote?: boolean;
   resolve: (value: unknown) => void;
   reject: (cause: unknown) => void;
 };
@@ -14,10 +15,10 @@ mock.module("../../src/renderer/client/openteam-api", () => ({ api: {
     _file: Blob,
     name: string,
     _mime: string,
-    options: { signal?: AbortSignal; onProgress?: (sent: number, total: number) => void } = {}
+    options: { signal?: AbortSignal; onProgress?: (sent: number, total: number) => void; voiceNote?: boolean } = {}
   ) =>
     new Promise((resolve, reject) => {
-      const call: Call = { name, signal: options.signal, progress: options.onProgress, resolve, reject };
+      const call: Call = { name, signal: options.signal, progress: options.onProgress, voiceNote: options.voiceNote, resolve, reject };
       calls.push(call);
       options.signal?.addEventListener("abort", () => reject(options.signal!.reason), { once: true });
     }),
@@ -143,10 +144,33 @@ test("fraction weighs files by size and prunes finished sends", async () => {
   await tick();
   const record = { nonce: "send-f", payload: { content: "", attachments: [] } };
   expect(uploads.sendUploadFraction(record)).toBe(0.62);
+  // Every byte handed off is not yet uploaded: the bar holds short of full until the reply.
+  calls[1]!.progress?.(300, 300);
+  await tick();
+  expect(uploads.sendUploadFraction(record)).toBe(0.99);
   calls[1]!.resolve(asset("large"));
   calls.splice(0);
   await committed;
   expect(uploads.sendUploadFraction(record)).toBe(1);
   uploads.pruneSendUploads(new Set());
   expect(uploads.sendUploadFraction(record)).toBeUndefined();
+});
+
+test("a voice note's recording is uploaded as one, from attach time or at send", async () => {
+  const recording = { ...source(), fileName: "voice-note.weba", mimeType: "audio/webm", voiceNote: true };
+  uploads.preuploadAttachment(recording, blob(), "owner");
+  await tick();
+  expect(calls.at(-1)).toMatchObject({ name: "voice-note.weba", voiceNote: true });
+  await settle();
+  // A failed attach-time upload is replaced at send, still flagged.
+  const sending = uploads.uploadStagedAttachment("send-voice", recording, fresh, "owner");
+  await tick();
+  expect(calls.at(-1)).toMatchObject({ name: "voice-note.weba", voiceNote: true });
+  calls.shift()!.resolve(asset("v"));
+  expect(await sending).toEqual(asset("v"));
+  const photo = source();
+  uploads.preuploadAttachment(photo, blob(), "owner");
+  await tick();
+  expect(calls.at(-1)?.voiceNote).toBeUndefined();
+  await settle();
 });

@@ -120,6 +120,7 @@ import {
   MessageRendererBoundary,
 } from "../ai-elements/message";
 import { PromptInput } from "../ai-elements/prompt-input";
+import { VoiceNotePill } from "./voice-note-pill";
 import { Button } from "../ui/button";
 import {
   ContextMenu,
@@ -450,7 +451,10 @@ const MessageRow = memo(function MessageRow({
     })),
   ];
   const hasAttachmentStack =
-    images.length > 0 || fileAttachments.length > 0 || stagedFileAttachments.length > 0;
+    images.length > 0 ||
+    fileAttachments.length > 0 ||
+    stagedFileAttachments.length > 0 ||
+    display.voiceNote !== null;
   // Beside attachments, hover actions belong next to the caption bubble, not the wider stack.
   const actionsBesideCaption = !display.richMessage && hasAttachmentStack && Boolean(displayContent);
   const reactionPills = messageReactionPills(message);
@@ -693,6 +697,7 @@ const MessageRow = memo(function MessageRow({
                         </span>
                       </article>
                     ))}
+                    {display.voiceNote && <VoiceNotePill durationMs={display.voiceNote.durationMs} />}
                     {displayContent && (
                       <div className="message-caption relative max-w-full">
                         <MessageContent
@@ -1362,6 +1367,7 @@ export const ChatPane = memo(function ChatPane({
         richText?: string;
         isFork?: boolean;
         stagedAttachments?: DurableSendPayload["stagedAttachments"];
+        voiceNote?: DurableSendPayload["voiceNote"];
       }
     ) =>
       sendController.enqueue({
@@ -1379,6 +1385,7 @@ export const ChatPane = memo(function ChatPane({
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(options?.richText ? { richText: options.richText } : {}),
           ...(options?.isFork !== undefined ? { isFork: options.isFork } : {}),
+          ...(options?.voiceNote ? { voiceNote: options.voiceNote } : {}),
         },
       }),
     [channel.id, channel.kind, selectedBot, sendController]
@@ -1409,6 +1416,7 @@ export const ChatPane = memo(function ChatPane({
       options?: {
         richText?: string;
         stagedAttachments?: DurableSendPayload["stagedAttachments"];
+        voiceNote?: DurableSendPayload["voiceNote"];
       }
     ) => {
       const sent = enqueueDurableSend(content, attachments, replyingTo?.id, options);
@@ -1782,6 +1790,7 @@ export const ChatPane = memo(function ChatPane({
             <PromptInput
               focusRequest={composerFocusRequest}
               transcriptionConfigured={runtime.transcription === "configured" && !threadState?.open}
+              voiceNotesInMessages={capabilities.voiceNoteMessages === true}
               uploadCapabilities={capabilities.uploads}
               disabled={!canSend}
               docked
@@ -1831,6 +1840,7 @@ export const ChatPane = memo(function ChatPane({
         <ThreadTray
           key={threadState.pin.root.id}
           transcriptionConfigured={runtime.transcription === "configured"}
+          voiceNotesInMessages={capabilities.voiceNoteMessages === true}
           botById={botById}
           deliveries={channelSends}
           recoveries={channelRecoveries}

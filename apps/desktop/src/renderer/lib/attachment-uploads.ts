@@ -32,6 +32,8 @@ export interface AttachmentUploadSource {
   fileName: string;
   mimeType: string;
   byteSize: number;
+  /** A voice note's recording, uploaded so the server can transcribe it right away. */
+  voiceNote?: boolean;
 }
 
 const uploads = new Map<string, Upload>();
@@ -93,6 +95,7 @@ const begin = (
       notify();
       return await api.uploadAssetWithProgress(blob, source.fileName, source.mimeType, {
         signal: controller.signal,
+        ...(source.voiceNote ? { voiceNote: true } : {}),
         onProgress: (sent, total) => {
           upload.sent = sent;
           upload.total = Math.max(1, total);
@@ -220,7 +223,10 @@ export const sendUploadFraction = (
     total += size;
     const upload = uploads.get(stagingId);
     if (tracked?.done.has(stagingId) || upload?.state === "done") sent += size;
-    else if (upload) sent += size * Math.min(1, upload.sent / upload.total);
+    // Progress counts bytes handed to the OS, which buffers a small file whole on a slow
+    // link; only the server's reply makes a file done, so the bar can't fill (or, for a
+    // voice note, read "Transcribing…") while the bytes are still in flight.
+    else if (upload) sent += size * Math.min(0.99, upload.sent / upload.total);
   }
   return Math.floor((sent / total) * 100) / 100;
 };

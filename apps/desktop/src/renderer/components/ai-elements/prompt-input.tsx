@@ -8,7 +8,10 @@ import { MAX_PARALLEL_UPLOADS, mapWithConcurrency } from "@openteam/client-core"
 import type { AssetRef, ClientCapabilities } from "@openteam/contracts";
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
 import { remainingAttachmentCapacity, selectAttachments } from "@openteam/product-core/attachments";
-import type { DurableStagedAttachment } from "@openteam/product-core/durable-delivery";
+import type {
+  DurableSendPayload,
+  DurableStagedAttachment,
+} from "@openteam/product-core/durable-delivery";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { Paperclip, X } from "lucide-react";
 import type {
@@ -39,7 +42,11 @@ import { useVoiceShortcuts } from "../../hooks/use-voice-shortcuts";
 import { cn } from "../../lib/cn";
 import { fileDragContainsFiles } from "../../lib/file-drop";
 import type { MentionOption } from "../../lib/mentions";
-import { insertVoiceTranscript, voiceInsertionRange } from "../../lib/voice-insertion";
+import {
+  insertVoiceTranscript,
+  voiceInsertionRange,
+  voiceNoteFileName,
+} from "../../lib/voice-insertion";
 import { FileGlyph, fileGlyphVariant, formatAttachmentSize } from "../openteam/attachment-visuals";
 import { ImageAttachment } from "../openteam/image-attachment";
 import { MentionEditor } from "../openteam/mention-editor";
@@ -120,6 +127,7 @@ export function PromptInput({
   mentionOptions = [],
   uploadCapabilities = CLIENT_CAPABILITIES.uploads,
   transcriptionConfigured = false,
+  voiceNotesInMessages = false,
 }: {
   focusRequest?: number;
   draftRef?: RefObject<PromptInputHandle | null>;
@@ -146,15 +154,28 @@ export function PromptInput({
   onRecoveryApplied?: () => void;
   onRecoveryConsumed?: (nonce: string) => Promise<void>;
   onAttachmentsChange?: (count: number) => void;
-  onStage: (file: Blob, fileName?: string) => Promise<DurableStagedAttachment>;
+  onStage: (
+    file: Blob,
+    fileName?: string,
+    options?: { voiceNote?: boolean }
+  ) => Promise<DurableStagedAttachment>;
   onDiscardStages?: (attachments: readonly DurableStagedAttachment[]) => Promise<void>;
   mentionOptions?: readonly MentionOption[];
   uploadCapabilities?: ClientCapabilities["uploads"];
   transcriptionConfigured?: boolean;
+  /**
+   * The server takes a voice note with its message and transcribes it there, so Send on
+   * the voice bar sends right away instead of waiting for a transcript.
+   */
+  voiceNotesInMessages?: boolean;
   onSubmit: (
     value: string,
     attachments: AssetRef[],
-    options?: { richText?: string; stagedAttachments?: DurableStagedAttachment[] }
+    options?: {
+      richText?: string;
+      stagedAttachments?: DurableStagedAttachment[];
+      voiceNote?: DurableSendPayload["voiceNote"];
+    }
   ) => Promise<unknown> | undefined;
 }) {
   const [value, setValue] = useState("");
@@ -176,6 +197,11 @@ export function PromptInput({
   const dictateBinding = useShortcutBindings().dictate;
   const sendAfterVoice = useRef(false);
   const [voiceReadyToSend, setVoiceReadyToSend] = useState(false);
+  // A finished recording waiting to go out with the draft as a voice note.
+  const [recordedVoiceNote, setRecordedVoiceNote] = useState<{
+    audio: Blob;
+    durationMs: number;
+  } | null>(null);
   const trailingRef = useRef<HTMLDivElement>(null);
   const [trailingWidth, setTrailingWidth] = useState(28);
   const voiceBookmark = useRef<Range | null>(null);
@@ -212,7 +238,16 @@ export function PromptInput({
     }
   }, [submitting, disabled]);
 
-  const startVoice = () => {
+  const voiceNotesSupported = useRef(voiceNotesInMessages);
+  voiceNotesSupported.current = voiceNotesInMessages;
+  // A recording made to send goes out as a voice note where the server takes them, even
+  // when it reaches the length limit and stops itself before Send is pressed.
+  const voiceNoteAtLimit = () =>
+    voiceNotesSupported.current
+      ? (audio: Blob, durationMs: number) => setRecordedVoiceNote({ audio, durationMs })
+      : null;
+  /** `asVoiceNote`: started to record a voice note (mic button, menu) rather than to dictate. */
+  const startVoice = (asVoiceNote = false) => {
     // A shortcut or menu start has no button of its own: grow out of the mic on screen, which
     // sits beside Send once there's a draft.
     anchorVoiceAt(
@@ -223,7 +258,7 @@ export function PromptInput({
     if (textareaRef.current) voiceBookmark.current = voiceInsertionRange(textareaRef.current);
     sendAfterVoice.current = false;
     setVoiceReadyToSend(false);
-    voice.start();
+    voice.start(asVoiceNote ? { atLimit: voiceNoteAtLimit } : undefined);
     textareaRef.current?.focus({ preventScroll: true });
   };
   const cancelVoice = () => {
@@ -254,6 +289,16 @@ export function PromptInput({
       cancelVoice();
       return;
     }
+    if (voiceNotesInMessages) {
+      voiceBookmark.current = null;
+      sendAfterVoice.current = false;
+      setVoiceReadyToSend(false);
+      // The server transcribes it with the message; the composer is free as soon as it's queued.
+      if (voice.finish((audio, durationMs) => setRecordedVoiceNote({ audio, durationMs }))) {
+        textareaRef.current?.focus({ preventScroll: true });
+        return;
+      }
+    }
     sendAfterVoice.current = true;
     stopVoice();
   };
@@ -277,7 +322,7 @@ export function PromptInput({
     });
   };
   const recordFromButton = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    startVoice();
+    startVoice(true);
     anchorVoiceAt(event.currentTarget);
   };
   useEffect(() => {
@@ -362,13 +407,19 @@ export function PromptInput({
     appliedRecoveryNonce.current = recovery.id;
     setValue(recovery.payload.content);
     setRichText(recovery.payload.richText);
+    // A cancelled voice note returns its text and attachments; the recording isn't a draft
+    // attachment, so it is dropped.
+    const recordings = (recovery.payload.stagedAttachments ?? []).filter(
+      (staged) => staged.voiceNote
+    );
+    if (recordings.length > 0) void onDiscardStages?.(recordings);
     replaceAttachments([
       ...recovery.payload.attachments.map((asset) => ({
         id: crypto.randomUUID(),
         file: new globalThis.File([], asset.fileName, { type: asset.mimeType }),
         asset,
       })),
-      ...(recovery.payload.stagedAttachments ?? []).map((staged) => ({
+      ...(recovery.payload.stagedAttachments ?? []).filter((staged) => !staged.voiceNote).map((staged) => ({
         id: crypto.randomUUID(),
         file: new globalThis.File([], staged.fileName, { type: staged.mimeType }),
         staged,
@@ -382,7 +433,7 @@ export function PromptInput({
     );
     onRecoveryApplied?.();
     window.requestAnimationFrame(() => textareaRef.current?.focus({ preventScroll: true }));
-  }, [onRecoveryApplied, recovery, replaceAttachments, value]);
+  }, [onDiscardStages, onRecoveryApplied, recovery, replaceAttachments, value]);
 
   useEffect(() => {
     if (reply) textareaRef.current?.focus({ preventScroll: true });
@@ -564,7 +615,7 @@ export function PromptInput({
     state: voice.state,
     elapsedMs: voice.elapsedMs,
     fail: voice.fail,
-    start: startVoice,
+    start: () => startVoice(false),
     stop: stopVoice,
     cancel: cancelVoice,
     sendWhenReady: sendVoice,
@@ -573,7 +624,7 @@ export function PromptInput({
   const voiceMode: VoiceMemoMode | null =
     voice.state === "requesting" || voice.state === "recording"
       ? "recording"
-      : voice.state === "processing" || voiceReadyToSend
+      : voice.state === "processing" || voiceReadyToSend || recordedVoiceNote
         ? "processing"
         : null;
   // Keep the last mode on screen while the layer animates away.
@@ -663,10 +714,18 @@ export function PromptInput({
     };
   }, [addFiles, blocked, dropTargetRef]);
 
-  const submit = async (event?: FormEvent) => {
+  const submit = async (
+    event?: FormEvent,
+    voiceNote?: { audio: Blob; durationMs: number }
+  ) => {
     event?.preventDefault();
     const content = value.trim();
-    if ((!content && attachments.length === 0) || blocked || sendDisabled || submitInFlight.current)
+    if (
+      (!content && attachments.length === 0 && !voiceNote) ||
+      blocked ||
+      sendDisabled ||
+      submitInFlight.current
+    )
       return;
     submitInFlight.current = true;
     restoreSubmitFocus.current = Boolean(surfaceRef.current?.contains(document.activeElement));
@@ -685,7 +744,15 @@ export function PromptInput({
     replaceAttachments([]);
     setAttachmentError(null);
     setSubmitting(true);
+    let stagedVoiceNote: DurableStagedAttachment | undefined;
     try {
+      if (voiceNote) {
+        stagedVoiceNote = await onStage(
+          voiceNote.audio,
+          voiceNoteFileName(voiceNote.audio.type),
+          { voiceNote: true }
+        );
+      }
       const preparedAttachments = await mapWithConcurrency(
         pendingAttachments,
         MAX_PARALLEL_UPLOADS,
@@ -712,13 +779,17 @@ export function PromptInput({
           ? { staged: preparedAttachments[index].staged }
           : {}),
       }));
+      const stagedFiles = stagedVoiceNote
+        ? [...stagedAttachments, stagedVoiceNote]
+        : stagedAttachments;
       await onSubmit(
         content,
         uploadedAttachments,
-        pendingRichText || stagedAttachments.length > 0
+        pendingRichText || stagedFiles.length > 0
           ? {
               ...(pendingRichText ? { richText: pendingRichText } : {}),
-              ...(stagedAttachments.length > 0 ? { stagedAttachments } : {}),
+              ...(stagedFiles.length > 0 ? { stagedAttachments: stagedFiles } : {}),
+              ...(voiceNote ? { voiceNote: { durationMs: Math.round(voiceNote.durationMs) } } : {}),
             }
           : undefined
       );
@@ -734,6 +805,8 @@ export function PromptInput({
       }
       onCancelReply?.();
     } catch (error) {
+      // The draft comes back; a recording that never made it into the outbox does not.
+      if (stagedVoiceNote) void onDiscardStages?.([stagedVoiceNote]);
       setValue(content);
       setRichText(pendingRichText);
       replaceAttachments(recoverableAttachments);
@@ -763,6 +836,12 @@ export function PromptInput({
     setVoiceReadyToSend(false);
     void submit();
   }, [voiceReadyToSend, blocked]);
+
+  useEffect(() => {
+    if (!recordedVoiceNote || blocked || sendDisabled) return;
+    setRecordedVoiceNote(null);
+    void submit(undefined, recordedVoiceNote);
+  }, [recordedVoiceNote, blocked, sendDisabled]);
 
   const onDrop = (event: ReactDragEvent<HTMLFormElement>) => {
     if (!fileDragContainsFiles(event.dataTransfer)) return;
@@ -1009,7 +1088,7 @@ export function PromptInput({
                       <DropdownMenuItem
                         className="h-[30px] gap-1 rounded-[6px] px-2 py-1.5 text-[13px] leading-[18px]"
                         disabled={blocked || hasPayload || voiceMode !== null}
-                        onSelect={startVoice}
+                        onSelect={() => startVoice(true)}
                       >
                         <span className="grid size-[18px] shrink-0 place-items-center">
                           <BotMicIcon className="size-3.5" />

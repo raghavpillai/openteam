@@ -107,12 +107,23 @@ export const DeliveryFooter = memo(function DeliveryFooter(props: DeliveryFooter
   );
 });
 
-/** Indeterminate while a send has nothing to upload; otherwise the share of bytes sent. */
+/**
+ * Indeterminate while a send has nothing to upload; otherwise the share of bytes sent. A
+ * voice note's upload is followed by the server transcribing it, which sweeps again.
+ */
 function SendingBar({ delivery }: { delivery: DurableSendRecord }) {
   const fraction = useSendUploadFraction(delivery);
-  if (fraction === undefined) {
+  const transcribing =
+    delivery.payload.voiceNote !== undefined && (fraction === undefined || fraction >= 1);
+  if (fraction === undefined || transcribing) {
     return (
-      <span className="delivery-sending-bar" data-send-progress="" role="status" aria-label="Sending…">
+      <span
+        className="delivery-sending-bar"
+        data-send-progress=""
+        data-transcribing={transcribing || undefined}
+        role="status"
+        aria-label={transcribing ? "Transcribing…" : "Sending…"}
+      >
         <span />
       </span>
     );

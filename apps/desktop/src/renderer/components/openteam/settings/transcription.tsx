@@ -20,6 +20,7 @@ import {
   setLiveLanguage,
   setLiveSpeed,
   setLiveVoice,
+  liveSettingsChanged,
 } from "../../../lib/live/live-call";
 import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import {
@@ -535,6 +536,7 @@ function LiveCallSettings() {
     try {
       const saved = await api.updateLiveSettings({ provider: next, ...(key ? { geminiApiKey: key } : {}) });
       setSettings(saved);
+      liveSettingsChanged();
       setGeminiKey("");
       setMessage({ text: key ? "Saved the Gemini key." : `Live calls now run on ${next === "gemini" ? "Gemini" : "OpenAI"}.`, failed: false });
     } catch (error) {

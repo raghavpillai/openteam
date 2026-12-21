@@ -48,6 +48,8 @@ export const IDLE_LIVE_CALL: LiveCallState = {
   error: null,
 };
 
+export type LiveCallLevels = { voice: number; mic: number };
+
 export type LiveCallBot = { id: string; name: string; dmChannelId: string; conversationId: string };
 /** A chat message as the call reads it. */
 export type LiveCallMessage = LiveChatMessage & { sequence: string };
@@ -233,6 +235,10 @@ type Call = {
   voice?: string;
   /** The assistant's audio level on the current connection. */
   level?: () => number;
+  /** The caller's microphone level. */
+  micLevel?: () => number;
+  /** When the call connected, for its length in the notes. */
+  startedAt?: number;
   reconnecting?: boolean;
   transferring?: boolean;
   poll?: ReturnType<typeof setInterval>;
@@ -270,8 +276,8 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
   // What was only said on the call (preferences, plans, answers) would be gone when the call ends, so the transcript
   // goes into the chat as notes for the record. It waits for the bot to be idle: a new message would interrupt work the
   // call started, and notes posted late are better than a cancelled task.
-  const recordCall = (session: LiveSession, bot: LiveCallBot) => {
-    const notes = liveCallNotes(session.transcript(), bot.name);
+  const recordCall = (session: LiveSession, bot: LiveCallBot, durationMs?: number) => {
+    const notes = liveCallNotes(session.transcript(), bot.name, { durationMs });
     if (!notes) return;
     void postWhenIdle({
       busy: () => api.busy(bot.dmChannelId),
@@ -300,7 +306,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
           storage?.setItem(ENDED_KEY(current.bot.id), String(Date.now()));
         } catch {}
       });
-      recordCall(current.session, current.bot);
+      recordCall(current.session, current.bot, current.startedAt ? Date.now() - current.startedAt : undefined);
       // session.close() tells the voice first; the connection goes once it has finalized.
       setTimeout(release, 1200);
       current.stream?.getTracks().forEach((track) => (track.enabled = false));
@@ -454,19 +460,23 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
     const alive = () => call?.id === current.id;
     try {
       const [stream, recent, provider, bots] = await Promise.all([
-        platform.openMicrophone(current.abort.signal).catch((error) => {
-          throw new Error(platform.microphoneError?.(error) ?? "Could not start the microphone.");
-        }),
+        platform.openMicrophone(current.abort.signal).then(
+          (opened) => {
+            // Kept the moment it opens: a call that fails or is hung up while the rest loads still lets go of the mic.
+            if (alive()) current.stream = opened;
+            else opened.getTracks().forEach((track) => track.stop());
+            return opened;
+          },
+          (error) => {
+            throw new Error(platform.microphoneError?.(error) ?? "Could not start the microphone.");
+          }
+        ),
         api.history(bot.dmChannelId, 20, current.abort.signal),
         api.provider(current.abort.signal),
         api.bots ? api.bots().catch(() => [] as LiveCallBot[]) : Promise.resolve([] as LiveCallBot[]),
       ]);
-      current.stream = stream;
       current.provider = provider;
-      if (!alive()) {
-        stream.getTracks().forEach((track) => track.stop());
-        return;
-      }
+      if (!alive()) return;
       set({ provider });
       // Only messages that land after the call starts are news to the voice; the rest is in its instructions.
       let seen = recent.reduce((latest, m) => (sequenceAfter(m.sequence, latest) ? m.sequence : latest), "0");
@@ -476,6 +486,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
 
       const mic = meter(stream);
       current.micMeter = mic.context;
+      current.micLevel = mic.level;
       const player = platform.createPlayer?.() ?? new Audio();
       player.autoplay = true;
       current.player = player;
@@ -547,7 +558,8 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't connect.");
       if (!alive()) return;
       if (chimes) chime("up");
-      set({ status: "live", startedAt: Date.now() });
+      current.startedAt = Date.now();
+      set({ status: "live", startedAt: current.startedAt });
 
       current.speakingTimer = setInterval(() => {
         const speaking = session.speaking();
@@ -617,6 +629,14 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
     setMuted,
     setSpeed,
     voiceChanged,
+    /**
+     * How loud each side is right now (RMS, 0 to about 0.3), for a call UI's waveform. Read per frame, not through the
+     * state: it changes far faster than anything else a call shows.
+     */
+    levels: (): LiveCallLevels => ({
+      voice: state.status === "live" ? (call?.level?.() ?? 0) : 0,
+      mic: state.status === "live" && !state.muted ? (call?.micLevel?.() ?? 0) : 0,
+    }),
   };
 }
 

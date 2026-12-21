@@ -48,6 +48,11 @@ export interface LiveProtocol {
   think(text: string, delegationId: string | null): object[];
   /** A delegation that won't reach the agent (a progress question, a goodbye): tell the voice why. */
   skip(text: string, delegationId: string | null): object[];
+  /**
+   * A delegation the caller revised before it went: its request travels with the later one, whose result answers both.
+   * Only voices that wait on each delegation need telling.
+   */
+  merged?(delegationId: string): object[];
   /** The answer to one of the voice's tool calls (search, transfer). */
   answer(id: string, name: string, result: unknown): object[];
   /** An instruction for the rest of the call (the greeting cue). Not every voice takes one mid-session. */
@@ -309,6 +314,17 @@ export function geminiLiveProtocol(): LiveProtocol {
         return [result(delegationId, call.name, withQueued({ status: "not handed off", note: text }))];
       }
       return protocol.think(text, null);
+    },
+    merged(delegationId) {
+      const call = open.get(delegationId);
+      if (!call) return [];
+      open.delete(delegationId);
+      return [
+        result(delegationId, call.name, {
+          status: "merged",
+          note: "The caller revised this before it went, so it travels with your later send_task call as one request. Its result comes back there: don't wait on this one, and don't check on it.",
+        }),
+      ];
     },
     answer: (id, name, value) => [result(id, name, withQueued(typeof value === "object" && value ? (value as Record<string, unknown>) : { result: value }))],
     // No text turns mid-session: the greeting and other cues are in the system instruction.

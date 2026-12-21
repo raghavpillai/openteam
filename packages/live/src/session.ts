@@ -141,7 +141,11 @@ const tidy = (text: string) =>
 
 const CALLER_BYE =
   /\b(bye|goodbye|good night|talk (to you )?(later|soon|tomorrow)|see (you|ya)|hang up|that'?s (all|it) for (now|today)|that'?s all|got(ta| to) go)\b/i;
-const VOICE_BYE = /\b(bye|goodbye|talk (to you )?(soon|later)|take care|have a (good|great|nice)|see you)\b/i;
+/** A farewell, not words that sound like one inside a sentence ("I'll take care of that", "I see you have…"). */
+const VOICE_BYE =
+  /\b(bye|goodbye|talk (to you )?(soon|later)|take care(?! of\b)|have a (good|great|nice|lovely|wonderful) (one|day|night|evening|weekend|morning|afternoon|rest|time|trip))\b|\bsee (you|ya)( (later|soon|then|tomorrow|around|next time))?(?=\s*[.!,]|\s*$)/i;
+/** A caller line that asks for something isn't a goodbye, whatever else is in it ("I gotta go to the dentist, can you…"). */
+const ASKS = /\b(can|could|would|will) you\b|\bplease\b|\?\s*$/i;
 /** A goodbye inside a request ("post 'bye for now' in the chat") isn't one. */
 const REQUEST_VERB = /\b(post|send|tell|message|write|say|type|put|reply)\b/i;
 /** Told to the voice as each delegation comes in, so its goodbye says where a pending result will be. */
@@ -185,10 +189,14 @@ export const isStatusCheck = (text: string) => {
 
 /** The caller asking for nothing to happen yet, and the go-ahead that lifts it. */
 const WAIT =
-  /\b((don'?t|do not) (do|post|send|start|change|touch) (anything|it|that|this) yet|still don'?t|not yet|hold off|thinking out loud|wait until I say)\b/gi;
+  /\b((don'?t|do not) (do|post|send|start|change|touch) (anything|it|that|this) yet|thinking out loud|wait until I say)\b|(^|[.!?,;]\s*)((and|but|so|no|okay|ok|well),? )*(still (don'?t|do not)(?= (do|post|send|start|change|touch)\b|\s*[.!?,;]|\s*$)|not yet\b|((let'?s|please|just) )*hold off\b)/gi;
 const GO = /\b(go ahead|go for it|do it( now)?|now (post|send|do)|you can (post|send|do) it|okay,? (post|send) it|post it now|send it now)\b/gi;
 
-/** "Don't do anything yet, I'm thinking out loud…" handed off as if it were a request: the agent must not act on it. */
+/**
+ * "Don't do anything yet, I'm thinking out loud…" handed off as if it were a request: the agent must not act on it.
+ * Only as the caller's own instruction, at the start of a clause: "email Sam that the build is not yet ready" and "I
+ * still don't have the report" are requests.
+ */
 export const saysWait = (text: string) => {
   const said = tidy(text);
   const lastWait = [...said.matchAll(WAIT)].at(-1)?.index ?? -1;
@@ -210,9 +218,12 @@ export const isRecallQuestion = (text: string) => {
   return RECALL.test(said) && !ACTION.test(said);
 };
 
-/** Asking to be put through to someone: "put me through to", "transfer me to", "let me talk to". */
+/**
+ * Asking to be put through to someone: "put me through to", "transfer me to", "let me talk to". The caller or the call
+ * moves, not work: "pass this to Atlas" is a request for the agent.
+ */
 const TRANSFER =
-  /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this( call)?|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
+  /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this call|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
 
 /** The bot a turn asks to be put through to (one of `bots`, named in the turn), or null. */
 export function transferTarget(text: string, bots: readonly string[]): string | null {
@@ -270,6 +281,8 @@ export class LiveSession {
   private recap = false;
   /** A new session took over: its first words start a new stretch of the voice's speech, wherever the old one stopped. */
   private newVoice = false;
+  /** Results and context that came in while the line was down or not up yet: sent once a session is there to hear them. */
+  private waiting: { text: string; spoken: boolean }[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private playEnd = 0;
   /** When the voice hung up with its end-call tool: the call ends once it's quiet. */
@@ -345,6 +358,7 @@ export class LiveSession {
         this.send(this.protocol.think(`${RECAP_NOTE}\n${this.delivered.slice(-RECAP_RESULTS).map((r) => `- ${r}`).join("\n")}`, null));
       }
       if (cue) this.send(this.protocol.instruct(cue));
+      for (const item of this.waiting.splice(0)) item.spoken ? this.deliver(item.text) : this.note(item.text);
     };
     const onOpen = () => {
       if (!current()) return;
@@ -391,10 +405,15 @@ export class LiveSession {
 
   /** Something the agent did or said (a result, a teammate's reply relayed): the voice tells the caller. */
   deliver(text: string) {
-    if (this.closed) return;
-    // A single outstanding handoff is what this answers; with several, it's general context the voice matches up.
+    if (this.closing) return;
+    if (!this.ready()) {
+      this.waiting.push({ text, spoken: true });
+      return;
+    }
+    // A single outstanding handoff is what this answers; with several, it's general context the voice matches up, and
+    // it settles the oldest, so the one left over still gets its result as its own.
     const delegation = this.awaiting.length === 1 ? this.awaiting[0]! : null;
-    if (delegation) this.awaiting = [];
+    this.awaiting.shift();
     this.delivered.push(text.length > RECAP_CHARS ? `${text.slice(0, RECAP_CHARS)}…` : text);
     this.send(this.protocol.speak(text, delegation));
   }
@@ -412,8 +431,17 @@ export class LiveSession {
 
   /** Context the voice should know without saying anything now (what the caller typed, replies they can read). */
   note(text: string) {
-    if (this.closed) return;
+    if (this.closing) return;
+    if (!this.ready()) {
+      this.waiting.push({ text, spoken: false });
+      return;
+    }
     this.send(this.protocol.think(text, null));
+  }
+
+  /** A session is up to hear what's sent. Between a dropped line and the session that picks the call up, none is. */
+  private ready() {
+    return this.started && !this.closed && this.isOpen();
   }
 
   /**
@@ -557,6 +585,9 @@ export class LiveSession {
   }
 
   private heard(who: Line["who"], delta: string) {
+    // A space that only ends an utterance (Gemini) joins that side's line; after the other side spoke it's no line of
+    // its own, or it would pass for the caller's latest turn.
+    if (!delta.trim() && this.lines.at(-1)?.who !== who) return;
     const now = this.now();
     if (who === "caller") this.lastCallerAt = now;
     else this.lastAssistantAt = now;
@@ -629,7 +660,8 @@ export class LiveSession {
     const last = lines.at(-1);
     const before = lines.at(-2);
     if (!last || !before || last.who === before.who) return false;
-    const bye = (said: string) => CALLER_BYE.test(said) && words(said) <= 14 && !REQUEST_VERB.test(said);
+    const bye = (said: string) =>
+      CALLER_BYE.test(said) && words(said) <= 14 && !REQUEST_VERB.test(said) && !ASKS.test(said);
     // Either order: "…bye" then the voice's goodbye, or "thanks", the voice's goodbye, then just "bye" back.
     const goodbyes =
       last.who === "assistant"
@@ -735,6 +767,12 @@ export class LiveSession {
     if (!batch.length) return Promise.resolve();
     const request = this.request(batch, end);
     const last = this.current(batch.at(-1)!.id);
+    // The batch goes as one request under its latest delegation; a voice waiting on the earlier ones is told so.
+    if (!this.closed && !this.closing)
+      for (const h of batch.slice(0, -1)) {
+        const id = this.current(h.id);
+        if (id) this.send(this.protocol.merged?.(id) ?? []);
+      }
     if (typeof request !== "string") {
       if (!this.closed && !this.closing)
         this.send(

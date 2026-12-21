@@ -207,6 +207,14 @@ public struct Message: Codable, Identifiable, Sendable, Hashable {
       return LiveCallLine(who: String(text[..<colon.lowerBound]), text: String(text[colon.upperBound...]))
     }
   }
+  /// How long the call in these notes ran ("4:58"), when they say.
+  public var liveCallLength: String? {
+    let prefix = "Notes from a live call ("
+    guard isUser, content.hasPrefix(prefix), let close = content.dropFirst(prefix.count).firstIndex(of: ")")
+    else { return nil }
+    let length = String(content[content.index(content.startIndex, offsetBy: prefix.count)..<close])
+    return length.range(of: #"^\d+(:\d{2}){1,2}$"#, options: .regularExpression) == nil ? nil : length
+  }
   public var date: Date? {
     MessageTimestampParser.shared.date(createdAt)
   }

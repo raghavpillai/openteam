@@ -75,8 +75,10 @@ export type LiveFeedItem = { speak: boolean; text: string };
  */
 export class LiveChatFeed {
   private typedTurn = false;
-  /** What has been announced this call, normalized, so the agent relaying a teammate's reply isn't announced twice. */
-  private announced: string[] = [];
+  /** Teammates' replies this call, normalized. */
+  private replies: string[] = [];
+  /** The agent's posts that passed one on, normalized, so a post that only repeats the reply isn't announced again. */
+  private relayed: string[] = [];
 
   /** `fromCall` tells the call's own handoffs apart from what the caller typed. */
   constructor(private readonly fromCall: (m: LiveChatMessage) => boolean) {}
@@ -100,15 +102,19 @@ export class LiveChatFeed {
       };
     // A teammate's reply reaches the agent first; the agent's own post about it is what the caller hears, so the
     // voice never reports something the chat doesn't show yet.
-    if (relay(m).fromAgent)
+    if (relay(m).fromAgent) {
+      const reply = normalized(text);
+      if (reply.length >= 6) this.replies.push(reply);
       return {
         speak: false,
         text: `${update}\n(Your agent will post about this reply; tell the caller when it does.)`,
       };
+    }
+    // Only a teammate's reply posted again: two results that read the same ("Posted." twice) are two results.
     const key = normalized(text);
-    if (key.length >= 6 && this.announced.some((earlier) => earlier.includes(key)))
+    if (key.length >= 6 && this.relayed.some((earlier) => earlier.includes(key)))
       return { speak: false, text: `${update}\n(The caller has already heard this.)` };
-    this.announced.push(key);
+    if (this.replies.some((reply) => key.includes(reply))) this.relayed.push(key);
     return { speak: true, text: update };
   }
 }
@@ -136,6 +142,19 @@ export function parseLiveCallNotes(text: string): { who: string; text: string }[
     .filter((line) => line.text.trim());
 }
 
+/** A call's length as a call record shows it: "4:58", "1:02:07". */
+export function liveCallLength(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  const two = (n: number) => String(n).padStart(2, "0");
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
+}
+
+/** How long the call in these notes ran ("4:58"), when they say. */
+export function liveCallNotesLength(text: string): string | null {
+  if (!isLiveNotes(text)) return null;
+  return /^ \((\d+(?::\d{2}){1,2})\)/.exec(text.slice(LIVE_NOTES_PREFIX.length))?.[1] ?? null;
+}
+
 const FILLER = /^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?\-—–]*)+/i;
 
 /** A short title for a call record: the caller's first real request, as they said it. */
@@ -159,15 +178,17 @@ export function liveCallTitle(lines: { who: string; text: string }[], maxChars =
 export function liveCallNotes(
   lines: LiveTranscriptLine[],
   botName: string,
-  maxChars = 6000
+  options: { maxChars?: number; durationMs?: number } = {}
 ): string | null {
+  const { maxChars = 6000, durationMs } = options;
+  const length = durationMs && durationMs >= 1000 ? ` (${liveCallLength(durationMs)})` : "";
   const spoken = lines.filter((l) => l.text.trim());
   if (!spoken.some((l) => l.who === "caller")) return null;
   let body = spoken
     .map((l) => `${l.who === "caller" ? "Caller" : botName}: ${l.text.replace(/\s+/g, " ").trim()}`)
     .join("\n");
   if (body.length > maxChars) body = `…${body.slice(-maxChars)}`;
-  return `${LIVE_NOTES_PREFIX}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise send no reply: react to this message with 👍 (ReactToMessage) to show you have it, so the chat only gets messages worth reading.\n\n${body}`;
+  return `${LIVE_NOTES_PREFIX}${length}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise send no reply: react to this message with 👍 (ReactToMessage) to show you have it, so the chat only gets messages worth reading.\n\n${body}`;
 }
 
 /**

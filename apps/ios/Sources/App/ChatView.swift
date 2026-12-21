@@ -225,7 +225,7 @@ struct ChatView: View {
           if sideChrome?.holdsAllControls == true { titleBar } else { header }
         }
         MessageRefreshStatus(channelID: channel.id).padding(.horizontal, 20)
-        LiveCallBanner()
+        LiveCallAnchor(botId: store.bot(for: channel)?.id)
       }
     }, bottom: {
       if !showsLoadError {
@@ -350,7 +350,7 @@ struct ChatView: View {
           Label("Renamed to " + message.metadata["event"]["to"].string, systemImage: "pencil")
             .font(.system(size: 12)).foregroundStyle(NativePalette.muted).frame(maxWidth: .infinity)
         } else if let lines = message.liveCallLines {
-          LiveCallRecordRow(lines: lines)
+          LiveCallRecordRow(lines: lines, length: message.liveCallLength)
             .accessibilityIdentifier("live-call-record-" + message.id)
         } else if message.isInterruptedNotice {
           Text(message.content).font(.system(size: 12)).foregroundStyle(NativePalette.muted)
@@ -491,7 +491,7 @@ struct ChatView: View {
     Menu {
       Button("Conversation details", systemImage: "info.circle") { details = true }
       if let bot = store.bot(for: channel), let api = store.api {
-        Button("Call", systemImage: "phone") { LiveCallEngine.shared.start(bot, api: api) }
+        Button("Call", systemImage: "waveform") { LiveCallEngine.shared.start(bot, api: api) }
       }
       if let bot = store.computerBot(for: channel) {
         Button("Computer", systemImage: "display") { computerBot = bot }
@@ -1383,6 +1383,7 @@ struct ThreadPage: View {
             Spacer()
           }.padding(.horizontal, 18).modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
           MessageRefreshStatus(channelID: channel.id).padding(.horizontal, 20)
+          LiveCallAnchor()
         }
       }, bottom: {
         ComposerView(channel: channel, draftKey: draftKey,

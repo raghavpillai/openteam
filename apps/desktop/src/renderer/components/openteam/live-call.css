@@ -1,0 +1,465 @@
+/*
+ * The call's motion. Two springs do most of it: `pop` overshoots a little (things arriving, things pressed), `settle`
+ * barely does (things moving or changing size). Everything here stands still under prefers-reduced-motion.
+ */
+.live-call-dock,
+.live-call-start-slot,
+.composer-call-slot,
+.live-call-badge,
+.live-call-record {
+  --live-pop: linear(
+    0, 0.07539 3.846%, 0.2504 7.692%, 0.462 11.54%, 0.6665 15.38%, 0.8382 19.23%, 0.9658 23.08%, 1.049 26.92%,
+    1.093 30.77%, 1.107 34.62%, 1.1 38.46%, 1.083 42.31%, 1.06 46.15%, 1.038 50%, 1.019 53.85%, 1.005 57.69%,
+    0.9956 61.54%, 0.9905 65.38%, 0.9887 69.23%, 0.9891 73.08%, 0.9909 76.92%, 0.9933 80.77%, 0.9957 84.62%,
+    0.9977 88.46%, 0.9993 92.31%, 1 96.15%, 1
+  );
+  --live-settle: linear(
+    0, 0.04996 3.846%, 0.1662 7.692%, 0.3103 11.54%, 0.4575 15.38%, 0.5931 19.23%, 0.7093 23.08%, 0.8037 26.92%,
+    0.8768 30.77%, 0.9306 34.62%, 0.9683 38.46%, 0.9932 42.31%, 1.008 46.15%, 1.016 50%, 1.02 53.85%, 1.02 57.69%,
+    1.018 61.54%, 1.015 65.38%, 1.012 69.23%, 1.009 73.08%, 1.007 76.92%, 1.005 80.77%, 1.003 84.62%, 1.002 88.46%,
+    1.001 92.31%, 1 96.15%, 1
+  );
+}
+
+/* The dock drops out of the header where the title was, and goes back up when the call is over. */
+.live-call-dock {
+  transition: top 420ms var(--live-settle);
+}
+.live-call-shell {
+  /* The spring is for the drop; coming into focus is quicker and doesn't bounce. */
+  animation:
+    live-call-in 520ms var(--live-pop) both,
+    live-call-clear 220ms ease-out both;
+  transform-origin: 50% 0;
+}
+@keyframes live-call-in {
+  from {
+    transform: translateY(-14px) scale(0.86);
+  }
+}
+@keyframes live-call-clear {
+  from {
+    filter: blur(6px);
+    opacity: 0;
+  }
+}
+.live-call-dock[data-phase="leaving"] .live-call-shell {
+  animation: live-call-out 280ms cubic-bezier(0.4, 0, 0.9, 0.5) both;
+  pointer-events: none;
+}
+@keyframes live-call-out {
+  to {
+    filter: blur(5px);
+    opacity: 0;
+    transform: translateY(-12px) scale(0.9);
+  }
+}
+
+/* The bot's voice lights the dock from underneath, and its face swells a little with each word. */
+.live-call-glow {
+  position: absolute;
+  inset: 18px 34px -5px;
+  border-radius: 30px;
+  filter: blur(18px);
+  opacity: 0;
+  pointer-events: none;
+  will-change: opacity;
+}
+.live-call-face {
+  display: block;
+  will-change: scale;
+}
+
+/* A call that fails gets a short shake, like a wrong passcode. */
+.live-call-dock[data-status="error"] .live-call-card {
+  animation: live-call-shake 420ms cubic-bezier(0.36, 0.07, 0.19, 0.97) 120ms both;
+}
+@keyframes live-call-shake {
+  15% {
+    translate: -5px 0;
+  }
+  32% {
+    translate: 4px 0;
+  }
+  50% {
+    translate: -3px 0;
+  }
+  68% {
+    translate: 2px 0;
+  }
+  85% {
+    translate: -1px 0;
+  }
+}
+.live-call-alert {
+  animation: live-call-fade 260ms ease both;
+}
+
+/* The sound of the call (see LiveWave). Its ends fade, so bars arrive and leave instead of popping. */
+.live-call-wave {
+  display: block;
+  min-width: 0;
+  height: 28px;
+  flex: 1 1 0;
+  color: var(--foreground);
+  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 5px), transparent 100%);
+  transition:
+    flex-grow 420ms var(--live-settle),
+    opacity 200ms ease;
+}
+.live-call-wave[data-muted="true"] {
+  opacity: 0.45;
+}
+/* When the call has something to say in words, the wave makes room for them. */
+.live-call-wave.live-call-wave-away {
+  flex-grow: 0;
+  opacity: 0;
+}
+
+/* The call's length, or what it's doing: a new one fades in while the width eases to fit it. */
+.live-call-label {
+  display: inline-flex;
+  min-width: 0;
+  flex-shrink: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: width 360ms var(--live-settle);
+}
+.live-call-label > span {
+  animation: live-call-fade 280ms ease both;
+}
+@keyframes live-call-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+/* The round buttons: a springy press, and icons that turn into each other. */
+.live-call-control {
+  transition:
+    background-color 180ms ease,
+    color 180ms ease,
+    opacity 200ms ease,
+    scale 420ms var(--live-pop);
+}
+.live-call-control:hover:not(:disabled) {
+  scale: 1.05;
+}
+.live-call-control:active:not(:disabled) {
+  scale: 0.9;
+  transition-duration: 180ms, 180ms, 200ms, 90ms;
+}
+.live-call-control svg {
+  transition:
+    rotate 520ms var(--live-pop),
+    scale 420ms var(--live-pop);
+}
+.live-call-gear[aria-pressed="true"] svg {
+  rotate: 90deg;
+}
+.live-call-hangup svg {
+  rotate: 135deg;
+}
+.live-call-hangup:hover svg {
+  animation: live-call-ring 520ms ease;
+}
+@keyframes live-call-ring {
+  25% {
+    rotate: 123deg;
+  }
+  50% {
+    rotate: 143deg;
+  }
+  75% {
+    rotate: 131deg;
+  }
+}
+.live-call-swap {
+  display: grid;
+  place-items: center;
+}
+.live-call-swap > svg {
+  grid-area: 1 / 1;
+  transition:
+    opacity 160ms ease,
+    rotate 420ms var(--live-pop),
+    scale 420ms var(--live-pop);
+}
+.live-call-swap[data-on="false"] > svg:last-child,
+.live-call-swap[data-on="true"] > svg:first-child {
+  opacity: 0;
+  rotate: -40deg;
+  scale: 0.5;
+}
+/* Once the call is over the controls step back and "Call ended" has the dock to itself. */
+.live-call-controls {
+  transition:
+    opacity 220ms ease,
+    scale 420ms var(--live-settle);
+}
+.live-call-dock[data-status="ended"] .live-call-controls {
+  opacity: 0;
+  scale: 0.88;
+}
+
+/* The captions and the settings open under the controls (see LiveExpander). */
+.live-call-expander {
+  overflow: hidden;
+  transition: height 460ms var(--live-settle);
+}
+.live-call-expander[data-open="false"] {
+  transition: height 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.live-call-expander > div {
+  transition: opacity 200ms ease;
+}
+.live-call-expander[data-open="false"] > div {
+  opacity: 0;
+}
+.live-call-pane {
+  animation: live-call-pane 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes live-call-pane {
+  from {
+    filter: blur(3px);
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+/* Captions and settings scroll under a soft edge instead of a hard cut. */
+.live-call-captions {
+  scrollbar-width: thin;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
+}
+/* A new line rises into place; each word of a line being said fades in as it's heard. */
+.live-call-line[data-new] {
+  animation: live-call-line 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+@keyframes live-call-line {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+.live-call-word {
+  animation: live-call-word 320ms ease-out both;
+}
+@keyframes live-call-word {
+  from {
+    filter: blur(2px);
+    opacity: 0;
+  }
+}
+
+/* The pace slider: a track of stops with the bot's color up to the one picked. */
+.live-call-speed {
+  position: relative;
+  display: flex;
+  height: 28px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+  touch-action: none;
+  border-radius: 14px;
+  background-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  outline: none;
+}
+.live-call-speed:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 40%, transparent);
+}
+.live-call-speed-fill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  display: flex;
+  justify-content: flex-end;
+  border-radius: 14px;
+  pointer-events: none;
+  transition: width 460ms var(--live-pop);
+}
+.live-call-speed-fill > span {
+  margin: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 10px;
+  background-color: #fff;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
+  transition: scale 300ms var(--live-pop);
+}
+.live-call-speed:active .live-call-speed-fill > span {
+  scale: 1.12;
+}
+.live-call-speed > i {
+  position: relative;
+  flex: 1;
+}
+.live-call-speed > i:first-of-type,
+.live-call-speed > i:last-of-type {
+  flex: 0 0 28px;
+}
+.live-call-speed > i::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 2px;
+  background-color: color-mix(in srgb, var(--foreground) 32%, transparent);
+  content: "";
+  translate: -50% -50%;
+  transition: background-color 200ms ease;
+}
+.live-call-speed > i[data-passed="true"]::after {
+  background-color: rgb(255 255 255 / 0.6);
+}
+
+/* Voices come in one after another when the settings open; the one picked gets its check with a pop. */
+.live-call-voice {
+  animation: live-call-line 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    background-color 180ms ease,
+    border-color 180ms ease,
+    color 180ms ease,
+    scale 360ms var(--live-pop);
+}
+.live-call-voice:active {
+  scale: 0.97;
+}
+.live-call-check {
+  animation: live-call-check 420ms var(--live-pop) both;
+}
+@keyframes live-call-check {
+  from {
+    opacity: 0;
+    scale: 0.3;
+  }
+}
+
+/* Four bars for "sound": still on the composer's call button until the pointer is over it, moving during a call. */
+.live-bars {
+  display: inline-flex;
+  height: 12px;
+  align-items: center;
+  gap: 2px;
+}
+.live-bars > i {
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background-color: currentColor;
+  transform-origin: 50% 50%;
+}
+.live-bars > i:nth-child(1) {
+  scale: 1 0.42;
+}
+.live-bars > i:nth-child(2) {
+  scale: 1 1;
+}
+.live-bars > i:nth-child(3) {
+  scale: 1 0.66;
+}
+.live-bars > i:nth-child(4) {
+  scale: 1 0.3;
+}
+.live-bars[data-moving] > i,
+.live-call-start:hover .live-bars > i {
+  animation-name: live-bars;
+  animation-duration: 900ms;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+.live-bars > i:nth-child(1) {
+  animation-delay: -620ms;
+}
+.live-bars > i:nth-child(2) {
+  animation-delay: -180ms;
+}
+.live-bars > i:nth-child(3) {
+  animation-delay: -430ms;
+}
+.live-bars > i:nth-child(4) {
+  animation-delay: -820ms;
+}
+@keyframes live-bars {
+  0%,
+  100% {
+    scale: 1 0.3;
+  }
+  50% {
+    scale: 1 1;
+  }
+}
+.live-bars-small {
+  height: 9px;
+  gap: 1.5px;
+}
+.live-bars-small > i {
+  width: 1.5px;
+}
+
+/* The composer's call button, and the badge on the row of the bot on the call. */
+.live-call-start {
+  transition:
+    scale 420ms var(--live-pop),
+    filter 180ms ease,
+    box-shadow 220ms ease;
+}
+.live-call-start:hover {
+  filter: brightness(1.08);
+  scale: 1.06;
+}
+.live-call-start:active {
+  scale: 0.9;
+  transition-duration: 90ms, 180ms, 220ms;
+}
+.live-call-start-slot {
+  display: contents;
+}
+.live-call-badge {
+  animation: live-call-check 420ms var(--live-pop) both;
+}
+
+/* The call button gives its place in the composer to the send button once there's something to send, or to the call. */
+.composer-call-slot {
+  display: flex;
+  width: 32px;
+  height: 28px;
+  flex-shrink: 0;
+  justify-content: flex-end;
+  transition:
+    width 420ms var(--live-settle),
+    opacity 160ms ease,
+    scale 420ms var(--live-pop);
+}
+.composer-call-slot[data-shown="false"],
+.composer-call-slot:has(.live-call-start-slot[data-hidden]) {
+  width: 0;
+  opacity: 0;
+  pointer-events: none;
+  scale: 0.5;
+}
+.composer-call-slot:empty {
+  display: none;
+}
+
+/* A finished call in the chat opens to what was said. */
+.live-call-record-chevron {
+  transition: rotate 360ms var(--live-pop);
+}
+.live-call-record[data-open="true"] .live-call-record-chevron {
+  rotate: 90deg;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-call-dock,
+  .live-call-dock *,
+  .live-call-start,
+  .live-call-badge,
+  .composer-call-slot,
+  .live-call-record * {
+    animation: none !important;
+    transition: none !important;
+  }
+}

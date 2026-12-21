@@ -31,7 +31,13 @@ final class LiveCallMessageTests: XCTestCase {
         LiveCallLine(who: "Caller", text: "Hey, can you put together a packing list for Chicago next week, and send it here"),
         LiveCallLine(who: "Juniper", text: "I'll put it in the chat."),
       ])
-    XCTAssertEqual(notes.previewText, "Live call")
+    XCTAssertEqual(notes.previewText, "Call")
+    XCTAssertNil(notes.liveCallLength)
+    let timed = message("Notes from a live call (4:58), for the record. Send no reply.\n\nCaller: Post the list here")
+    XCTAssertEqual(timed.liveCallLength, "4:58")
+    XCTAssertEqual(timed.liveCallLines, [LiveCallLine(who: "Caller", text: "Post the list here")])
+    XCTAssertEqual(message("Notes from a live call (1:02:07), for the record.\n\nCaller: Hi").liveCallLength, "1:02:07")
+    XCTAssertNil(message("Notes from a live call (soon), for the record.").liveCallLength)
     XCTAssertEqual(
       LiveCallLine.title(notes.liveCallLines!), "Can you put together a packing list for Chicago next week…")
     XCTAssertEqual(

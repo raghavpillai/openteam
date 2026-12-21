@@ -82,7 +82,7 @@ type Setup = {
 
 /** A session on a fake socket with a hand-driven clock (the loop's timer runs on real time, so tests wait a tick). */
 function setup(
-  options: LiveSessionOptions & { protocol?: LiveProtocol; host?: Partial<LiveHost>; fail?: boolean } = {}
+  options: LiveSessionOptions & { protocol?: LiveProtocol; host?: Partial<LiveHost>; fail?: boolean; unstarted?: boolean } = {}
 ): Setup {
   const socket = new FakeSocket();
   const clock = { now: 0 };
@@ -102,6 +102,8 @@ function setup(
     },
     { botName: "Relay", now: () => clock.now, ...options }
   );
+  // The voice's session is up, as it is by the time a call is live (results that come before it wait for it).
+  if (!options.unstarted) socket.emit({ type: "session.started", session: { id: "live_0" } });
   return {
     socket,
     session,
@@ -151,7 +153,7 @@ describe("LiveSession", () => {
   });
 
   test("a WebRTC data channel (readyState 'open') needs no start; caller audio waits for the session", async () => {
-    const t = setup();
+    const t = setup({ unstarted: true });
     t.socket.readyState = "open";
     t.session.appendAudio("AAAA");
     expect(t.socket.sent).toEqual([]);
@@ -499,6 +501,56 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("after two handoffs were out at once, a later one still gets its result as its own", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Post fig 9."));
+    t.socket.emit(delegation("d1"));
+    t.socket.emit(voice("On it."));
+    t.socket.emit(caller("Post fig 10 too."));
+    t.socket.emit(delegation("d2"));
+    await Bun.sleep(0);
+    t.session.deliver("Agent update: fig 9 posted.");
+    expect(t.socket.sent.at(-1).delegation_id).toBeNull();
+    t.session.deliver("Agent update: fig 10 posted.");
+    expect(t.socket.sent.at(-1).delegation_id).toBe("d2");
+    t.socket.emit(voice("Both are up."));
+    t.socket.emit(caller("Now post fig 11."));
+    t.socket.emit(delegation("d3"));
+    await Bun.sleep(0);
+    t.session.deliver("Agent update: fig 11 posted.");
+    expect(t.socket.sent.at(-1)).toEqual({
+      type: "session.commentary.append",
+      content: "Agent update: fig 11 posted.",
+      delegation_id: "d3",
+    });
+    void t.session.close();
+  });
+
+  test("a result that lands while the line is down is told once the call is back", async () => {
+    const t = setup({ holdMs: 0 });
+    t.socket.emit(caller("Post fig 9."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(0);
+    t.socket.close();
+    t.session.deliver("Agent update: posted in the chat: fig 9");
+    t.session.note("The caller typed in the chat: thanks");
+    const next = new FakeSocket();
+    next.readyState = 0;
+    t.session.reconnect(next, LIVE_RESUMED);
+    t.session.deliver("Agent update: posted in the chat: fig 10");
+    expect(next.sent).toEqual([]);
+    next.open();
+    next.emit({ type: "session.started", session: { id: "s2" } });
+    // After the cue, in order, and not as something the caller already heard.
+    expect(next.sent.map((e) => [e.type, e.content])).toEqual([
+      ["session.instructions.append", LIVE_RESUMED],
+      ["session.commentary.append", "Agent update: posted in the chat: fig 9"],
+      ["session.thinking.append", "The caller typed in the chat: thanks"],
+      ["session.commentary.append", "Agent update: posted in the chat: fig 10"],
+    ]);
+    void t.session.close();
+  });
+
   test("a handoff that can't be posted is told to the caller", async () => {
     const t = setup({ holdMs: 0, fail: true });
     t.socket.emit(caller("Post fig 9."));
@@ -708,6 +760,12 @@ describe("LiveSession", () => {
     // Corrections and limits aren't waiting.
     expect(saysWait("Don't post that, post vanilla 688 instead.")).toBe(false);
     expect(saysWait("Post fig 9 and don't do anything else.")).toBe(false);
+    // Nor are requests that only contain the words.
+    expect(saysWait("I still don't have the report, can you get it from Sam?")).toBe(false);
+    expect(saysWait("Email Sam that the build is not yet ready.")).toBe(false);
+    expect(saysWait("Tell the team to hold off on the release.")).toBe(false);
+    expect(saysWait("No, not yet.")).toBe(true);
+    expect(saysWait("Let's hold off on that for now.")).toBe(true);
   });
 
   test("a status question the transcript split around the voice's answer is one turn, and isn't handed off", async () => {
@@ -810,6 +868,27 @@ describe("LiveSession", () => {
     await t.tick(2000);
     expect(t.ended).toBe(0);
     void t.session.close();
+  });
+
+  test("a request that sounds like leaving, acknowledged with words that sound like a goodbye, doesn't hang up", async () => {
+    const t = setup();
+    t.socket.emit(caller("I gotta go to the dentist at three, can you move my three pm?"));
+    t.socket.emit(voice("Sure, I'll take care of that."));
+    await t.tick(2000);
+    expect(t.ended).toBe(0);
+    void t.session.close();
+    const seen = setup();
+    seen.socket.emit(caller("That's all for the list."));
+    seen.socket.emit(voice("Got it. I see you have six people coming."));
+    await seen.tick(2000);
+    expect(seen.ended).toBe(0);
+    void seen.session.close();
+    // A real one still does.
+    const real = setup();
+    real.socket.emit(caller("Okay, I gotta go."));
+    real.socket.emit(voice("Take care, see you later!"));
+    await real.tick(1300);
+    expect(real.ended).toBe(1);
   });
 
   test("asking for another pace is kept for later calls and held for this one", async () => {
@@ -1075,6 +1154,14 @@ describe("messages", () => {
       text: "Agent update: posted in the chat: WORKER-ACK ROSE-29\n(The caller has already heard this.)",
     });
     expect(feed.next({ sender: "bot", content: "Worker also said ROSE-30 is free." })?.speak).toBe(true);
+  });
+
+  test("two results that read the same are both told", () => {
+    const feed = new LiveChatFeed(() => true);
+    expect(feed.next({ sender: "bot", content: "Posted." })?.speak).toBe(true);
+    expect(feed.next({ sender: "bot", content: "Posted." })).toEqual({ speak: true, text: "Agent update: posted in the chat: Posted." });
+    expect(feed.next({ sender: "bot", content: "Posted fig 9 to the team." })?.speak).toBe(true);
+    expect(feed.next({ sender: "bot", content: "Posted fig 9" })?.speak).toBe(true);
   });
 });
 
@@ -1355,6 +1442,45 @@ describe("Gemini Live duplex", () => {
     void t.session.close();
   });
 
+  test("a request spoken while the voice is already answering is still handed off", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    const [start, delta, stop] = gCaller("t1", "Post fig 9 in the chat.");
+    t.socket.emit(start);
+    t.socket.emit(delta);
+    // The voice starts before the caller's utterance is closed, so the closing space lands after its first words.
+    t.socket.emit({ event_type: "output.transcript.start", transcript_id: "t2", source: "model" });
+    t.socket.emit({ event_type: "output.transcript.delta", transcript_id: "t2", transcription_type: "final", text: "Posting" });
+    t.socket.emit(stop);
+    t.socket.emit({ event_type: "output.transcript.delta", transcript_id: "t2", transcription_type: "final", text: " fig 9 now." });
+    t.socket.emit(gCall("c1", "send_task", { request: "Post fig 9" }));
+    await t.tick(2100);
+    expect(t.delegated.map(withoutCallerWords)).toEqual(["Post fig 9 in the chat."]);
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "Post fig 9 in the chat." },
+      { who: "assistant", text: "Posting fig 9 now." },
+    ]);
+    void t.session.close();
+  });
+
+  test("a send_task the caller revised is answered when the two go as one request", async () => {
+    const t = setup({ protocol: geminiLiveProtocol() });
+    for (const e of gCaller("t1", "Post fig 9 in the chat.")) t.socket.emit(e);
+    t.socket.emit(gCall("c1", "send_task", { request: "Post fig 9" }));
+    for (const e of gCaller("t2", "Actually, make it fig 10.")) t.socket.emit(e);
+    t.socket.emit(gCall("c2", "send_task", { request: "Post fig 10" }));
+    await t.tick(2100);
+    expect(t.delegated).toHaveLength(1);
+    const merged = results(t.socket);
+    expect(merged.map((r) => r.call_id)).toEqual(["c1"]);
+    expect(JSON.parse(merged[0].result).status).toBe("merged");
+    t.session.deliver("Agent update: posted fig 10.");
+    expect(results(t.socket).map((r) => r.call_id)).toEqual(["c1", "c2"]);
+    // Nothing is left open to report as still running.
+    await t.tick(GEMINI_RECEIPT_MS + 100);
+    expect(results(t.socket)).toHaveLength(2);
+    void t.session.close();
+  });
+
   test("a progress question handed off answers at once, without reaching the agent", async () => {
     const t = setup({ protocol: geminiLiveProtocol() });
     for (const e of gCaller("t1", "Is it done yet?")) t.socket.emit(e);
@@ -1438,6 +1564,10 @@ describe("putting a call through", () => {
     expect(transferTarget("Transfer me over to atlas.", bots)).toBe("Atlas");
     expect(transferTarget("Tell Atlas the meeting moved", bots)).toBeNull();
     expect(transferTarget("Put me through to Bob", bots)).toBeNull();
+    // Passing work along is a request for the agent, not a transfer.
+    expect(transferTarget("Pass this to Atlas and ask him to review it.", bots)).toBeNull();
+    expect(transferTarget("Hand this over to Ledger.", bots)).toBeNull();
+    expect(transferTarget("Pass the call to Ledger.", bots)).toBe("Ledger");
   });
 
   test("on gpt-live, a handoff that asks for another bot moves the call instead of reaching the agent", async () => {

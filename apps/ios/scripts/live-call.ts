@@ -5,7 +5,7 @@
  * answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
  *
  * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.preferences(p)`, `.respond(…)`.
- * Engine → native (`webkit.messageHandlers.live`): `ready`, `state`, `request`, `store`, `speed`, `log`.
+ * Engine → native (`webkit.messageHandlers.live`): `ready`, `state`, `levels`, `request`, `store`, `speed`, `log`.
  */
 import type { LiveProvider } from "../../../packages/live/src/protocol";
 import { LIVE_LANGUAGES, LIVE_SPEEDS, liveVoices } from "../../../packages/live/src/config";
@@ -127,7 +127,22 @@ const calls = createLiveCalls(
   }
 );
 
-calls.subscribe(() => post({ type: "state", state: calls.state() }));
+// How loud each side is, for native's waveform: sent on its own while a call is live, since it changes far faster than
+// the state.
+const LEVELS_MS = 60;
+let meter: ReturnType<typeof setInterval> | undefined;
+
+calls.subscribe(() => {
+  const state = calls.state();
+  post({ type: "state", state });
+  const live = state.status === "live";
+  if (live && !meter) meter = setInterval(() => post({ type: "levels", ...calls.levels() }), LEVELS_MS);
+  if (!live && meter) {
+    clearInterval(meter);
+    meter = undefined;
+    post({ type: "levels", voice: 0, mic: 0 });
+  }
+});
 
 (window as any).openteamLive = {
   /** `values`: what native persisted for the engine (see storage). */

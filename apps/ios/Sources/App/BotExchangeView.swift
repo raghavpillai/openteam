@@ -27,7 +27,12 @@ struct BotExchangeView: View {
       try? await Task.sleep(for: .milliseconds(200))
       if !Task.isCancelled { showsLoading = true }
     }.messageModalHost(modals).nativeCanvas().toolbar(.hidden, for: .navigationBar)
-      .chatFloatingBars(top: { header }, bottom: {
+      .chatFloatingBars(top: {
+        VStack(spacing: 0) {
+          header
+          LiveCallAnchor()
+        }
+      }, bottom: {
         Label("Read-only", systemImage: "lock")
           .font(.system(size: 13)).foregroundStyle(NativePalette.chatMuted)
           .padding(.horizontal, 12).frame(height: 38).nativeChatGlass()

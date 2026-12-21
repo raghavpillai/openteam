@@ -1,4 +1,5 @@
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
+import { attachmentUploadBudgetMs } from "@openteam/contracts/media-input";
 import type {
   AssetKind,
   AssetRef,
@@ -9,7 +10,6 @@ import { clientErrorMessage } from "./redaction";
 
 export const DURABLE_SEND_SCHEMA_VERSION = 2;
 export const DURABLE_SEND_ACK_TIMEOUT_MS = 120_000;
-const DURABLE_ATTACHMENT_COMMIT_TIMEOUT_MS = 120_000;
 export const DURABLE_SEND_JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
 const DURABLE_SEND_SCOPE_MAX_LENGTH = 2_048;
 
@@ -89,6 +89,11 @@ export interface DurableSendRecord {
   dispatchStartedAtMs: number | null;
   /** Start of this user-initiated send's bounded automatic retry window. */
   retryStartedAtMs?: number;
+  /**
+   * When the running send began, covering its attachment upload, submission and
+   * automatic retries. Memory only: a restored or offline record has none.
+   */
+  sendStartedAtMs?: number;
   queuedAtMs: number | null;
   acceptedAtMs: number | null;
   acceptedMessage: ChannelMessageView | null;
@@ -132,7 +137,8 @@ interface DurableSendRuntime {
   ackTimeoutMs?: number;
   /** Optional platform retry budget; offline compositions start it only on dispatch. */
   retryTimeoutMs?: number;
-  attachmentCommitTimeoutMs?: number;
+  /** Defaults to the size-scaled upload budget for the record's staged bytes. */
+  attachmentCommitTimeoutMs?: number | ((record: DurableSendRecord) => number);
   onTelemetry?: (event: DurableSendTelemetryEvent) => void;
 }
 
@@ -561,6 +567,17 @@ const parseFailure = (value: unknown): DurableSendFailure | null => {
     : null;
 };
 
+const withoutSendStart = ({
+  sendStartedAtMs: _sendStartedAtMs,
+  ...record
+}: DurableSendRecord): DurableSendRecord => record;
+
+const stagedByteTotal = (record: Pick<DurableSendRecord, "payload">): number =>
+  (record.payload.stagedAttachments ?? []).reduce(
+    (total, { byteSize }) => total + (Number.isFinite(byteSize) ? Math.max(0, byteSize) : 0),
+    0
+  );
+
 const lineageIdFor = (scope: string, nonce: string): string =>
   sha256(`${scope}\u0000${nonce}`).slice(0, 32);
 
@@ -901,7 +918,7 @@ export const createDurableSendController = (
   const journal = (): DurableSendJournal => ({
     schemaVersion: DURABLE_SEND_SCHEMA_VERSION,
     scope,
-    records: orderedRecords().map((record) => ({ ...record })),
+    records: orderedRecords().map(withoutSendStart),
   });
 
   const persist = (): Promise<void> => {
@@ -947,7 +964,7 @@ export const createDurableSendController = (
       return;
     }
     const next = replace({
-      ...current,
+      ...withoutSendStart(current),
       phase: "accepted-awaiting-echo",
       updatedAtMs: now(),
       acceptedAtMs,
@@ -964,7 +981,7 @@ export const createDurableSendController = (
     if (disposed || !current) return;
     const failedAtMs = now();
     const next = replace({
-      ...current,
+      ...withoutSendStart(current),
       phase: "failed",
       updatedAtMs: failedAtMs,
       failedAtMs,
@@ -974,13 +991,19 @@ export const createDurableSendController = (
     await persist().catch(() => persistEventually());
   };
 
-  const queue = async (record: DurableSendRecord, markComposedOffline = false, retrying = false): Promise<void> => {
+  const queue = async (
+    record: DurableSendRecord,
+    markComposedOffline = false,
+    retrying = false,
+    stillSending = false
+  ): Promise<void> => {
     const current = records.get(record.nonce);
     if (disposed || !current || current.phase === "failed" || current.phase === "accepted-awaiting-echo") return;
     // queuedAtMs is specifically the offline-composition marker used by
     // “Sent while offline”, not a generic time spent behind another send.
+    // An automatic retry keeps its send start; going offline ends it.
     const next = replace({
-      ...current,
+      ...(stillSending ? current : withoutSendStart(current)),
       phase: "queued",
       updatedAtMs: now(),
       ...(retrying && runtime.retryTimeoutMs !== undefined && current.retryStartedAtMs === undefined
@@ -1048,6 +1071,13 @@ export const createDurableSendController = (
     return "wait";
   };
 
+  const attachmentCommitTimeout = (record: DurableSendRecord): number => {
+    const configured = runtime.attachmentCommitTimeoutMs;
+    if (typeof configured === "function") return configured(record);
+    if (configured !== undefined) return configured;
+    return attachmentUploadBudgetMs(stagedByteTotal(record));
+  };
+
   const commitAttachments = async (record: DurableSendRecord): Promise<AssetRef[]> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let cancel = () => {};
@@ -1071,7 +1101,7 @@ export const createDurableSendController = (
                   status: 408,
                 })
               ),
-            runtime.attachmentCommitTimeoutMs ?? DURABLE_ATTACHMENT_COMMIT_TIMEOUT_MS
+            attachmentCommitTimeout(record)
           );
         }),
       ]);
@@ -1115,6 +1145,9 @@ export const createDurableSendController = (
         return;
       }
       if (retryExpired(current)) { await finishRetryWindow(current); return; }
+      if (current.sendStartedAtMs === undefined) {
+        current = replace({ ...current, sendStartedAtMs: now() });
+      }
       const staged = current.payload.stagedAttachments ?? [];
       if (staged.length > 0) {
         if (!runtime.commitStagedAttachments) {
@@ -1146,7 +1179,7 @@ export const createDurableSendController = (
           } else {
             // Bot marks an initially-online composition as offline when the
             // first attachment commit is where transport loss is discovered.
-            await queue(current, disposition === "offline", true);
+            await queue(current, disposition === "offline", true, disposition !== "offline");
           }
           return;
         }
@@ -1221,7 +1254,7 @@ export const createDurableSendController = (
           const outcome = await applyResolution(latest, resolution);
           if (outcome !== "not_found" && outcome !== "wait") return;
         }
-        await queue(latest, false, true);
+        await queue(latest, false, true, disposition !== "offline");
       }
     })().finally(() => {
       inFlight.delete(record.nonce);

@@ -1,25 +1,32 @@
 import type { DurableSendRecord } from "@openteam/product-core/durable-delivery";
 
+/** A fast send finishes without ever showing progress. */
+export const SEND_PROGRESS_DELAY_MS = 2_000;
+
 /** A single indicator follows the newest pending message and the oldest active attempt. */
 type SendProgressRecord = Pick<
   DurableSendRecord,
-  "nonce" | "phase" | "createdAtMs" | "dispatchStartedAtMs"
+  "nonce" | "phase" | "createdAtMs" | "sendStartedAtMs"
 >;
 
+/**
+ * The message that shows sending progress, and when its sends began. A send is
+ * running from the start of its attachment upload through automatic retries; a
+ * message waiting offline or behind an earlier send has not started.
+ */
 export function sendProgressOwner(deliveries: readonly SendProgressRecord[]) {
   let owner: SendProgressRecord | null = null;
   let sinceMs = Infinity;
   for (const delivery of deliveries) {
-    if (delivery.phase !== "dispatching" || delivery.dispatchStartedAtMs === null) continue;
-    sinceMs = Math.min(sinceMs, delivery.dispatchStartedAtMs);
+    if (delivery.phase === "failed" || delivery.phase === "accepted-awaiting-echo") continue;
+    if (delivery.sendStartedAtMs === undefined) continue;
+    sinceMs = Math.min(sinceMs, delivery.sendStartedAtMs);
     if (!owner || delivery.createdAtMs >= owner.createdAtMs) owner = delivery;
   }
   return owner ? { nonce: owner.nonce, sinceMs } : null;
 }
 
-/** Reveal retry progress only after two completed failed submissions. */
-export function sendRetryProgressVisible(delivery: Pick<DurableSendRecord, "phase" | "attemptCount"> | null) {
-  if (!delivery || delivery.phase === "failed" || delivery.phase === "accepted-awaiting-echo") return false;
-  const failures = delivery.attemptCount - (delivery.phase === "dispatching" ? 1 : 0);
-  return failures >= 2;
+/** Milliseconds until the bar may appear, measured from when this view first saw the send. */
+export function sendProgressRevealDelay(sinceMs: number, mountedAtMs: number) {
+  return Math.max(0, sinceMs + SEND_PROGRESS_DELAY_MS - mountedAtMs);
 }

@@ -13,6 +13,8 @@ import {
   parseDurableSendJournal,
 } from "../src/durable-delivery";
 import { projectOutgoingMessages } from "../src/outgoing-messages";
+import { formatOfflineDeliveryLabel } from "../src/timestamps";
+import { attachmentUploadBudgetMs } from "@openteam/contracts/media-input";
 import { createReadReceiptController } from "../src/read-receipts";
 import { view } from "./fixtures";
 
@@ -138,6 +140,95 @@ describe("durable send controller", () => {
     }] } });
     await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
     expect(discarded).toEqual(["stage-file-1"]);
+  });
+
+  test("a send keeps its start through attachment upload and retries, but not offline", async () => {
+    const memory = memoryStorage();
+    let clock = 5_000;
+    const commit = deferred<AssetRef[]>();
+    let dispatchFailures = 1;
+    const committed: AssetRef = { assetId: "c".repeat(64), fileName: "slow.png", mimeType: "image/png", byteSize: 4_000_000, kind: "image" };
+    const controller = createDurableSendController("account-send-start", memory.storage, {
+      now: () => clock,
+      createNonce: () => "nonce-send-start",
+      commitStagedAttachments: () => commit.promise,
+      dispatch: async () => {
+        if (dispatchFailures-- > 0) throw Object.assign(new Error("lost"), { status: 503 });
+        return { message: accepted("message-send-start", { metadata: { type: "text", attachments: [committed] } }) };
+      },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "ambiguous",
+    });
+    await controller.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [{
+      stagingId: "stage-slow", fileName: "slow.png", mimeType: "image/png", byteSize: 4_000_000, kind: "image", position: 0,
+    }] } });
+    await waitFor(() => controller.getSnapshot()[0]?.sendStartedAtMs !== undefined);
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "prepared", sendStartedAtMs: 5_000, dispatchStartedAtMs: null });
+    expect(memory.writes.every(({ records }) => records.every((record) => !("sendStartedAtMs" in record)))).toBe(true);
+    clock = 9_000;
+    commit.resolve([committed]);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    expect(controller.getSnapshot()[0]?.sendStartedAtMs).toBe(5_000);
+    await controller.flush();
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(controller.getSnapshot()[0]?.sendStartedAtMs).toBeUndefined();
+    controller.dispose();
+
+    const offline = createDurableSendController("account-send-offline", memoryStorage().storage, {
+      createNonce: () => "nonce-send-offline",
+      dispatch: async () => { throw Object.assign(new Error("offline"), { code: "offline" }); },
+      resolveAcceptance: async () => { throw Object.assign(new Error("offline"), { code: "offline" }); },
+      classifyError: () => "offline",
+    });
+    await offline.enqueue(input);
+    await waitFor(() => offline.getSnapshot()[0]?.phase === "queued");
+    expect(offline.getSnapshot()[0]?.sendStartedAtMs).toBeUndefined();
+    offline.dispose();
+  });
+
+  test("bounds an attachment upload by its size, or by the platform's own budget", async () => {
+    const delays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+      delays.push(ms ?? 0);
+      return realSetTimeout(handler, Math.min(ms ?? 0, 5));
+    }) as typeof setTimeout;
+    const staged = { stagingId: "stage-budget", fileName: "big.mov", mimeType: "video/quicktime", byteSize: 20 * 1024 * 1024, kind: "video" as const, position: 0 };
+    try {
+      const sized = createDurableSendController("account-budget", memoryStorage().storage, {
+        createNonce: () => "nonce-budget",
+        commitStagedAttachments: () => new Promise<AssetRef[]>(() => {}),
+        dispatch: async () => { throw new Error("unreachable"); },
+        resolveAcceptance: async () => ({ status: "not_found" }),
+        classifyError: () => "ambiguous",
+      });
+      await sized.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [staged] } });
+      await waitFor(() => sized.getSnapshot()[0]?.phase === "queued");
+      expect(delays).toContain(attachmentUploadBudgetMs(staged.byteSize));
+      sized.dispose();
+
+      const seen: string[] = [];
+      const custom = createDurableSendController("account-budget-custom", memoryStorage().storage, {
+        createNonce: () => "nonce-budget-custom",
+        attachmentCommitTimeoutMs: (record) => { seen.push(record.nonce); return 1; },
+        commitStagedAttachments: () => new Promise<AssetRef[]>(() => {}),
+        dispatch: async () => { throw new Error("unreachable"); },
+        resolveAcceptance: async () => ({ status: "not_found" }),
+        classifyError: () => "ambiguous",
+      });
+      await custom.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [staged] } });
+      await waitFor(() => custom.getSnapshot()[0]?.phase === "queued");
+      expect(seen).toEqual(["nonce-budget-custom"]);
+      expect(custom.getSnapshot()[0]?.failure).toBeNull();
+      custom.dispose();
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+    }
+  });
+
+  test("labels a message written offline with when it was written", () => {
+    const label = formatOfflineDeliveryLabel(Date.UTC(2026, 11, 21, 12, 0), "en-US");
+    expect(label).toStartWith("Sent while offline · Dec 21");
   });
 
   test("shares durable transport classification and delivery-status mapping", () => {

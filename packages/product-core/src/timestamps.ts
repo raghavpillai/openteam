@@ -25,6 +25,25 @@ export const formatRosterTimestamp = (
   return date.toLocaleDateString([], { month: "numeric", day: "numeric" });
 };
 
+/** "Sent while offline · Dec 21, 3:42 PM" under a message written without a connection. */
+export const formatOfflineDeliveryLabel = (
+  timestampMs: number,
+  locale?: Intl.LocalesArgument
+): string => {
+  let time: string;
+  try {
+    time = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(new Date(timestampMs));
+  } catch {
+    time = new Date(timestampMs).toISOString();
+  }
+  return `Sent while offline · ${time}`;
+};
+
 export const shouldShowIdleGapTimestamp = (
   previousCreatedAt: string | undefined,
   createdAt: string,

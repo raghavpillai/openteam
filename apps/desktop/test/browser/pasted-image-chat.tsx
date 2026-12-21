@@ -139,7 +139,7 @@ const fixture = {
     Object.assign(api, {
       pluginComposer: async () => ({ items: [] }),
       messageDeliveryStatus: async () => ({ status: "not_found" }),
-      uploadAsset: async (blob: Blob, fileName: string, mimeType: string): Promise<AssetRef> => {
+      uploadAssetWithProgress: async (blob: Blob, fileName: string, mimeType: string): Promise<AssetRef> => {
         state.uploads++;
         const assetId = await sha256(blob);
         if (!expectedHashes.includes(assetId))

@@ -1,4 +1,5 @@
 import AVFoundation
+import AVKit
 import Observation
 import SwiftUI
 import UIKit
@@ -6,8 +7,9 @@ import WebKit
 
 /// Live calls on iOS: a full-duplex voice call with a Bot. The call itself (WebRTC to the voice, the echo-cancelled
 /// microphone, handoffs to the Bot's agent and its results) is the desktop's call engine, bundled as
-/// `LiveCall.html` and run in a hidden web view, so both apps make the same call. Native code draws the call (a card
-/// floating over the chat) and owns everything private: the owner token never enters WebKit, and the engine reaches only the few endpoints a call uses.
+/// `LiveCall.html` and run in a hidden web view, so both apps make the same call. Native code draws the call (a glass
+/// bar on the chat's composer) and owns everything private: the owner token never enters WebKit, and the engine
+/// reaches only the few endpoints a call uses.
 @MainActor @Observable final class LiveCallEngine: NSObject {
   struct Line: Decodable, Equatable, Hashable {
     let who: String
@@ -57,22 +59,21 @@ import WebKit
   private(set) var endedLength: String?
   private(set) var options = Options()
   private(set) var bot: Bot?
-  /// The caller folded the card down to its top row (no captions or settings) in the call's own chat.
-  var collapsed = false
-  /// Anywhere else the card stays folded, out of the way, unless the caller opens it there.
-  private var peeking = false
-  /// The card shows the call's settings in place of its captions.
-  var showsSettings = false
-  /// Where the open chat wants the card (see `LiveCallAnchor`), in screen coordinates; nil with no chat open.
+  /// How much of itself the call's glass shows: the bar alone, the bar under its captions, or under its settings.
+  enum Size {
+    case bar, open, settings
+  }
+  /// What the caller last asked for. It applies in the call's own chat; everywhere else the glass is the bar.
+  var size = Size.bar
+  /// The line the open chat keeps the bar on (see `LiveCallAnchor`), in screen coordinates; nil with no chat open.
   private(set) var anchor: CGRect?
   @ObservationIgnored private var anchorOwner: UUID?
   /// The Bot whose chat is open, if one is.
   private var anchorBot: String?
-  private var atHome: Bool { anchorBot != nil && anchorBot == state.botId }
-  var folded: Bool {
-    get { atHome ? collapsed : !peeking }
-    set { if atHome { collapsed = newValue } else { peeking = !newValue } }
-  }
+  /// The chat on screen is the call's own (or, for the moment it says so, that of the call that just ended).
+  var atHome: Bool { anchorBot != nil && anchorBot == (state.botId ?? ended?.botId) }
+  /// The bar's height as laid out (it grows with Dynamic Type). Chats keep this much room above their composer.
+  var barHeight: CGFloat = 56
   /// How loud each side is right now (RMS, 0 to about 0.3). Not observed: the waveform reads it every frame.
   struct Levels {
     var voice = 0.0
@@ -85,8 +86,8 @@ import WebKit
     sound.step(to: date, levels: levels, status: state.status, muted: state.muted)
     return sound
   }
-  /// A call is up, has just ended, or failed to start: the card is on screen.
-  var showsCard: Bool { state.active || state.status == "error" || ended != nil }
+  /// A call is up, has just ended, or failed to start: the bar is on screen.
+  var showsBar: Bool { state.active || state.status == "error" || ended != nil }
   /// The web view the engine runs in, made at the first call; `LiveCallHost` keeps it in the window so its audio and
   /// timers run.
   private(set) var webView: WKWebView?
@@ -94,9 +95,9 @@ import WebKit
   @ObservationIgnored private var ready = false
   @ObservationIgnored private var queued: [String] = []
 
-  private static let voiceKey = "live.voice."
-  private static let speedKey = "live.speed"
-  private static let languageKey = "live.language"
+  static let voiceKey = "live.voice."
+  static let speedKey = "live.speed"
+  static let languageKey = "live.language"
   private static let engineKey = "live.engine"
 
   private func prepare() {
@@ -129,15 +130,14 @@ import WebKit
 
   func start(_ bot: Bot, api: API) {
     guard !state.active || state.botId != bot.id else {
-      folded = false
+      size = .open
       return
     }
     self.api = api
     self.bot = bot
     ended = nil
-    collapsed = false
-    peeking = false
-    showsSettings = false
+    size = .bar
+    spoken = Self.language ?? ""
     prepare()
     state = State(status: "connecting", botId: bot.id, botName: bot.name)
     Task {
@@ -164,10 +164,27 @@ import WebKit
     state = State()
   }
 
-  /// A chat's anchor moved, or went away (nil). The newest chat on screen owns the card's place.
+  /// The same call again, after one that failed.
+  func retry() {
+    guard state.status == "error", let bot, let api else { return dismissError() }
+    dismissError()
+    start(bot, api: api)
+  }
+
+  /// The language this call began in ("" for automatic): the one it keeps, whatever is picked during it.
+  private(set) var spoken = ""
+
+  /// The window the bar is drawn in.
+  static var window: CGRect? {
+    UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+      .first(where: \.isKeyWindow)?.bounds
+  }
+
+  /// A chat's anchor moved, or went away (nil). The newest chat on screen owns the bar's place.
   func place(_ owner: UUID, _ frame: CGRect?, botId: String? = nil) {
-    if let frame {
-      if anchorOwner != owner { peeking = false }
+    // A chat sliding on or off the screen has no say: the bar would ride out with it.
+    let window = Self.window
+    if let frame, window.map({ frame.minX >= $0.minX - 1 && frame.maxX <= $0.maxX + 1 }) ?? true {
       anchorOwner = owner
       if anchor != frame { anchor = frame }
       if anchorBot != botId { anchorBot = botId }
@@ -175,8 +192,9 @@ import WebKit
       anchorOwner = nil
       anchor = nil
       anchorBot = nil
-      peeking = false
     }
+    // Captions and settings belong to the call's own chat: leaving it folds them.
+    if !atHome, size != .bar { size = .bar }
   }
 
   func setMuted(_ muted: Bool) { call("mute", muted) }
@@ -251,7 +269,7 @@ import WebKit
         levels = Levels()
         sound.reset()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        // Like a phone call: the card says the call ended, then leaves. (One that never got through just leaves.)
+        // Like a phone call: the bar says the call ended, then leaves. (One that never got through just leaves.)
         guard let startedAt = previous.startedAt else { return }
         ended = previous
         endedLength = clockLength(Date().timeIntervalSince1970 - startedAt / 1000)
@@ -380,11 +398,26 @@ private struct LiveCallHost: UIViewRepresentable {
   }
 }
 
-/// At the app's root: hosts the call engine and floats the call's card over whatever is open.
+/// At the app's root: hosts the call engine and floats the call's bar over whatever is open.
 struct LiveCallPresenter: ViewModifier {
   @Bindable var engine = LiveCallEngine.shared
-  /// The root's place on screen; the card is placed from a chat's anchor, which is in screen coordinates.
+  @Environment(\.accessibilityReduceMotion) private var still
+  /// The root's place on screen; the bar is placed from a chat's anchor, which is in screen coordinates.
   @State private var root = CGRect.zero
+  /// Where the keyboard's top edge is, with it up.
+  @State private var keyboard = CGFloat.infinity
+  /// The bar is in the tree: from the moment a call has one until it has finished leaving.
+  @State private var mounted = false
+  /// Where the bar was when its call ended, so it leaves in the form it had.
+  @State private var wasHome = false
+
+  /// The bottom of the screen that is safe to draw on, for when no chat is open.
+  private var floor: CGFloat {
+    let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+      .first(where: \.isKeyWindow)
+    return window.map { $0.bounds.maxY - max($0.safeAreaInsets.bottom, 12) } ?? root.maxY
+  }
+
   func body(content: Content) -> some View {
     content
       .background {
@@ -392,81 +425,227 @@ struct LiveCallPresenter: ViewModifier {
           .accessibilityHidden(true)
       }
       .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { root = $0 }
-      // Only the card itself, so nothing else here can take a touch meant for the app under it.
+      // Only the bar itself, so nothing else here can take a touch meant for the app under it.
       .overlay(alignment: .topLeading) {
         ZStack(alignment: .topLeading) {
-          if engine.showsCard {
-            // Under the open chat's header; with no chat open, under the navigation bar.
-            let column = engine.anchor
-              ?? CGRect(x: root.minX, y: root.minY + LiveCallCard.barHeight, width: root.width, height: 0)
-            let width = max(0, min(column.width - 2 * LiveCallCard.margin, LiveCallCard.maxWidth))
-            LiveCallCard()
-              .frame(width: width)
-              .offset(x: column.midX - root.minX - width / 2, y: column.minY - root.minY + LiveCallCard.gap)
-              .transition(.modifier(active: LiveCallDrop(away: true), identity: LiveCallDrop(away: false)))
+          if mounted {
+            // On the open chat's composer; with no chat open, above the bottom edge.
+            let home = engine.anchor
+            let column = home ?? CGRect(x: root.minX, y: floor, width: root.width, height: 0)
+            let line = min(column.minY - (home == nil ? 2 * LiveCallBar.gap : LiveCallBar.gap), keyboard - 2 * LiveCallBar.gap)
+            let width = max(0, min(column.width - 2 * LiveCallBar.margin, LiveCallBar.maxWidth))
+            if engine.atHome, engine.size == .settings {
+              // Settings are a moment's task: a touch anywhere else puts them away.
+              Color.clear.contentShape(Rectangle()).frame(width: root.width, height: root.height)
+                .onTapGesture { engine.size = .bar }.accessibilityHidden(true)
+            }
+            let atHome = engine.atHome || !engine.showsBar && wasHome
+            LiveCallBar(away: !atHome, present: engine.showsBar)
+              .fixedSize(horizontal: !atHome, vertical: false)
+              .frame(width: atHome ? width : nil).frame(maxWidth: width)
+              .frame(width: column.width, height: max(0, line - root.minY), alignment: .bottom)
+              .offset(x: column.minX - root.minX)
+              .allowsHitTesting(engine.showsBar)
           }
         }
-        .animation(.spring(duration: 0.46, bounce: 0.3), value: engine.showsCard)
+        .animation(still ? .liveStill : .liveSettle, value: engine.anchor)
+        .animation(still ? .liveStill : .liveSettle, value: engine.atHome)
+      }
+      .onChange(of: engine.showsBar, initial: true) { _, shows in
+        if shows {
+          mounted = true
+        } else {
+          // It draws its own leaving; then it's gone.
+          Task {
+            try? await Task.sleep(for: .milliseconds(640))
+            if !engine.showsBar { mounted = false }
+          }
+        }
+      }
+      .onChange(of: engine.atHome) { _, home in if engine.showsBar { wasHome = home } }
+      .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+        keyboard = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.minY ?? .infinity
+        // Typing: the chat needs the room.
+        if engine.size != .bar { engine.size = .bar }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+        keyboard = .infinity
       }
   }
 }
 
-/// Where the call's card goes in a chat: just under its header, centered on the chat's column. During a call it keeps
-/// room for the folded card, so the card never hides a short chat's messages for good; the captions open over the chat.
+/// Where the call's bar sits in a chat: on top of its composer, as wide as the composer. During a call it keeps room
+/// for the bar, so the bar never covers the newest message; the captions and settings open upward, over the chat.
 struct LiveCallAnchor: View {
-  /// The Bot this chat is with, when it's a Bot's own chat: the card opens its captions there.
+  /// The Bot this chat is with, when it's a Bot's own chat: the bar opens its captions there.
   var botId: String?
   @Bindable var engine = LiveCallEngine.shared
+  @Environment(\.accessibilityReduceMotion) private var still
   @State private var id = UUID()
+  /// How the room opens and closes; the bar rises and sinks on the same curve.
+  static let rise = Animation.spring(duration: 0.5, bounce: 0)
   var body: some View {
-    Color.clear.frame(height: engine.showsCard ? LiveCallCard.foldedHeight + 2 * LiveCallCard.gap : 0)
-      .frame(maxWidth: .infinity)
-      // The chat makes room as the card arrives, and takes it back as it goes.
-      .animation(.liveSettle, value: engine.showsCard)
-      // Only where the card hangs from: the room below it is changing size while it animates.
+    // The chat makes room as the bar arrives, and takes it back as it goes.
+    LiveCallRoom(animatableData: engine.showsBar ? engine.barHeight + 2 * LiveCallBar.gap : 0)
+      .animation(still ? .liveStill : Self.rise, value: engine.showsBar)
+      // Only the line the bar stands on: the room above it is changing size while it animates.
       .onGeometryChange(for: CGRect.self) {
         let frame = $0.frame(in: .global)
-        return CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: 0)
+        return CGRect(x: frame.minX, y: frame.maxY, width: frame.width, height: 0)
       } action: { engine.place(id, $0, botId: botId) }
       .onChange(of: botId) { _, botId in if let anchor = engine.anchor { engine.place(id, anchor, botId: botId) } }
       .onDisappear { engine.place(id, nil) }
-      .accessibilityHidden(true)
+      .allowsHitTesting(false).accessibilityHidden(true)
   }
 }
 
-// MARK: - The call card
+/// The room a chat keeps for the bar. Its height is laid out anew on every frame of its animation, so the messages
+/// above glide to make way; a height that only looked animated would move them in one step.
+private struct LiveCallRoom: View, Animatable {
+  /// Its height.
+  var animatableData: CGFloat
+  var body: some View { Color.clear.frame(height: max(0, animatableData)).frame(maxWidth: .infinity) }
+}
+
+// MARK: - The call bar
 
 private func clock(_ seconds: Double) -> String {
   let seconds = max(0, Int(seconds))
   return String(format: "%d:%02d", seconds / 60, seconds % 60)
 }
 
-/// The call's motion: `pop` overshoots a little (things arriving, things pressed), `settle` barely does (things moving
-/// or changing size).
+/// The call's motion. `settle` is for the glass changing size or place (almost no overshoot); `pop` for small things
+/// arriving or pressed; `still` is what both become with Reduce Motion on.
 private extension Animation {
-  static let livePop = Animation.spring(duration: 0.42, bounce: 0.34)
-  static let liveSettle = Animation.spring(duration: 0.4, bounce: 0.14)
+  static let liveSettle = Animation.spring(duration: 0.46, bounce: 0.14)
+  static let livePop = Animation.spring(duration: 0.36, bounce: 0.3)
+  static let liveStill = Animation.easeOut(duration: 0.2)
 }
 
-/// The call, floating over the chat it's about (the chat stays usable under it): who's talking as a waveform, the
-/// call's settings, mute and hang-up, and under them what's being said. The handle folds it down to the top row.
-struct LiveCallCard: View {
-  static let margin: CGFloat = 12
-  static let maxWidth: CGFloat = 430
-  static let barHeight: CGFloat = 52
-  static let gap: CGFloat = 4
-  private static let rowHeight: CGFloat = 68
-  private static let handleHeight: CGFloat = 16
-  static let foldedHeight = rowHeight + handleHeight
+private extension Color {
+  /// The call's second voice: state, the caller's words, quiet glyphs.
+  static let liveQuiet = NativePalette.text.opacity(0.6)
+  /// Hang up, and nothing else.
+  static let liveEnd = Color(uiColor: .systemRed)
+}
 
-  @Bindable var engine = LiveCallEngine.shared
+/// The call's glass. One small view, so the iOS 26 Liquid Glass effect can take its place here and nowhere else.
+/// Thin and clear, tinted enough to keep its text readable over a white bubble at night or a black one by day; solid
+/// with Reduce Transparency on.
+struct LiveCallGlass<Outline: InsettableShape>: View {
+  let shape: Outline
   @Environment(\.colorScheme) private var scheme
-  /// How far a finger has pulled the card; it gives a little before it folds or opens.
+  @Environment(\.accessibilityReduceTransparency) private var solid
+  var body: some View {
+    let dark = scheme == .dark
+    ZStack {
+      // The shadow is drawn around the glass, never through it.
+      shape.fill(.black).shadow(color: .black.opacity(dark ? 0.42 : 0.14), radius: 14, y: 6)
+        .mask {
+          Rectangle().padding(-60).overlay { shape.blendMode(.destinationOut) }.compositingGroup()
+        }
+      if solid {
+        shape.fill(dark ? Color(white: 0.13) : Color.white)
+      } else {
+        shape.fill(.thinMaterial)
+        shape.fill(dark ? Color(white: 0.08).opacity(0.5) : Color.white.opacity(0.5))
+      }
+      // A soft light along the top edge, then the hairline.
+      shape.strokeBorder(
+        LinearGradient(
+          colors: dark
+            ? [.white.opacity(0.3), .white.opacity(0.09), .white.opacity(0.13)]
+            : [.white, .black.opacity(0.1), .black.opacity(0.14)],
+          startPoint: .top, endPoint: .bottom),
+        lineWidth: dark ? 0.5 : 0.66)
+    }
+  }
+}
+
+/// The glass's outline. Arriving and leaving it is a pill at the middle of its own bottom edge that widens into the
+/// whole shape (`presence` 0…1), so the bar is one object from the first frame to the last.
+struct LiveCallShell: InsettableShape {
+  var radius: CGFloat
+  var presence: CGFloat = 1
+  var inset: CGFloat = 0
+  var animatableData: CGFloat {
+    get { presence }
+    set { presence = newValue }
+  }
+  func path(in rect: CGRect) -> Path {
+    let rect = rect.insetBy(dx: inset, dy: inset)
+    let small = min(rect.width, rect.height)
+    let width = small + (rect.width - small) * min(1, max(0, presence))
+    let frame = CGRect(x: rect.midX - width / 2, y: rect.minY, width: width, height: rect.height)
+    return Path(
+      roundedRect: frame, cornerRadius: max(0, min(radius - inset, frame.height / 2)), style: .continuous)
+  }
+  func inset(by amount: CGFloat) -> LiveCallShell {
+    var shell = self
+    shell.inset += amount
+    return shell
+  }
+}
+
+/// The glass around the bar's contents, and the bar's way in and out. In, it is a pill on the composer that rises
+/// as the chat makes room and widens into the bar, and then what's on it comes into focus; out is the same, backwards.
+private struct LiveCallPassage: ViewModifier {
+  /// All of it is on screen (not arriving, not leaving).
+  let here: Bool
+  let radius: CGFloat
+  /// How far below its place it starts and ends: on the composer.
+  let rise: CGFloat
+  @Environment(\.accessibilityReduceMotion) private var still
+  func body(content: Content) -> some View {
+    let shell = LiveCallShell(radius: radius, presence: here || still ? 1 : 0)
+    let inside: Animation = still ? .liveStill : here ? .easeOut(duration: 0.26).delay(0.24) : .easeOut(duration: 0.14)
+    let glass: Animation = still ? .liveStill : here ? .easeOut(duration: 0.12) : .easeIn(duration: 0.16).delay(0.26)
+    let widen: Animation = still ? .liveStill : .spring(duration: 0.62, bounce: 0.14)
+    let lift: Animation = still ? .liveStill : LiveCallAnchor.rise
+    content
+      .animation(inside) { $0.opacity(here ? 1 : 0).blur(radius: here || still ? 0 : 6) }
+      .clipShape(shell)
+      .background { LiveCallGlass(shape: shell).animation(glass) { $0.opacity(here ? 1 : 0) } }
+      .contentShape(shell)
+      // It rises exactly as the chat makes room for it, so it is never over a message on the way.
+      .animation(lift) { $0.offset(y: here || still ? 0 : rise) }
+      .animation(widen, value: here)
+  }
+}
+
+/// The call: one piece of glass on the chat's composer, in three sizes. The bar is who you're talking to over a quiet
+/// line of state (the timer, "Muted", what just landed), with mute, captions and hang-up. Open, the glass grows upward
+/// with the call's captions and the work it handed off; from there it shows the call's settings. The chat stays usable
+/// behind and around it.
+struct LiveCallBar: View {
+  /// The composer's own side margin, so the two line up.
+  static let margin: CGFloat = 24
+  static let maxWidth: CGFloat = 430
+  static let gap: CGFloat = 4
+  private static let radius: CGFloat = 28
+  private static let rowHeight: CGFloat = 56
+
+  /// Somewhere other than the call's own chat: the small form, which leads back to it.
+  var away = false
+  /// The call still has its bar. Once it doesn't, the bar draws its own way out.
+  var present = true
+  @Bindable var engine = LiveCallEngine.shared
+  @Environment(AppStore.self) private var store: AppStore?
+  @Environment(\.accessibilityReduceMotion) private var still
+  /// The bar has come in; it starts as a pill on the composer and widens into itself.
+  @State private var arrived = false
+  /// The call as last shown, which is what leaves.
+  @State private var held: LiveCallEngine.State?
+  /// How far a finger has pulled the glass; it gives a little before it opens or folds.
   @GestureState private var pull: CGFloat = 0
   @State private var shakes = 0.0
+  /// The work whose result just landed: the second line says so for a moment.
+  @State private var landed: LiveCallEngine.Work?
+  @State private var bounces = 0
 
   /// The call on screen: the one running, or the one that just ended, for a moment.
   private var shown: LiveCallEngine.State {
+    if !present, let held { return held }
     guard engine.state.status == "idle", var ended = engine.ended else { return engine.state }
     ended.status = "ended"
     ended.speaking = false
@@ -474,241 +653,383 @@ struct LiveCallCard: View {
     return ended
   }
 
+  /// What the second line is saying.
+  private enum Line: Hashable {
+    case timer, muted
+    case landed(String)
+    case text(String)
+  }
+
+  private func line(_ state: LiveCallEngine.State) -> Line {
+    switch state.status {
+    case "error": return .text(Self.sentence(state.error ?? "The call ended."))
+    case "ended": return .text("Call ended" + (engine.endedLength.map { " · " + $0 } ?? ""))
+    case "connecting": return .text("Connecting…")
+    case "reconnecting": return .text("Reconnecting…")
+    default:
+      // The call saying what it's doing (changing voice, moving to another Bot).
+      if let note = state.note { return .text(note) }
+      if let landed { return .landed(landed.title) }
+      return state.muted ? .muted : .timer
+    }
+  }
+
+  /// An error's first sentence: the buttons beside it say the rest.
+  private static func sentence(_ text: String) -> String {
+    guard let end = text.range(of: ". ") else { return text }
+    return String(text[..<end.upperBound]).trimmingCharacters(in: .whitespaces)
+  }
+
   var body: some View {
     let state = shown
     let color = Color(hex: engine.bot?.color ?? "FD6A3A")
     let name = state.botName ?? engine.bot?.name ?? "Bot"
-    // Captions once something's been said; until then the card is just its top row.
-    let unfolds = state.active && (engine.showsSettings || !state.transcript.isEmpty)
-    let open = unfolds && !engine.folded
-    let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
+    let size: LiveCallEngine.Size = !away && (state.status == "live" || state.status == "reconnecting") ? engine.size : .bar
+    // Here: all of it. Not yet, or no longer: a pill at the middle of its own bottom edge.
+    let here = arrived && present
+    let settle: Animation = still ? .liveStill : .liveSettle
+    let landings = state.work.filter { $0.landedAt != nil }.map(\.id)
+    // Laid out upside down and drawn the right way up: a stack's children are placed from its first edge, and this
+    // way that edge is the bottom, the one that stands still. The bar keeps its place and the glass grows above it,
+    // with what it shows already where it will be.
     VStack(spacing: 0) {
-      HStack(spacing: 10) {
-        LiveCallFace(engine: engine, color: color)
-        activity(state, color: color).frame(maxWidth: .infinity, alignment: .leading)
-        controls(state)
+      row(state, size: size, name: name, color: color)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { engine.barHeight = $0 }
+        .scaleEffect(x: 1, y: -1)
+      if size != .bar {
+        upper(state, size: size, name: name, color: color)
+          .scaleEffect(x: 1, y: -1)
+          .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
       }
-      .padding(.leading, 16).padding(.trailing, 12).frame(height: Self.rowHeight)
-      if open {
-        VStack(spacing: 0) {
-          hairline.frame(height: 0.5)
-          ZStack(alignment: .top) {
-            if engine.showsSettings {
-              LiveCallOptions(engine: engine).transition(.blurReplace)
-            } else {
-              LiveCallCaptions(
-                lines: state.transcript.map { LiveCaption(caller: $0.who == "caller", text: $0.text) },
-                botName: name, live: true
-              ).accessibilityIdentifier("live-transcript").transition(.blurReplace)
-            }
-          }
-        }
-        .transition(.opacity.combined(with: .offset(y: -8)))
-      }
-      if unfolds { handle.transition(.opacity) }
     }
-    .background(shape.fill(scheme == .dark ? Color(white: 0.13) : Color.white))
-    .clipShape(shape)
-    .overlay(shape.strokeBorder(hairline, lineWidth: 0.5))
-    .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.13), radius: 20, y: 8)
-    // The bot's voice lights the card from underneath.
-    .background { LiveCallGlow(engine: engine, color: color) }
-    .contentShape(shape)
-    .offset(y: pull == 0 ? 0 : max(-10, min(14, pull / 5)))
+    .frame(maxWidth: away ? nil : .infinity)
+    .scaleEffect(x: 1, y: -1)
+    .modifier(LiveCallPassage(here: here, radius: Self.radius, rise: engine.barHeight + 2 * Self.gap))
+    .offset(y: pull == 0 ? 0 : max(-8, min(8, pull / 6)))
+    .onAppear { arrived = true }
+    .onChange(of: engine.showsBar ? shown : nil, initial: true) { _, state in if let state { held = state } }
     .modifier(LiveCallShake(animatableData: shakes))
-    // Pull it up to fold it away, down to bring the captions back.
+    // Pull it up for the captions, down to fold it.
     .gesture(
       DragGesture(minimumDistance: 10)
         .updating($pull) { drag, pull, _ in pull = drag.translation.height }
         .onEnded { drag in
           let far = drag.predictedEndTranslation.height
-          guard unfolds, abs(far) > 28, abs(drag.translation.height) > abs(drag.translation.width) else { return }
-          engine.folded = far < 0
+          guard !away, state.status == "live", abs(far) > 28,
+            abs(drag.translation.height) > abs(drag.translation.width)
+          else { return }
+          engine.size = far < 0 ? (size == .bar ? .open : size) : .bar
         }
     )
-    .animation(.liveSettle, value: open)
-    .animation(.liveSettle, value: unfolds)
-    .animation(.liveSettle, value: engine.showsSettings)
-    .animation(.liveSettle, value: state.status)
-    .animation(.liveSettle, value: state.note)
-    .animation(.spring(duration: 0.3, bounce: 0.3), value: pull)
+    .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+    .animation(settle, value: size)
+    .animation(settle, value: away)
+    .animation(settle, value: state.status)
+    .animation(settle, value: state.work.count)
+    .animation(still ? .liveStill : .spring(duration: 0.3, bounce: 0.3), value: pull)
     .onChange(of: state.status) { _, status in
-      if status == "error" { withAnimation(.linear(duration: 0.45)) { shakes += 1 } }
+      if status == "error", !still { withAnimation(.linear(duration: 0.4)) { shakes += 1 } }
+    }
+    // A result is in the chat: the second line says which, for a moment.
+    .onChange(of: landings) { old, new in
+      guard let id = new.last(where: { !old.contains($0) }) else { return }
+      landed = state.work.first { $0.id == id }
+    }
+    .task(id: landed?.id) {
+      guard landed != nil else { return }
+      try? await Task.sleep(for: .milliseconds(260))
+      bounces += 1
+      try? await Task.sleep(for: .seconds(3))
+      if !Task.isCancelled { landed = nil }
     }
     .sensoryFeedback(trigger: state.status) { old, new in
       switch (old, new) {
-      case (_, "live") where old != "live": .impact(weight: .medium)
+      case ("connecting", "live"): .impact(weight: .medium)
       case (_, "error"): .error
       case (_, "ended"): .impact(weight: .light)
       default: nil
       }
     }
     .sensoryFeedback(.selection, trigger: state.muted)
-    .sensoryFeedback(.selection, trigger: engine.showsSettings)
-    .sensoryFeedback(.impact(flexibility: .soft), trigger: engine.folded)
+    .sensoryFeedback(.success, trigger: landings.count) { old, new in new > old }
     .accessibilityElement(children: .contain).accessibilityLabel("Call with \(name)")
   }
 
-  private var hairline: Color { scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.09) }
+  // MARK: The bar
 
-  /// Between the Bot and the buttons: the waveform and the call's length, or what the call has to say in words.
-  @ViewBuilder private func activity(_ state: LiveCallEngine.State, color: Color) -> some View {
-    ZStack(alignment: .leading) {
-      switch state.status {
-      case "error":
-        Text(state.error ?? "The call ended.").font(.system(size: 14)).foregroundStyle(NativePalette.text)
-          .lineLimit(2).minimumScaleFactor(0.85).transition(.blurReplace)
-      case "ended":
-        Text("Call ended" + (engine.endedLength.map { " · " + $0 } ?? "")).font(.system(size: 15).monospacedDigit())
-          .foregroundStyle(NativePalette.muted).transition(.blurReplace)
-      default:
-        if let note = state.note {
-          // The call saying what it's doing (changing voice, moving to another Bot).
-          Text(note).font(.system(size: 14)).foregroundStyle(NativePalette.muted).lineLimit(1)
-            .transition(.blurReplace)
-        } else {
-          HStack(spacing: 10) {
-            LiveCallWave(engine: engine, color: color).opacity(state.muted ? 0.45 : 1)
-            ZStack(alignment: .trailing) {
-              if state.status == "live" {
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                  let time = clock(context.date.timeIntervalSince1970 - (state.startedAt ?? 0) / 1000)
-                  Text(time).font(.system(size: 13).monospacedDigit()).foregroundStyle(NativePalette.muted)
-                    .contentTransition(.numericText()).animation(.liveSettle, value: time).fixedSize()
-                }.transition(.blurReplace)
-              } else {
-                Text(state.status == "reconnecting" ? "Reconnecting…" : "Connecting…")
-                  .font(.system(size: 14)).foregroundStyle(NativePalette.muted).fixedSize()
-                  .transition(.blurReplace)
-              }
-            }
-          }.transition(.blurReplace)
+  private func row(_ state: LiveCallEngine.State, size: LiveCallEngine.Size, name: String, color: Color) -> some View {
+    HStack(spacing: 0) {
+      party(state, size: size, name: name, color: color)
+      if away { Spacer().frame(width: 14) } else { Spacer(minLength: 8) }
+      controls(state, size: size)
+    }
+    .padding(.leading, 11).padding(.trailing, 6).padding(.vertical, 6)
+    .frame(minHeight: Self.rowHeight)
+  }
+
+  /// Who the call is with, over what the call is doing. Touching it opens the captions; away from the call's chat it
+  /// leads back there, and while a result is being announced, to the result.
+  private func party(_ state: LiveCallEngine.State, size: LiveCallEngine.Size, name: String, color: Color) -> some View {
+    let line = line(state)
+    let live = state.status == "live"
+    return Button {
+      if case .landed = line, let landed {
+        jump(landed)
+      } else if away {
+        if let channel = engine.bot?.dmChannelId { Task { await store?.open(channel) } }
+      } else if live {
+        engine.size = size == .bar ? .open : .bar
+      }
+    } label: {
+      HStack(spacing: 10) {
+        LiveCallFace(engine: engine, color: color)
+        VStack(alignment: .leading, spacing: 1) {
+          Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(NativePalette.text).lineLimit(1)
+          status(state, line: line, color: color)
         }
       }
-    }.accessibilityIdentifier("live-status")
+      .frame(maxWidth: away ? 190 : .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(LiveCallPress(scale: 0.97))
+    .disabled(!(away || live))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Call with \(name)")
+    .accessibilityValue(spoken(state, line: line))
+    .accessibilityHint(away ? "Opens the chat" : "")
+    .accessibilityIdentifier("live-status")
   }
 
-  @ViewBuilder private func controls(_ state: LiveCallEngine.State) -> some View {
-    if state.status == "error" {
-      Button("Dismiss") { engine.dismissError() }
-        .font(.system(size: 14, weight: .medium)).foregroundStyle(NativePalette.text)
-        .padding(.horizontal, 14).frame(height: 36)
-        .background(Capsule().strokeBorder(hairline, lineWidth: 1))
-        .buttonStyle(LiveCallPress()).accessibilityIdentifier("live-dismiss")
-        .transition(.opacity.combined(with: .scale(scale: 0.9)))
-    } else {
-      let settings = engine.showsSettings && !engine.folded
-      HStack(spacing: 8) {
-        LiveCallControl(label: settings ? "Hide settings" : "Show settings", on: settings) {
-          // From the folded card, the gear opens it on the settings.
-          engine.showsSettings = engine.folded ? true : !engine.showsSettings
-          engine.folded = false
-        } symbol: {
-          Image(systemName: "gearshape").rotationEffect(.degrees(settings ? 90 : 0)).animation(.livePop, value: settings)
-        }.accessibilityIdentifier("live-settings")
-        LiveCallControl(label: state.muted ? "Unmute" : "Mute", on: state.muted) {
-          engine.setMuted(!state.muted)
-        } symbol: {
-          Image(systemName: state.muted ? "mic.slash" : "mic").contentTransition(.symbolEffect(.replace.downUp))
-        }.disabled(state.status != "live").accessibilityIdentifier("live-mute")
-        Button { engine.end() } label: {
-          Image(systemName: "xmark").font(.system(size: 17, weight: .semibold)).foregroundStyle(.white)
-            .frame(width: 44, height: 44).background(Circle().fill(Color(red: 0.86, green: 0.21, blue: 0.31)))
-        }.buttonStyle(LiveCallPress()).accessibilityLabel("Hang up").accessibilityIdentifier("live-end")
+  private func spoken(_ state: LiveCallEngine.State, line: Line) -> String {
+    switch line {
+    case .timer:
+      let seconds = max(0, Int(Date().timeIntervalSince1970 - (state.startedAt ?? 0) / 1000))
+      return Duration.seconds(seconds).formatted(.units(allowed: [.minutes, .seconds], width: .wide))
+    case .muted: return "Muted"
+    case .landed(let title): return "\(title) is in the chat"
+    case .text: return state.status == "error" ? state.error ?? "The call ended." : { if case .text(let text) = line { text } else { "" } }()
+    }
+  }
+
+  /// The second line: the caller's microphone as a small level, then the timer, or whatever replaces it in words.
+  private func status(_ state: LiveCallEngine.State, line: Line, color: Color) -> some View {
+    HStack(spacing: 6) {
+      if line == .timer || line == .muted {
+        LiveCallMeter(engine: engine, muted: state.muted)
+          .transition(.opacity.combined(with: .scale(scale: 0.5)))
       }
-      // Once the call is over the controls step back and "Call ended" has the card to itself.
-      .disabled(!state.active).opacity(state.active ? 1 : 0).scaleEffect(state.active ? 1 : 0.88, anchor: .trailing)
-      .transition(.opacity.combined(with: .scale(scale: 0.9)))
+      ZStack(alignment: .leading) {
+        switch line {
+        case .timer:
+          let start = Date(timeIntervalSince1970: (state.startedAt ?? 0) / 1000)
+          TimelineView(.periodic(from: start, by: 1)) { context in
+            let seconds = max(0, Int(context.date.timeIntervalSince(start) + 0.05))
+            Text(clock(Double(seconds))).monospacedDigit().contentTransition(.numericText(value: Double(seconds)))
+              .animation(still ? nil : .snappy(duration: 0.32), value: seconds)
+          }.transition(.blurReplace)
+        case .muted:
+          Text("Muted").transition(.blurReplace)
+        case .landed(let title):
+          HStack(spacing: 4) {
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(color)
+              .symbolEffect(.bounce, options: .nonRepeating, value: bounces)
+            Text(title)
+          }.transition(.blurReplace)
+        case .text(let text):
+          Text(text).id(text).transition(.blurReplace)
+        }
+      }
+    }
+    .font(.footnote).foregroundStyle(Color.liveQuiet).lineLimit(state.status == "error" ? 2 : 1)
+    .animation(still ? .liveStill : .liveSettle, value: line)
+  }
+
+  @ViewBuilder private func controls(_ state: LiveCallEngine.State, size: LiveCallEngine.Size) -> some View {
+    if state.status == "error" {
+      // A call that can't start for want of the microphone is fixed in Settings, not by trying again.
+      let settings = (state.error ?? "").contains("Settings")
+      HStack(spacing: 8) {
+        Button(settings ? "Settings" : "Try again") {
+          if settings, let url = URL(string: UIApplication.openSettingsURLString) {
+            UIApplication.shared.open(url)
+          } else {
+            engine.retry()
+          }
+        }
+        .font(.subheadline.weight(.medium)).foregroundStyle(NativePalette.text).fixedSize()
+        .padding(.horizontal, 16).frame(height: 44).background(Capsule().fill(NativePalette.text.opacity(0.1)))
+        // A control of fixed size, like the round ones beside it: larger type gets the large content viewer.
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge).accessibilityShowsLargeContentViewer()
+        .buttonStyle(LiveCallPress()).accessibilityIdentifier("live-retry")
+        LiveCallRound(label: "Dismiss", symbol: "xmark") { engine.dismissError() }
+          .accessibilityIdentifier("live-dismiss")
+      }
+      .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
+    } else {
+      let live = state.status == "live"
+      HStack(spacing: 8) {
+        LiveCallRound(
+          label: "Mute", value: state.muted ? "On" : "Off", symbol: state.muted ? "mic.slash.fill" : "mic.fill",
+          on: state.muted
+        ) { engine.setMuted(!state.muted) }
+          .disabled(!live).accessibilityIdentifier("live-mute")
+        if !away {
+          LiveCallRound(
+            label: "Captions", value: size == .bar ? "Off" : "On", symbol: "captions.bubble", on: size != .bar
+          ) { engine.size = size == .bar ? .open : .bar }
+            .disabled(!live).accessibilityIdentifier("live-captions")
+            .transition(.opacity.combined(with: .scale(scale: 0.5)))
+        }
+        Button { engine.end() } label: {
+          Image(systemName: "phone.down.fill").font(.system(size: 17, weight: .medium)).foregroundStyle(.white)
+            .frame(width: 44, height: 44).background(Circle().fill(Color.liveEnd)).contentShape(Circle())
+        }
+        .buttonStyle(LiveCallPress()).accessibilityLabel("End call").accessibilityIdentifier("live-end")
+        .accessibilityShowsLargeContentViewer { Label("End call", systemImage: "phone.down.fill") }
+      }
+      // Once the call is over the controls step back and "Call ended" has the bar to itself.
+      .disabled(!state.active).opacity(state.active ? 1 : 0).scaleEffect(state.active ? 1 : 0.9, anchor: .trailing)
+      .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .trailing)))
     }
   }
 
-  private var handle: some View {
-    Button { engine.folded.toggle() } label: {
-      Capsule().fill(NativePalette.muted.opacity(pull == 0 ? 0.4 : 0.65))
-        .frame(width: pull == 0 ? 36 : 46, height: 4.5)
-        .frame(maxWidth: .infinity).frame(height: Self.handleHeight, alignment: .top).contentShape(Rectangle())
+  // MARK: Open and settings
+
+  /// What the glass grows upward to show: the captions over the work the call handed off, or the call's settings.
+  private func upper(_ state: LiveCallEngine.State, size: LiveCallEngine.Size, name: String, color: Color) -> some View {
+    VStack(spacing: 0) {
+      strip(size)
+      ZStack(alignment: .bottom) {
+        if size == .settings {
+          LiveCallOptions(engine: engine)
+            .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
+        } else {
+          VStack(spacing: 0) {
+            LiveCallCaptions(
+              lines: state.transcript.map { LiveCaption(caller: $0.who == "caller", text: $0.text) }, botName: name
+            ).accessibilityIdentifier("live-transcript")
+            // Only while there is any: what the call handed to the agent, newest last.
+            ForEach(state.work.suffix(3)) { work in
+              LiveCallWorkRow(work: work, color: color) { jump(work) }
+                .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
+            }
+          }
+          .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
+        }
+      }
     }
-    .buttonStyle(LiveCallPress(scale: 0.8)).accessibilityLabel(engine.folded ? "Show captions" : "Hide captions")
-    .accessibilityIdentifier("live-handle")
+  }
+
+  /// The top of the open glass: the grabber, with where the sound goes and the call's settings either side of it.
+  private func strip(_ size: LiveCallEngine.Size) -> some View {
+    ZStack {
+      Button { engine.size = .bar } label: {
+        Capsule().fill(NativePalette.text.opacity(pull == 0 ? 0.2 : 0.4)).frame(width: 36, height: 5)
+          .frame(width: 96, height: 30, alignment: .top).padding(.top, 8).contentShape(Rectangle())
+      }
+      .buttonStyle(LiveCallPress(scale: 0.9))
+      .accessibilityLabel(size == .settings ? "Hide settings" : "Hide captions").accessibilityIdentifier("live-handle")
+      HStack(spacing: 0) {
+        LiveCallRoute().frame(width: 44, height: 44).scaleEffect(0.74).accessibilityIdentifier("live-route")
+        Spacer(minLength: 0)
+        Button { engine.size = size == .settings ? .open : .settings } label: {
+          Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .medium))
+            .foregroundStyle(size == .settings ? NativePalette.text : Color.liveQuiet)
+            .frame(width: 30, height: 30)
+            .background(Circle().fill(NativePalette.text.opacity(size == .settings ? 0.12 : 0)))
+            .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(LiveCallPress()).accessibilityLabel("Voice settings")
+        .accessibilityAddTraits(size == .settings ? .isSelected : []).accessibilityIdentifier("live-settings")
+        .accessibilityShowsLargeContentViewer { Label("Voice settings", systemImage: "slider.horizontal.3") }
+      }
+      .padding(.horizontal, 5)
+    }
+    .frame(height: 44)
+  }
+
+  /// A result opens where it was posted, and the glass folds out of its way.
+  private func jump(_ work: LiveCallEngine.Work) {
+    guard let channel = engine.bot?.dmChannelId, let message = work.messageId else { return }
+    landed = nil
+    engine.size = .bar
+    Task { await store?.open(channel, messageID: message) }
   }
 }
 
-/// A springy press, for everything on the card that's pressed.
+/// A springy press, for everything on the bar that's pressed.
 private struct LiveCallPress: ButtonStyle {
-  var scale: CGFloat = 0.88
+  var scale: CGFloat = 0.9
   func makeBody(configuration: Configuration) -> some View {
     configuration.label.scaleEffect(configuration.isPressed ? scale : 1)
       .animation(configuration.isPressed ? .easeOut(duration: 0.09) : .livePop, value: configuration.isPressed)
   }
 }
 
-/// One of the card's round buttons; filled while its thing is on (settings open, the microphone muted).
-private struct LiveCallControl<Symbol: View>: View {
+/// One of the bar's round glass buttons. A toggle that is on fills, as in the Phone app.
+private struct LiveCallRound: View {
   let label: String
-  let on: Bool
+  var value: String? = nil
+  let symbol: String
+  var on = false
   let action: () -> Void
-  @ViewBuilder let symbol: Symbol
   @Environment(\.colorScheme) private var scheme
   @Environment(\.isEnabled) private var enabled
   var body: some View {
     Button(action: action) {
-      symbol.font(.system(size: 17, weight: .regular))
+      Image(systemName: symbol).font(.system(size: 17, weight: .medium))
+        .contentTransition(.symbolEffect(.replace))
         .foregroundStyle(on ? (scheme == .dark ? Color.black : Color.white) : NativePalette.text)
         .frame(width: 44, height: 44)
-        .background(Circle().fill(on ? NativePalette.text : (scheme == .dark ? Color.white.opacity(0.07) : .white)))
-        .overlay(
-          Circle().strokeBorder(
-            scheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.1), lineWidth: on ? 0 : 1))
-        .opacity(enabled ? 1 : 0.45)
+        .background(Circle().fill(NativePalette.text.opacity(on ? 1 : scheme == .dark ? 0.13 : 0.07)))
+        .opacity(enabled ? 1 : 0.4)
         .contentShape(Circle())
-        .animation(.easeOut(duration: 0.18), value: on)
+        .animation(.easeOut(duration: 0.2), value: on)
         .animation(.easeOut(duration: 0.2), value: enabled)
-    }.buttonStyle(LiveCallPress()).accessibilityLabel(label).accessibilityAddTraits(on ? .isSelected : [])
+    }
+    .buttonStyle(LiveCallPress())
+    .accessibilityLabel(label).accessibilityValue(value ?? "").accessibilityAddTraits(on ? .isSelected : [])
+    .accessibilityShowsLargeContentViewer { Label(label, systemImage: symbol) }
   }
 }
 
-/// A call that fails gets a short shake, like a wrong passcode.
+/// Where the call's sound goes (speaker, AirPods, a car): the system's own route button, one tap as in a phone call.
+private struct LiveCallRoute: UIViewRepresentable {
+  func makeUIView(context: Context) -> AVRoutePickerView {
+    let view = AVRoutePickerView()
+    view.prioritizesVideoDevices = false
+    view.backgroundColor = .clear
+    view.tintColor = UIColor.label.withAlphaComponent(0.6)
+    view.activeTintColor = .label
+    return view
+  }
+  func updateUIView(_ view: AVRoutePickerView, context: Context) {}
+}
+
+/// A call that fails gets one short shake, like a wrong passcode.
 private struct LiveCallShake: GeometryEffect {
   var animatableData: Double
   func effectValue(size: CGSize) -> ProjectionTransform {
     let turn = animatableData - animatableData.rounded(.down)
-    return ProjectionTransform(CGAffineTransform(translationX: 7 * sin(turn * .pi * 5) * (1 - turn), y: 0))
+    return ProjectionTransform(CGAffineTransform(translationX: 5 * sin(turn * .pi * 4) * (1 - turn), y: 0))
   }
 }
 
-/// The card's way in and out: it drops from the header, coming into focus, and goes back up.
-struct LiveCallDrop: ViewModifier {
-  let away: Bool
-  func body(content: Content) -> some View {
-    content.scaleEffect(away ? 0.86 : 1, anchor: .top).offset(y: away ? -16 : 0).blur(radius: away ? 7 : 0)
-      .opacity(away ? 0 : 1)
-  }
-}
-
-/// The call's sound, eased and remembered, for the waveform and whatever else moves with the voice. One per engine;
-/// whoever draws a frame steps it to that frame's time.
+/// The call's sound, eased, for whatever moves with the voice. One per engine; whoever draws a frame steps it to that
+/// frame's time.
 @MainActor final class LiveCallSound {
-  struct Moment {
-    var voice = 0.0
-    var mic = 0.0
-    var loud: Bool { voice > 0.1 || mic > 0.12 }
-  }
-  static let sampleSeconds = 0.062
-  /// Newest last: each a moment of the call, how loud the Bot was and the caller.
-  private(set) var past: [Moment] = []
-  /// The moment being heard, still changing.
-  private(set) var now = Moment()
-  /// How far the wave has glided toward its next moment (0…1).
-  private(set) var phase = 0.0
-  /// The call is up (0…1, eased), or still dialing.
+  /// How loud each side is (0…1, eased).
+  private(set) var voice = 0.0
+  private(set) var mic = 0.0
+  /// The call is up (0…1, eased).
   private(set) var live = 0.0
-  private(set) var dialing = 0.0
-  /// The Bot's voice (0…1, eased), for the glow and the face.
+  /// The Bot is the one talking (0…1, eased), for its face.
   private(set) var glow = 0.0
-  private var sounding = 0
+  /// The caller's microphone is open (0…1, eased): up and not muted.
+  private(set) var open = 0.0
   private var last: Date?
 
-  /// RMS level → 0…1, so quiet speech still moves the bars and loud speech doesn't clip them flat.
+  /// RMS level → 0…1, so quiet speech still shows and loud speech doesn't clip flat.
   private func loudness(_ rms: Double) -> Double { min(1, (max(0, rms) * 7).squareRoot()) }
   nonisolated static func ramp(_ value: Double, _ from: Double, _ to: Double) -> Double {
     let t = min(1, max(0, (value - from) / (to - from)))
@@ -724,124 +1045,70 @@ struct LiveCallDrop: ViewModifier {
     func toward(_ from: Double, _ to: Double) -> Double {
       from + (to - from) * (1 - exp(-dt / (to > from ? 0.034 : 0.15)))
     }
-    now.voice = toward(now.voice, up ? loudness(levels.voice) : 0)
-    now.mic = toward(now.mic, up && !muted ? loudness(levels.mic) : 0)
+    voice = toward(voice, up ? loudness(levels.voice) : 0)
+    mic = toward(mic, up && !muted ? loudness(levels.mic) : 0)
     live += ((up ? 1 : 0) - live) * (1 - exp(-dt / 0.17))
-    let dial = status == "connecting" || status == "reconnecting"
-    dialing += ((dial ? 1 : 0) - dialing) * (1 - exp(-dt / 0.17))
-    // Silence doesn't scroll: a line of dots moving for nothing is noise.
-    if up, sounding > 0 || now.loud { phase += dt / Self.sampleSeconds }
-    while phase >= 1 {
-      phase -= 1
-      past.append(now)
-      if now.loud { sounding += 1 }
-    }
-    while past.count > 110 { if past.removeFirst().loud { sounding -= 1 } }
-    let speaking = up && now.voice >= now.mic ? Self.ramp(now.voice, 0.08, 0.5) : 0
+    open += ((up && !muted ? 1 : 0) - open) * (1 - exp(-dt / 0.09))
+    let speaking = up && voice >= mic ? Self.ramp(voice, 0.08, 0.5) : 0
     glow += (speaking - glow) * (1 - exp(-dt / 0.12))
     if glow < 0.004 { glow = 0 }
   }
 
   func reset() {
-    past = []
-    now = Moment()
-    phase = 0
-    sounding = 0
+    voice = 0
+    mic = 0
     glow = 0
   }
 }
 
-/// What the call sounds like, gliding right to left: the Bot's voice as bars in its color, the caller's as a low
-/// ripple, silence as a dotted line that holds still. Before the call is up, a pulse runs along the dots.
-private struct LiveCallWave: View {
-  let engine: LiveCallEngine
-  let color: Color
-  @Environment(\.accessibilityReduceMotion) private var still
-  private static let bar: CGFloat = 3
-  private static let step: CGFloat = 5.5
-  var body: some View {
-    TimelineView(.animation) { context in
-      let sound = engine.heard(at: context.date)
-      let past = sound.past
-      let now = sound.now
-      let glide = still ? 0 : sound.phase
-      let live = sound.live
-      let dialing = sound.dialing
-      let time = context.date.timeIntervalSinceReferenceDate
-      let quiet = NativePalette.muted
-      let bar = Self.bar
-      let step = Self.step
-      Canvas { canvas, size in
-        func draw(_ x: CGFloat, _ moment: LiveCallSound.Moment, _ alpha: Double) {
-          let speaking = moment.voice >= moment.mic ? LiveCallSound.ramp(moment.voice, 0.08, 0.22) : 0
-          let hearing = moment.mic > moment.voice ? LiveCallSound.ramp(moment.mic, 0.1, 0.24) : 0
-          let tall = bar + speaking * (4 + moment.voice * 25) + hearing * (2 + moment.mic * 9)
-          let path = Path(
-            roundedRect: CGRect(x: x, y: (size.height - tall) / 2, width: bar, height: tall),
-            cornerRadius: bar / 2)
-          if speaking < 1 {
-            canvas.fill(path, with: .color(quiet.opacity(alpha * (1 - speaking) * (0.4 + hearing * 0.5))))
-          }
-          if speaking > 0 { canvas.fill(path, with: .color(color.opacity(alpha * speaking))) }
-        }
-        let slots = Int((size.width / step).rounded(.up)) + 2
-        if live > 0.01 {
-          // The moment being heard slides in at the trailing edge; the past keeps its shape.
-          draw(size.width - bar + (1 - glide) * step, now, live)
-          for back in 0..<slots {
-            let moment = back < past.count ? past[past.count - 1 - back] : LiveCallSound.Moment()
-            draw(size.width - bar - (CGFloat(back) + glide) * step, moment, live)
-          }
-        }
-        if dialing > 0.01 {
-          // Not up yet: a pulse runs along the dots.
-          let at = still ? -1 : time.truncatingRemainder(dividingBy: 1.5) / 1.5 * 1.5 - 0.25
-          for slot in 0..<slots {
-            let x = size.width - bar - CGFloat(slot) * step
-            let near = exp(-pow((x / max(1, size.width) - at) / 0.13, 2))
-            let tall = bar + near * 11
-            let path = Path(
-              roundedRect: CGRect(x: x, y: (size.height - tall) / 2, width: bar, height: tall),
-              cornerRadius: bar / 2)
-            canvas.fill(path, with: .color(color.opacity(dialing * (0.3 + near * 0.7))))
-          }
-        }
-      }
-    }
-    .frame(height: 36).frame(maxWidth: .infinity)
-    // Its ends fade, so bars arrive and leave instead of popping.
-    .mask(
-      LinearGradient(
-        stops: [
-          .init(color: .clear, location: 0), .init(color: .black, location: 0.16),
-          .init(color: .black, location: 0.95), .init(color: .clear, location: 1),
-        ], startPoint: .leading, endPoint: .trailing)
-    )
-    .accessibilityHidden(true)
-  }
-}
-
-/// The Bot on the card; its face swells a little with each word.
+/// The Bot on the bar. It is the call's voice: its face swells a little with each word it says, and waits, dimmed,
+/// until the call is up.
 private struct LiveCallFace: View {
   let engine: LiveCallEngine
   let color: Color
+  @Environment(\.accessibilityReduceMotion) private var still
   var body: some View {
     TimelineView(.animation) { context in
-      RobotAvatar(color: color, size: 34).scaleEffect(1 + engine.heard(at: context.date).glow * 0.08)
+      let sound = engine.heard(at: context.date)
+      let waiting = engine.state.status == "connecting" || engine.state.status == "reconnecting"
+      RobotAvatar(color: color, size: 34).scaleEffect(still ? 1 : 1 + sound.glow * 0.09)
+        .opacity(waiting ? 0.45 : 1).animation(.easeOut(duration: 0.3), value: waiting)
     }.accessibilityHidden(true)
   }
 }
 
-/// The Bot's voice as light under the card.
-private struct LiveCallGlow: View {
+/// The caller's microphone, small: three bars that rise while they're heard, rest low in silence, and lie flat while
+/// muted.
+private struct LiveCallMeter: View {
   let engine: LiveCallEngine
-  let color: Color
+  let muted: Bool
+  /// It grows with the type of the line it sits on.
+  @ScaledMetric(relativeTo: .footnote) private var scale: CGFloat = 1
+  private static let weights: [Double] = [0.62, 1, 0.78]
+  /// Each bar wanders a little on its own, so the three never move as one block.
+  private static func height(_ index: Int, level: Double, open: Double, time: Double, in full: CGFloat) -> CGFloat {
+    let phase: Double = time * (9 + Double(index) * 2.3) + Double(index) * 1.7
+    let wander: Double = 0.78 + 0.22 * sin(phase)
+    let reach: Double = min(1, level * 1.25 * weights[index] * wander)
+    let rest: Double = Double(full) * (0.21 + 0.25 * weights[index] * open)
+    return CGFloat(rest) + (full - CGFloat(rest)) * CGFloat(reach)
+  }
   var body: some View {
     TimelineView(.animation) { context in
-      RoundedRectangle(cornerRadius: 30, style: .continuous).fill(color)
-        .padding(.horizontal, 34).padding(.top, 20).offset(y: 6).blur(radius: 20)
-        .opacity(engine.heard(at: context.date).glow * 0.55)
-    }.allowsHitTesting(false).accessibilityHidden(true)
+      let sound = engine.heard(at: context.date)
+      let level = sound.mic
+      let open = sound.open
+      let time = context.date.timeIntervalSinceReferenceDate
+      Canvas { canvas, size in
+        let wide = size.width * 2.5 / 11.5
+        for index in 0..<Self.weights.count {
+          let tall = Self.height(index, level: level, open: open, time: time, in: size.height)
+          let frame = CGRect(x: CGFloat(index) * (size.width - wide) / 2, y: (size.height - tall) / 2, width: wide, height: tall)
+          canvas.fill(Path(roundedRect: frame, cornerRadius: wide / 2), with: .color(Color.liveQuiet))
+        }
+      }
+    }
+    .frame(width: 11.5 * scale, height: 12 * scale).opacity(muted ? 0.6 : 1).accessibilityHidden(true)
   }
 }
 
@@ -853,8 +1120,7 @@ struct LiveCaption: Hashable {
 
 /// Words laid out the way text wraps, so each can arrive on its own.
 private struct LiveWordFlow: Layout {
-  var trailing = false
-  var space: CGFloat = 4.4
+  var space: CGFloat = 4.1
   var leading: CGFloat = 2
   private func rows(_ width: CGFloat, _ subviews: Subviews) -> [(range: Range<Int>, width: CGFloat, height: CGFloat)] {
     var rows: [(range: Range<Int>, width: CGFloat, height: CGFloat)] = []
@@ -884,7 +1150,7 @@ private struct LiveWordFlow: Layout {
     var y = bounds.minY
     // The width given back is the one asked for, rounded to a pixel: a hair of slack keeps the same rows.
     for row in rows(bounds.width + 1, subviews) {
-      var x = trailing ? bounds.maxX - row.width : bounds.minX
+      var x = bounds.minX
       for index in row.range {
         let size = subviews[index].sizeThatFits(.unspecified)
         subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
@@ -895,141 +1161,202 @@ private struct LiveWordFlow: Layout {
   }
 }
 
-/// How a word (or a line) of the captions arrives: out of a blur.
+/// How something on the glass arrives and leaves: through a little blur.
 private struct LiveCallHaze: ViewModifier {
   let on: Bool
-  func body(content: Content) -> some View { content.blur(radius: on ? 4 : 0).opacity(on ? 0 : 1) }
+  func body(content: Content) -> some View { content.blur(radius: on ? 5 : 0).opacity(on ? 0 : 1) }
 }
 
-/// What's being said: the caller's words on the right in gray, the Bot's on the left. It grows with the call up to a
-/// few lines, then scrolls, keeping the newest in view. On a call (`live`) each word comes in as it's heard.
+/// What's being said, as plain text: the Bot's words in the text color, the caller's quieter, the newest line at the
+/// bottom, each word coming in as it's heard. It grows with the call up to a few lines, then older lines fade out
+/// under the top edge.
 struct LiveCallCaptions: View {
   let lines: [LiveCaption]
   let botName: String
-  var live = false
-  var size: CGFloat = 16
-  var maxHeight: CGFloat = 148
+  @Environment(\.accessibilityReduceMotion) private var still
+  @ScaledMetric(relativeTo: .subheadline) private var space: CGFloat = 4.1
+  @ScaledMetric(relativeTo: .subheadline) private var maxHeight: CGFloat = 132
   @State private var height: CGFloat = 0
   /// Lines still short enough ago to be changing are laid out word by word.
-  private static let flowing = 4
+  private static let flowing = 3
   var body: some View {
     ScrollView {
-      VStack(spacing: 10) {
-        if lines.isEmpty {
-          Text("Nothing said yet").foregroundStyle(NativePalette.muted).frame(maxWidth: .infinity)
-        }
+      VStack(alignment: .leading, spacing: 7) {
+        if lines.isEmpty { Text("Listening…").foregroundStyle(Color.liveQuiet) }
         ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
           Group {
-            if live, index >= lines.count - Self.flowing {
+            if index >= lines.count - Self.flowing {
               let words = line.text.split(separator: " ")
-              LiveWordFlow(trailing: line.caller, space: size * 0.275) {
+              LiveWordFlow(space: space) {
                 ForEach(Array(words.enumerated()), id: \.offset) { _, word in
                   Text(word).transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
                 }
               }
               .animation(.easeOut(duration: 0.28), value: words.count)
             } else {
-              Text(line.text).multilineTextAlignment(line.caller ? .trailing : .leading).lineSpacing(2)
+              Text(line.text).lineSpacing(2)
             }
           }
-          .foregroundStyle(line.caller ? NativePalette.muted : NativePalette.text)
-          .frame(maxWidth: .infinity, alignment: line.caller ? .trailing : .leading)
-          .padding(line.caller ? .leading : .trailing, 40)
+          .foregroundStyle(line.caller ? Color.liveQuiet : NativePalette.text)
+          .frame(maxWidth: .infinity, alignment: .leading)
           .accessibilityElement(children: .ignore)
           .accessibilityLabel((line.caller ? "You" : botName) + ": " + line.text)
-          .transition(.opacity.combined(with: .offset(y: 10)))
+          .transition(.opacity)
         }
       }
-      .font(.system(size: size))
-      .padding(.horizontal, 18).padding(.vertical, 14)
-      .animation(.liveSettle, value: lines.count)
-      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+      .font(.subheadline)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 16).padding(.top, 2).padding(.bottom, 10)
+      .animation(still ? .liveStill : .liveSettle, value: lines.count)
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { tall in
+        // Its first size is where it starts, not a change to animate.
+        var change = Transaction(animation: height == 0 || still ? nil : .liveSettle)
+        change.disablesAnimations = height == 0
+        withTransaction(change) { height = tall }
+      }
     }
     .defaultScrollAnchor(.bottom)
     .scrollBounceBehavior(.basedOnSize)
     .scrollIndicators(.hidden)
-    .frame(height: min(max(height, 48), maxHeight))
+    .frame(height: min(max(height, 30), maxHeight))
     // Older lines fade out under the top edge once there's more than fits.
     .mask(
       LinearGradient(
         stops: [
           .init(color: .black.opacity(height > maxHeight ? 0 : 1), location: 0),
-          .init(color: .black, location: 0.16), .init(color: .black, location: 1),
+          .init(color: .black, location: 0.3), .init(color: .black, location: 1),
         ], startPoint: .top, endPoint: .bottom)
     )
-    .animation(.liveSettle, value: height)
   }
 }
 
-/// Voice, pace and language for calls on this device, in the card. A voice or pace picked during a call applies
-/// right away.
+/// Something the call handed to the agent: a spinner while the agent has it, a check once its result is in the chat,
+/// and from then a way to that result.
+private struct LiveCallWorkRow: View {
+  let work: LiveCallEngine.Work
+  let color: Color
+  let open: () -> Void
+  var body: some View {
+    let landed = work.landedAt != nil
+    Button(action: open) {
+      HStack(spacing: 9) {
+        ZStack {
+          ProgressView().controlSize(.small).opacity(landed ? 0 : 1).scaleEffect(landed ? 0.4 : 1)
+          Image(systemName: "checkmark.circle.fill").font(.system(size: 17)).foregroundStyle(color)
+            .symbolEffect(.bounce, options: .nonRepeating, value: landed)
+            .opacity(landed ? 1 : 0).scaleEffect(landed ? 1 : 0.4)
+        }
+        .frame(width: 20, height: 20).animation(.livePop, value: landed)
+        // Quiet while the agent has it; in the text color once there is something to open.
+        Text(work.title).font(.footnote).foregroundStyle(landed ? NativePalette.text : Color.liveQuiet).lineLimit(2)
+          .multilineTextAlignment(.leading)
+          .animation(.easeOut(duration: 0.25), value: landed)
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 14).frame(minHeight: 40).contentShape(Rectangle())
+    }
+    .buttonStyle(LiveCallPress(scale: 0.98)).disabled(!landed)
+    .accessibilityElement(children: .ignore).accessibilityLabel(work.title)
+    .accessibilityValue(landed ? "In the chat" : "Working").accessibilityHint(landed ? "Shows the result" : "")
+    .accessibilityIdentifier("live-work-" + work.id)
+  }
+}
+
+/// Voice, pace and language for calls on this device, on the glass, as the system's own controls. A voice or pace
+/// picked during a call applies right away.
 struct LiveCallOptions: View {
   let engine: LiveCallEngine
-  @State private var voice = ""
-  @State private var speed = 1.0
-  @State private var language = ""
-  private var provider: String { engine.state.provider ?? "openai" }
+  @AppStorage private var voice: String
+  @AppStorage(LiveCallEngine.speedKey) private var speed = 1.0
+  @AppStorage(LiveCallEngine.languageKey) private var language = ""
+  @Environment(\.dynamicTypeSize) private var type
+  @Environment(\.accessibilityReduceMotion) private var still
+  /// The language picked isn't the one this call is in.
+  @State private var noted = false
+  private let provider: String
+
+  init(engine: LiveCallEngine) {
+    self.engine = engine
+    provider = engine.state.provider ?? "openai"
+    _voice = AppStorage(wrappedValue: "", LiveCallEngine.voiceKey + provider)
+  }
+
   private func name(_ code: String) -> String { Locale.current.localizedString(forLanguageCode: code) ?? code }
   var body: some View {
+    let voices = engine.options.voices[provider] ?? []
     VStack(spacing: 0) {
       row("Voice") {
+        let chosen = voice.isEmpty ? voices.first ?? "" : voice
         Menu {
-          Picker("Voice", selection: $voice) {
-            ForEach(engine.options.voices[provider] ?? [], id: \.self) { name in
-              Text(name.prefix(1).uppercased() + name.dropFirst()).tag(name)
-            }
+          Picker("Voice", selection: Binding { chosen } set: { engine.setVoice($0, for: provider) }) {
+            ForEach(voices, id: \.self) { name in Text(name.prefix(1).uppercased() + name.dropFirst()).tag(name) }
           }
-        } label: { value(voice.prefix(1).uppercased() + voice.dropFirst()) }
-          .accessibilityIdentifier("live-voice")
+        } label: { value(chosen.prefix(1).uppercased() + chosen.dropFirst()) }
+          .accessibilityLabel("Voice").accessibilityIdentifier("live-voice")
       }
       row("Speed") {
-        Picker("Speed", selection: $speed) {
+        Picker("Speed", selection: Binding { speed > 0 ? speed : 1 } set: { engine.setSpeed($0) }) {
           ForEach(engine.options.speeds, id: \.self) { option in Text(option.label).tag(option.value) }
-        }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 264).accessibilityIdentifier("live-speed")
+        }
+        .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 256).accessibilityIdentifier("live-speed")
       }
       row("Language") {
         Menu {
-          Picker("Language", selection: $language) {
+          Picker("Language", selection: Binding { language } set: { engine.setLanguage($0.isEmpty ? nil : $0) }) {
             Text("Automatic").tag("")
             ForEach(engine.options.languages, id: \.self) { code in Text(name(code)).tag(code) }
           }
         } label: { value(language.isEmpty ? "Automatic" : name(language)) }
-          .accessibilityIdentifier("live-language")
+          .accessibilityLabel("Language").accessibilityIdentifier("live-language")
       }
-      Text("You can also ask on the call to talk faster or slower. A new language applies from the next call.")
-        .font(.system(size: 12)).foregroundStyle(NativePalette.muted)
-        .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 4).padding(.bottom, 10)
+      // Said only once it's true: a call keeps the language it began in.
+      if noted {
+        Text("Your next call starts in this language.")
+          .font(.caption).foregroundStyle(Color.liveQuiet)
+          .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 2).padding(.bottom, 10)
+          .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
+      }
     }
-    .padding(.horizontal, 18).padding(.top, 4)
-    .onAppear {
-      voice = LiveCallEngine.voice(for: provider) ?? engine.options.voices[provider]?.first ?? ""
-      speed = LiveCallEngine.speed
-      language = LiveCallEngine.language ?? ""
+    .padding(.horizontal, 16).padding(.bottom, 4)
+    .onAppear { noted = language != engine.spoken }
+    // The glass grows for the note, so the change is animated from here up.
+    .onChange(of: language) {
+      withAnimation(still ? .liveStill : .liveSettle) { noted = language != engine.spoken }
     }
-    .onChange(of: voice) { old, new in if !old.isEmpty, old != new { engine.setVoice(new, for: provider) } }
-    .onChange(of: speed) { old, new in if old != new { engine.setSpeed(new) } }
-    .onChange(of: language) { old, new in if old != new { engine.setLanguage(new.isEmpty ? nil : new) } }
-    .sensoryFeedback(.selection, trigger: voice)
-    .sensoryFeedback(.selection, trigger: speed)
   }
 
   private func row<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-    HStack(spacing: 12) {
-      Text(title).font(.system(size: 16)).foregroundStyle(NativePalette.text)
-      Spacer(minLength: 8)
-      content()
-    }.frame(height: 46)
+    let label = Text(title).font(.subheadline).foregroundStyle(NativePalette.text)
+    let control = content()
+    return Group {
+      if type.isAccessibilitySize {
+        // Large type: the control goes under its label.
+        VStack(alignment: .leading, spacing: 0) {
+          label.padding(.top, 8)
+          control.frame(maxWidth: .infinity, alignment: .trailing)
+        }
+      } else {
+        HStack(spacing: 12) {
+          label
+          Spacer(minLength: 8)
+          control
+        }.frame(minHeight: 44)
+      }
+    }
   }
 
+  /// A menu's current choice, as a pop-up button shows it.
   private func value<S: StringProtocol>(_ text: S) -> some View {
     HStack(spacing: 5) {
-      Text(text).font(.system(size: 16)).contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: String(text))
+      Text(text).font(.subheadline).contentTransition(.opacity).animation(.easeOut(duration: 0.2), value: String(text))
       Image(systemName: "chevron.up.chevron.down").font(.system(size: 11, weight: .semibold))
-    }.foregroundStyle(NativePalette.muted).frame(minHeight: 44).contentShape(Rectangle())
+    }
+    .foregroundStyle(Color.liveQuiet).frame(minHeight: 44).contentShape(Rectangle())
+    .accessibilityValue(String(text))
   }
 }
 
-/// Calls a Bot. During the call with it, brings the call's captions back up.
+/// Calls a Bot. During the call with it, brings the call's captions up.
 struct LiveCallButton: View {
   @Environment(AppStore.self) private var store
   @Bindable var engine = LiveCallEngine.shared
@@ -1042,9 +1369,9 @@ struct LiveCallButton: View {
       taps += 1
       engine.start(bot, api: api)
     } label: {
-      Image(systemName: "waveform").font(.system(size: 18, weight: here ? .semibold : .regular))
+      Image(systemName: "waveform").font(.system(size: 18, weight: .regular))
         .symbolEffect(.bounce, value: taps)
-        .foregroundStyle(here ? Color(hex: bot.color) : NativePalette.text).frame(width: 44, height: 44)
+        .foregroundStyle(NativePalette.text).opacity(here ? 0.35 : 1).frame(width: 44, height: 44)
         .animation(.easeOut(duration: 0.25), value: here)
     }.buttonStyle(LiveCallPress()).accessibilityLabel(here ? "On a call with \(bot.name)" : "Call \(bot.name)")
       .sensoryFeedback(.impact(weight: .light), trigger: taps)
@@ -1052,40 +1379,36 @@ struct LiveCallButton: View {
   }
 }
 
-/// A finished call in the chat: what it was about and how long it ran, opening to what was said.
+/// A finished call in the chat: one quiet line saying what it was about and how long it ran. Touching it shows what
+/// was said.
 struct LiveCallRecordRow: View {
   let lines: [LiveCallLine]
   var length: String? = nil
   @State private var open = false
   var body: some View {
-    VStack(spacing: 6) {
+    VStack(spacing: 4) {
       Button { withAnimation(.liveSettle) { open.toggle() } } label: {
         HStack(spacing: 5) {
           Image(systemName: "waveform").font(.system(size: 11, weight: .medium))
-          Text(LiveCallLine.title(lines) ?? "Call").lineLimit(1)
+          Text(LiveCallLine.title(lines, maxChars: 40) ?? "Voice chat").lineLimit(1)
           if let length { Text("· " + length).monospacedDigit().fixedSize() }
-          Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
-            .rotationEffect(.degrees(open ? 90 : 0))
         }
-        .font(.system(size: 12)).foregroundStyle(NativePalette.muted)
-        .padding(.horizontal, 10).frame(minHeight: 28).contentShape(Capsule())
-      }.buttonStyle(LiveCallPress(scale: 0.96)).accessibilityHint(open ? "Hides what was said" : "Shows what was said")
+        .font(.caption).foregroundStyle(NativePalette.muted)
+        .padding(.horizontal, 12).frame(minHeight: 28).contentShape(Rectangle())
+      }
+      .buttonStyle(LiveCallPress(scale: 0.97)).accessibilityHint(open ? "Hides what was said" : "Shows what was said")
       if open {
-        VStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
           ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
             let caller = line.who == "Caller"
             Text(line.text)
-              .foregroundStyle(caller ? NativePalette.muted : NativePalette.text)
-              .multilineTextAlignment(caller ? .trailing : .leading)
-              .frame(maxWidth: .infinity, alignment: caller ? .trailing : .leading)
-              .padding(caller ? .leading : .trailing, 32)
+              .foregroundStyle(caller ? Color.liveQuiet : NativePalette.text)
+              .frame(maxWidth: .infinity, alignment: .leading)
               .accessibilityLabel((caller ? "You" : line.who.isEmpty ? "Bot" : line.who) + ": " + line.text)
           }
         }
-        .font(.system(size: 14)).padding(.horizontal, 14).padding(.vertical, 12)
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(NativePalette.muted.opacity(0.3), lineWidth: 0.5))
-        .padding(.horizontal, 20)
-        .transition(.modifier(active: LiveCallDrop(away: true), identity: LiveCallDrop(away: false)))
+        .font(.footnote).padding(.horizontal, 28).padding(.bottom, 8)
+        .transition(.modifier(active: LiveCallHaze(on: true), identity: LiveCallHaze(on: false)))
       }
     }.frame(maxWidth: .infinity)
       .sensoryFeedback(.selection, trigger: open)

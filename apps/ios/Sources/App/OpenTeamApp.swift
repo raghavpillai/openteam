@@ -56,7 +56,8 @@ struct OpenTeamApp: App {
         } while !Task.isCancelled
       }
       .onOpenURL { url in Task { await store.deepLink(url) } }
-      .modifier(LiveCallPresenter())
+      // The call's bar sits outside the content above, so it is handed the store again.
+      .modifier(LiveCallPresenter()).environment(store)
       .sheet(item: $store.systemDraft) { draft in
         SystemDraftPicker(draft: draft).environment(store)
       }

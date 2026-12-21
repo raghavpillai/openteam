@@ -219,13 +219,14 @@ struct ChatView: View {
       }
     }
     .nativeCanvas()
+    // A call's bar stands on the composer; the messages make room for it.
+    .safeAreaInset(edge: .bottom, spacing: 0) { LiveCallAnchor(botId: store.bot(for: channel)?.id) }
     .chatFloatingBars(top: {
       VStack(spacing: 0) {
         if !usesNativeInboxChrome {
           if sideChrome?.holdsAllControls == true { titleBar } else { header }
         }
         MessageRefreshStatus(channelID: channel.id).padding(.horizontal, 20)
-        LiveCallAnchor(botId: store.bot(for: channel)?.id)
       }
     }, bottom: {
       if !showsLoadError {
@@ -1376,6 +1377,7 @@ struct ThreadPage: View {
         if !Task.isCancelled { showsLoading = true }
       }
       .messageModalHost(modals).nativeCanvas().toolbar(.hidden, for: .navigationBar)
+      .safeAreaInset(edge: .bottom, spacing: 0) { LiveCallAnchor() }
       .chatFloatingBars(top: {
         VStack(spacing: 0) {
           HStack {
@@ -1383,7 +1385,6 @@ struct ThreadPage: View {
             Spacer()
           }.padding(.horizontal, 18).modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
           MessageRefreshStatus(channelID: channel.id).padding(.horizontal, 20)
-          LiveCallAnchor()
         }
       }, bottom: {
         ComposerView(channel: channel, draftKey: draftKey,

@@ -525,7 +525,13 @@ struct ComposerView: View {
       camera: { data in
         focused = true
         Task {
-          do { try await upload(data, name: "Camera.jpg", mime: "image/jpeg") } catch {
+          // Sending waits while the photo is resized, so it cannot leave without it.
+          uploading = true
+          defer { uploading = false }
+          let photo = await PhotoUpload.prepared(data, type: .jpeg)
+          do {
+            try await upload(photo.data, name: "Camera.\(photo.fileExtension)", mime: photo.mimeType)
+          } catch {
             NativeHaptics.failure(error, source: "composer.error")
             store.handle(error)
           }
@@ -554,8 +560,10 @@ struct ComposerView: View {
           }
           switch media {
           case .data(let data, let type):
-            try store.stage(data, name: "Photo.\(type.preferredFilenameExtension ?? "jpg")",
-              mime: type.preferredMIMEType ?? "image/jpeg", channel: key)
+            // Resized and re-encoded off the main actor; HEIC becomes JPEG.
+            let photo = await PhotoUpload.prepared(data, type: type)
+            try store.stage(photo.data, name: "Photo.\(photo.fileExtension)",
+              mime: photo.mimeType, channel: key)
           case .file(let url, let type):
             defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
             try store.stage(fileAt: url, name: "Video.\(type.preferredFilenameExtension ?? "mov")",

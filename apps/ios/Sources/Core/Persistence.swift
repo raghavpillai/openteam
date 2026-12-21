@@ -26,6 +26,9 @@ public struct PendingSend: Codable, Identifiable, Sendable {
   /// Absent in older caches; previews then fetch the authoritative asset.
   public var uploadedFileIDs: [String: String]?
   public var draftKey: String?
+  /// Set when the message was composed during a confirmed outage, for "Sent while offline".
+  /// Optional so caches written before it still decode.
+  public var composedOfflineAt: Date?
   public init(
     channelId: String, input: SendInput, stagedFiles: [StagedFile] = [], draftKey: String? = nil
   ) {

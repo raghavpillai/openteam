@@ -105,22 +105,39 @@ struct PendingSendStatus: View {
   }
 }
 
-/// A delayed retry indicator; it does not replay the bubble's arrival.
-struct SendingRetryBar: View {
+/// The delayed sending indicator; it does not replay the bubble's arrival. It fills with
+/// upload progress when the message carries files, and sweeps while that is unknown.
+struct SendingProgressBar: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var sweeping = false
+  var fraction: Double?
   var body: some View {
     Capsule().fill(NativePalette.muted.opacity(0.15))
       .overlay(alignment: .leading) {
-        Capsule().fill(NativePalette.muted).frame(width: 8, height: 2)
-          .offset(x: reduceMotion ? 8 : sweeping ? 24 : -8)
-          .animation(reduceMotion ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: 1.2)
-            .repeatForever(autoreverses: false), value: sweeping)
+        if let fraction {
+          Capsule().fill(NativePalette.muted)
+            .frame(width: max(2, 24 * min(1, max(0, fraction))), height: 2)
+            .animation(reduceMotion ? nil : .linear(duration: 0.1), value: fraction)
+        } else {
+          SendingSweep()
+        }
       }
       .frame(width: 24, height: 2).clipped()
       .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Retrying message")
+      .accessibilityLabel("Sending…")
+      .accessibilityValue(fraction.map { "\(Int(($0 * 100).rounded())) percent" } ?? "")
       .accessibilityIdentifier("send-progress")
+  }
+}
+
+/// Its own view, so the sweep starts whenever it appears, including after a fill.
+private struct SendingSweep: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var sweeping = false
+  var body: some View {
+    Capsule().fill(NativePalette.muted).frame(width: 8, height: 2)
+      .offset(x: reduceMotion ? 8 : sweeping ? 24 : -8)
+      .animation(reduceMotion ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: 1.2)
+        .repeatForever(autoreverses: false), value: sweeping)
       .onAppear { sweeping = true }
   }
 }

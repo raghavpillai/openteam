@@ -291,7 +291,9 @@ struct ChatView: View {
         hash.combine(pending.deliveryUnconfirmed)
         hash.combine(store.activeSendID == pending.id)
         hash.combine(store.checkingSendID == pending.id)
-        hash.combine(store.sendRetryCounts[pending.id, default: 0])
+        hash.combine(store.sendIndicatorID == pending.id)
+        hash.combine(pending.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
         hash.combine(pending.input.content)
         hash.combine(pending.input.attachments)
         hash.combine(pending.stagedFiles?.count)
@@ -1261,11 +1263,18 @@ struct MessageDeliveryRow<Content: View>: View {
     else { return nil }
     return pending
   }
+  /// The store reveals the indicator two seconds into a send, so a quick send shows nothing
+  /// and a rebuilt row does not restart the wait.
   private var isSending: Bool {
-    if case .pending(let pending) = row.content {
-      return status == nil && store.sendRetryCounts[pending.id, default: 0] >= 2
-    }
-    return false
+    guard status == nil, case .pending(let pending) = row.content else { return false }
+    return store.sendIndicatorID == pending.id && store.activeSendID == pending.id
+      && !store.connectionUnavailable
+  }
+  private var offlineCaption: String? {
+    guard status == nil, case .pending(let pending) = row.content,
+      let composed = pending.composedOfflineAt
+    else { return nil }
+    return OfflineSendCaption.text(composedAt: composed)
   }
   var body: some View {
     VStack(alignment: .trailing, spacing: 0) {
@@ -1274,12 +1283,18 @@ struct MessageDeliveryRow<Content: View>: View {
         PendingSendStatus(pending: status, showsSending: false)
           .padding(.top, 2)
           .transition(.opacity)
-      } else if isSending {
-        SendingRetryBar().padding(.top, 2).padding(.trailing, 6).transition(.opacity)
+      } else if isSending || offlineCaption != nil {
+        HStack(spacing: 6) {
+          if let offlineCaption {
+            Text(offlineCaption).font(.caption).foregroundStyle(NativePalette.muted)
+              .accessibilityIdentifier("sent-while-offline")
+          }
+          if isSending { SendingProgressBar(fraction: store.activeSendProgress) }
+        }.padding(.top, 2).padding(.trailing, isSending ? 6 : 0).transition(.opacity)
       }
     }
     .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.24),
-      value: status != nil ? 2 : isSending ? 1 : 0)
+      value: status != nil ? 3 : isSending ? 2 : offlineCaption != nil ? 1 : 0)
   }
 }
 
@@ -1454,7 +1469,9 @@ struct ThreadPage: View {
         hash.combine(send.deliveryUnconfirmed)
         hash.combine(store.activeSendID == send.id)
         hash.combine(store.checkingSendID == send.id)
-        hash.combine(store.sendRetryCounts[send.id, default: 0])
+        hash.combine(store.sendIndicatorID == send.id)
+        hash.combine(send.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
       }
       animatesResize = animatesResize || row.isUser
       result.append(NativeHistoryItem(id: row.id, scrollID: row.scrollID, version: hash.finalize(),

@@ -308,6 +308,15 @@ contextBridge.exposeInMainWorld("openteam", {
     onChange: (callback: (view: unknown) => void) => listen("openteam:shortcuts-changed", callback),
     onShortcut: (callback: (action: string) => void) => listen("openteam:shortcut", (action) => { if (typeof action === "string") callback(action); }),
   },
+  /** The call's floating pill (src/main/live-call-pill.ts): this window holds the call and reports it. Main checks
+   * everything sent, and only sends "mute", "end" or "open". */
+  livePill: {
+    publish: (state: unknown) => ipcRenderer.send("openteam:live-pill:state", state),
+    levels: (voice: number, mic: number) => ipcRenderer.send("openteam:live-pill:levels", voice, mic),
+    onAction: (callback: (action: unknown) => void) => listen("openteam:live-pill:action", callback),
+    /** The pill came into view or left it: levels are only worth sending while it is up. */
+    onVisible: (callback: (visible: unknown) => void) => listen("openteam:live-pill:visible", callback),
+  },
   screenbot: {
     /** Bots the floating screenbot composer can send to, most recent first. */
     publishRoster: (roster: unknown) => ipcRenderer.send("openteam:screenbot:roster", record(roster, "ScreenBot roster")),

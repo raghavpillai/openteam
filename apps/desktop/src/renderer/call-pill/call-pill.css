@@ -1,0 +1,244 @@
+/* The call's floating pill: a window just bigger than the pill, above every other app. It is dark whatever the
+   appearance setting, like the system's own call and media overlays, because it sits on other apps and not on ours. */
+
+:root {
+  color-scheme: dark;
+  --ink: #f5f5f7;
+  --ink-2: rgb(235 235 245 / 62%);
+  --ink-3: rgb(235 235 245 / 32%);
+  --live: #34d058;
+  --alert: #ff5d55;
+  --end: #ff453a;
+  /* The clear border the window keeps around the pill (PILL.border in src/main/live-call-pill-model.ts). */
+  --border: 12px;
+}
+
+html,
+body {
+  overflow: hidden;
+  height: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#call-pill-root {
+  padding: var(--border);
+}
+
+.call-pill {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 284px;
+  height: 48px;
+  padding: 0 9px 0 8px;
+  border-radius: 24px;
+  color: var(--ink);
+  background: linear-gradient(180deg, rgb(40 40 44 / 97%), rgb(24 24 27 / 97%));
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 16%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 8%),
+    0 0 0 0.5px rgb(0 0 0 / 70%),
+    0 5px 12px -3px rgb(0 0 0 / 38%);
+  /* Away: lifted a little toward the top of the screen, as it leaves the way it came. */
+  opacity: 0;
+  scale: 0.9;
+  translate: 0 -7px;
+  transition:
+    opacity 150ms ease-in,
+    scale 180ms cubic-bezier(0.4, 0, 1, 1),
+    translate 180ms cubic-bezier(0.4, 0, 1, 1),
+    box-shadow 200ms ease;
+}
+.call-pill[data-shown="true"] {
+  opacity: 1;
+  scale: 1;
+  translate: 0 0;
+  transition:
+    opacity 180ms ease-out,
+    scale 420ms cubic-bezier(0.22, 1.2, 0.36, 1),
+    translate 420ms cubic-bezier(0.22, 1.2, 0.36, 1),
+    box-shadow 200ms ease;
+}
+/* Picked up: it comes a little toward you while it is carried. */
+.call-pill[data-dragging] {
+  scale: 1.03;
+  cursor: grabbing;
+  box-shadow:
+    inset 0 0.5px 0 rgb(255 255 255 / 16%),
+    inset 0 0 0 0.5px rgb(255 255 255 / 8%),
+    0 0 0 0.5px rgb(0 0 0 / 70%),
+    0 9px 14px -3px rgb(0 0 0 / 50%);
+}
+
+.call-pill-face {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+}
+.call-pill-face > * {
+  width: 32px;
+  height: 32px;
+}
+.call-pill-face > img {
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+.call-pill-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.call-pill-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: -0.08px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-pill-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 14px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 14px;
+  white-space: nowrap;
+}
+.call-pill-clock {
+  color: var(--live);
+  font-variant-numeric: tabular-nums;
+}
+.call-pill-dot {
+  color: var(--ink-3);
+}
+.call-pill-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.call-pill-note[data-alert] {
+  color: var(--alert);
+}
+.call-pill-line > svg {
+  flex: none;
+  width: 11px;
+  height: 11px;
+}
+.live-call-spinner {
+  animation: call-pill-spin 800ms steps(8) infinite;
+}
+.live-call-check {
+  color: var(--live);
+}
+@keyframes call-pill-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* The caller's mic: three bars, their heights set every frame. */
+.call-pill-meter {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: 12px;
+  height: 18px;
+  margin-right: 2px;
+  color: var(--live);
+  transition: color 200ms ease;
+}
+.call-pill-meter > i {
+  width: 2.6px;
+  height: 2px;
+  border-radius: 2px;
+  background: currentColor;
+}
+/* No mic to show: not connected, or muted. */
+.call-pill[data-quiet] .call-pill-meter {
+  color: var(--ink-3);
+}
+
+.call-pill-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  color: var(--ink);
+  background: rgb(255 255 255 / 14%);
+  font: inherit;
+  cursor: default;
+  transition:
+    background 160ms ease,
+    color 160ms ease,
+    scale 160ms ease;
+}
+.call-pill-button:hover {
+  background: rgb(255 255 255 / 22%);
+}
+.call-pill-button:active {
+  scale: 0.92;
+}
+.call-pill-button > svg {
+  width: 16px;
+  height: 16px;
+}
+.call-pill-button[aria-pressed="true"] {
+  color: #1c1c1e;
+  background: #f5f5f7;
+}
+.call-pill-end {
+  margin-left: -2px;
+  color: #fff;
+  background: var(--end);
+}
+.call-pill-end:hover {
+  background: #ff6259;
+}
+.call-pill-end > svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* The slash draws itself across the mic. */
+.live-call-mic {
+  overflow: visible;
+}
+.live-call-mic-slash {
+  stroke-dasharray: 1 1.4;
+  stroke-dashoffset: 1.2;
+  transition: stroke-dashoffset 340ms cubic-bezier(0.3, 0.6, 0.3, 1);
+}
+.live-call-mic[data-off="true"] .live-call-mic-slash {
+  stroke-dashoffset: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call-pill,
+  .call-pill[data-shown="true"] {
+    scale: 1;
+    translate: 0 0;
+    transition: opacity 120ms linear;
+  }
+  .call-pill[data-dragging] {
+    scale: 1;
+  }
+}

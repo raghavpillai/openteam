@@ -23,6 +23,7 @@ import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
 import { LiveCallBar } from "./components/openteam/live-call";
+import { useLiveCallPill } from "./hooks/use-live-call-pill";
 import { useLiveCallAvailable } from "./lib/live/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
@@ -129,6 +130,7 @@ const PluginDialog = lazy(() =>
   }))
 );
 const EMPTY_MESSAGES: ChannelMessageView[] = [];
+const NO_BOTS: BotView[] = [];
 const loadSearchDialog = () => import("./components/openteam/search-dialog");
 const preloadSearchDialog = () => void loadSearchDialog();
 const SearchDialog = lazy(() =>
@@ -1343,6 +1345,8 @@ export default function App() {
       }),
     [selectSearchResult]
   );
+  // The same call, floating over other apps while this window isn't the one in use.
+  useLiveCallPill(snapshot?.bots ?? NO_BOTS, openCallChat);
 
   if (!snapshot) {
     // A first run keeps setup's frame on screen between signing in and the server check, and

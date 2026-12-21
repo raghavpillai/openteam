@@ -122,7 +122,7 @@
     "build:main": "bun build src/main/index.ts --outdir dist-electron --entry-naming main.js --chunk-naming 'chunks/[name]-[hash].[ext]' --splitting --target node --format esm --external electron --minify --keep-names",
     "build:utility": "bun build src/main/host/utility.ts --outfile dist-electron/host-utility.js --target node --format esm --external electron --minify",
     "build:server-updater": "bun build ../cli/src/main.ts --outfile dist-electron/openteam-cli.js --target node --format esm --minify",
-    "build:preload": "bun build src/preload/index.ts --outfile dist-electron/preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screenbot.ts --outfile dist-electron/screenbot-preload.cjs --target node --format cjs --external electron --minify --keep-names",
+    "build:preload": "bun build src/preload/index.ts --outfile dist-electron/preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/screenbot.ts --outfile dist-electron/screenbot-preload.cjs --target node --format cjs --external electron --minify --keep-names && bun build src/preload/call-pill.ts --outfile dist-electron/call-pill-preload.cjs --target node --format cjs --external electron --minify --keep-names",
     "build:native": "bun run scripts/build-screenbot-keys.ts && bun run scripts/build-location.ts",
     "build:electron": "bun run build:main && bun run build:utility && bun run build:server-updater && bun run build:preload && bun run build:native",
     "build": "bun run clean && vite build && bun run build:electron",

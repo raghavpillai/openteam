@@ -1,6 +1,7 @@
 import ActivityKit
 import AppIntents
 import SwiftUI
+import UIKit
 import WidgetKit
 
 @main struct CallActivityBundle: WidgetBundle {
@@ -26,19 +27,28 @@ struct CallActivityWidget: Widget {
       .widgetURL(state.link)
     } dynamicIsland: { context in
       let state = Self.shown(context)
+      // A name too long for one line beside the camera takes two smaller ones, and the row grows to hold them.
+      let short = Self.fitsBesideCamera(state.botName)
+      let row: CGFloat = short ? 28 : 32
       return DynamicIsland {
-        // One row under the camera, as wide as the island: beside the camera a name has room for five letters.
-        DynamicIslandExpandedRegion(.bottom) {
-          VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-              CallFace(state: state, size: 40)
-              CallTitle(state: state)
-              Spacer(minLength: 8)
-              CallButtons(state: state)
-            }
-            CallWork(state: state, inset: 40, gap: 10)
+        // The Bot and the clock stay where the compact island has them, either side of the camera, so opening it
+        // only adds what is below. Content put under the camera alone leaves a blank band beside it.
+        DynamicIslandExpandedRegion(.leading) {
+          HStack(spacing: 7) {
+            CallFace(state: state, size: 26)
+            Text(state.botName).font(.system(size: short ? 15 : 13, weight: .semibold))
+              .lineLimit(short ? 1 : 2).minimumScaleFactor(0.9)
           }
-          .padding(.horizontal, 6).padding(.bottom, 4)
+          .frame(height: row)
+        }
+        DynamicIslandExpandedRegion(.trailing) {
+          CallStatus(state: state, snug: true).font(.system(size: 15, weight: .semibold)).frame(height: row)
+        }
+        DynamicIslandExpandedRegion(.bottom) {
+          VStack(spacing: 10) {
+            CallWork(state: state, inset: 26, gap: 7)
+            CallBar(state: state)
+          }
         }
       } compactLeading: {
         CallFace(state: state, size: 22)
@@ -54,6 +64,12 @@ struct CallActivityWidget: Widget {
       .widgetURL(state.link)
       .keylineTint(.green)
     }
+  }
+
+  /// Whether a name fits on one line between the robot and the camera, on the narrowest island.
+  private static func fitsBesideCamera(_ name: String) -> Bool {
+    let font = UIFont.systemFont(ofSize: 15, weight: .semibold)
+    return (name as NSString).size(withAttributes: [.font: font]).width <= 68
   }
 
   /// An activity the app has stopped vouching for (it was closed mid-call) shows as a finished call.
@@ -87,30 +103,42 @@ private struct CallFace: View {
   }
 }
 
-/// The Bot's name over the call's one line: the clock, unless there is something to say instead.
+/// The Bot's name over the call's one line.
 private struct CallTitle: View {
   let state: LiveCallActivityAttributes.ContentState
   var body: some View {
     VStack(alignment: .leading, spacing: 1) {
       Text(state.botName).font(.system(size: 16, weight: .semibold)).lineLimit(1)
-      Group {
-        switch state.phase {
-        case .connecting: Text("Connecting…")
-        case .reconnecting: Text("Reconnecting…")
-        case .ended: Text("Call ended" + (state.length.map { " · " + $0 } ?? ""))
-        case .dropped: Text("Call dropped")
-        case .live:
-          if state.muted {
-            Text("Muted").foregroundStyle(.red)
-          } else {
-            CallClock(startedAt: state.startedAt).foregroundStyle(.green)
-          }
-        }
-      }
-      .font(.system(size: 14, weight: .medium)).foregroundStyle(.secondary).lineLimit(1)
-      .contentTransition(.opacity)
+      CallStatus(state: state, length: true).font(.system(size: 14, weight: .medium))
     }
     .accessibilityElement(children: .combine)
+  }
+}
+
+/// The call's one line: the clock, unless there is something to say instead.
+private struct CallStatus: View {
+  let state: LiveCallActivityAttributes.ContentState
+  /// Tight to its text and set against the trailing edge, for a corner of the island.
+  var snug = false
+  /// Whether a finished call says how long it ran.
+  var length = false
+  var body: some View {
+    Group {
+      switch state.phase {
+      case .connecting: Text("Connecting…")
+      case .reconnecting: Text("Reconnecting…")
+      case .ended: Text("Call ended" + (length ? state.length.map { " · " + $0 } ?? "" : ""))
+      case .dropped: Text("Call dropped")
+      case .live:
+        if state.muted {
+          Text("Muted").foregroundStyle(.red)
+        } else {
+          CallClock(startedAt: state.startedAt, snug: snug).foregroundStyle(.green)
+        }
+      }
+    }
+    .foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
+    .contentTransition(.opacity)
   }
 }
 
@@ -182,6 +210,31 @@ private struct CallButtons: View {
       }
       .buttonStyle(.plain)
     }
+  }
+}
+
+/// The same two in the open island, as wide as it is: easy to hit at the top of the screen with one thumb.
+private struct CallBar: View {
+  let state: LiveCallActivityAttributes.ContentState
+  var body: some View {
+    if !state.over {
+      HStack(spacing: 8) {
+        Button(intent: LiveCallMuteIntent()) {
+          label(state.muted ? "Unmute" : "Mute", "mic.slash.fill")
+            .foregroundStyle(state.muted ? AnyShapeStyle(.black) : AnyShapeStyle(.white))
+            .background(Capsule().fill(.white.opacity(state.muted ? 1 : 0.16)))
+        }
+        Button(intent: LiveCallEndIntent()) {
+          label("End", "phone.down.fill").foregroundStyle(.white).background(Capsule().fill(.red))
+        }
+      }
+      .buttonStyle(.plain)
+    }
+  }
+
+  private func label(_ title: String, _ symbol: String) -> some View {
+    Label(title, systemImage: symbol).font(.system(size: 15, weight: .semibold))
+      .frame(maxWidth: .infinity).frame(height: 44)
   }
 }
 

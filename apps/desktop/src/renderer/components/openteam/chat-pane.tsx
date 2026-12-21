@@ -1,6 +1,6 @@
 import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-core/questions";
-import { liveCallNotesLength, liveCallTitle, parseLiveCallNotes, withoutCallerWords } from "@openteam/live";
-import { LiveCallButton, LiveCaptions, LiveExpander } from "./live-call";
+import { liveCallNotesLength, parseLiveCallNotes, withoutCallerWords } from "@openteam/live";
+import { LiveCallButton, LiveCaptions, LiveExpander, liveCallRecordTitle } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";
 import { AttachmentComposerSource } from "./attachment-composer";
@@ -52,7 +52,6 @@ import {
   AudioLines,
   Check,
   ChevronDown,
-  ChevronRight,
   CircleAlert,
   Clock3,
   Copy,
@@ -368,8 +367,8 @@ const copyRequestId = (message: ChannelMessageView) => {
 
 
 /**
- * A finished call in the chat (the notes it posted for the agent): what it was about and how long it ran, opening to
- * what was said.
+ * A finished call in the chat (the notes it posted for the agent), as one quiet line: what the call produced and how
+ * long it ran. It opens to what was said.
  */
 function LiveCallRecord({
   lines,
@@ -383,7 +382,7 @@ function LiveCallRecord({
   spaced: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const title = liveCallTitle(lines) ?? "Call";
+  const title = liveCallRecordTitle(lines);
   return (
     <div
       className={`live-call-record flex flex-col items-center px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${spaced ? " mt-3" : ""}`}
@@ -403,8 +402,12 @@ function LiveCallRecord({
         <span className="max-w-[360px] truncate" data-live-call-title="">
           {title}
         </span>
-        {length ? <span className="shrink-0 tabular-nums">· {length}</span> : null}
-        <ChevronRight aria-hidden className="live-call-record-chevron size-3 shrink-0 opacity-60" strokeWidth={2.2} />
+        {length ? (
+          <>
+            <span aria-hidden>·</span>
+            <span className="shrink-0 tabular-nums">{length}</span>
+          </>
+        ) : null}
       </ButtonPrimitive>
       <LiveExpander className="w-full max-w-[420px]" open={open}>
         <div className="pt-1.5">
@@ -412,7 +415,7 @@ function LiveCallRecord({
             className="overflow-hidden rounded-[20px] border-[0.5px] border-border bg-[var(--conversation-surface)] text-left"
             data-live-call-transcript=""
           >
-            <LiveCaptions botName="Bot" className="max-h-80" lines={lines} />
+            <LiveCaptions botName="Bot" lines={lines} />
           </div>
         </div>
       </LiveExpander>
@@ -1818,6 +1821,8 @@ export const ChatPane = memo(function ChatPane({
                 }
               />
             )}
+            {/* Room for a call's bar, which floats above the composer: the newest message rests above it. */}
+            <div aria-hidden className="live-call-room" />
           </ConversationContent>
           <ConversationViewportAnchor
             active={composerExpanded || pendingAttachmentCount > 0}

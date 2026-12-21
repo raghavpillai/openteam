@@ -3,14 +3,16 @@ import {
   LIVE_LANGUAGES,
   LIVE_SPEEDS,
   type LiveProvider,
+  liveCallTitle,
   liveLanguageName,
   liveVoices,
 } from "@openteam/live";
-import { Check, ChevronsUpDown, MessageCircleMore, Mic, MicOff, Phone, Settings, X } from "lucide-react";
+import { Captions, ChevronsUpDown, Ellipsis, X } from "lucide-react";
 import {
-  type HTMLAttributes,
-  type PointerEvent as ReactPointerEvent,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
+  type RefObject,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -22,6 +24,7 @@ import {
   dismissLiveCallError,
   endLiveCall,
   type LiveCallState,
+  type LiveCallWork,
   liveCallLevels,
   liveCallState,
   liveLanguage,
@@ -48,14 +51,62 @@ const elapsed = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 };
+let motion: MediaQueryList | undefined;
+const reducedMotion = () => (motion ??= window.matchMedia("(prefers-reduced-motion: reduce)")).matches;
 
 /**
- * The call as the dock shows it. A call that ends stays up for a moment as "Call ended", like hanging up a phone, and
- * then the dock leaves; the chat's header takes its title back as it goes.
+ * What a call was about, kept on this device for its record in the chat: the first thing it handed off (empty when it
+ * handed off nothing). The record is the call's notes, which carry what was said but not what was made of it, so the
+ * two are matched by how the call ended.
+ */
+const TITLES_KEY = "openteam.live.call-titles";
+const TITLES_KEPT = 40;
+const fingerprint = (texts: readonly string[]) => {
+  const tail = texts
+    .map((text) => text.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .slice(-3)
+    .join("\n");
+  let hash = 5381;
+  for (let i = 0; i < tail.length; i++) hash = ((hash << 5) + hash + tail.charCodeAt(i)) | 0;
+  return `${tail.length}.${(hash >>> 0).toString(36)}`;
+};
+const callTitles = (): Record<string, string> => {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(TITLES_KEY) ?? "{}");
+    return saved && typeof saved === "object" ? (saved as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+};
+function rememberCallTitle(call: LiveCallState) {
+  if (!call.transcript.length) return;
+  const titles = callTitles();
+  const key = fingerprint(call.transcript.map((line) => line.text));
+  delete titles[key];
+  titles[key] = call.work[0]?.title ?? "";
+  try {
+    localStorage.setItem(TITLES_KEY, JSON.stringify(Object.fromEntries(Object.entries(titles).slice(-TITLES_KEPT))));
+  } catch {}
+}
+
+/**
+ * The title of a finished call's record: what the call produced (the first work it handed off), or "Voice chat" for
+ * one that was only talk. A call made on another device says what the caller first asked for.
+ */
+export function liveCallRecordTitle(lines: readonly { who: string; text: string }[]): string {
+  const known = callTitles()[fingerprint(lines.map((line) => line.text))];
+  if (typeof known === "string") return known || "Voice chat";
+  return liveCallTitle([...lines]) ?? "Voice chat";
+}
+
+/**
+ * The call as the bar shows it. A call that ends stays up for a beat as "Call ended", like hanging up a phone, and
+ * then the bar settles back into the button it came from.
  */
 type ShownCall = { call: LiveCallState; phase: "on" | "ended" | "leaving"; length: number | null };
-const ENDED_MS = 1300;
-const LEAVE_MS = 280;
+const ENDED_MS = 1500;
+const LEAVE_MS = 560;
 
 let shown: ShownCall | null = null;
 let leaving: ReturnType<typeof setTimeout> | undefined;
@@ -76,6 +127,7 @@ function follow() {
   const last = shown.call;
   // Only a call that got through says it ended; a dismissed error or a call hung up while dialing just goes.
   const length = last.status === "error" || !last.startedAt ? null : Date.now() - last.startedAt;
+  if (length !== null) rememberCallTitle(last);
   const leave = () => {
     setShown({ call: last, phase: "leaving", length });
     leaving = setTimeout(() => setShown(null), LEAVE_MS);
@@ -95,12 +147,6 @@ const subscribeShown = (watcher: () => void) => {
 };
 const useShownCall = () => useSyncExternalStore(subscribeShown, () => shown, () => shown);
 
-/** Whether the call dock is in this bot's chat, where it takes the header title's place. */
-export const useLiveCallWith = (botId: string | undefined) => {
-  const dock = useShownCall();
-  return !!botId && !!dock && dock.phase !== "leaving" && dock.call.botId === botId;
-};
-
 /** Sound as a mark: four bars, moving while there's a call (or a pointer over the button that starts one). */
 function LiveBars({ moving, className }: { moving?: boolean; className?: string }) {
   return (
@@ -114,22 +160,26 @@ function LiveBars({ moving, className }: { moving?: boolean; className?: string 
 }
 
 /**
- * Starts a call from the composer, where the send button sits once there's something to send. It folds away during a
- * call: the call's own controls are up then.
+ * Starts a call from the composer, where the send button sits once there's something to send. The call's bar lifts
+ * out of this button and settles back into it, so during a call the button is the bar: it gives up its place, and
+ * takes it back (unseen until the bar lands) as the call ends.
  */
 export function LiveCallButton({ bot }: { bot: BotView }) {
-  const call = useLiveCall();
-  const hidden = call.status !== "idle" && call.status !== "error";
+  const bar = useShownCall();
   return (
-    <span className="live-call-start-slot" data-hidden={hidden || undefined}>
+    <span
+      className="live-call-start-slot"
+      data-away={bar?.phase === "on" || undefined}
+      data-ghost={bar ? "" : undefined}
+    >
       <Tooltip>
         <TooltipTrigger asChild>
           <ButtonPrimitive
-            aria-hidden={hidden || undefined}
+            aria-hidden={bar ? true : undefined}
             aria-label={`Start a call with ${bot.name}`}
             className="live-call-start grid size-7 place-items-center rounded-full text-white outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
             data-live-call-button=""
-            disabled={hidden}
+            disabled={!!bar}
             onClick={() => void startLiveCall(bot)}
             style={{ backgroundColor: bot.color || FALLBACK_COLOR }}
             type="button"
@@ -143,194 +193,153 @@ export function LiveCallButton({ bot }: { bot: BotView }) {
   );
 }
 
-const BAR = 2;
-const STEP = 4;
-const SAMPLE_MS = 62;
 /** RMS level → 0..1, so quiet speech still moves the bars and loud speech doesn't clip them flat. */
 const loudness = (rms: number) => Math.min(1, Math.sqrt(Math.max(0, rms) * 7));
-const ramp = (value: number, from: number, to: number) => {
-  const t = Math.min(1, Math.max(0, (value - from) / (to - from)));
-  return t * t * (3 - 2 * t);
-};
 
 /**
- * What the call sounds like, gliding right to left: the bot's voice as bars in its color, the caller's as a low
- * ripple, silence as a dotted line that holds still. Before the call is up, a pulse runs along the dots. Drawn from
- * the audio levels every frame, outside React; `onLevel` gets the bot's voice level for whatever moves with it.
+ * The call's sound, drawn outside React every frame: the robot swells a little with the bot's voice, and three small
+ * bars rise with the caller's mic, so they can see they're heard.
  */
-function LiveWave({
-  color,
-  status,
-  muted,
-  onLevel,
-  className,
-}: {
-  color: string;
-  status: string;
-  muted: boolean;
-  onLevel?: (level: number) => void;
-  className?: string;
-}) {
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const input = useRef({ color, status, muted, onLevel });
-  input.current = { color, status, muted, onLevel };
+function useLevels(live: boolean, muted: boolean) {
+  const face = useRef<HTMLSpanElement>(null);
+  const meter = useRef<HTMLSpanElement>(null);
+  const input = useRef({ live, muted });
+  input.current = { live, muted };
   useEffect(() => {
-    const el = canvas.current;
-    const context = el?.getContext("2d");
-    if (!el || !context) return;
-    let width = 0;
-    let height = 0;
-    let paint = () => {};
-    const size = () => {
-      const scale = window.devicePixelRatio || 1;
-      width = el.clientWidth;
-      height = el.clientHeight;
-      el.width = Math.max(1, Math.round(width * scale));
-      el.height = Math.max(1, Math.round(height * scale));
-      context.setTransform(scale, 0, 0, scale, 0, 0);
-      // Sizing a canvas wipes it, and this runs after the frame's drawing: draw again or the frame goes out blank.
-      paint();
-    };
-    const still = window.matchMedia("(prefers-reduced-motion: reduce)");
-    // Newest last. Each is a moment of the call: how loud the bot was, and the caller.
-    const past: { voice: number; mic: number }[] = [];
-    let sounding = 0;
-    let phase = 0;
+    // The bars at rest (a small waveform, so silence doesn't read as an ellipsis) and at full voice. Muted, they flatten as they leave.
+    const REST = [4, 7, 5];
+    const PEAK = [8, 14, 10];
     let voice = 0;
     let mic = 0;
-    let live = input.current.status === "live" ? 1 : 0;
-    let dialing = 0;
-    let glow = 0;
-    let neutral = getComputedStyle(el).color;
-    let checked = 0;
+    let open = 0;
     let last = performance.now();
-    let frame = 0;
-    const loud = (sample: { voice: number; mic: number }) => sample.voice > 0.1 || sample.mic > 0.12;
-    const bar = (x: number, sample: { voice: number; mic: number }, alpha: number, tint: string) => {
-      const speaking = sample.voice >= sample.mic ? ramp(sample.voice, 0.08, 0.22) : 0;
-      const hearing = sample.mic > sample.voice ? ramp(sample.mic, 0.1, 0.24) : 0;
-      const tall = BAR + speaking * (3 + sample.voice * 21) + hearing * (1.5 + sample.mic * 8);
-      const y = (height - tall) / 2;
-      if (speaking < 1) {
-        context.globalAlpha = alpha * (1 - speaking) * (0.26 + hearing * 0.46);
-        context.fillStyle = neutral;
-        context.beginPath();
-        context.roundRect(x, y, BAR, tall, BAR / 2);
-        context.fill();
-      }
-      if (speaking > 0) {
-        context.globalAlpha = alpha * speaking;
-        context.fillStyle = tint;
-        context.beginPath();
-        context.roundRect(x, y, BAR, tall, BAR / 2);
-        context.fill();
-      }
-    };
-    const draw = (now: number) => {
+    let drawn = "";
+    let frame = requestAnimationFrame(function draw(now: number) {
       frame = requestAnimationFrame(draw);
       const dt = Math.min(80, now - last);
       last = now;
-      const { color: tint, status: callStatus, muted: micOff, onLevel: level } = input.current;
-      const up = callStatus === "live";
-      if (now - checked > 600) {
-        checked = now;
-        neutral = getComputedStyle(el).color;
-      }
+      const { live: up, muted: off } = input.current;
       const levels = up ? liveCallLevels() : { voice: 0, mic: 0 };
       // Quick to rise with a syllable, slower to fall, as a voice trails off.
-      const toward = (from: number, to: number) => from + (to - from) * (1 - Math.exp(-dt / (to > from ? 34 : 150)));
+      const toward = (from: number, to: number) => from + (to - from) * (1 - Math.exp(-dt / (to > from ? 36 : 160)));
       voice = toward(voice, loudness(levels.voice));
-      mic = toward(mic, micOff ? 0 : loudness(levels.mic));
-      live += ((up ? 1 : 0) - live) * (1 - Math.exp(-dt / 170));
-      const dial = callStatus === "connecting" || callStatus === "reconnecting";
-      dialing += ((dial ? 1 : 0) - dialing) * (1 - Math.exp(-dt / 170));
-      const now_ = { voice, mic };
-      // Silence doesn't scroll: a line of dots moving for nothing is noise.
-      if (up && (sounding > 0 || loud(now_))) phase += dt / SAMPLE_MS;
-      while (phase >= 1) {
-        phase -= 1;
-        past.push({ ...now_ });
-        if (loud(now_)) sounding += 1;
+      mic = toward(mic, off ? 0 : loudness(levels.mic));
+      open += ((up && !off ? 1 : 0) - open) * (1 - Math.exp(-dt / 70));
+      const next = `${voice.toFixed(3)} ${mic.toFixed(2)} ${open.toFixed(2)}`;
+      if (next === drawn) return;
+      drawn = next;
+      if (face.current) face.current.style.scale = reducedMotion() ? "" : (1 + voice * 0.11).toFixed(4);
+      const bars = meter.current?.children;
+      if (!bars) return;
+      for (let i = 0; i < bars.length; i++) {
+        const tall = 2 + open * (REST[i]! - 2) + mic * (PEAK[i]! - REST[i]!);
+        (bars[i] as HTMLElement).style.height = `${tall.toFixed(2)}px`;
       }
-      const slots = Math.ceil(width / STEP) + 2;
-      while (past.length > slots) if (loud(past.shift()!)) sounding -= 1;
-      paint = () => render(now, now_, tint);
-      paint();
-
-      const speaking = up && voice >= mic ? ramp(voice, 0.08, 0.5) : 0;
-      const eased = glow + (speaking - glow) * (1 - Math.exp(-dt / 120));
-      if (Math.abs(eased - glow) > 0.002 || (eased < 0.004 && glow !== 0)) {
-        glow = eased < 0.004 ? 0 : eased;
-        level?.(glow);
-      }
-    };
-    const render = (now: number, now_: { voice: number; mic: number }, tint: string) => {
-      const slots = Math.ceil(width / STEP) + 2;
-      const glide = still.matches ? 0 : phase;
-      context.clearRect(0, 0, width, height);
-      if (live > 0.01) {
-        // The moment being heard slides in at the right edge, still changing; the past keeps its shape.
-        bar(width - BAR + (1 - glide) * STEP, now_, live, tint);
-        for (let back = 0; back < slots; back++) {
-          const sample = past[past.length - 1 - back] ?? { voice: 0, mic: 0 };
-          bar(width - BAR - (back + glide) * STEP, sample, live, tint);
-        }
-      }
-      if (dialing > 0.01) {
-        // Not up yet: a pulse runs along the dots, left to right.
-        const at = still.matches ? -1 : ((now % 1500) / 1500) * 1.5 - 0.25;
-        for (let slot = 0; slot < slots; slot++) {
-          const x = width - BAR - slot * STEP;
-          const near = Math.exp(-(((x / Math.max(1, width) - at) / 0.13) ** 2));
-          const tall = BAR + near * 9;
-          context.globalAlpha = dialing * (0.3 + near * 0.7);
-          context.fillStyle = tint;
-          context.beginPath();
-          context.roundRect(x, (height - tall) / 2, BAR, tall, BAR / 2);
-          context.fill();
-        }
-      }
-      context.globalAlpha = 1;
-    };
-    const sized = new ResizeObserver(size);
-    sized.observe(el);
-    size();
-    frame = requestAnimationFrame(draw);
-    return () => {
-      cancelAnimationFrame(frame);
-      sized.disconnect();
-      input.current.onLevel?.(0);
-    };
+    });
+    return () => cancelAnimationFrame(frame);
   }, []);
-  return <canvas aria-hidden className={cn("live-call-wave", className)} data-live-wave="" data-muted={muted} ref={canvas} />;
+  return { face, meter };
 }
 
-/** A short text that changes in place (the call's length, "Connecting…"): the new one fades in as its width eases over. */
-function LiveLabel({
-  text,
-  kind,
-  fit = true,
-  className,
-  ...rest
-}: { text: string; kind: string; fit?: boolean; className?: string } & HTMLAttributes<HTMLSpanElement>) {
-  const outer = useRef<HTMLSpanElement>(null);
-  const inner = useRef<HTMLSpanElement>(null);
+/**
+ * A short text that is replaced in place (the bar's second line): the old one blurs out as the new one blurs in.
+ * `id` names what is shown; content that only updates (a running timer) keeps its id and is left alone.
+ */
+function Swap({ id, children, className }: { id: string; children: ReactNode; className?: string }) {
+  const now = useRef<HTMLSpanElement>(null);
+  const before = useRef<HTMLSpanElement>(null);
+  const shownId = useRef(id);
+  const leaving = useRef("");
+  // What's on screen as the id changes (a timer has ticked since the last render) is what blurs out.
+  if (shownId.current !== id && now.current) leaving.current = now.current.innerHTML;
   useLayoutEffect(() => {
-    if (fit && outer.current && inner.current)
-      outer.current.style.width = `${Math.ceil(inner.current.getBoundingClientRect().width)}px`;
-  }, [fit, text]);
+    const el = now.current;
+    const ghosts = before.current;
+    if (shownId.current === id || !el || !ghosts) return;
+    shownId.current = id;
+    const still = reducedMotion();
+    const ghost = document.createElement("span");
+    ghost.className = "live-call-swap-out";
+    ghost.innerHTML = leaving.current;
+    ghosts.replaceChildren(ghost);
+    ghost
+      .animate(
+        still ? [{ opacity: 1 }, { opacity: 0 }] : [{ opacity: 1, filter: "blur(0px)" }, { opacity: 0, filter: "blur(5px)" }],
+        { duration: 180, easing: "ease-in", fill: "forwards" }
+      )
+      .finished.then(
+        () => ghost.remove(),
+        () => ghost.remove()
+      );
+    el.animate(
+      still
+        ? [{ opacity: 0 }, { opacity: 1 }]
+        : [
+            { opacity: 0, filter: "blur(5px)", transform: "translateY(2px)" },
+            { opacity: 1, filter: "blur(0px)", transform: "none" },
+          ],
+      { duration: 320, delay: 70, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "backwards" }
+    );
+  }, [id]);
   return (
-    <span {...rest} className={cn("live-call-label", className)} ref={outer}>
-      <span key={kind} ref={inner}>
-        {text}
+    <span className={cn("live-call-swap", className)}>
+      <span aria-hidden ref={before} />
+      <span className="live-call-swap-in" ref={now}>
+        {children}
       </span>
     </span>
   );
 }
 
+/** One character of the timer: when it changes, the old one rolls up and out as the new one rolls in from below. */
+function Digit({ ch }: { ch: string }) {
+  const [now, setNow] = useState(ch);
+  const [gone, setGone] = useState<{ ch: string; n: number } | null>(null);
+  if (now !== ch) {
+    setGone({ ch: now, n: (gone?.n ?? 0) + 1 });
+    setNow(ch);
+  }
+  return (
+    <span className="live-call-digit" data-colon={ch === ":" || undefined}>
+      {gone ? (
+        <span className="live-call-digit-out" key={`gone${gone.n}`} onAnimationEnd={() => setGone(null)}>
+          {gone.ch}
+        </span>
+      ) : null}
+      <span className={gone ? "live-call-digit-in" : undefined} key={ch}>
+        {ch}
+      </span>
+    </span>
+  );
+}
+
+function useNow(running: boolean) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [running]);
+  return now;
+}
+
+/** The call's length, ticking, in digits that roll. */
+function Timer({ startedAt }: { startedAt: number }) {
+  const text = elapsed(useNow(true) - startedAt);
+  // Keyed from the right, so the seconds stay the seconds when the minutes gain a digit.
+  return (
+    <span className="live-call-timer">
+      {[...text].map((ch, i) => (
+        <Digit ch={ch} key={text.length - i} />
+      ))}
+    </span>
+  );
+}
+
 /**
- * Opens and closes by height, and keeps following its content's height while open (captions grow as people talk).
- * What's inside stays for the close, then leaves the page.
+ * Opens and closes by height, and keeps following its content's height while open. What's inside stays for the
+ * close, then leaves the page. (A finished call's record opens to its transcript with this.)
  */
 export function LiveExpander({ open, children, className }: { open: boolean; children: ReactNode; className?: string }) {
   const outer = useRef<HTMLDivElement>(null);
@@ -380,7 +389,7 @@ export function LiveExpander({ open, children, className }: { open: boolean; chi
   );
 }
 
-/** A line still being said: each word fades in as it's heard. */
+/** A line still being said: each word comes into focus as it's heard. */
 function Words({ text }: { text: string }) {
   return text.split(/(\s+)/).map((part, i) =>
     part.trim() ? (
@@ -394,8 +403,8 @@ function Words({ text }: { text: string }) {
 }
 
 /**
- * What's been said, as captions: the caller's words to the right, the bot's to the left. On a call (`live`) it follows
- * the newest line, and lines and words come in as they're spoken.
+ * What's been said, as captions: plain text, the bot's words in the primary color and the caller's in the secondary.
+ * On a call (`live`) it follows the newest line, words arrive as they're spoken, and older lines fade out at the top.
  */
 export function LiveCaptions({
   lines,
@@ -411,22 +420,30 @@ export function LiveCaptions({
   const scroller = useRef<HTMLDivElement>(null);
   const stuck = useRef(true);
   const settled = useRef(false);
-  // Lines already there when the captions open don't make an entrance.
-  const [had] = useState(lines.length);
   const length = lines.reduce((total, line) => total + line.text.length, 0);
+  const edges = () => {
+    const el = scroller.current;
+    if (!el) return;
+    el.toggleAttribute("data-above", el.scrollTop > 1);
+    el.toggleAttribute("data-below", el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+  };
   useEffect(() => {
     const el = scroller.current;
-    if (!el || !live || !stuck.current) return;
-    el.scrollTo({ top: el.scrollHeight, behavior: settled.current ? "smooth" : "instant" });
-    settled.current = true;
+    if (!el) return;
+    if (live && stuck.current) {
+      el.scrollTo({ top: el.scrollHeight, behavior: settled.current && !reducedMotion() ? "smooth" : "instant" });
+      settled.current = true;
+    }
+    edges();
   }, [length, live]);
   return (
     <div
-      className={cn("live-call-captions overflow-y-auto px-4 py-3 text-[13.5px] leading-[1.45]", className)}
+      className={cn("live-call-captions", className)}
       data-live-transcript=""
       onScroll={(event) => {
         const el = event.currentTarget;
         stuck.current = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+        edges();
       }}
       ref={scroller}
     >
@@ -434,365 +451,743 @@ export function LiveCaptions({
         lines.map((line, i) => {
           const caller = line.who === "caller" || line.who === "Caller";
           return (
-            <p
-              className={cn(
-                "live-call-line py-1.5",
-                caller ? "ml-12 text-right text-foreground-tertiary" : "mr-12 text-foreground"
-              )}
-              data-new={live && i >= had ? "" : undefined}
-              key={i}
-            >
+            <p className="live-call-line" data-who={caller ? "caller" : "bot"} key={i}>
               <span className="sr-only">{caller ? "You" : line.who && line.who !== "assistant" ? line.who : botName}: </span>
               {live && i >= lines.length - 2 ? <Words text={line.text} /> : line.text}
             </p>
           );
         })
       ) : (
-        <p className="py-3 text-center text-foreground-tertiary">Nothing said yet</p>
+        <p className="live-call-line" data-who="caller">
+          {live ? "Listening…" : "Nothing was said."}
+        </p>
       )}
     </div>
   );
 }
 
-/** Pace, voice and language, changed without leaving the call: a pace or voice picked here applies right away. */
-function LiveCallOptions({ provider, color }: { provider: LiveProvider; color: string }) {
-  const [speed, setSpeed] = useState(liveSpeed);
-  const [voice, setVoice] = useState(() => liveVoice(provider));
-  const [language, setLanguage] = useState(liveLanguage);
-  const voices = liveVoices(provider);
-  const last = LIVE_SPEEDS.length - 1;
-  const at = Math.max(
-    0,
-    LIVE_SPEEDS.findIndex((s) => s.value === speed)
-  );
-  const pick = (index: number) => {
-    const next = LIVE_SPEEDS[Math.max(0, Math.min(last, index))]!;
-    if (next.value === speed) return;
-    setSpeed(next.value);
-    setLiveSpeed(next.value);
-  };
-  // Press or drag along the track: the thumb goes to the nearest stop.
-  const reach = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const track = event.currentTarget.getBoundingClientRect();
-    pick(Math.round(((event.clientX - track.left - 14) / Math.max(1, track.width - 28)) * last));
-  };
+/* The call's symbols. Drawn here, on a 24 grid, because they move: the slash draws itself across the mic. */
+function MicGlyph({ off }: { off: boolean }) {
   return (
-    <div className="live-call-captions max-h-[min(340px,60vh)] overflow-y-auto px-4 pb-4 pt-3.5 text-[13px]">
-      <div className="flex items-center gap-3">
-        <span className="w-[64px] shrink-0 text-foreground-secondary">Speed</span>
-        <div
-          aria-label="Speaking speed"
-          aria-valuemax={last}
-          aria-valuemin={0}
-          aria-valuenow={at}
-          aria-valuetext={LIVE_SPEEDS[at]!.label}
-          className="live-call-speed"
-          onKeyDown={(event) => {
-            if (event.key === "ArrowRight" || event.key === "ArrowUp") pick(at + 1);
-            else if (event.key === "ArrowLeft" || event.key === "ArrowDown") pick(at - 1);
-            else return;
-            event.preventDefault();
-          }}
-          onPointerDown={(event) => {
-            event.currentTarget.setPointerCapture(event.pointerId);
-            reach(event);
-          }}
-          onPointerMove={(event) => {
-            if (event.currentTarget.hasPointerCapture(event.pointerId)) reach(event);
-          }}
-          role="slider"
-          tabIndex={0}
-        >
-          <span
-            className="live-call-speed-fill"
-            style={{ backgroundColor: color, width: `calc(28px + (100% - 28px) * ${at / last})` }}
-          >
-            <span />
-          </span>
-          {LIVE_SPEEDS.map((option, i) => (
-            <i data-passed={i < at} key={option.value} />
-          ))}
-        </div>
-        <LiveLabel
-          className="w-[56px] shrink-0 justify-end text-foreground"
-          fit={false}
-          kind={LIVE_SPEEDS[at]!.label}
-          text={LIVE_SPEEDS[at]!.label}
-        />
-      </div>
-      <div aria-label="Voice" className="mt-3.5 grid grid-cols-2 gap-1.5" role="radiogroup">
-        {voices.map((name, i) => {
-          const selected = name === voice;
-          return (
-            <button
-              aria-checked={selected}
-              className={cn(
-                "live-call-voice flex h-10 items-center justify-between rounded-[14px] border-[0.5px] px-3 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring/40",
-                selected
-                  ? "border-transparent bg-foreground/[0.09] text-foreground"
-                  : "border-border text-foreground-secondary hover:bg-foreground/[0.04] hover:text-foreground"
-              )}
-              key={name}
-              onClick={() => {
-                setVoice(name);
-                setLiveVoice(name, provider);
-              }}
-              role="radio"
-              style={{ animationDelay: `${Math.min(i, 9) * 16}ms` }}
-              type="button"
-            >
-              <span className="truncate capitalize">{name}</span>
-              {selected ? <Check className="live-call-check size-3.5 shrink-0" style={{ color }} strokeWidth={2.6} /> : null}
-            </button>
-          );
-        })}
-      </div>
-      <label className="mt-3.5 flex items-center gap-3">
-        <span className="w-[64px] shrink-0 text-foreground-secondary">Language</span>
-        <span className="relative min-w-0 flex-1">
-          <select
-            className="h-9 w-full appearance-none rounded-[12px] border-[0.5px] border-border bg-transparent pl-3 pr-8 text-foreground outline-none transition-colors hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring/40"
-            onChange={(event) => {
-              setLanguage(event.target.value);
-              setLiveLanguage(event.target.value);
-            }}
-            value={language}
-          >
-            <option value="">Automatic</option>
-            {LIVE_LANGUAGES.map((code) => (
-              <option key={code} value={code}>
-                {liveLanguageName(code)}
-              </option>
-            ))}
-          </select>
-          <ChevronsUpDown
-            aria-hidden
-            className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-foreground-tertiary"
-          />
-        </span>
-      </label>
-      <p className="mt-2 text-[12px] leading-4 text-foreground-tertiary">A new language applies from the next call.</p>
-    </div>
+    <svg
+      aria-hidden
+      className="live-call-mic"
+      data-off={off}
+      fill="none"
+      height="18"
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="1.8"
+      viewBox="0 0 24 24"
+      width="18"
+    >
+      <mask height="24" id="live-call-mic-cut" maskUnits="userSpaceOnUse" width="24" x="0" y="0">
+        <rect fill="#fff" height="24" stroke="none" width="24" />
+        <path className="live-call-mic-slash" d="M4 4l16 16" pathLength="1" stroke="#000" strokeWidth="5.4" />
+      </mask>
+      <g mask="url(#live-call-mic-cut)">
+        <rect fill="currentColor" height="12.4" rx="3.3" stroke="none" width="6.6" x="8.7" y="2.4" />
+        <path d="M5.6 11.2v.5a6.4 6.4 0 0 0 12.8 0v-.5M12 18.1v3.3M8.9 21.4h6.2" />
+      </g>
+      <path className="live-call-mic-slash" d="M4 4l16 16" pathLength="1" />
+    </svg>
   );
 }
 
-function DockButton({
+const PhoneDownGlyph = () => (
+  <svg aria-hidden fill="currentColor" height="20" viewBox="0 0 24 24" width="20">
+    <path d="M12 8.3c-3.5 0-6.6.9-8.8 2.5-1 .7-1.5 1.9-1.3 3.1l.2 1.5c.14 1 1.05 1.65 2 1.43l2.9-.66c.8-.18 1.4-.9 1.4-1.73v-1.4c1.15-.38 2.35-.57 3.6-.57s2.45.19 3.6.57v1.4c0 .83.6 1.55 1.4 1.73l2.9.66c.95.22 1.86-.43 2-1.43l.2-1.5c.2-1.2-.3-2.4-1.3-3.1-2.2-1.6-5.3-2.5-8.8-2.5z" />
+  </svg>
+);
+
+/** The system's activity indicator: eight spokes, stepping round. */
+const Spinner = () => (
+  <svg aria-hidden className="live-call-spinner" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeWidth="2.6" viewBox="0 0 24 24" width="14">
+    {Array.from({ length: 8 }, (_, i) => (
+      <path d="M12 3.2v4.6" key={i} opacity={0.2 + (0.8 * i) / 7} transform={`rotate(${i * 45} 12 12)`} />
+    ))}
+  </svg>
+);
+
+const CheckGlyph = () => (
+  <svg aria-hidden className="live-call-check" fill="none" height="14" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.6" viewBox="0 0 24 24" width="14">
+    <path d="M5.5 12.8l4.2 4.2 8.8-9.6" />
+  </svg>
+);
+
+/** Work on its way, then done: the spinner gives way to a check in the bot's color. */
+function WorkMark({ done }: { done: boolean }) {
+  return (
+    <span className="live-call-mark" data-done={done}>
+      <Spinner />
+      <CheckGlyph />
+    </span>
+  );
+}
+
+/** A round glass button of the bar. */
+function GlassButton({
   label,
   pressed,
   tone,
   disabled,
   onClick,
-  className,
   children,
 }: {
   label: string;
   pressed?: boolean;
-  tone?: "danger" | "warn";
+  /** `fill` is a toggle that must be seen (mute); `end` is the red button. */
+  tone?: "fill" | "end";
   disabled?: boolean;
   onClick: () => void;
-  className?: string;
   children: ReactNode;
 }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <ButtonPrimitive
+        <button
           aria-label={label}
           aria-pressed={pressed}
-          className={cn(
-            "live-call-control grid size-[40px] shrink-0 place-items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-40",
-            tone === "danger"
-              ? "bg-[#d92d3a] text-white hover:bg-[#c42431]"
-              : tone === "warn"
-                ? "bg-[#d92d3a]/[0.14] text-[#d92d3a] hover:bg-[#d92d3a]/[0.2] dark:text-[#ff6b75]"
-                : pressed
-                  ? "bg-foreground/[0.12] text-foreground"
-                  : "bg-foreground/[0.05] text-foreground-secondary hover:bg-foreground/[0.09] hover:text-foreground",
-            className
-          )}
+          className="live-call-control"
+          data-tone={tone}
           disabled={disabled}
           onClick={onClick}
           type="button"
         >
           {children}
-        </ButtonPrimitive>
+        </button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
   );
 }
 
-function useNow(running: boolean) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!running) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [running]);
-  return now;
+const titled = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
+
+/** A pop-up button: the system's menu, on a control drawn for the glass. */
+function PopUp({
+  label,
+  value,
+  onChange,
+  children,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  children: ReactNode;
+}) {
+  return (
+    <span className="live-call-popup">
+      <select aria-label={label} onChange={(event) => onChange(event.target.value)} value={value}>
+        {children}
+      </select>
+      <ChevronsUpDown aria-hidden strokeWidth={2.2} />
+    </span>
+  );
+}
+
+/** Voice, speed and language, changed without leaving the call: a voice or speed picked here applies right away. */
+function LiveCallSettings({ provider }: { provider: LiveProvider }) {
+  const [speed, setSpeed] = useState(liveSpeed);
+  const [voice, setVoice] = useState(() => liveVoice(provider));
+  const [language, setLanguage] = useState(liveLanguage);
+  const [languageChanged, setLanguageChanged] = useState(false);
+  const last = LIVE_SPEEDS.length - 1;
+  // A speed asked for by voice can fall between the stops: the nearest one shows as picked.
+  const at = LIVE_SPEEDS.reduce((best, s, i) => (Math.abs(s.value - speed) < Math.abs(LIVE_SPEEDS[best]!.value - speed) ? i : best), 0);
+  const pick = (index: number, focus?: HTMLElement | null) => {
+    const next = LIVE_SPEEDS[Math.max(0, Math.min(last, index))]!;
+    focus?.focus();
+    if (next.value === speed) return;
+    setSpeed(next.value);
+    setLiveSpeed(next.value);
+  };
+  const steer = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+    if (!step) return;
+    event.preventDefault();
+    const to = Math.max(0, Math.min(last, at + step));
+    pick(to, event.currentTarget.querySelectorAll<HTMLElement>("[role=radio]")[to]);
+  };
+  return (
+    <div className="live-call-settings">
+      <span className="live-call-setting-name">Voice</span>
+      <PopUp
+        label="Voice"
+        onChange={(name) => {
+          setVoice(name);
+          setLiveVoice(name, provider);
+        }}
+        value={voice}
+      >
+        {liveVoices(provider).map((name) => (
+          <option key={name} value={name}>
+            {titled(name)}
+          </option>
+        ))}
+      </PopUp>
+      <span className="live-call-setting-name">Speed</span>
+      <div aria-label="Speed" className="live-call-segments" onKeyDown={steer} role="radiogroup" style={{ "--at": at, "--of": LIVE_SPEEDS.length } as CSSProperties}>
+        <i aria-hidden />
+        {LIVE_SPEEDS.map((option, i) => (
+          <button aria-checked={i === at} key={option.value} onClick={() => pick(i)} role="radio" tabIndex={i === at ? 0 : -1} type="button">
+            {option.label}
+          </button>
+        ))}
+      </div>
+      <span className="live-call-setting-name">Language</span>
+      <PopUp
+        label="Language"
+        onChange={(code) => {
+          setLanguage(code);
+          setLiveLanguage(code);
+          setLanguageChanged(true);
+        }}
+        value={language}
+      >
+        <option value="">Automatic</option>
+        {LIVE_LANGUAGES.map((code) => (
+          <option key={code} value={code}>
+            {liveLanguageName(code)}
+          </option>
+        ))}
+      </PopUp>
+      {/* Said only once it's true: a language picked mid-call waits for the next one. */}
+      {languageChanged ? <p className="live-call-setting-note">Applies from your next call.</p> : null}
+    </div>
+  );
+}
+
+/** Follows an element's size into a CSS variable on `target`, so CSS can size (and animate) the glass around it. */
+function useMeasured<T extends HTMLElement>(target: RefObject<HTMLElement | null>, name: string, axis: "width" | "height", on: unknown) {
+  const ref = useRef<T>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const set = () => target.current?.style.setProperty(name, `${axis === "width" ? el.offsetWidth : el.offsetHeight}px`);
+    set();
+    const sized = new ResizeObserver(set);
+    sized.observe(el);
+    return () => sized.disconnect();
+  }, [target, name, axis, on]);
+  return ref;
+}
+
+const WIDTH = 420;
+/** The bar floats this far above the composer, and the newest message this far above the bar. */
+const GAP = 8;
+const INSET = 48;
+const RECEDE_MS = 4000;
+const NEAR = 36;
+const BEAT_MS = 3200;
+/** The lift-out's spring (the stylesheet's `--live-settle`): it arrives a hair past its place and comes back. */
+const SPRING =
+  "linear(0, 0.05224, 0.1716, 0.317, 0.463, 0.5956, 0.7079, 0.7984, 0.868, 0.9193, 0.9556, 0.9801, 0.9956, 1.005, 1.009, 1.011, 1.011, 1.01, 1.008, 1.007, 1.005, 1.004, 1.003, 1.002, 1.001, 1.001, 1)";
+
+/** Where the composer's call button is (or will be once its slot has opened again), for the bar to leave and land. */
+function callButtonSpot(host: HTMLElement): { x: number; y: number } | null {
+  for (const slot of host.querySelectorAll<HTMLElement>(".composer-call-slot")) {
+    if (slot.offsetParent === null || slot.dataset.shown === "false" || !slot.querySelector("[data-live-call-button]")) continue;
+    const box = slot.getBoundingClientRect();
+    return { x: box.right - 14, y: box.top + box.height / 2 };
+  }
+  return null;
 }
 
 /**
- * The call, floating at the top of the chat: the bot and what the call sounds like, then settings, captions, mute and
- * hang up. It takes the header title's place in the bot's own chat and sits under the header everywhere else, so the
- * call stays in reach while you read, type or move between chats.
+ * The call: one piece of glass floating above the composer, in every chat. It lifts out of the composer's call button
+ * and is the same object throughout: a bar (the bot, what the call is doing, mute, captions, settings, hang up) that
+ * grows upward into captions or settings, recedes to a small capsule when the pointer is away, and settles back into
+ * the button when the call ends.
  */
-export function LiveCallDock({ bots, selectedBotId }: { bots: readonly BotView[]; selectedBotId?: string }) {
-  const dock = useShownCall();
-  const [panel, setPanel] = useState<"captions" | "options" | null>(null);
-  const call = dock?.call;
-  const active = dock?.phase === "on" && !!call && onCall(call.status);
-  const now = useNow(active && call?.status === "live");
-  const glow = useRef<HTMLSpanElement>(null);
-  const face = useRef<HTMLSpanElement>(null);
+export function LiveCallBar({
+  bots,
+  selectedBotId,
+  chat,
+  onOpenChat,
+  onOpenMessage,
+}: {
+  bots: readonly BotView[];
+  /** The bot whose chat is on screen (the call is "away" in any other). */
+  selectedBotId?: string;
+  /** What's on screen, so the bar finds the composer again when it changes. */
+  chat?: string | null;
+  onOpenChat?: (bot: BotView) => void;
+  onOpenMessage?: (bot: BotView, messageId: string) => void;
+}) {
+  const bar = useShownCall();
+  const call = bar?.call;
+  const phase = bar?.phase;
+  const anchor = useRef<HTMLDivElement>(null);
+  const glass = useRef<HTMLElement>(null);
+  const [captions, setCaptions] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [awake, setAwake] = useState(true);
+  const [beat, setBeat] = useState<LiveCallWork | null>(null);
+
+  const active = phase === "on" && !!call && onCall(call.status);
+  const live = active && call.status === "live";
+  const failed = phase === "on" && call?.status === "error";
+  const over = !!bar && bar.length !== null;
+  const bot = bots.find((b) => b.id === call?.botId);
+  const here = !!call && call.botId === selectedBotId;
+  const muted = !!call?.muted;
+  const provider = call?.provider ?? "openai";
+  const { face, meter } = useLevels(live, muted);
+
+  // The bar keeps to the composer: just above it, centered on it, no wider than it.
+  useLayoutEffect(() => {
+    const el = anchor.current;
+    const host = el?.parentElement;
+    if (!el || !host || !bar) return;
+    const surface = [...host.querySelectorAll<HTMLElement>("[data-prompt-surface]")].find((s) => s.offsetParent !== null);
+    const place = () => {
+      const page = host.getBoundingClientRect();
+      const box = surface?.isConnected && surface.offsetParent !== null ? surface.getBoundingClientRect() : null;
+      el.style.setProperty("--live-call-x", `${Math.round(box ? box.left + box.width / 2 - page.left : page.width / 2)}px`);
+      el.style.setProperty("--live-call-bottom", `${Math.round((box ? page.bottom - box.top + GAP : 56) * 2) / 2}px`);
+      el.style.setProperty("--live-call-width", `${Math.min(WIDTH, Math.max(280, (box?.width ?? page.width) - 24))}px`);
+    };
+    place();
+    const sized = new ResizeObserver(place);
+    sized.observe(host);
+    if (surface) sized.observe(surface);
+    return () => sized.disconnect();
+  }, [!!bar, chat, selectedBotId]);
+
+  // The chat makes room: the newest message rests above the bar, never under it.
+  const roomy = !!bar && phase !== "leaving";
+  useLayoutEffect(() => {
+    const host = anchor.current?.parentElement;
+    if (!host) return;
+    host.toggleAttribute("data-live-call-easing", true);
+    host.style.setProperty("--live-call-inset", roomy ? `${INSET}px` : "0px");
+    const done = setTimeout(() => host.removeAttribute("data-live-call-easing"), 700);
+    return () => clearTimeout(done);
+  }, [roomy]);
+
+  // A call's captions and settings are that call's.
   useEffect(() => {
-    if (!active) setPanel(null);
+    if (active) return;
+    setCaptions(false);
+    setSettings(false);
   }, [active]);
-  if (!dock || !call) return null;
-  const bot = bots.find((b) => b.id === call.botId);
-  const color = bot?.color || FALLBACK_COLOR;
-  const here = call.botId === selectedBotId;
-  const failed = call.status === "error";
-  // The call is over and says so. (One that never got through leaves as it was.)
-  const over = dock.length !== null;
-  // Something out of the ordinary (a transfer, a voice switch) is said in words; otherwise the sound and the time.
-  const words = over
-    ? `Call ended · ${elapsed(dock.length ?? 0)}`
-    : (call.note ?? (call.status === "reconnecting" ? "Reconnecting…" : call.status === "connecting" ? "Connecting…" : null));
-  const wordy = over || !!call.note;
-  // The dock breathes with the bot's voice: a glow under it and a slight swell of the face.
-  const level = (value: number) => {
-    if (glow.current) glow.current.style.opacity = String(Math.min(0.6, value * 0.6));
-    if (face.current) face.current.style.scale = String(1 + value * 0.07);
+
+  // A result landing is said for a moment on the second line.
+  const seen = useRef<Map<string, boolean> | null>(null);
+  const work = call?.work;
+  useEffect(() => {
+    if (!active || !work) {
+      seen.current = null;
+      setBeat(null);
+      return;
+    }
+    const first = seen.current === null;
+    const known = (seen.current ??= new Map());
+    let news: LiveCallWork | null = null;
+    for (const item of work) {
+      const done = item.landedAt !== null;
+      if (done && known.get(item.id) === false) news = item;
+      known.set(item.id, done);
+    }
+    // What had already happened when the bar came up isn't news.
+    if (!news || first) return;
+    setBeat(news);
+  }, [active, work]);
+  useEffect(() => {
+    if (!beat) return;
+    const done = setTimeout(() => setBeat(null), BEAT_MS);
+    return () => clearTimeout(done);
+  }, [beat]);
+
+  // Receding: a few seconds with the pointer away and nothing to say, and the bar steps back to a small capsule.
+  const pinned = !live || muted || captions || settings || !!beat || !!call?.note;
+  const near = useRef(false);
+  const focused = useRef(false);
+  const recede = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const pinnedNow = useRef(pinned);
+  pinnedNow.current = pinned;
+  const rest = () => {
+    clearTimeout(recede.current);
+    if (pinnedNow.current || near.current || focused.current) return;
+    recede.current = setTimeout(() => setAwake(false), RECEDE_MS);
   };
+  const wake = () => {
+    clearTimeout(recede.current);
+    setAwake(true);
+  };
+  useEffect(() => {
+    if (pinned) wake();
+    rest();
+    return () => clearTimeout(recede.current);
+  }, [pinned]);
+  useEffect(() => {
+    if (!live) return;
+    const move = (event: PointerEvent) => {
+      const box = glass.current?.getBoundingClientRect();
+      if (!box) return;
+      const close =
+        event.clientX > box.left - NEAR && event.clientX < box.right + NEAR && event.clientY > box.top - NEAR && event.clientY < box.bottom + NEAR;
+      if (close === near.current) return;
+      near.current = close;
+      if (close) wake();
+      else rest();
+    };
+    const gone = () => {
+      near.current = false;
+      rest();
+    };
+    document.addEventListener("pointermove", move, { passive: true });
+    document.documentElement.addEventListener("pointerleave", gone);
+    return () => {
+      document.removeEventListener("pointermove", move);
+      document.documentElement.removeEventListener("pointerleave", gone);
+      near.current = false;
+    };
+  }, [live]);
+
+  // Captions fold by themselves when you start typing; settings close on a click anywhere else.
+  useEffect(() => {
+    if (!captions) return;
+    const typed = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest("[data-prompt-surface]")) setCaptions(false);
+    };
+    document.addEventListener("input", typed);
+    return () => document.removeEventListener("input", typed);
+  }, [captions]);
+  useEffect(() => {
+    if (!settings) return;
+    const pressed = (event: PointerEvent) => {
+      if (event.target instanceof Node && !glass.current?.contains(event.target)) setSettings(false);
+    };
+    document.addEventListener("pointerdown", pressed, true);
+    return () => document.removeEventListener("pointerdown", pressed, true);
+  }, [settings]);
+
+  // The lift-out and the settle: the glass starts as the composer's call button and ends as it.
+  const born = useRef(false);
+  useLayoutEffect(() => {
+    const el = glass.current;
+    const host = anchor.current?.parentElement;
+    if (!bar) born.current = false;
+    if (!el || !host || !phase) return;
+    const entering = !born.current;
+    born.current = true;
+    if (!entering && phase !== "leaving") return;
+    const spot = here ? callButtonSpot(host) : null;
+    const box = el.getBoundingClientRect();
+    const home = { width: `${box.width}px`, height: `${box.height}px`, borderRadius: getComputedStyle(el).borderRadius, translate: "-50% 0" };
+    if (!spot || reducedMotion()) {
+      el.dataset.flight = "fade";
+      const fade = [{ opacity: 0, scale: reducedMotion() ? 1 : 0.92 }, { opacity: 1, scale: 1 }];
+      el.animate(entering ? fade : fade.reverse(), { duration: entering ? 260 : 200, easing: "ease-out", fill: "both" });
+      return;
+    }
+    const seed = {
+      width: "28px",
+      height: "28px",
+      borderRadius: "14px",
+      translate: `calc(-50% + ${spot.x - (box.left + box.width / 2)}px) ${spot.y + 14 - box.bottom}px`,
+    };
+    el.dataset.flight = entering ? "out" : "in";
+    const flight = el.animate(entering ? [seed, home] : [home, seed], {
+      duration: entering ? 620 : LEAVE_MS - 40,
+      easing: entering ? SPRING : "cubic-bezier(0.5, 0, 0.2, 1)",
+      fill: entering ? "backwards" : "forwards",
+    });
+    if (entering) void flight.finished.then(() => delete el.dataset.flight, () => undefined);
+  }, [!!bar, phase]);
+
+  if (!bar || !call) return <div className="live-call-bar" ref={anchor} />;
+
+  const color = bot?.color || FALLBACK_COLOR;
+  const name = call.botName ?? bot?.name ?? "Bot";
+  const panel = !active ? null : settings ? "settings" : captions ? "captions" : null;
+  const small = over || (active && !pinned && !awake);
+  const size = small ? "small" : panel === "settings" ? "settings" : panel === "captions" ? "open" : "bar";
+
+  // The second line: what the call is doing, in as few words as it takes.
+  const [problem, advice] = failed ? splitError(call.error) : [null, null];
+  const status: { id: string; head: "meter" | "check" | null; text: ReactNode; said: string } = over
+    ? { id: "ended", head: null, text: `Call ended · ${elapsed(bar.length ?? 0)}`, said: "Call ended" }
+    : failed
+      ? { id: `error:${advice}`, head: null, text: advice, said: call.error ?? "" }
+      : beat && panel !== "captions"
+        ? {
+            id: `landed:${beat.id}`,
+            head: "check",
+            text: beat.title,
+            said: `In the chat: ${beat.title}`,
+          }
+        : call.note
+          ? { id: `note:${call.note}`, head: null, text: call.note, said: call.note }
+          : call.status === "reconnecting"
+            ? { id: "reconnecting", head: null, text: "Reconnecting…", said: "Reconnecting" }
+            : call.status === "connecting" || !call.startedAt
+              ? { id: "connecting", head: null, text: "Connecting…", said: "Connecting" }
+              : muted
+                ? { id: "muted", head: null, text: "Muted", said: "Muted" }
+                : { id: "time", head: "meter", text: <Timer startedAt={call.startedAt} />, said: "" };
+
+  // The bot's side of the bar is a way back: to the result that just landed, or to the call's chat from another.
+  // (With captions open the work has its own row, so the line stays the timer.)
+  const landed = beat && panel !== "captions" && beat.messageId && bot ? beat.messageId : null;
+  const go = !bot || !active ? null : landed ? () => onOpenMessage?.(bot, landed) : !here ? () => onOpenChat?.(bot) : null;
+  const goLabel = landed ? "Show the result in the chat" : `Back to ${name}'s chat`;
+
   return (
     <div
-      className={cn(
-        "live-call-dock pointer-events-none absolute inset-x-0 z-30 flex justify-center px-4",
-        here ? "top-[6px]" : "top-[52px]"
-      )}
+      className="live-call-bar"
       data-live-call-bar=""
-      data-listening={call.listening}
-      data-phase={dock.phase}
-      data-speaking={call.speaking}
+      data-phase={phase}
       data-status={over ? "ended" : call.status}
+      ref={anchor}
+      style={{ "--live-call-accent": color } as CSSProperties}
     >
-      <div className="live-call-shell relative w-[392px] max-w-full">
-        <span aria-hidden className="live-call-glow" ref={glow} style={{ backgroundColor: color }} />
-        <section
-          aria-label={`Call with ${call.botName ?? "your bot"}`}
-          className="live-call-card electron-no-drag pointer-events-auto relative overflow-hidden rounded-[30px] border-[0.5px] border-border bg-[var(--conversation-surface)] shadow-[0_18px_44px_-14px_rgb(0_0_0/0.32),0_2px_6px_-2px_rgb(0_0_0/0.12)]"
-          onKeyDown={(event) => {
-            if (event.key !== "Escape" || !panel) return;
-            event.stopPropagation();
-            setPanel(null);
-          }}
-        >
-          <div className="flex h-[60px] items-center gap-[10px] pl-[14px] pr-[10px]">
-            <span className="live-call-face shrink-0" ref={face}>
-              <BotAvatar
-                bot={bot}
-                className="size-[32px]"
-                mode={failed || over ? "still" : call.status === "live" ? "idle" : "connecting"}
-              />
+      <section
+        aria-label={`Call with ${name}`}
+        className="live-call-glass electron-no-drag"
+        data-away={!here}
+        data-size={size}
+        onBlur={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget)) return;
+          focused.current = false;
+          rest();
+        }}
+        onClick={small && active ? wake : undefined}
+        // Receded, the buttons are away: the capsule itself takes the keyboard, and wakes with it.
+        tabIndex={small && active && here ? 0 : undefined}
+        onFocus={(event) => {
+          // A click isn't the keyboard arriving: the pointer already keeps the bar up while it's near.
+          if (!event.target.matches(":focus-visible")) return;
+          focused.current = true;
+          wake();
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "Escape" || !panel) return;
+          event.stopPropagation();
+          if (settings) setSettings(false);
+          else setCaptions(false);
+        }}
+        ref={glass}
+      >
+        <span aria-hidden className="live-call-seed" style={{ backgroundColor: color }}>
+          <LiveBars />
+        </span>
+        <div className="live-call-upper">
+          <Pane glass={glass} name="--live-call-open" shown={panel === "captions"}>
+            <LiveCaptions botName={name} lines={call.transcript} live />
+            <Works bot={bot} onOpenMessage={onOpenMessage} work={call.work} />
+          </Pane>
+          <Pane glass={glass} name="--live-call-settings" shown={panel === "settings"}>
+            <LiveCallSettings key={provider} provider={provider} />
+          </Pane>
+        </div>
+        <Identity
+          error={problem}
+          face={face}
+          glass={glass}
+          go={go}
+          goLabel={goLabel}
+          meter={meter}
+          mode={failed || over ? "still" : call.status === "live" ? "idle" : "connecting"}
+          bot={bot}
+          name={name}
+          status={status}
+        />
+        <div className="live-call-controls" data-shown={active} inert={!active || small}>
+          <GlassButton
+            disabled={!live}
+            label={muted ? "Unmute" : "Mute"}
+            onClick={() => setLiveCallMuted(!muted)}
+            pressed={muted}
+            tone="fill"
+          >
+            <MicGlyph off={muted} />
+          </GlassButton>
+          <GlassButton
+            label={captions && !settings ? "Hide captions" : "Show captions"}
+            onClick={() => {
+              setCaptions(settings ? true : !captions);
+              setSettings(false);
+            }}
+            pressed={captions && !settings}
+          >
+            <Captions aria-hidden size={18} strokeWidth={1.8} />
+          </GlassButton>
+          <GlassButton label={settings ? "Hide settings" : "Settings"} onClick={() => setSettings(!settings)} pressed={settings}>
+            <Ellipsis aria-hidden size={18} strokeWidth={2.2} />
+          </GlassButton>
+          <GlassButton label="End call" onClick={() => endLiveCall()} tone="end">
+            <PhoneDownGlyph />
+          </GlassButton>
+        </div>
+        <div className="live-call-controls" data-shown={failed} inert={!failed}>
+          {bot ? (
+            <button className="live-call-control live-call-retry" onClick={() => void startLiveCall(bot)} type="button">
+              Try again
+            </button>
+          ) : null}
+          <GlassButton label="Dismiss" onClick={dismissLiveCallError}>
+            <X aria-hidden size={17} strokeWidth={2} />
+          </GlassButton>
+        </div>
+        <span aria-live="polite" className="sr-only" role={failed ? "alert" : "status"}>
+          {status.said}
+        </span>
+      </section>
+    </div>
+  );
+}
+
+/** "The call dropped. Check your connection and try again." → what happened, and what to do about it. */
+function splitError(error: string | null): [string, string | null] {
+  const text = (error ?? "").trim() || "The call dropped.";
+  const cut = /^.+?[.!?](?=\s+\S)/.exec(text)?.[0];
+  return cut ? [cut, text.slice(cut.length).trim()] : [text, null];
+}
+
+/** One of the things the glass grows upward into. It keeps its content while it folds, then lets it go. */
+function Pane({
+  glass,
+  name,
+  shown,
+  children,
+}: {
+  glass: RefObject<HTMLElement | null>;
+  name: string;
+  shown: boolean;
+  children: ReactNode;
+}) {
+  const [mounted, setMounted] = useState(shown);
+  if (shown && !mounted) setMounted(true);
+  const inner = useMeasured<HTMLDivElement>(glass, name, "height", mounted);
+  useEffect(() => {
+    if (shown || !mounted) return;
+    const gone = setTimeout(() => setMounted(false), 520);
+    return () => clearTimeout(gone);
+  }, [shown, mounted]);
+  if (!mounted) return null;
+  return (
+    <div className="live-call-pane" data-shown={shown} inert={!shown}>
+      <div ref={inner}>{children}</div>
+    </div>
+  );
+}
+
+/** The work the call handed off, newest last: on its way, then done and a click from its result. */
+function Works({
+  work,
+  bot,
+  onOpenMessage,
+}: {
+  work: readonly LiveCallWork[];
+  bot?: BotView;
+  onOpenMessage?: (bot: BotView, messageId: string) => void;
+}) {
+  if (!work.length) return null;
+  return (
+    <ul aria-label="Handed off on this call" className="live-call-works">
+      {work.slice(-3).map((item) => {
+        const done = item.landedAt !== null;
+        const id = item.messageId;
+        return (
+          <li key={item.id}>
+            <button className="live-call-work" data-done={done} disabled={!done || !id || !bot} onClick={() => bot && id && onOpenMessage?.(bot, id)} type="button">
+              <WorkMark done={done} />
+              <span className="live-call-work-title">{item.title}</span>
+              <span className="sr-only">{done ? ", in the chat" : ", in progress"}</span>
+            </button>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
+ * The bot's side of the bar: its robot, its name, and under the name the line that carries the call's state. The
+ * robot is the voice (it swells as the bot speaks); the three bars before the timer are the caller's mic.
+ */
+function Identity({
+  bot,
+  name,
+  mode,
+  status,
+  error,
+  go,
+  goLabel,
+  face,
+  meter,
+  glass,
+}: {
+  bot?: BotView;
+  name: string;
+  mode: "still" | "idle" | "connecting";
+  status: { id: string; head: "meter" | "check" | null; text: ReactNode };
+  error: string | null;
+  go: (() => void) | null;
+  goLabel: string;
+  face: RefObject<HTMLSpanElement | null>;
+  meter: RefObject<HTMLSpanElement | null>;
+  glass: RefObject<HTMLElement | null>;
+}) {
+  const nameBox = useMeasured<HTMLSpanElement>(glass, "--live-call-name", "width", true);
+  const statusBox = useMeasured<HTMLSpanElement>(glass, "--live-call-status", "width", true);
+  return (
+    <div
+      aria-label={go ? goLabel : undefined}
+      className="live-call-id"
+      data-go={!!go}
+      onClick={go ?? undefined}
+      onKeyDown={
+        go
+          ? (event) => {
+              if (event.key !== "Enter" && event.key !== " ") return;
+              event.preventDefault();
+              go();
+            }
+          : undefined
+      }
+      role={go ? "button" : undefined}
+      tabIndex={go ? 0 : undefined}
+    >
+      <span className="live-call-face">
+        <span ref={face}>
+          <BotAvatar bot={bot} className="size-[32px]" mode={mode} />
+        </span>
+      </span>
+      <span className="live-call-text" data-lines={status.text ? 2 : 1}>
+        <span className="live-call-name" ref={nameBox}>
+          <Swap id={error ?? "name"}>{error ?? name}</Swap>
+        </span>
+        <span aria-hidden className="live-call-status" data-live-call-status="" ref={statusBox}>
+          <span className="live-call-head" data-kind={status.head ?? "none"}>
+            <span className="live-call-meter" ref={meter}>
+              <i />
+              <i />
+              <i />
             </span>
-            {failed ? (
-              <>
-                <p className="live-call-alert min-w-0 flex-1 text-[13px] leading-[1.3] text-foreground" role="alert">
-                  {call.error}
-                </p>
-                <DockButton label="Dismiss" onClick={dismissLiveCallError}>
-                  <X className="size-[18px]" />
-                </DockButton>
-              </>
-            ) : (
-              <>
-                <div className="flex min-w-0 flex-1 items-center">
-                  <LiveWave
-                    className={wordy ? "live-call-wave-away" : undefined}
-                    color={color}
-                    muted={call.muted}
-                    onLevel={level}
-                    status={over ? "ended" : call.status}
-                  />
-                  <LiveLabel
-                    aria-live="polite"
-                    data-live-call-status=""
-                    className={cn(
-                      "text-[12px] tabular-nums",
-                      wordy ? "text-foreground-secondary" : "ml-[9px] text-foreground-tertiary"
-                    )}
-                    kind={words ?? "time"}
-                    text={words ?? (call.startedAt ? elapsed(now - call.startedAt) : "")}
-                  />
-                </div>
-                <div className="live-call-controls flex shrink-0 items-center gap-[6px]" inert={dock.phase !== "on"}>
-                  <DockButton
-                    className="live-call-gear"
-                    label={panel === "options" ? "Hide settings" : "Show settings"}
-                    onClick={() => setPanel(panel === "options" ? null : "options")}
-                    pressed={panel === "options"}
-                  >
-                    <Settings className="size-[18px]" strokeWidth={1.8} />
-                  </DockButton>
-                  <DockButton
-                    label={panel === "captions" ? "Hide transcript" : "Show transcript"}
-                    onClick={() => setPanel(panel === "captions" ? null : "captions")}
-                    pressed={panel === "captions"}
-                  >
-                    <MessageCircleMore className="size-[18px]" strokeWidth={1.8} />
-                  </DockButton>
-                  <DockButton
-                    disabled={call.status !== "live"}
-                    label={call.muted ? "Unmute" : "Mute"}
-                    onClick={() => setLiveCallMuted(!call.muted)}
-                    pressed={call.muted}
-                    tone={call.muted ? "warn" : undefined}
-                  >
-                    <span className="live-call-swap" data-on={call.muted}>
-                      <Mic className="size-[18px]" strokeWidth={1.8} />
-                      <MicOff className="size-[18px]" strokeWidth={1.8} />
-                    </span>
-                  </DockButton>
-                  <DockButton className="live-call-hangup" label="Hang up" onClick={() => endLiveCall()} tone="danger">
-                    <Phone className="size-[18px]" fill="currentColor" strokeWidth={0} />
-                  </DockButton>
-                </div>
-              </>
-            )}
-          </div>
-          <LiveExpander open={active && !!panel}>
-            <div className="live-call-pane border-t-[0.5px] border-border" key={panel}>
-              {panel === "options" ? (
-                <LiveCallOptions color={color} key={call.provider ?? "openai"} provider={call.provider ?? "openai"} />
-              ) : (
-                <LiveCaptions
-                  botName={call.botName ?? "Bot"}
-                  className="max-h-[min(300px,50vh)]"
-                  lines={call.transcript}
-                  live
-                />
-              )}
-            </div>
-          </LiveExpander>
-        </section>
-      </div>
+            <span className="live-call-mark" data-done={status.head === "check"}>
+              <CheckGlyph />
+            </span>
+          </span>
+          <Swap id={status.id}>{status.text}</Swap>
+        </span>
+      </span>
     </div>
   );
 }
 
 /** In the sidebar, on the row of the bot you're on a call with: a small moving mark and how long it's been. */
-export function LiveCallBadge({ botId }: { botId: string }) {
+export function LiveCallBadge({ botId, color }: { botId: string; color?: string }) {
   const call = useLiveCall();
   const here = call.botId === botId && onCall(call.status);
   const now = useNow(here && call.status === "live");
   if (!here) return null;
   return (
-    <span
-      className="live-call-badge inline-flex h-[18px] shrink-0 items-center gap-1 rounded-full bg-emerald-500 pl-[5px] pr-1.5 text-[11px] font-medium tabular-nums text-white"
-      data-live-call-badge=""
-    >
+    <span className="live-call-badge" data-live-call-badge="" style={{ color: color || FALLBACK_COLOR }}>
       <LiveBars className="live-bars-small" moving={call.status === "live" && !call.muted} />
       {call.status === "live" && call.startedAt ? elapsed(now - call.startedAt) : "…"}
       <span className="sr-only"> on a call</span>

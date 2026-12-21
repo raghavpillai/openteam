@@ -1,8 +1,10 @@
 /*
- * The call's motion. Two springs do most of it: `pop` overshoots a little (things arriving, things pressed), `settle`
- * barely does (things moving or changing size). Everything here stands still under prefers-reduced-motion.
+ * The call is one piece of glass above the composer. Everything it does is that one shape changing: it lifts out of
+ * the composer's call button, grows upward into captions or settings, recedes to a small capsule, and settles back
+ * into the button. Three curves do the moving: `glide` has no overshoot (sizes), `settle` barely any (things that
+ * move), `pop` a little (things pressed, a check arriving). Under prefers-reduced-motion only fades are left.
  */
-.live-call-dock,
+.live-call-bar,
 .live-call-start-slot,
 .composer-call-slot,
 .live-call-badge,
@@ -14,327 +16,733 @@
     0.9977 88.46%, 0.9993 92.31%, 1 96.15%, 1
   );
   --live-settle: linear(
-    0, 0.04996 3.846%, 0.1662 7.692%, 0.3103 11.54%, 0.4575 15.38%, 0.5931 19.23%, 0.7093 23.08%, 0.8037 26.92%,
-    0.8768 30.77%, 0.9306 34.62%, 0.9683 38.46%, 0.9932 42.31%, 1.008 46.15%, 1.016 50%, 1.02 53.85%, 1.02 57.69%,
-    1.018 61.54%, 1.015 65.38%, 1.012 69.23%, 1.009 73.08%, 1.007 76.92%, 1.005 80.77%, 1.003 84.62%, 1.002 88.46%,
-    1.001 92.31%, 1 96.15%, 1
+    0, 0.05224, 0.1716, 0.317, 0.463, 0.5956, 0.7079, 0.7984, 0.868, 0.9193, 0.9556, 0.9801, 0.9956, 1.005, 1.009,
+    1.011, 1.011, 1.01, 1.008, 1.007, 1.005, 1.004, 1.003, 1.002, 1.001, 1.001, 1
+  );
+  --live-glide: linear(
+    0, 0.0431, 0.1399, 0.2572, 0.3759, 0.4862, 0.5835, 0.6665, 0.7356, 0.7921, 0.8376, 0.8739, 0.9026, 0.9251,
+    0.9426, 0.9562, 0.9667, 0.9747, 0.9808, 0.9855, 0.9891, 0.9918, 0.9938, 0.9954, 0.9965, 0.9974, 1
   );
 }
 
-/* The dock drops out of the header where the title was, and goes back up when the call is over. */
-.live-call-dock {
-  transition: top 420ms var(--live-settle);
+/* Where the bar is: a point on the composer's top edge, kept there by LiveCallBar. The glass hangs upward from it. */
+.live-call-bar {
+  position: absolute;
+  bottom: var(--live-call-bottom, 56px);
+  left: var(--live-call-x, 50%);
+  z-index: 30;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  --w: var(--live-call-width, 420px);
+  --ink: var(--foreground);
+  --ink-2: var(--foreground-secondary);
+  --ink-3: color-mix(in srgb, var(--foreground) 42%, transparent);
+  /* Glass, light: clear enough to see the chat move under it, white enough that a dark bubble only shades it. */
+  --glass: rgb(255 255 255 / 0.72);
+  --glass-backdrop: blur(26px) saturate(1.8) brightness(1.08);
+  --glass-edge: inset 0 0 0 0.5px rgb(20 20 20 / 0.11);
+  --glass-light: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --glass-shadow: 0 1px 2px rgb(20 20 20 / 0.05), 0 12px 28px -12px rgb(20 20 20 / 0.24);
+  --hairline: rgb(20 20 20 / 0.09);
+  --control: rgb(20 20 20 / 0.06);
+  --control-hover: rgb(20 20 20 / 0.1);
+  --control-on: rgb(20 20 20 / 0.14);
+  --fill: #1c1c1c;
+  --fill-ink: #ffffff;
+  --thumb: #ffffff;
+  --thumb-shadow: 0 0.5px 1.5px rgb(0 0 0 / 0.18), 0 0 0 0.5px rgb(0 0 0 / 0.05);
+  --red: #e5383f;
 }
-.live-call-shell {
-  /* The spring is for the drop; coming into focus is quicker and doesn't bounce. */
-  animation:
-    live-call-in 520ms var(--live-pop) both,
-    live-call-clear 220ms ease-out both;
-  transform-origin: 50% 0;
+[data-theme="dark"] .live-call-bar {
+  /* Glass, dark: the backdrop is dimmed before it's tinted, so a white bubble under it reads as light, not as grey. */
+  --glass: rgb(40 40 40 / 0.7);
+  --glass-backdrop: blur(26px) saturate(1.8) brightness(0.55);
+  --glass-edge: inset 0 0 0 0.5px rgb(255 255 255 / 0.13);
+  --glass-light: inset 0 1px 0 rgb(255 255 255 / 0.09);
+  --glass-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.4), 0 14px 32px -12px rgb(0 0 0 / 0.7);
+  --hairline: rgb(255 255 255 / 0.1);
+  --control: rgb(255 255 255 / 0.1);
+  --control-hover: rgb(255 255 255 / 0.16);
+  --control-on: rgb(255 255 255 / 0.22);
+  --fill: #f5f5f5;
+  --fill-ink: #141414;
+  --thumb: rgb(255 255 255 / 0.2);
+  --thumb-shadow: 0 0.5px 1.5px rgb(0 0 0 / 0.3), inset 0 0 0 0.5px rgb(255 255 255 / 0.08);
+  --red: #f0444b;
 }
-@keyframes live-call-in {
-  from {
-    transform: translateY(-14px) scale(0.86);
+
+/* ───────── the glass and its sizes ───────── */
+.live-call-glass {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  width: var(--w);
+  height: 52px;
+  overflow: hidden;
+  border-radius: 26px;
+  background: var(--glass);
+  -webkit-backdrop-filter: var(--glass-backdrop);
+  backdrop-filter: var(--glass-backdrop);
+  box-shadow: var(--glass-edge), var(--glass-light), var(--glass-shadow);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 18px;
+  outline: none;
+  pointer-events: auto;
+  translate: -50% 0;
+  transition:
+    width 520ms var(--live-glide),
+    height 520ms var(--live-glide),
+    border-radius 520ms var(--live-glide);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.live-call-glass:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ring) 80%, transparent);
+  outline-offset: 2px;
+}
+.live-call-glass[data-size="open"] {
+  height: calc(52px + var(--live-call-open, 0px));
+}
+.live-call-glass[data-size="settings"] {
+  height: calc(52px + var(--live-call-settings, 0px));
+}
+/* Receded, away, or over: the robot and one line. */
+.live-call-glass[data-size="small"] {
+  width: calc(40px + var(--live-call-status, 40px) + 14px);
+  height: 36px;
+  border-radius: 18px;
+  cursor: default;
+}
+.live-call-bar:not([data-status="ended"]) .live-call-glass[data-size="small"][data-away="true"] {
+  width: calc(40px + var(--live-call-name, 0px) + 7px + var(--live-call-status, 40px) + 14px);
+}
+
+/* A dropped call: one gentle shake, once. */
+.live-call-bar[data-status="error"] .live-call-glass {
+  animation: live-call-shake 460ms cubic-bezier(0.36, 0.07, 0.19, 0.97) 60ms;
+}
+@keyframes live-call-shake {
+  18% {
+    transform: translateX(-4px);
+  }
+  42% {
+    transform: translateX(3px);
+  }
+  66% {
+    transform: translateX(-2px);
+  }
+  86% {
+    transform: translateX(1px);
   }
 }
+
+/*
+ * The lift-out and the settle (the shape itself is animated by LiveCallBar). The glass starts as the call button: its
+ * color and mark, which clear as the bar's own content comes into focus; and it ends as it.
+ */
+.live-call-seed {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+  color: #fff;
+  opacity: 0;
+  pointer-events: none;
+}
+.live-call-glass[data-flight="out"] .live-call-seed {
+  animation: live-call-clear 170ms ease-out both reverse;
+}
+.live-call-glass[data-flight="in"] .live-call-seed {
+  animation: live-call-clear 220ms ease-in 70ms both;
+}
+.live-call-glass[data-flight="out"] .live-call-id,
+.live-call-glass[data-flight="out"] .live-call-controls[data-shown="true"] {
+  animation: live-call-focus 300ms ease-out 130ms both;
+}
+.live-call-glass[data-flight="in"] .live-call-id {
+  animation: live-call-focus 200ms ease-in both reverse;
+}
 @keyframes live-call-clear {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes live-call-focus {
   from {
     filter: blur(6px);
     opacity: 0;
   }
 }
-.live-call-dock[data-phase="leaving"] .live-call-shell {
-  animation: live-call-out 280ms cubic-bezier(0.4, 0, 0.9, 0.5) both;
-  pointer-events: none;
-}
-@keyframes live-call-out {
-  to {
-    filter: blur(5px);
-    opacity: 0;
-    transform: translateY(-12px) scale(0.9);
-  }
-}
 
-/* The bot's voice lights the dock from underneath, and its face swells a little with each word. */
-.live-call-glow {
+/* ───────── the bot's side: robot, name, and the line that carries the call's state ───────── */
+.live-call-id {
   position: absolute;
-  inset: 18px 34px -5px;
-  border-radius: 30px;
-  filter: blur(18px);
-  opacity: 0;
-  pointer-events: none;
-  will-change: opacity;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  height: 52px;
+  align-items: center;
+  gap: 10px;
+  border-radius: 26px;
+  padding: 0 12px 0 10px;
+  outline: none;
+  --text-max: calc(var(--w) - 234px);
+}
+.live-call-bar[data-status="error"] .live-call-id {
+  --text-max: calc(var(--w) - 198px);
+}
+.live-call-id[data-go="true"] {
+  cursor: pointer;
+}
+.live-call-id:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ring) 80%, transparent);
 }
 .live-call-face {
   display: block;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  transform-origin: 0 50%;
+  transition: transform 520ms var(--live-glide);
+}
+.live-call-face > span {
+  display: block;
   will-change: scale;
 }
+.live-call-text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: center;
+}
+.live-call-name,
+.live-call-status {
+  display: flex;
+  max-width: var(--text-max);
+  align-items: center;
+  align-self: flex-start;
+  white-space: nowrap;
+  transition:
+    transform 520ms var(--live-glide),
+    opacity 200ms ease,
+    filter 240ms ease;
+}
+.live-call-name {
+  height: 18px;
+  font-weight: 600;
+  letter-spacing: -0.005em;
+}
+.live-call-status {
+  height: 16px;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+}
+/* An error with nothing more to say is one line, centered. */
+.live-call-text[data-lines="1"] .live-call-status {
+  display: none;
+}
+.live-call-id[data-go="true"]:hover .live-call-status {
+  color: var(--ink);
+}
 
-/* A call that fails gets a short shake, like a wrong passcode. */
-.live-call-dock[data-status="error"] .live-call-card {
-  animation: live-call-shake 420ms cubic-bezier(0.36, 0.07, 0.19, 0.97) 120ms both;
+/* Small: the robot shrinks toward the corner, the name goes, and the state line stays where it was. */
+.live-call-glass[data-size="small"] .live-call-face {
+  transform: translate(-2px, 8px) scale(0.75);
 }
-@keyframes live-call-shake {
-  15% {
-    translate: -5px 0;
-  }
-  32% {
-    translate: 4px 0;
-  }
-  50% {
-    translate: -3px 0;
-  }
-  68% {
-    translate: 2px 0;
-  }
-  85% {
-    translate: -1px 0;
-  }
+.live-call-glass[data-size="small"] .live-call-name {
+  filter: blur(4px);
+  opacity: 0;
+  transform: translate(-12px, 6px);
 }
-.live-call-alert {
-  animation: live-call-fade 260ms ease both;
+.live-call-glass[data-size="small"] .live-call-status {
+  transform: translate(-12px, -1px);
+}
+/* In another chat the name stays, on the same line: whose call this is. */
+.live-call-bar:not([data-status="ended"]) .live-call-glass[data-size="small"][data-away="true"] .live-call-name {
+  filter: none;
+  opacity: 1;
+  transform: translate(-12px, 16px);
+}
+.live-call-bar:not([data-status="ended"]) .live-call-glass[data-size="small"][data-away="true"] .live-call-status {
+  transform: translate(calc(var(--live-call-name, 0px) - 5px), -1px);
 }
 
-/* The sound of the call (see LiveWave). Its ends fade, so bars arrive and leave instead of popping. */
-.live-call-wave {
+/* Text that is replaced in place: the old blurs out over the new blurring in (see Swap). */
+.live-call-swap {
+  position: relative;
   display: block;
   min-width: 0;
-  height: 28px;
-  flex: 1 1 0;
-  color: var(--foreground);
-  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 5px), transparent 100%);
-  transition:
-    flex-grow 420ms var(--live-settle),
-    opacity 200ms ease;
 }
-.live-call-wave[data-muted="true"] {
-  opacity: 0.45;
-}
-/* When the call has something to say in words, the wave makes room for them. */
-.live-call-wave.live-call-wave-away {
-  flex-grow: 0;
-  opacity: 0;
-}
-
-/* The call's length, or what it's doing: a new one fades in while the width eases to fit it. */
-.live-call-label {
-  display: inline-flex;
-  min-width: 0;
-  flex-shrink: 1;
+.live-call-swap-in {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: width 360ms var(--live-settle);
 }
-.live-call-label > span {
-  animation: live-call-fade 280ms ease both;
+.live-call-swap-out {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
 }
-@keyframes live-call-fade {
-  from {
+.live-call-swap-out * {
+  animation: none !important;
+}
+
+/* The timer's digits roll: the old one up and out, the new one in from below. */
+.live-call-timer {
+  display: inline-flex;
+}
+.live-call-digit {
+  position: relative;
+  display: inline-block;
+}
+.live-call-digit-out {
+  position: absolute;
+  inset: 0;
+  animation: live-call-roll-out 260ms cubic-bezier(0.4, 0, 0.7, 0.4) both;
+}
+.live-call-digit-in {
+  display: inline-block;
+  animation: live-call-roll-in 420ms var(--live-settle) both;
+}
+@keyframes live-call-roll-out {
+  to {
+    filter: blur(2px);
     opacity: 0;
+    transform: translateY(-65%);
+  }
+}
+@keyframes live-call-roll-in {
+  from {
+    filter: blur(2px);
+    opacity: 0;
+    transform: translateY(65%);
   }
 }
 
-/* The round buttons: a springy press, and icons that turn into each other. */
+/* What leads the state line: your mic as three bars (drawn every frame by useLevels), or work on its way and done. */
+.live-call-head {
+  position: relative;
+  width: 12px;
+  height: 14px;
+  flex: none;
+  margin-right: 6px;
+  transition:
+    width 320ms var(--live-glide),
+    margin-right 320ms var(--live-glide),
+    opacity 200ms ease;
+}
+.live-call-head[data-kind="none"] {
+  width: 0;
+  margin-right: 0;
+  opacity: 0;
+}
+.live-call-head[data-kind="check"] {
+  width: 14px;
+}
+.live-call-meter {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--ink);
+  transition:
+    opacity 200ms ease,
+    scale 320ms var(--live-settle);
+}
+.live-call-meter > i {
+  width: 2.5px;
+  height: 2px;
+  border-radius: 1.25px;
+  background-color: currentColor;
+}
+.live-call-head:not([data-kind="meter"]) .live-call-meter,
+.live-call-head:not([data-kind="check"]) .live-call-mark {
+  opacity: 0;
+  scale: 0.5;
+}
+.live-call-head .live-call-mark {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transition:
+    opacity 200ms ease,
+    scale 320ms var(--live-settle);
+}
+
+/* Work on its way is the system's spinner; done, a check in the bot's color arrives in its place. */
+.live-call-mark {
+  display: inline-grid;
+  width: 14px;
+  height: 14px;
+  flex: none;
+  place-items: center;
+}
+.live-call-mark > svg {
+  grid-area: 1 / 1;
+  transition:
+    opacity 180ms ease,
+    scale 460ms var(--live-pop);
+}
+.live-call-spinner {
+  color: var(--ink-2);
+  animation: live-call-spin 800ms steps(8) infinite;
+}
+.live-call-check {
+  color: var(--live-call-accent);
+}
+.live-call-mark[data-done="false"] > .live-call-check,
+.live-call-mark[data-done="true"] > .live-call-spinner {
+  opacity: 0;
+  scale: 0.4;
+}
+.live-call-mark[data-done="true"] > .live-call-spinner {
+  animation-play-state: paused;
+}
+@keyframes live-call-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+
+/* ───────── the round glass buttons ───────── */
+.live-call-controls {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  gap: 6px;
+  transform-origin: 100% 50%;
+  transition:
+    opacity 260ms ease 110ms,
+    filter 300ms ease 90ms,
+    scale 520ms var(--live-settle) 60ms,
+    translate 520ms var(--live-glide);
+}
+.live-call-controls[data-shown="false"],
+.live-call-glass[data-size="small"] .live-call-controls {
+  filter: blur(5px);
+  opacity: 0;
+  pointer-events: none;
+  scale: 0.86;
+  transition:
+    opacity 150ms ease,
+    filter 180ms ease,
+    scale 300ms ease,
+    translate 520ms var(--live-glide);
+}
+.live-call-glass[data-size="small"] .live-call-controls {
+  translate: 0 8px;
+}
 .live-call-control {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  place-items: center;
+  border-radius: 18px;
+  background-color: var(--control);
+  color: var(--ink);
+  outline: none;
   transition:
     background-color 180ms ease,
     color 180ms ease,
     opacity 200ms ease,
+    filter 180ms ease,
     scale 420ms var(--live-pop);
 }
 .live-call-control:hover:not(:disabled) {
-  scale: 1.05;
+  background-color: var(--control-hover);
 }
 .live-call-control:active:not(:disabled) {
-  scale: 0.9;
-  transition-duration: 180ms, 180ms, 200ms, 90ms;
+  scale: 0.92;
+  transition-duration: 180ms, 180ms, 200ms, 180ms, 90ms;
 }
-.live-call-control svg {
-  transition:
-    rotate 520ms var(--live-pop),
-    scale 420ms var(--live-pop);
+.live-call-control:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ring) 80%, transparent);
+  outline-offset: 1px;
 }
-.live-call-gear[aria-pressed="true"] svg {
-  rotate: 90deg;
+.live-call-control:disabled {
+  opacity: 0.35;
 }
-.live-call-hangup svg {
-  rotate: 135deg;
+.live-call-control[aria-pressed="true"] {
+  background-color: var(--control-on);
 }
-.live-call-hangup:hover svg {
-  animation: live-call-ring 520ms ease;
+/* Mute is the toggle that must be seen: it fills, as toggles do on a call. */
+.live-call-control[data-tone="fill"][aria-pressed="true"] {
+  background-color: var(--fill);
+  color: var(--fill-ink);
 }
-@keyframes live-call-ring {
-  25% {
-    rotate: 123deg;
-  }
-  50% {
-    rotate: 143deg;
-  }
-  75% {
-    rotate: 131deg;
-  }
+.live-call-control[data-tone="end"] {
+  background-color: var(--red);
+  color: #fff;
 }
-.live-call-swap {
-  display: grid;
-  place-items: center;
+.live-call-control[data-tone="end"]:hover {
+  background-color: var(--red);
+  filter: brightness(1.08);
 }
-.live-call-swap > svg {
-  grid-area: 1 / 1;
-  transition:
-    opacity 160ms ease,
-    rotate 420ms var(--live-pop),
-    scale 420ms var(--live-pop);
+.live-call-retry {
+  width: auto;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 500;
 }
-.live-call-swap[data-on="false"] > svg:last-child,
-.live-call-swap[data-on="true"] > svg:first-child {
-  opacity: 0;
-  rotate: -40deg;
-  scale: 0.5;
+/* The slash draws itself across the mic, and takes itself back. */
+.live-call-mic {
+  overflow: visible;
 }
-/* Once the call is over the controls step back and "Call ended" has the dock to itself. */
-.live-call-controls {
-  transition:
-    opacity 220ms ease,
-    scale 420ms var(--live-settle);
+.live-call-mic-slash {
+  stroke-dasharray: 1 1.4;
+  stroke-dashoffset: 1.2;
+  transition: stroke-dashoffset 340ms cubic-bezier(0.3, 0.6, 0.3, 1);
 }
-.live-call-dock[data-status="ended"] .live-call-controls {
-  opacity: 0;
-  scale: 0.88;
+.live-call-mic[data-off="true"] .live-call-mic-slash {
+  stroke-dashoffset: 0;
 }
 
-/* The captions and the settings open under the controls (see LiveExpander). */
-.live-call-expander {
+/* ───────── what the glass grows upward into ───────── */
+/* Everything above the bar's row. A pane hangs from the glass's top edge, so as the glass grows the pane is drawn
+ * up out of the row, and a new caption line comes out the same way. */
+.live-call-upper {
+  position: absolute;
+  inset: 0 0 52px;
   overflow: hidden;
-  transition: height 460ms var(--live-settle);
-}
-.live-call-expander[data-open="false"] {
-  transition: height 300ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-.live-call-expander > div {
-  transition: opacity 200ms ease;
-}
-.live-call-expander[data-open="false"] > div {
-  opacity: 0;
 }
 .live-call-pane {
-  animation: live-call-pane 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: var(--w);
+  -webkit-user-select: text;
+  user-select: text;
+}
+.live-call-pane[data-shown="true"] {
+  animation: live-call-pane 260ms ease-out 50ms both;
 }
 @keyframes live-call-pane {
   from {
-    filter: blur(3px);
+    filter: blur(4px);
     opacity: 0;
-    transform: translateY(-8px);
+  }
+}
+/* Leaving is an animation too: a transition doesn't start from where a filled animation left a property. */
+.live-call-pane[data-shown="false"] {
+  pointer-events: none;
+  animation: live-call-pane-out 200ms ease-in both;
+}
+@keyframes live-call-pane-out {
+  to {
+    filter: blur(4px);
+    opacity: 0;
   }
 }
 
-/* Captions and settings scroll under a soft edge instead of a hard cut. */
+/* Captions: plain text on glass. The bot's words are primary, yours secondary; older lines fade out at the top. */
+@property --live-call-fade-above {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --live-call-fade-below {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
 .live-call-captions {
-  scrollbar-width: thin;
-  mask-image: linear-gradient(to bottom, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%);
+  max-height: 138px;
+  overflow-y: auto;
+  padding: 16px 20px 8px;
+  font-size: 13.5px;
+  line-height: 20px;
+  scrollbar-width: none;
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 var(--live-call-fade-above),
+    #000 calc(100% - var(--live-call-fade-below)),
+    transparent 100%
+  );
+  transition:
+    --live-call-fade-above 240ms ease,
+    --live-call-fade-below 240ms ease;
 }
-/* A new line rises into place; each word of a line being said fades in as it's heard. */
-.live-call-line[data-new] {
-  animation: live-call-line 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+.live-call-captions[data-above] {
+  --live-call-fade-above: 34px;
 }
-@keyframes live-call-line {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
+.live-call-captions[data-below] {
+  --live-call-fade-below: 18px;
+}
+.live-call-line {
+  margin: 0;
+  color: var(--foreground);
+}
+.live-call-line + .live-call-line {
+  margin-top: 6px;
+}
+.live-call-line[data-who="caller"] {
+  color: var(--foreground-secondary);
 }
 .live-call-word {
-  animation: live-call-word 320ms ease-out both;
+  animation: live-call-word 360ms ease-out both;
 }
 @keyframes live-call-word {
   from {
-    filter: blur(2px);
+    filter: blur(3px);
     opacity: 0;
   }
 }
 
-/* The pace slider: a track of stops with the bot's color up to the one picked. */
-.live-call-speed {
-  position: relative;
+/* The work the call handed off: one quiet row each, under what's being said. */
+.live-call-works {
+  margin: 4px 12px 0;
+  padding: 4px 0 0;
+  border-top: 0.5px solid var(--hairline);
+  list-style: none;
+}
+.live-call-work {
   display: flex;
-  height: 28px;
-  min-width: 0;
-  flex: 1;
-  cursor: pointer;
-  touch-action: none;
-  border-radius: 14px;
-  background-color: color-mix(in srgb, var(--foreground) 7%, transparent);
+  width: 100%;
+  height: 30px;
+  align-items: center;
+  gap: 8px;
+  border-radius: 8px;
+  padding: 0 8px;
+  color: var(--ink-2);
   outline: none;
+  text-align: left;
+  transition:
+    background-color 160ms ease,
+    color 240ms ease;
 }
-.live-call-speed:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 40%, transparent);
+.live-call-work[data-done="true"] {
+  color: var(--ink);
 }
-.live-call-speed-fill {
-  position: absolute;
-  inset-block: 0;
-  left: 0;
-  display: flex;
-  justify-content: flex-end;
-  border-radius: 14px;
-  pointer-events: none;
-  transition: width 460ms var(--live-pop);
+.live-call-work:hover:not(:disabled) {
+  background-color: var(--control);
 }
-.live-call-speed-fill > span {
-  margin: 4px;
-  width: 20px;
-  height: 20px;
-  border-radius: 10px;
-  background-color: #fff;
-  box-shadow: 0 1px 3px rgb(0 0 0 / 0.25);
-  transition: scale 300ms var(--live-pop);
+.live-call-work:focus-visible {
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ring) 80%, transparent);
 }
-.live-call-speed:active .live-call-speed-fill > span {
-  scale: 1.12;
+.live-call-work-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.live-call-speed > i {
+
+/* Settings: three rows of the system's own controls. */
+.live-call-settings {
+  display: grid;
+  align-items: center;
+  gap: 8px 12px;
+  grid-template-columns: auto 1fr;
+  padding: 18px 20px 10px;
+  font-size: 12.5px;
+  line-height: 16px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.live-call-setting-name {
+  color: var(--ink-2);
+  text-align: right;
+}
+.live-call-setting-note {
+  margin: -2px 0 0;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  grid-column: 2;
+  animation: live-call-clear 260ms ease both;
+}
+.live-call-popup {
   position: relative;
-  flex: 1;
+  display: block;
 }
-.live-call-speed > i:first-of-type,
-.live-call-speed > i:last-of-type {
-  flex: 0 0 28px;
+.live-call-popup > select {
+  display: block;
+  width: 100%;
+  height: 26px;
+  appearance: none;
+  border: 0;
+  border-radius: 7px;
+  padding: 0 26px 0 10px;
+  background-color: var(--control);
+  color: var(--ink);
+  font: inherit;
+  outline: none;
+  transition: background-color 160ms ease;
 }
-.live-call-speed > i::after {
+.live-call-popup > select:hover {
+  background-color: var(--control-hover);
+}
+.live-call-popup > select:focus-visible,
+.live-call-segments > button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--ring) 80%, transparent);
+  outline-offset: 1px;
+}
+.live-call-popup > svg {
   position: absolute;
   top: 50%;
-  left: 50%;
-  width: 4px;
-  height: 4px;
-  border-radius: 2px;
-  background-color: color-mix(in srgb, var(--foreground) 32%, transparent);
-  content: "";
-  translate: -50% -50%;
-  transition: background-color 200ms ease;
+  right: 7px;
+  width: 12px;
+  height: 12px;
+  color: var(--ink-2);
+  pointer-events: none;
+  translate: 0 -50%;
 }
-.live-call-speed > i[data-passed="true"]::after {
-  background-color: rgb(255 255 255 / 0.6);
+.live-call-segments {
+  position: relative;
+  display: grid;
+  height: 26px;
+  border-radius: 7px;
+  padding: 2px;
+  background-color: var(--control);
+  grid-template-columns: repeat(var(--of), 1fr);
+}
+.live-call-segments > i {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc((100% - 4px) / var(--of));
+  border-radius: 5px;
+  background-color: var(--thumb);
+  box-shadow: var(--thumb-shadow);
+  translate: calc(var(--at) * 100%) 0;
+  transition: translate 460ms var(--live-settle);
+}
+.live-call-segments > button {
+  position: relative;
+  border-radius: 5px;
+  color: var(--ink-2);
+  font-size: 12px;
+  outline: none;
+  transition: color 200ms ease;
+}
+.live-call-segments > button[aria-checked="true"] {
+  color: var(--ink);
 }
 
-/* Voices come in one after another when the settings open; the one picked gets its check with a pop. */
-.live-call-voice {
-  animation: live-call-line 380ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  transition:
-    background-color 180ms ease,
-    border-color 180ms ease,
-    color 180ms ease,
-    scale 360ms var(--live-pop);
+/* ───────── the rest of the app, around a call ───────── */
+/* The chat makes room for the bar, and gives it back: an empty last row of the message list, as tall as the bar
+ * needs (LiveCallBar sets the variable and, while it changes, the flag). It is content, not padding, so the list
+ * sees itself grow and keeps to its newest message. The margin takes back the list's row gap. */
+.live-call-room {
+  height: var(--live-call-inset, 0px);
+  flex: none;
+  margin-top: -4px;
 }
-.live-call-voice:active {
-  scale: 0.97;
-}
-.live-call-check {
-  animation: live-call-check 420ms var(--live-pop) both;
-}
-@keyframes live-call-check {
-  from {
-    opacity: 0;
-    scale: 0.3;
-  }
+[data-live-call-easing] .live-call-room {
+  transition: height 480ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* Four bars for "sound": still on the composer's call button until the pointer is over it, moving during a call. */
@@ -399,12 +807,12 @@
   width: 1.5px;
 }
 
-/* The composer's call button, and the badge on the row of the bot on the call. */
+/* The composer's call button. During a call it is the bar, so it is not drawn: it gives up its place while the call
+ * is on, and has it back (still undrawn) by the time the bar comes home to it. */
 .live-call-start {
   transition:
     scale 420ms var(--live-pop),
-    filter 180ms ease,
-    box-shadow 220ms ease;
+    filter 180ms ease;
 }
 .live-call-start:hover {
   filter: brightness(1.08);
@@ -412,16 +820,14 @@
 }
 .live-call-start:active {
   scale: 0.9;
-  transition-duration: 90ms, 180ms, 220ms;
+  transition-duration: 90ms, 180ms;
 }
 .live-call-start-slot {
   display: contents;
 }
-.live-call-badge {
-  animation: live-call-check 420ms var(--live-pop) both;
+.live-call-start-slot[data-ghost] .live-call-start {
+  visibility: hidden;
 }
-
-/* The call button gives its place in the composer to the send button once there's something to send, or to the call. */
 .composer-call-slot {
   display: flex;
   width: 32px;
@@ -433,33 +839,93 @@
     opacity 160ms ease,
     scale 420ms var(--live-pop);
 }
-.composer-call-slot[data-shown="false"],
-.composer-call-slot:has(.live-call-start-slot[data-hidden]) {
+/* It also gives its place to the send button once there's something to send. */
+.composer-call-slot[data-shown="false"] {
   width: 0;
   opacity: 0;
   pointer-events: none;
   scale: 0.5;
 }
+.composer-call-slot:has(.live-call-start-slot[data-away]) {
+  width: 0;
+  pointer-events: none;
+}
 .composer-call-slot:empty {
   display: none;
 }
 
-/* A finished call in the chat opens to what was said. */
-.live-call-record-chevron {
-  transition: rotate 360ms var(--live-pop);
-}
-.live-call-record[data-open="true"] .live-call-record-chevron {
-  rotate: 90deg;
+/* In the sidebar, on the row of the bot on the call: the mark and the time, in the bot's color. */
+.live-call-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  line-height: 16px;
+  animation: live-call-clear 300ms ease both;
 }
 
+/* A finished call in the chat opens to what was said (see LiveExpander). */
+.live-call-expander {
+  overflow: hidden;
+  transition: height 460ms var(--live-glide);
+}
+.live-call-expander[data-open="false"] {
+  transition: height 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.live-call-expander > div {
+  transition: opacity 200ms ease;
+}
+.live-call-expander[data-open="false"] > div {
+  opacity: 0;
+}
+.live-call-record .live-call-captions {
+  max-height: 320px;
+  padding: 12px 16px;
+  font-size: 13px;
+  line-height: 19px;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .live-call-glass {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--conversation-surface);
+  }
+}
+
+/* Reduce Motion: nothing travels or springs. Shapes change at once and what's inside fades. */
 @media (prefers-reduced-motion: reduce) {
-  .live-call-dock,
-  .live-call-dock *,
+  .live-call-bar *,
   .live-call-start,
   .live-call-badge,
   .composer-call-slot,
-  .live-call-record * {
-    animation: none !important;
+  .live-call-record *,
+  [data-live-call-easing] .live-call-room {
+    animation-duration: 1ms !important;
+    animation-delay: 0s !important;
+    transition-duration: 0s !important;
+    transition-delay: 0s !important;
+  }
+  .live-call-bar .live-call-spinner {
+    animation-duration: 800ms !important;
+  }
+  .live-call-bar .live-call-pane {
+    animation-duration: 160ms !important;
+  }
+  .live-call-bar .live-call-controls,
+  .live-call-bar .live-call-name,
+  .live-call-bar .live-call-mark > svg {
+    transition: opacity 160ms ease !important;
+  }
+  /* The shape changes at once, so what leaves it goes at once too, instead of fading while squeezed. */
+  .live-call-bar .live-call-controls[data-shown="false"],
+  .live-call-bar .live-call-glass[data-size="small"] .live-call-controls {
     transition: none !important;
+  }
+  .live-bars > i {
+    animation: none !important;
   }
 }

@@ -22,7 +22,7 @@ import { api } from "./client/openteam-api";
 import { preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
-import { LiveCallDock } from "./components/openteam/live-call";
+import { LiveCallBar } from "./components/openteam/live-call";
 import { useLiveCallAvailable } from "./lib/live/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
@@ -1326,6 +1326,24 @@ export default function App() {
     [ensureMessageLoaded, selectSidebarChannel, showRoutineSection]
   );
 
+  // From the call's bar: back to the chat the call is in, or to a result it landed there (the jump a search makes).
+  const openCallChat = useCallback((bot: BotView) => selectSidebarChannel(bot.dmChannelId), [selectSidebarChannel]);
+  const openCallMessage = useCallback(
+    (bot: BotView, messageId: string) =>
+      selectSearchResult({
+        id: messageId,
+        kind: "message",
+        title: "",
+        subtitle: "",
+        channelId: bot.dmChannelId,
+        messageId,
+        botId: null,
+        url: null,
+        createdAt: "",
+      }),
+    [selectSearchResult]
+  );
+
   if (!snapshot) {
     // A first run keeps setup's frame on screen between signing in and the server check, and
     // says so in it, with a retry, when the server can't be loaded.
@@ -1436,7 +1454,14 @@ export default function App() {
                 selectedBot={selectedBot}
               />
             )}
-            <LiveCallDock bots={snapshot.bots} selectedBotId={a2aExchange ? undefined : selectedBot?.id} />
+            {/* The call, floating above the composer in whatever chat is up. */}
+            <LiveCallBar
+              bots={snapshot.bots}
+              chat={pendingBot || landing ? null : selected?.id}
+              onOpenChat={openCallChat}
+              onOpenMessage={openCallMessage}
+              selectedBotId={a2aExchange || pendingBot || landing ? undefined : selectedBot?.id}
+            />
 
             <VersionMismatchBanner />
             <ModelStatusBanner

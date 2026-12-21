@@ -16,7 +16,7 @@ share = plistlib.loads((root / 'ShareExtension/Info.plist').read_bytes())
 share_entitlements = plistlib.loads((root / 'ShareExtension/ShareExtension.entitlements').read_bytes())
 assert package['version'] == release['version'], 'iOS package and release versions differ'
 assert release['buildNumber'].isdigit(), 'Release build number must be numeric'
-for value in [release['bundleIdentifier'], release['bundleIdentifier'] + '.notifications', release['bundleIdentifier'] + '.share', release['teamIdentifier']]:
+for value in [release['bundleIdentifier'], release['bundleIdentifier'] + '.notifications', release['bundleIdentifier'] + '.share', release['bundleIdentifier'] + '.calls', release['teamIdentifier']]:
     assert value in project, f'Missing signing identity: {value}'
 assert f'MARKETING_VERSION = "{release["version"]}"' in project
 assert f'CURRENT_PROJECT_VERSION = "{release["buildNumber"]}"' in project
@@ -38,6 +38,15 @@ assert isinstance(share['NSExtension']['NSExtensionAttributes']['NSExtensionActi
 # The extension reads the app's session item, which lives in the app's default access group.
 assert share_entitlements['keychain-access-groups'] == ['$(AppIdentifierPrefix)$(APP_BUNDLE_IDENTIFIER)']
 assert 'APP_BUNDLE_IDENTIFIER' in project and 'OpenTeamShare.appex' in project
+# A call carries on, and shows as a Live Activity, once the app is out of sight: it needs background audio (WebKit
+# mutes the microphone in the background without it) and the calls extension to draw it.
+calls = plistlib.loads((root / 'CallActivity/Info.plist').read_bytes())
+assert 'audio' in info['UIBackgroundModes'], 'A call must keep running in the background'
+assert info.get('NSSupportsLiveActivities') is True
+assert calls['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.widgetkit-extension'
+for name in ['CallActivity/CallActivity.swift', 'CallActivity/CallActivityWidget.swift']:
+    assert (root / name).is_file() and name in project, f'Missing from the project: {name}'
+assert 'OpenTeamCalls.appex' in project
 for key in ['NSCameraUsageDescription', 'NSMicrophoneUsageDescription', 'NSLocalNetworkUsageDescription', 'NSPhotoLibraryAddUsageDescription']:
     assert info.get(key), f'Missing usage description: {key}'
 assert 'NSSpeechRecognitionUsageDescription' not in info

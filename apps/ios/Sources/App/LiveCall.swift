@@ -53,7 +53,9 @@ import WebKit
 
   static let shared = LiveCallEngine()
 
-  private(set) var state = State()
+  private(set) var state = State() {
+    didSet { if state != oldValue { activity.sync(state, was: oldValue, bot: bot) } }
+  }
   /// The call that just ended, held on screen for a moment as "Call ended", and how long it ran ("4:58").
   private(set) var ended: State?
   private(set) var endedLength: String?
@@ -94,6 +96,18 @@ import WebKit
   @ObservationIgnored private var api: API?
   @ObservationIgnored private var ready = false
   @ObservationIgnored private var queued: [String] = []
+  /// The call outside the app: the Dynamic Island and the Lock Screen.
+  @ObservationIgnored private let activity = LiveCallActivity()
+
+  private override init() {
+    super.init()
+    // The buttons on the call's Live Activity.
+    LiveCallControls.toggleMute = { [weak self] in
+      guard let self, self.state.active else { return }
+      self.setMuted(!self.state.muted)
+    }
+    LiveCallControls.end = { [weak self] in self?.end() }
+  }
 
   static let voiceKey = "live.voice."
   static let speedKey = "live.speed"
@@ -272,7 +286,7 @@ import WebKit
         // Like a phone call: the bar says the call ended, then leaves. (One that never got through just leaves.)
         guard let startedAt = previous.startedAt else { return }
         ended = previous
-        endedLength = clockLength(Date().timeIntervalSince1970 - startedAt / 1000)
+        endedLength = Self.clockLength(Date().timeIntervalSince1970 - startedAt / 1000)
         Task {
           try? await Task.sleep(for: .seconds(1.3))
           if self.ended == previous { self.ended = nil }
@@ -303,7 +317,7 @@ import WebKit
     }
   }
 
-  private func clockLength(_ seconds: Double) -> String {
+  static func clockLength(_ seconds: Double) -> String {
     let seconds = max(0, Int(seconds))
     return String(format: "%d:%02d", seconds / 60, seconds % 60)
   }

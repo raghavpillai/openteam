@@ -283,15 +283,30 @@ The Release configuration takes its bundle ID and `DEVELOPMENT_TEAM` from
 archiving the `OpenTeamNative` scheme uses the Release configuration. Distribute the
 archive through Organizer.
 
-The app and its `OpenTeamNotifications` and `OpenTeamShare` extensions each need a
-matching provisioning profile; their App IDs are the bundle ID, plus
-`.notifications` and `.share`. To pin profiles, set the `APP_PROVISIONING_PROFILE`,
-`EXTENSION_PROVISIONING_PROFILE` and `SHARE_PROVISIONING_PROFILE` build settings. The
-share extension needs no capabilities beyond the team's Keychain access group.
+The app and its `OpenTeamNotifications`, `OpenTeamShare` and `OpenTeamCalls` extensions
+each need a matching provisioning profile; their App IDs are the bundle ID, plus
+`.notifications`, `.share` and `.calls`. To pin profiles, set the
+`APP_PROVISIONING_PROFILE`, `EXTENSION_PROVISIONING_PROFILE`,
+`SHARE_PROVISIONING_PROFILE` and `CALLS_PROVISIONING_PROFILE` build settings. The share
+extension needs no capabilities beyond the team's Keychain access group, and the calls
+extension needs none at all. The TestFlight job (`scripts/ci-testflight.sh`) reads the
+four profiles from the `IOS_APP_PROFILE_BASE64`, `IOS_EXTENSION_PROFILE_BASE64`,
+`IOS_SHARE_PROFILE_BASE64` and `IOS_CALLS_PROFILE_BASE64` secrets.
+
+## Calls
+
+A call with a Bot runs the desktop's call engine in a hidden web view
+(`Sources/App/LiveCall.swift`). It carries on after you leave the app or lock the
+phone: the `audio` background mode keeps the app and its microphone running, and the
+call shows as a Live Activity in the Dynamic Island and on the Lock Screen, with the
+Bot, the call's length, mute and hang up, and what the Bot's agent is working on.
+Tapping it opens the call's chat. `Sources/App/LiveCallActivity.swift` starts and
+updates the activity; the `OpenTeamCalls` widget extension (`CallActivity/`) draws it,
+and its buttons are App Intents that the system runs in the app. People can turn Live
+Activities off for the app in Settings; calls work the same without them.
 
 ## Product boundaries
 
-Voice notes are transcribed, added to any draft text and sent; there is no live
-voice call. Re-auth clears local account data and returns to sign-in. Push
-notifications are delivered through APNs only. Moving the source directory does not
-change app identity or data.
+Voice notes are transcribed, added to any draft text and sent. Re-auth clears local
+account data and returns to sign-in. Push notifications are delivered through APNs
+only. Moving the source directory does not change app identity or data.

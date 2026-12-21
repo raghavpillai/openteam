@@ -14,6 +14,7 @@ import { Paperclip, X } from "lucide-react";
 import type {
   ClipboardEvent,
   FormEvent,
+  ReactNode,
   DragEvent as ReactDragEvent,
   MouseEvent as ReactMouseEvent,
   RefObject,
@@ -120,6 +121,7 @@ export function PromptInput({
   mentionOptions = [],
   uploadCapabilities = CLIENT_CAPABILITIES.uploads,
   transcriptionConfigured = false,
+  emptyAction,
 }: {
   focusRequest?: number;
   draftRef?: RefObject<PromptInputHandle | null>;
@@ -151,6 +153,8 @@ export function PromptInput({
   mentionOptions?: readonly MentionOption[];
   uploadCapabilities?: ClientCapabilities["uploads"];
   transcriptionConfigured?: boolean;
+  /** An action offered beside the mic while there's nothing to send (starting a call); the send button takes its place. */
+  emptyAction?: ReactNode;
   onSubmit: (
     value: string,
     attachments: AssetRef[],
@@ -1153,6 +1157,12 @@ export function PromptInput({
                         )}
                       />
                     </Button>
+                    <span
+                      className="composer-call-slot"
+                      data-shown={emptyAction && !hasPayload && !voice.active ? "true" : "false"}
+                    >
+                      {emptyAction}
+                    </span>
                   </>
                 }
               </div>

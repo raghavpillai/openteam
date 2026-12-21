@@ -22,6 +22,8 @@ import { api } from "./client/openteam-api";
 import { preloadMarkdownRenderers, preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
+import { LiveCallDock } from "./components/openteam/live-call";
+import { useLiveCallAvailable } from "./lib/live/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
 import { Sidebar } from "./components/openteam/sidebar";
@@ -375,6 +377,7 @@ export default function App() {
   });
   const appReady = Boolean(snapshot);
   const pluginUpdateKeys = usePluginUpdates(appReady, pluginsOpen, liveConnected);
+  const liveCallAvailable = useLiveCallAvailable(snapshot?.runtime.transcription ?? "missing");
   const pluginUpdatesAvailable = pluginUpdateKeys.size > 0;
 
   const markChannelRead = useCallback(
@@ -1438,6 +1441,7 @@ export default function App() {
                 selectedBot={selectedBot}
               />
             )}
+            <LiveCallDock bots={snapshot.bots} selectedBotId={a2aExchange ? undefined : selectedBot?.id} />
 
             <VersionMismatchBanner />
             <ModelStatusBanner
@@ -1501,6 +1505,7 @@ export default function App() {
                             historyByChannel.get(channelId)?.threadContextTruncated ?? false
                           }
                           activeRun={index.activeRunByChannel.get(channelId)}
+                          liveCallAvailable={liveCallAvailable}
                           agentNameById={index.agentNameById}
                           botById={index.botById}
                           channel={channel}

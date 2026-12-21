@@ -1,3 +1,5 @@
+import { isLiveNotes } from "@openteam/live";
+import { LiveCallBadge } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { isShortcut } from "../../hooks/use-shortcut-bindings";
 import { PointerActivationConstraints } from "@dnd-kit/dom";
@@ -478,6 +480,8 @@ function latestMessagePreview(row: ChannelRowData, botById: ReadonlyMap<string, 
       exchange.peerName || "another bot";
     return exchange.direction === "incoming" ? `Message from ${peer}` : `Messaged ${peer}`;
   }
+  // A call's notes read as the call, as the chat shows them, not as the notes written for the agent.
+  if (latest.sender === "user" && isLiveNotes(latest.content)) return "Call";
   const summary = channelMessageSummary(latest);
   const author = latest.senderBotId ? botById.get(latest.senderBotId)?.name : null;
   return summary && author && channel.kind !== "bot_dm" ? `${author}: ${summary}` : summary;
@@ -884,6 +888,7 @@ const ChannelRow = memo(function ChannelRow({
             {pinned && (
               <Pin aria-label="Pinned" className="size-2.5 shrink-0 text-foreground-tertiary" />
             )}
+            {bot ? <LiveCallBadge botId={bot.id} /> : null}
           </span>
         </span>
         <span className="mt-px flex min-w-0 items-center gap-1.5">

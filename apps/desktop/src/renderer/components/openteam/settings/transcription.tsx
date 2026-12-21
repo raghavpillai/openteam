@@ -10,7 +10,18 @@ import {
 } from "@openteam/contracts/transcription";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { LiveSettingsView } from "@openteam/contracts/transcription";
+import { LIVE_LANGUAGES, LIVE_SPEEDS, liveLanguageName, liveVoices, type LiveProvider } from "@openteam/live";
 import { api } from "../../../client/openteam-api";
+import {
+  liveLanguage,
+  liveSpeed,
+  liveVoice,
+  setLiveLanguage,
+  setLiveSpeed,
+  setLiveVoice,
+  liveSettingsChanged,
+} from "../../../lib/live/live-call";
 import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import {
   MODEL_TEST_DEADLINE_MS,
@@ -468,6 +479,7 @@ function TranscriptionSettingsPanel() {
               }
             />
           </SettingsGroup>
+          <LiveCallSettings />
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-2">
             <Button
               size="xs"
@@ -502,5 +514,224 @@ function TranscriptionSettingsPanel() {
         </fieldset>
       )}
     </div>
+  );
+}
+
+/**
+ * Live calls: which full-duplex voice they run on (a server setting, with the Gemini key), and this device's voice,
+ * language and pace. A voice or pace picked during a call applies to it right away.
+ */
+function LiveCallSettings() {
+  const [settings, setSettings] = useState<LiveSettingsView | null>(null);
+  const [geminiKey, setGeminiKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ text: string; failed: boolean } | null>(null);
+  useEffect(() => {
+    void api.liveSettings().then(setSettings, () => setSettings(null));
+  }, []);
+  const provider: LiveProvider = settings?.provider ?? "openai";
+  const save = async (next: LiveProvider, key?: string) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const saved = await api.updateLiveSettings({ provider: next, ...(key ? { geminiApiKey: key } : {}) });
+      setSettings(saved);
+      liveSettingsChanged();
+      setGeminiKey("");
+      setMessage({ text: key ? "Saved the Gemini key." : `Live calls now run on ${next === "gemini" ? "Gemini" : "OpenAI"}.`, failed: false });
+    } catch (error) {
+      setMessage({ text: requestErrorMessage(error, "Couldn't save the Live calls settings."), failed: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <SectionLabel>Live calls</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title="Voice model"
+          stackControl
+          description={
+            provider === "gemini"
+              ? "Gemini Live duplex (gemini-live-duplex-1), with the Gemini key below. Experimental: English works best."
+              : settings && !settings.openaiReady
+                ? "OpenAI Live (gpt-live-1.2) uses the OpenAI key above: add one to make calls."
+                : "OpenAI Live (gpt-live-1.2), with the OpenAI key above."
+          }
+          control={
+            <Select
+              value={provider}
+              disabled={!settings || busy}
+              onValueChange={(value) => {
+                const next = value as LiveProvider;
+                if (next === "gemini" && !settings?.hasGeminiKey) {
+                  setSettings((current) => (current ? { ...current, provider: next } : current));
+                  setMessage({ text: "Add a Gemini API key to switch Live calls to Gemini.", failed: false });
+                  return;
+                }
+                void save(next);
+              }}
+            >
+              <SelectTrigger aria-label="Live call voice model" className={settingsSelect}>
+                <SelectValue />
+              </SelectTrigger>
+              <SettingsSelectContent>
+                <SelectItem value="openai">
+                  <span className="flex items-center gap-2">
+                    <OpenAIMark size={14} /> OpenAI Live
+                  </span>
+                </SelectItem>
+                <SelectItem value="gemini">Gemini Live</SelectItem>
+              </SettingsSelectContent>
+            </Select>
+          }
+        />
+        {provider === "gemini" ? (
+          <SettingsRow
+            title="Gemini API key"
+            stackControl
+            description={
+              settings?.hasGeminiKey
+                ? `Saved${settings.geminiKeySuffix ? ` (ends in ${settings.geminiKeySuffix})` : ""}. Enter a new key to replace it.`
+                : "From Google AI Studio. It stays on your server."
+            }
+            control={
+              <div className="flex items-center gap-2">
+                <Input
+                  className={settingsInput}
+                  aria-label="Gemini API key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={geminiKey}
+                  placeholder={settings?.hasGeminiKey ? "••••••••" : "AIza…"}
+                  onChange={(e) => setGeminiKey(e.target.value)}
+                />
+                <Button
+                  size="xs"
+                  type="button"
+                  className={settingsSecondaryButton}
+                  disabled={busy || !geminiKey.trim()}
+                  onClick={() => void save("gemini", geminiKey.trim())}
+                >
+                  Save key
+                </Button>
+              </div>
+            }
+          />
+        ) : null}
+        <LiveVoiceRow provider={provider} key={provider} />
+        <LiveLanguageRow />
+        <LiveSpeedRow />
+      </SettingsGroup>
+      {message ? (
+        <p
+          role={message.failed ? "alert" : "status"}
+          className={`mt-2 px-2 text-[12px] leading-5 ${message.failed ? "text-red-600 dark:text-red-400" : "text-foreground-secondary"}`}
+        >
+          {message.text}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** The voice Live calls speak with. Saved on this device; a call in progress switches to it right away. */
+function LiveVoiceRow({ provider }: { provider: LiveProvider }) {
+  const [voice, setVoice] = useState(() => liveVoice(provider));
+  return (
+    <SettingsRow
+      title="Voice"
+      stackControl
+      description="A call in progress switches to the new voice right away."
+      control={
+        <Select
+          value={voice}
+          onValueChange={(value) => {
+            setLiveVoice(value, provider);
+            setVoice(liveVoice(provider));
+          }}
+        >
+          <SelectTrigger aria-label="Live call voice" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {liveVoices(provider).map((name) => (
+              <SelectItem key={name} value={name}>
+                {name[0]!.toUpperCase() + name.slice(1)}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
+}
+
+/** The language Live calls speak and listen in. Saved on this device and used from the next call. */
+function LiveLanguageRow() {
+  const [language, setLanguage] = useState(() => liveLanguage() || "auto");
+  return (
+    <SettingsRow
+      title="Language"
+      stackControl
+      description="Automatic follows whatever language you speak."
+      control={
+        <Select
+          value={language}
+          onValueChange={(value) => {
+            setLiveLanguage(value === "auto" ? "" : value);
+            setLanguage(liveLanguage() || "auto");
+          }}
+        >
+          <SelectTrigger aria-label="Live call language" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            <SelectItem value="auto">Automatic</SelectItem>
+            {[...LIVE_LANGUAGES]
+              .sort((a, b) => liveLanguageName(a).localeCompare(liveLanguageName(b)))
+              .map((code) => (
+                <SelectItem key={code} value={code}>
+                  {liveLanguageName(code)}
+                </SelectItem>
+              ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
+}
+
+/** How fast Live calls talk. Saved on this device; a call in progress changes pace right away. */
+function LiveSpeedRow() {
+  const [speed, setSpeed] = useState(liveSpeed);
+  return (
+    <SettingsRow
+      title="Speed"
+      stackControl
+      description="You can also ask on the call to talk faster or slower."
+      control={
+        <Select
+          value={String(speed)}
+          onValueChange={(value) => {
+            setLiveSpeed(Number(value));
+            setSpeed(liveSpeed());
+          }}
+        >
+          <SelectTrigger aria-label="Live call speed" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {LIVE_SPEEDS.map((option) => (
+              <SelectItem key={option.value} value={String(option.value)}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
   );
 }

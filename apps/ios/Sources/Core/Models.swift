@@ -125,6 +125,35 @@ public struct Asset: Codable, Sendable, Hashable, Identifiable {
   public var alt: String?
   public var id: String { assetId }
 }
+/// One line of a live call's notes: who said it ("Caller" or the Bot's name) and what.
+public struct LiveCallLine: Sendable, Hashable {
+  public let who: String
+  public let text: String
+  public init(who: String, text: String) {
+    self.who = who
+    self.text = text
+  }
+  /// The call's title: the caller's first real sentence (as the desktop titles its call records).
+  public static func title(_ lines: [LiveCallLine], maxChars: Int = 60) -> String? {
+    let filler = #"^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?\-—–]*)+"#
+    for line in lines where line.who == "Caller" {
+      let text = line.text.replacingOccurrences(of: filler, with: "", options: [.regularExpression, .caseInsensitive])
+        .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      guard text.split(separator: " ").count >= 3 else { continue }
+      let title = text.prefix(1).uppercased() + text.dropFirst()
+      let trimmed = { (text: String) -> String in
+        var text = text
+        while let last = text.last, ".,;:".contains(last) { text.removeLast() }
+        return text
+      }
+      guard title.count > maxChars else { return trimmed(title) }
+      let cut = String(title.prefix(maxChars + 1))
+      let space = cut.range(of: " ", options: .backwards).map { cut.distance(from: cut.startIndex, to: $0.lowerBound) }
+      return trimmed(String(cut.prefix(space.map { $0 > 20 ? $0 : maxChars } ?? maxChars))) + "…"
+    }
+    return nil
+  }
+}
 public struct Message: Codable, Identifiable, Sendable, Hashable {
   public var id: String
   public var clientId: String?
@@ -158,7 +187,33 @@ public struct Message: Codable, Identifiable, Sendable, Hashable {
     if assets.count == 1, content == assets[0].fileName,
       metadata["type"].string == "attachment" || metadata["attachment"] != .null
     { return "" }
+    // A request handed off from a live call carries a note for the agent; the chat shows the request.
+    if isUser, let note = Self.liveCallNoteMarkers.compactMap({ content.range(of: $0) }).min(by: {
+      $0.lowerBound < $1.lowerBound
+    }) { return String(content[..<note.lowerBound]) }
     return content
+  }
+  private static let liveCallNoteMarkers = [
+    "\n\n(From the live call", "\n\n(The caller's own words, from speech-to-text",
+  ]
+  /// A live call's notes (what was said, posted for the agent when a call ends), as the call's lines; nil otherwise.
+  public var liveCallLines: [LiveCallLine]? {
+    guard isUser, content.hasPrefix("Notes from a live call") else { return nil }
+    guard let body = content.range(of: "\n\n") else { return [] }
+    return content[body.upperBound...].split(separator: "\n").compactMap { line in
+      let text = String(line)
+      guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+      guard let colon = text.range(of: ": ") else { return LiveCallLine(who: "", text: text) }
+      return LiveCallLine(who: String(text[..<colon.lowerBound]), text: String(text[colon.upperBound...]))
+    }
+  }
+  /// How long the call in these notes ran ("4:58"), when they say.
+  public var liveCallLength: String? {
+    let prefix = "Notes from a live call ("
+    guard isUser, content.hasPrefix(prefix), let close = content.dropFirst(prefix.count).firstIndex(of: ")")
+    else { return nil }
+    let length = String(content[content.index(content.startIndex, offsetBy: prefix.count)..<close])
+    return length.range(of: #"^\d+(:\d{2}){1,2}$"#, options: .regularExpression) == nil ? nil : length
   }
   public var date: Date? {
     MessageTimestampParser.shared.date(createdAt)

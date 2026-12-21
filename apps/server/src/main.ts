@@ -23,6 +23,7 @@ import { pluginMutationRoutes } from "./routes/plugin-mutation";
 import { pluginQueryRoutes } from "./routes/plugin-query";
 import { routineRoutes } from "./routes/routine";
 import { settingsRoutes } from "./routes/settings";
+import { liveRoutes } from "./routes/live";
 import { transcriptionRoutes } from "./routes/transcription";
 import { systemVersion } from "./system-version";
 import { missingPluginPackages } from "@openteam/plugins";
@@ -337,6 +338,7 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         pluginQueryRoutes,
         settingsRoutes,
         transcriptionRoutes,
+        liveRoutes,
         pluginMutationRoutes,
         botRoutes,
         routineRoutes,

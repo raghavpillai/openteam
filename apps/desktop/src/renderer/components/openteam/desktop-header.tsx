@@ -16,6 +16,7 @@ import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { useLiveCallWith } from "./live-call";
 
 export function DesktopHeader({
   agentNameById,
@@ -50,6 +51,7 @@ export function DesktopHeader({
 }) {
   const computerRef = useRef<HTMLButtonElement>(null);
   const titleRef = useRef<HTMLButtonElement>(null);
+  const callHere = useLiveCallWith(selected?.kind === "bot_dm" && !exchange ? selectedBot?.id : undefined);
   const closeRef = useRef<HTMLButtonElement>(null);
   const backRef = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -122,9 +124,12 @@ export function DesktopHeader({
         <>
           <div
             className={cn(
-              "desktop-conversation-title flex h-full min-w-0 flex-1 items-center",
-              selected.kind === "group" ? "px-3" : "px-4"
+              "desktop-conversation-title flex h-full min-w-0 flex-1 items-center transition-[opacity,scale,filter] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]",
+              selected.kind === "group" ? "px-3" : "px-4",
+              // A call with this bot sits where the title is, with the bot's face on it.
+              callHere && "pointer-events-none scale-[0.94] opacity-0 blur-[3px] [&_*]:!pointer-events-none"
             )}
+            aria-hidden={callHere || undefined}
           >
             <h2
               aria-label={directChannel ? directMembers.map(({ name }) => name).join(" ↔ ") : selected.name}

@@ -494,7 +494,7 @@ struct ComposerView: View {
     }
     memo.transcribe = { url in
       guard let api = store.api else { return nil }
-      let data = try Data(contentsOf: url)
+      let data = RecordedAudioFile.compacted(try Data(contentsOf: url))
       let (response, _) = try await api.raw(
         "/api/v0/transcriptions", method: "POST", data: data, contentType: "audio/mp4",
         timeout: 135)

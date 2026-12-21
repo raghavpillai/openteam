@@ -171,3 +171,101 @@ public final class SendProgressBudget: @unchecked Sendable {
     }
   }
 }
+
+/// Removes the empty space Apple's audio writer reserves in a recorded `.m4a`.
+/// A recorder doesn't know the length up front, so it leaves ~23–31 KB of `free` padding
+/// after the header to rewrite it in place. On a short voice note that padding is a third of
+/// the upload. The audio data is unchanged; only the chunk offsets move with it.
+/// Anything unexpected returns the input as it is.
+public enum RecordedAudioFile {
+  public static func compacted(_ data: Data) -> Data {
+    let bytes = [UInt8](data)
+    guard let top = atoms(bytes, 0, bytes.count),
+      top.filter({ $0.type == "moov" }).count == 1, top.contains(where: { $0.type == "mdat" }),
+      !top.contains(where: { $0.type == "moof" })
+    else { return data }
+    let removed = top.filter { $0.type == "free" || $0.type == "skip" }
+    guard !removed.isEmpty else { return data }
+    // Each offset moves back by the padding before it; an offset into padding is malformed.
+    func moved(_ offset: UInt64) -> UInt64? {
+      var shift: UInt64 = 0
+      for atom in removed {
+        if offset >= UInt64(atom.end) {
+          shift += UInt64(atom.end - atom.start)
+        } else if offset >= UInt64(atom.start) {
+          return nil
+        }
+      }
+      return offset - shift
+    }
+    var out = bytes
+    let moov = top.first { $0.type == "moov" }!
+    guard patchOffsets(&out, moov, moved) else { return data }
+    var result = Data(capacity: bytes.count)
+    for atom in top where atom.type != "free" && atom.type != "skip" {
+      result.append(contentsOf: out[atom.start..<atom.end])
+    }
+    return result
+  }
+
+  private struct Atom {
+    let type: String
+    let start: Int
+    let body: Int
+    let end: Int
+  }
+
+  private static func atoms(_ b: [UInt8], _ from: Int, _ to: Int) -> [Atom]? {
+    var list: [Atom] = []
+    var at = from
+    while at < to {
+      guard to - at >= 8 else { return nil }
+      var size = Int(read(b, at, 4))
+      var body = at + 8
+      if size == 1 {
+        guard to - at >= 16 else { return nil }
+        let large = read(b, at + 8, 8)
+        guard large <= UInt64(Int.max) else { return nil }
+        size = Int(large)
+        body = at + 16
+      } else if size == 0 {
+        size = to - at
+      }
+      guard size >= body - at, size <= to - at else { return nil }
+      let type = String(decoding: b[(at + 4)..<(at + 8)], as: UTF8.self)
+      list.append(Atom(type: type, start: at, body: body, end: at + size))
+      at += size
+    }
+    return list
+  }
+
+  /// Rewrites every `stco`/`co64` entry under `moov`. False if any table is malformed.
+  private static func patchOffsets(
+    _ b: inout [UInt8], _ parent: Atom, _ moved: (UInt64) -> UInt64?
+  ) -> Bool {
+    guard let children = atoms(b, parent.body, parent.end) else { return false }
+    for child in children {
+      switch child.type {
+      case "trak", "mdia", "minf", "stbl":
+        guard patchOffsets(&b, child, moved) else { return false }
+      case "stco", "co64":
+        let width = child.type == "stco" ? 4 : 8
+        guard child.end - child.body >= 8 else { return false }
+        let count = Int(read(b, child.body + 4, 4))
+        guard count <= (child.end - child.body - 8) / width else { return false }
+        for i in 0..<count {
+          let at = child.body + 8 + i * width
+          guard let next = moved(read(b, at, width)) else { return false }
+          for k in 0..<width { b[at + k] = UInt8(truncatingIfNeeded: next >> (8 * (width - 1 - k))) }
+        }
+      default:
+        continue
+      }
+    }
+    return true
+  }
+
+  private static func read(_ b: [UInt8], _ at: Int, _ width: Int) -> UInt64 {
+    (0..<width).reduce(UInt64(0)) { $0 << 8 | UInt64(b[at + $1]) }
+  }
+}

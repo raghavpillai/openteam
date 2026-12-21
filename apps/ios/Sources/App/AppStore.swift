@@ -1835,7 +1835,8 @@ final class AppStore {
     let key = draftKey ?? channel.id
     let current = draft(key)
     let file = try disk.stage(
-      fileAt: url, fileName: VoiceNoteUpload.fileName, mimeType: VoiceNoteUpload.mimeType)
+      RecordedAudioFile.compacted(Data(contentsOf: url)), fileName: VoiceNoteUpload.fileName,
+      mimeType: VoiceNoteUpload.mimeType)
     let input = SendInput(
       content: current.text, attachments: current.attachments,
       replyToMessageId: current.replyTo ?? threadRootID ?? replyRootID,

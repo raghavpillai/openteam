@@ -344,10 +344,19 @@ struct SharedFile: Identifiable {
     guard photo.data != data else { return file }
     let name = PhotoUpload.fileName(file.fileName, for: photo)
     let destination = file.url.deletingLastPathComponent().appendingPathComponent(name)
+    // Written beside the original first, so a full disk leaves the original to send. The new
+    // name can differ from the old one only in case ("IMG.JPG" to "IMG.jpg").
+    let staging = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    do {
+      try photo.data.write(to: staging)
+    } catch {
+      return file
+    }
     do {
       try FileManager.default.removeItem(at: file.url)
-      try photo.data.write(to: destination)
+      try FileManager.default.moveItem(at: staging, to: destination)
     } catch {
+      try? FileManager.default.removeItem(at: staging)
       return file
     }
     var prepared = file

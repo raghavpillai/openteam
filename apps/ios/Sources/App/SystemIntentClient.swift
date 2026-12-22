@@ -157,8 +157,9 @@ struct SystemIntentClient {
       {
         let photo = await PhotoUpload.prepared(data, type: type)
         try AttachmentLimits.validate(byteCount: photo.data.count, mimeType: photo.mimeType)
-        response = try await api.requestAsset(
-          photo.data, fileName: PhotoUpload.fileName(file.filename, for: photo), mimeType: photo.mimeType)
+        // A photo sent as it is keeps its name: "small.jpg" is not renamed "small.jpeg".
+        let name = photo.data == data ? file.filename : PhotoUpload.fileName(file.filename, for: photo)
+        response = try await api.requestAsset(photo.data, fileName: name, mimeType: photo.mimeType)
       } else if let url = file.fileURL {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }

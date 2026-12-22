@@ -29,6 +29,12 @@ let authRequired = false;
 let pagedHistory = false;
 // Answers like a server from before voice notes were sent with their message.
 let legacyVoiceNotes = false;
+// Like the server while it transcribes: the delivery lookup answers "pending" until the
+// message exists. `dropVoiceNoteSubmission` answers the next submission with a 503 at once,
+// as if its connection dropped, while transcription carries on.
+let voiceNoteTranscriptionMs = 0;
+let dropVoiceNoteSubmission = false;
+const transcribing = new Map<string, Promise<void>>();
 const voiceTranscript = "Native voice QA transcription";
 let failures: Record<string, {status?: number; message?: string; count?: number; delayMs?: number; body?: unknown}> = {};
 let serverSetup = new ServerSetupFixture();
@@ -45,7 +51,7 @@ function reset() {
   snapshot = structuredClone(mobileFixture);
   snapshot.runtime.transcription = "configured";
   sequence = 14; events = []; deliveries.clear(); offline = false; dropNextSend = false; authRequired = false;
-  deliveryDelayMs = 0; pagedHistory = false; legacyVoiceNotes = false; requestLog.length = 0; failures = {}; contentReceipts = [];
+  deliveryDelayMs = 0; pagedHistory = false; legacyVoiceNotes = false; voiceNoteTranscriptionMs = 0; dropVoiceNoteSubmission = false; transcribing.clear(); requestLog.length = 0; failures = {}; contentReceipts = [];
   serverSetup = new ServerSetupFixture();
   settings = emptySidebar();
 }
@@ -138,6 +144,8 @@ const server = Bun.serve({
       offline = input.offline ?? offline; dropNextSend = input.dropNextSend ?? dropNextSend; authRequired = input.authRequired ?? authRequired;
       deliveryDelayMs = input.deliveryDelayMs ?? deliveryDelayMs;
       legacyVoiceNotes = input.legacyVoiceNotes ?? legacyVoiceNotes;
+      voiceNoteTranscriptionMs = input.voiceNoteTranscriptionMs ?? voiceNoteTranscriptionMs;
+      dropVoiceNoteSubmission = input.dropVoiceNoteSubmission ?? dropVoiceNoteSubmission;
       if (input.failures) failures = input.failures;
       emit("snapshot.reset"); return response({ ok: true });
     }
@@ -225,11 +233,13 @@ const server = Bun.serve({
     if (path.includes("/message-deliveries/")) {
       if (deliveryDelayMs) await Bun.sleep(deliveryDelayMs);
       const message = deliveries.get(path.split("/").at(-1)!);
-      return response({ clientId: path.split("/").at(-1), status: message ? "accepted" : "not_found", message: message ?? null, acceptedAtMs: message ? Date.now() : null });
+      const status = message ? "accepted" : transcribing.has(path.split("/").at(-1)!) ? "pending" : "not_found";
+      return response({ clientId: path.split("/").at(-1), status, message: message ?? null, acceptedAtMs: message ? Date.now() : null });
     }
     if (path.endsWith("/messages") && method === "POST") {
-      let message = deliveries.get(input.clientId);
-      if (!message) {
+      const accept = (): Response | ChannelMessageView => {
+        let message = deliveries.get(input.clientId);
+        if (message) return message;
         const owner = path.split("/")[4];
         const channelId = path.includes("/conversations/") ? snapshot.bots.find(b => b.conversationId === owner)?.dmChannelId : owner;
         if (!channelId) return response({ error: { message: "Unknown conversation" } }, 404);
@@ -238,9 +248,24 @@ const server = Bun.serve({
           return response({ error: { message: "Voice note was not uploaded" } }, 404);
         const content = input.voiceNote && !legacyVoiceNotes ? appendVoiceTranscript(input.content, voiceTranscript) : input.content;
         message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content,
-          metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() };
+          metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() } as ChannelMessageView;
         deliveries.set(input.clientId, message); snapshot.channelMessages.push(message); emit("channel.message.created", channelId);
+        return message;
+      };
+      if (input.voiceNote && !legacyVoiceNotes && voiceNoteTranscriptionMs && !deliveries.has(input.clientId)) {
+        let transcription = transcribing.get(input.clientId);
+        if (!transcription) {
+          transcription = Bun.sleep(voiceNoteTranscriptionMs).then(() => { accept(); transcribing.delete(input.clientId); });
+          transcribing.set(input.clientId, transcription);
+        }
+        if (dropVoiceNoteSubmission) {
+          dropVoiceNoteSubmission = false;
+          return response({ error: { message: "Simulated connection loss while transcribing" } }, 503);
+        }
+        await transcription;
       }
+      const message = accept();
+      if (message instanceof Response) return message;
       if (dropNextSend) { dropNextSend = false; return response({ error: { message: "Simulated lost acknowledgment after durable acceptance" } }, 503); }
       return response({ message });
     }

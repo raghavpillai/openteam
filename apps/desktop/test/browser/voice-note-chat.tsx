@@ -48,6 +48,8 @@ type Scenario = {
   attachImage?: boolean;
   /** Upload progress to report before the upload waits for release. */
   partialUpload?: number;
+  /** The first submission finds the uploaded recording pruned from the server. */
+  prunedRecording?: boolean;
 };
 
 // A scenario can jump the clock ahead, say to a recording's length limit.
@@ -164,6 +166,7 @@ const fixture = {
       }>,
       transcriptions: 0,
       noSpeech: Boolean(options.noSpeech),
+      prunedRecording: Boolean(options.prunedRecording),
     };
     online = !options.offline;
     const capabilities = options.legacy
@@ -237,6 +240,10 @@ const fixture = {
           ...(opts.richText ? { richText: opts.richText } : {}),
         });
         if (opts.voiceNote) await send.promise;
+        if (opts.voiceNote && state.prunedRecording) {
+          state.prunedRecording = false;
+          throw new OpenTeamClientError("Attachment is missing", "asset_not_found", 404);
+        }
         if (opts.voiceNote && state.noSpeech) {
           throw new OpenTeamClientError("No speech was detected. Try recording again.", "no_speech", 422);
         }

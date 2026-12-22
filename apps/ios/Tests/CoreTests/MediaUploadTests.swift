@@ -161,6 +161,66 @@ final class MediaUploadTests: XCTestCase {
     XCTAssertEqual(prepared.mimeType, "image/jpeg")
   }
 
+  func testAPanoramaKeepsItsShape() throws {
+    let jpeg = try encode(image(width: 12_000, height: 600, noise: true), as: .jpeg, quality: 1)
+    let prepared = PhotoUpload.prepare(jpeg, type: .jpeg)
+    let shrunk = try size(prepared.data)
+    XCTAssertEqual(shrunk.width, 2048)
+    XCTAssertEqual(shrunk.height, 102, accuracy: 1)
+  }
+
+  func testATinyHEICIsConvertedButNotEnlarged() throws {
+    let prepared = PhotoUpload.prepare(try encode(image(width: 40, height: 30), as: .heic), type: .heic)
+    XCTAssertEqual(prepared.mimeType, "image/jpeg")
+    XCTAssertEqual(try size(prepared.data), CGSize(width: 40, height: 30))
+  }
+
+  /// A small file that decodes to 144 megapixels shrinks like any other photo.
+  func testAnImageThatDecodesEnormousStillShrinks() throws {
+    let png = try encode(image(width: 12_000, height: 12_000), as: .png)
+    XCTAssertLessThan(png.count, 4 * 1024 * 1024)
+    let prepared = PhotoUpload.prepare(png, type: .png)
+    XCTAssertEqual(try size(prepared.data), CGSize(width: 2048, height: 2048))
+    XCTAssertLessThan(prepared.data.count, png.count)
+  }
+
+  /// Photos cut short or corrupted: never a crash, and either the exact original bytes or an
+  /// image that decodes.
+  func testDamagedPhotosAreSentAsTheyAreOrRepaired() throws {
+    for type in [UTType.heic, .jpeg, .png] {
+      // Wider than the limit, so every readable variant is decoded and re-encoded.
+      let original = [UInt8](try encode(image(width: 2600, height: 1900), as: type))
+      var seed: UInt64 = 42
+      func next() -> Int {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Int(seed >> 33)
+      }
+      var cases = [Data]()
+      for fraction in [0.02, 0.1, 0.5, 0.9, 0.99] {
+        cases.append(Data(original[0..<Int(Double(original.count) * fraction)]))
+      }
+      for _ in 0..<12 {
+        var damaged = original
+        for _ in 0..<8 { damaged[next() % min(original.count, 8_192)] = UInt8(truncatingIfNeeded: next()) }
+        cases.append(Data(damaged))
+      }
+      for input in cases {
+        let prepared = PhotoUpload.prepare(input, type: type)
+        if prepared.data != input {
+          XCTAssertNotNil(try? size(prepared.data), "\(type) re-encoded into something unreadable")
+        }
+      }
+    }
+  }
+
+  func testRenamingKeepsUnusualNames() throws {
+    let prepared = PhotoUpload.prepare(try encode(image(width: 1200, height: 900), as: .heic), type: .heic)
+    XCTAssertEqual(PhotoUpload.fileName("Café 😀 menu.HEIC", for: prepared), "Café 😀 menu.jpg")
+    XCTAssertEqual(PhotoUpload.fileName("archive.tar.heic", for: prepared), "archive.tar.jpg")
+    XCTAssertEqual(PhotoUpload.fileName("no-extension", for: prepared), "no-extension.jpg")
+    XCTAssertTrue(PhotoUpload.fileName(".heic", for: prepared).hasSuffix(".jpg"))
+  }
+
   // MARK: Fixtures
 
   private func image(width: Int, height: Int, transparent: Bool = false, noise: Bool = false) -> CGImage {

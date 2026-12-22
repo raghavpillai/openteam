@@ -48,6 +48,10 @@ public struct PendingVoiceNote: Codable, Sendable, Equatable, Hashable {
   public var fileID: String
   /// Recorded length in seconds, for the pending row.
   public var duration: TimeInterval
+  /// The recording kept on this device after it uploaded, until the message is accepted. The
+  /// server prunes an upload no message uses after a day; the note is then uploaded again.
+  /// Absent in caches written before it was kept.
+  public var uploadedRecording: StagedFile?
   public init(fileID: String, duration: TimeInterval) {
     self.fileID = fileID
     self.duration = max(0, duration)
@@ -66,12 +70,27 @@ extension PendingSend {
   public mutating func commitUpload(_ asset: Asset, of file: StagedFile) {
     if isVoiceRecording(file) {
       input.voiceNote = asset
+      voiceNote?.uploadedRecording = file
     } else {
       input.attachments.append(asset)
       uploadedFileIDs = uploadedFileIDs ?? [:]
       uploadedFileIDs?[asset.assetId + ":" + asset.fileName] = file.id
     }
     stagedFiles?.removeAll { $0.id == file.id }
+  }
+  /// Every file this message keeps on the device: what is left to upload and the voice note's
+  /// kept recording. All are removed once the message is accepted or discarded.
+  public var localFiles: [StagedFile] {
+    (stagedFiles ?? []) + (voiceNote?.uploadedRecording.map { [$0] } ?? [])
+  }
+  /// Puts the voice note's kept recording back to be uploaded again, after the server lost
+  /// its copy. False when there is no kept recording.
+  public mutating func restageVoiceRecording() -> Bool {
+    guard input.voiceNote != nil, let file = voiceNote?.uploadedRecording else { return false }
+    input.voiceNote = nil
+    voiceNote?.uploadedRecording = nil
+    stagedFiles = (stagedFiles ?? []) + [file]
+    return true
   }
 }
 
@@ -198,7 +217,7 @@ public struct DiskStore: Sendable {
   }
 }
 
-public struct StagedFile: Codable, Sendable, Equatable, Identifiable {
+public struct StagedFile: Codable, Sendable, Hashable, Identifiable {
   public var id: String
   public var fileName: String
   public var mimeType: String

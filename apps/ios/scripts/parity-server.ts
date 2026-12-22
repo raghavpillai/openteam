@@ -146,6 +146,8 @@ const server = Bun.serve({
       legacyVoiceNotes = input.legacyVoiceNotes ?? legacyVoiceNotes;
       voiceNoteTranscriptionMs = input.voiceNoteTranscriptionMs ?? voiceNoteTranscriptionMs;
       dropVoiceNoteSubmission = input.dropVoiceNoteSubmission ?? dropVoiceNoteSubmission;
+      // Like the server pruning uploads no message references, which it does after a day.
+      if (input.forgetUploads) uploadedAssets.clear();
       if (input.failures) failures = input.failures;
       emit("snapshot.reset"); return response({ ok: true });
     }
@@ -245,7 +247,7 @@ const server = Bun.serve({
         if (!channelId) return response({ error: { message: "Unknown conversation" } }, 404);
         // Like the server: the voice note is transcribed into the text and is not attached.
         if (input.voiceNote && !legacyVoiceNotes && !uploadedAssets.has(input.voiceNote.assetId))
-          return response({ error: { message: "Voice note was not uploaded" } }, 404);
+          return response({ error: { code: "asset_not_found", message: "Attachment is missing" } }, 404);
         const content = input.voiceNote && !legacyVoiceNotes ? appendVoiceTranscript(input.content, voiceTranscript) : input.content;
         message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content,
           metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() } as ChannelMessageView;

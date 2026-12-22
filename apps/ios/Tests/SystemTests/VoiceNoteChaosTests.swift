@@ -388,4 +388,281 @@ final class VoiceNoteChaosTests: SystemIntentFixture {
     XCTAssertGreaterThan(originalFrames.count, 60_000)
     XCTAssertEqual(try decodedFrames(stored), originalFrames)
   }
+
+  // MARK: Broken replies, lost files and a crowded outbox
+
+  func testAGarbledUploadReplyKeepsTheRecordingForRetry() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.preuploadsEnabled = false
+    try await control(.object(["failures": .object([
+      "POST /api/v0/assets": .object([
+        "status": .number(200), "count": .number(1), "body": .string("<html>Bad gateway</html>"),
+      ])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    try await settle { store.state.outbox.first?.failure != nil }
+    let failed = try XCTUnwrap(store.state.outbox.first)
+    XCTAssertEqual(failed.failure, "The server returned an unexpected response. Try again or update your server.")
+    let stored = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(failed.stagedFiles?.first)))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path))
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 0)
+    await store.retry(failed.id)
+    try await settle { store.state.outbox.isEmpty }
+    let sent = try await messages(clientId: failed.id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+  }
+
+  /// An upload begun at once that fails in any way is simply made again when the note sends.
+  func testAGarbledEarlyUploadIsMadeAgainWithoutAFailure() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    try await control(.object(["failures": .object([
+      "POST /api/v0/assets": .object([
+        "status": .number(200), "count": .number(1), "body": .string("<html>Bad gateway</html>"),
+      ])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    var failed = false
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !store.state.outbox.isEmpty, ContinuousClock.now < deadline {
+      if store.state.outbox.first?.failure != nil { failed = true }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(failed)
+    let sent = try await messages(clientId: id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    let uploadAttempts = try await requests().filter {
+      $0["method"].string == "POST" && $0["path"].string == "/api/v0/assets"
+    }.count
+    XCTAssertEqual(uploadAttempts, 2)
+  }
+
+  /// The upload's connection hangs. The app gives up on the stall rule, keeps the recording,
+  /// and a later Retry still sends it once, even though the hung upload lands meanwhile.
+  func testAHungUploadIsAbandonedAndRetried() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.sendStallTimeout = .milliseconds(1500)
+    store.sendOverallTimeout = .seconds(3)
+    try await control(.object(["failures": .object([
+      "POST /api/v0/assets": .object(["delayMs": .number(8000), "count": .number(1)])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    try await settle({ store.state.outbox.first?.failure != nil }, within: .seconds(10))
+    let failed = try XCTUnwrap(store.state.outbox.first)
+    XCTAssertEqual(failed.failure, "The server took too long to respond. Please try again.")
+    XCTAssertNotEqual(failed.deliveryUnconfirmed, true, "nothing was submitted")
+    await store.retry(failed.id)
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(10))
+    // The abandoned upload still lands on the server; it must not send anything.
+    let deadline = ContinuousClock.now + .seconds(12)
+    while try await voiceUploads().count < 2 {
+      guard ContinuousClock.now < deadline else { return XCTFail("The hung upload never landed") }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    try await Task.sleep(for: .milliseconds(500))
+    let sent = try await messages(clientId: failed.id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 1)
+  }
+
+  /// The saved recording disappears from the phone (storage cleared, a restore from backup).
+  /// The note fails with a reason and nothing is submitted; Discard clears it.
+  func testAMissingRecordingFailsWithoutSubmittingAndCanBeDiscarded() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.sendStallTimeout = .seconds(1)
+    store.sendOverallTimeout = .seconds(2)
+    try await control(.object(["offline": .bool(true)]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    try await settle({ store.activeSendID == nil && store.state.outbox.first?.failure != nil }, within: .seconds(10))
+    let queued = try XCTUnwrap(store.state.outbox.first)
+    let stored = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(queued.stagedFiles?.first)))
+    try FileManager.default.removeItem(at: stored)
+    try await control(.object(["offline": .bool(false)]))
+    await store.retry(queued.id)
+    try await settle({ store.activeSendID == nil && store.state.outbox.first?.failure != nil }, within: .seconds(10))
+    let failure = try XCTUnwrap(store.state.outbox.first?.failure)
+    XCTAssertEqual(failure, "This recording is no longer on this iPhone. Discard it and record it again.")
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 0)
+    store.discard(queued.id)
+    XCTAssertTrue(store.state.outbox.isEmpty)
+  }
+
+  /// Five notes recorded offline go out in the order they were recorded, each exactly once,
+  /// when every Retry is tapped at the same moment.
+  func testFiveNotesRecordedOfflineArriveOnceInOrder() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.sendStallTimeout = .milliseconds(500)
+    store.sendOverallTimeout = .seconds(1)
+    try await control(.object(["offline": .bool(true)]))
+    for index in 1...5 {
+      var draft = store.draft(channel.id)
+      draft.text = "Note \(index)"
+      store.saveDraft(draft, channel: channel.id)
+      try store.sendVoiceNote(fileAt: try recording(bytes: 4096 + index), duration: 2, channel: channel)
+    }
+    let ids = store.state.outbox.map(\.id)
+    XCTAssertEqual(ids.count, 5)
+    try await settle(
+      { store.activeSendID == nil && store.state.outbox.allSatisfy { $0.failure != nil } }, within: .seconds(20))
+    try await control(.object(["offline": .bool(false)]))
+    await withTaskGroup(of: Void.self) { group in
+      for id in ids { group.addTask { await store.retry(id) } }
+    }
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(20))
+    let delivered = try await fixtureState()["messages"].array.filter { ids.contains($0["clientId"].string) }
+    XCTAssertEqual(delivered.map { $0["clientId"].string }, ids)
+    XCTAssertEqual(delivered.map { $0["content"].string }, (1...5).map { "Note \($0) " + transcript })
+    let uploads = try await voiceUploads()
+    XCTAssertEqual(uploads.map { $0["byteSize"].int }, (1...5).map { 4096 + $0 })
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 5)
+  }
+
+  func testRetryTappedRepeatedlySendsOnce() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.preuploadsEnabled = false
+    try await control(.object(["failures": .object([
+      "POST /api/v0/assets": .object(["status": .number(413), "count": .number(1), "message": .string("Too large")])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    try await settle { store.state.outbox.first?.failure != nil }
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    await withTaskGroup(of: Void.self) { group in
+      for _ in 0..<6 { group.addTask { await store.retry(id) } }
+    }
+    try await settle { store.state.outbox.isEmpty }
+    try await Task.sleep(for: .seconds(1))
+    let sent = try await messages(clientId: id)
+    XCTAssertEqual(sent.count, 1)
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 1)
+    let voiceCount = try await voiceUploads().count
+    XCTAssertEqual(voiceCount, 1)
+  }
+
+  /// The session expires while the recording uploads. Signing in again sends the saved note.
+  func testASessionExpiringMidSendKeepsTheNoteForAfterSignIn() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    store.preuploadsEnabled = false
+    try await control(.object(["failures": .object([
+      "POST /api/v0/assets": .object(["status": .number(401), "count": .number(1), "message": .string("Session expired")])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    try await settle { store.phase == .signedOut }
+    XCTAssertEqual(store.authError, "Your session expired. Sign in again. Your drafts are saved on this iPhone.")
+    // As in the running app, whose sync loop sends what is queued once signed in.
+    store.launchComplete = true
+    store.server = server
+    await store.connect(username: "", password: "")
+    XCTAssertEqual(store.phase, .ready)
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(15), "the saved note was not sent after signing in")
+    let sent = try await messages(clientId: id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+  }
+
+  /// The conversation is deleted on another device while a note waits offline. Before the app
+  /// hears of it the server refuses the note; afterwards the app explains. Either way the note
+  /// stays saved, can't be moved into a draft, and Discard removes its recording.
+  func testANoteForADeletedConversationStaysSavedUntilDiscarded() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    let other = try XCTUnwrap(store.channels.first { $0.id != channel.id })
+    let bot = try XCTUnwrap(store.bot(for: channel))
+    store.sendStallTimeout = .seconds(1)
+    store.sendOverallTimeout = .seconds(2)
+    try await control(.object(["offline": .bool(true)]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    try await settle({ store.activeSendID == nil && store.state.outbox.first?.failure != nil }, within: .seconds(10))
+    let queued = try XCTUnwrap(store.state.outbox.first)
+    let stored = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(queued.stagedFiles?.first)))
+    try await control(.object(["offline": .bool(false)]))
+    _ = try await API(server: server).request("/api/v0/bots/\(bot.id)", method: "DELETE")
+
+    // The app has not heard yet: the server refuses the note.
+    await store.retry(queued.id)
+    try await settle { store.activeSendID == nil && store.state.outbox.first?.failure != nil }
+    XCTAssertEqual(store.state.outbox.first?.failure, "Unknown conversation")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path), "the recording is kept")
+
+    // The app hears of it on its next sync.
+    await store.refresh(flushPending: false)
+    XCTAssertNil(store.channel(channel.id), "the deletion never reached the app")
+    await store.retry(queued.id)
+    try await settle { store.activeSendID == nil && store.state.outbox.first?.failure != nil }
+    XCTAssertEqual(
+      store.state.outbox.first?.failure,
+      "This conversation is no longer available. Your unsent message remains saved on this iPhone.")
+    XCTAssertFalse(store.recoverPending(queued.id, to: other.id))
+    XCTAssertEqual(store.error, "A voice note can't be moved to another conversation. Discard it and record it again there.")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path))
+    store.discard(queued.id)
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: stored.path))
+    let submissions = try await requests().filter {
+      $0["method"].string == "POST" && $0["path"].string.hasSuffix("/messages")
+    }.count
+    XCTAssertEqual(submissions, 1, "only the refused one")
+  }
+
+  func testSwitchingAwayMidUploadStillDelivers() async throws {
+    let proxy = "http://127.0.0.1:20086"
+    let store = try await connectedStore(server: proxy)
+    let channel = try XCTUnwrap(store.channels.first)
+    try store.sendVoiceNote(fileAt: try recording(bytes: 5 * 1024 * 1024), duration: 200, channel: channel)
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    try await Task.sleep(for: .seconds(1))
+    store.setForeground(false)
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(30))
+    store.setForeground(true)
+    let sent = try await messages(clientId: id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    await store.signOut()
+  }
+
+  /// The recording uploads, then every submission fails until the note is left unconfirmed.
+  /// A day later the server has pruned the unused upload; Retry sends the copy kept on the phone.
+  func testARecordingTheServerPrunedIsSentAgainFromThePhone() async throws {
+    let store = try await connectedStore()
+    defer { store.beginReauthentication() }
+    let channel = try XCTUnwrap(store.channels.first)
+    let path = try messagePath(store, channel)
+    store.sendStallTimeout = .seconds(1)
+    store.sendOverallTimeout = .seconds(2)
+    try await control(.object(["failures": .object([
+      "POST " + path: .object(["status": .number(503), "count": .number(1000)])
+    ])]))
+    try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    let stored = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(store.state.outbox.first?.stagedFiles?.first)))
+    try await settle(
+      { store.activeSendID == nil && store.state.outbox.first?.input.voiceNote != nil }, within: .seconds(15))
+    try await control(.object(["failures": .object([:]), "forgetUploads": .bool(true)]))
+    await store.retry(id)
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(15), "the pruned note was never sent")
+    let sent = try await messages(clientId: id)
+    XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    let voiceCount = try await voiceUploads().count
+    XCTAssertEqual(voiceCount, 2)
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: stored.path), "the kept recording is removed once the message is accepted")
+  }
 }

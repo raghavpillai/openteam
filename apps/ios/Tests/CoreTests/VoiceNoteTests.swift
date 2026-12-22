@@ -76,6 +76,36 @@ final class VoiceNoteTests: XCTestCase {
     XCTAssertEqual(send.attachmentFiles, [])
     // The pending row keeps its voice pill until the message is accepted.
     XCTAssertNotNil(send.voiceNote)
+    // The recording stays on the device until then, in case the server loses its copy.
+    XCTAssertEqual(send.voiceNote?.uploadedRecording, recording)
+    XCTAssertEqual(send.localFiles, [recording])
+  }
+
+  func testAPrunedRecordingIsPutBackToUploadAgain() throws {
+    let recording = StagedFile(
+      id: "voice", fileName: VoiceNoteUpload.fileName, mimeType: VoiceNoteUpload.mimeType,
+      byteSize: 48_000)
+    var send = PendingSend(
+      channelId: "chat", input: SendInput(content: "Hi", clientId: "nonce-1234"), stagedFiles: [recording])
+    send.voiceNote = PendingVoiceNote(fileID: recording.id, duration: 4)
+    XCTAssertFalse(send.restageVoiceRecording(), "nothing to put back before it uploads")
+    send.commitUpload(audio, of: recording)
+    let saved = try JSONDecoder().decode(PendingSend.self, from: JSONEncoder().encode(send))
+    XCTAssertEqual(saved.voiceNote?.uploadedRecording, recording)
+
+    XCTAssertTrue(send.restageVoiceRecording())
+    XCTAssertNil(send.input.voiceNote)
+    XCTAssertEqual(send.stagedFiles, [recording])
+    XCTAssertTrue(send.isVoiceRecording(recording), "it uploads as the voice note again")
+    XCTAssertEqual(send.localFiles, [recording])
+    XCTAssertFalse(send.restageVoiceRecording())
+
+    // A cache written before recordings were kept has nothing to put back.
+    var legacy = send
+    legacy.commitUpload(audio, of: recording)
+    legacy.voiceNote?.uploadedRecording = nil
+    XCTAssertFalse(legacy.restageVoiceRecording())
+    XCTAssertEqual(legacy.localFiles, [])
   }
 
   func testOnlyTheRecordingAsksTheServerToStartTranscribing() {

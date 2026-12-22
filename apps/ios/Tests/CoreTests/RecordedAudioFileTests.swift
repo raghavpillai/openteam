@@ -110,4 +110,69 @@ final class RecordedAudioFileTests: XCTestCase {
     let intoPadding = Data(file(offset: unpaddedOffset - 4, padded: true))
     XCTAssertEqual(RecordedAudioFile.compacted(intoPadding), intoPadding)
   }
+
+  /// A recording damaged on disk or cut short by a crash: every truncation and hundreds of
+  /// random byte flips. The trimmer never crashes, and only ever makes a file smaller.
+  func testDamagedRecordingsNeverBreakTheTrimmer() throws {
+    let original = try Data(contentsOf: record(seconds: 3))
+    let bytes = [UInt8](original)
+    var cuts = 0
+    for length in stride(from: 0, to: bytes.count, by: 37) {
+      let cut = Data(bytes[0..<length])
+      let result = RecordedAudioFile.compacted(cut)
+      XCTAssertLessThanOrEqual(result.count, cut.count)
+      if result != cut { cuts += 1 }
+    }
+    XCTAssertLessThan(cuts, 3, "a cut-short recording is left as it is")
+    var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+    func next() -> Int {
+      seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return Int(seed >> 33)
+    }
+    for _ in 0..<600 {
+      var damaged = bytes
+      for _ in 0..<(1 + next() % 4) {
+        // Mostly the atom headers and sample tables, where a bad value could mislead the parser.
+        let at = next() % min(bytes.count, 4_096)
+        damaged[at] = UInt8(truncatingIfNeeded: next())
+      }
+      let input = Data(damaged)
+      XCTAssertLessThanOrEqual(RecordedAudioFile.compacted(input).count, input.count)
+    }
+  }
+
+  /// Hand-made atoms with sizes and counts chosen to overflow or overrun.
+  func testHostileAtomSizesAreRefused() {
+    func atom(_ type: String, _ body: [UInt8]) -> [UInt8] {
+      withUnsafeBytes(of: UInt32(8 + body.count).bigEndian, Array.init) + Array(type.utf8) + body
+    }
+    let ftyp = atom("ftyp", Array("M4A \0\0\0\0".utf8))
+    let pad = atom("free", [UInt8](repeating: 0, count: 64))
+    let mdat = atom("mdat", [1, 2, 3, 4])
+    func file(_ stbl: [UInt8]) -> Data {
+      Data(ftyp + atom("moov", atom("trak", atom("mdia", atom("minf", atom("stbl", stbl))))) + pad + mdat)
+    }
+    let moovType: [UInt8] = Array("moov".utf8)
+    let large: [UInt8] = [0, 0, 0, 1]
+    let tail: [UInt8] = pad + mdat
+    var hostile: [Data] = []
+    // An stco claiming four billion entries.
+    hostile.append(file(atom("stco", [0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1])))
+    // A 64-bit atom size of Int.max and of UInt64.max.
+    let intMax: [UInt8] = [0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+    hostile.append(Data(ftyp + large + moovType + intMax + tail))
+    hostile.append(Data(ftyp + large + moovType + [UInt8](repeating: 0xFF, count: 8) + tail))
+    // Atom sizes below their own header.
+    let tiny: [UInt8] = [0, 0, 0, 4]
+    hostile.append(Data(ftyp + tiny + moovType + tail))
+    let nine: [UInt8] = [0, 0, 0, 0, 0, 0, 0, 9]
+    hostile.append(Data(ftyp + large + moovType + nine + tail))
+    // An stco too short for its own header.
+    hostile.append(file(atom("stco", [0, 0])))
+    // Two moov atoms.
+    hostile.append(Data(ftyp + atom("moov", []) + atom("moov", []) + tail))
+    for (index, data) in hostile.enumerated() {
+      XCTAssertEqual(RecordedAudioFile.compacted(data), data, "case \(index)")
+    }
+  }
 }

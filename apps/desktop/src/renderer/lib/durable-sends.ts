@@ -339,6 +339,9 @@ export const desktopDurableSendController = (): DurableSendController => {
           owner
         );
         if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
+        // The recording stays on disk until the message is accepted, but this upload of it is
+        // not reused: if the server loses it, the recording must really upload again.
+        if (attachment.voiceNote) discardAttachmentUploads([attachment.stagingId]);
         return attachment.alt ? { ...asset, alt: attachment.alt } : asset;
       });
     },

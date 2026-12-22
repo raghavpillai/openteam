@@ -188,3 +188,79 @@ dbIt("uploading with the voice-note header starts transcribing, and the message 
   await clientRoutes({ path: "/api/assets", request: plain, url: new URL(plain.url), authMode: "required", authenticatedSessionId: "session", app } as unknown as RouteContext);
   expect(prefetched).toHaveLength(1);
 }, 20_000);
+
+dbIt("a recording pruned before its message is accepted is refused with a code clients upload again on", async h => {
+  const f = await fixture(h);
+  const bot = await h.bot("Re-upload DM");
+  const bytes = m4a("reupload");
+  const note = await f.voiceNote(bytes);
+  const input = { clientId: crypto.randomUUID(), content: "Later:  ", voiceNote: note };
+  // The six-hourly cleanup, with the day's grace already over: nothing references the upload.
+  expect(await f.assets.prune(new Set(), -60_000)).toBeGreaterThan(0);
+  const refused = await failure(f.service.sendDirectMessage(bot.conversationId, input));
+  expect(refused).toMatchObject({ status: 404 });
+  // iOS and desktop upload the recording they kept again on exactly these codes.
+  expect(["asset_not_found", "voice_note_missing"].includes(refused.code ?? "")).toBe(true);
+  expect(await h.db.idempotencyRecord.count({ where: { key: input.clientId } })).toBe(0);
+  expect(await Effect.runPromise(f.service.messageDeliveryStatus(bot.channelId!, input.clientId))).toMatchObject({ status: "not_found" });
+
+  // Only the bytes gone (a restore without the blob): refused the same way.
+  const other = await f.voiceNote(m4a("bytes-only"));
+  await rm(f.assets.contentPath(other.assetId), { force: true });
+  const bytesGone = await failure(f.service.sendDirectMessage(bot.conversationId, { clientId: crypto.randomUUID(), content: "", voiceNote: other }));
+  expect(bytesGone).toMatchObject({ status: 404 });
+  expect(["asset_not_found", "voice_note_missing"].includes(bytesGone.code ?? "")).toBe(true);
+
+  // The same bytes uploaded again are the same asset, and the same send is accepted once.
+  const again = await f.voiceNote(bytes);
+  expect(again.assetId).toBe(note.assetId);
+  const accepted = await direct(f.service, bot.conversationId, input) as { message: { id: string; content: string } };
+  expect(accepted.message.content).toBe("Later: remember to water the plants");
+  const retried = await direct(f.service, bot.conversationId, input) as { message: { id: string } };
+  expect(retried.message.id).toBe(accepted.message.id);
+  expect(await h.db.channelMessage.count({ where: { channelId: bot.channelId! } })).toBe(1);
+  expect(f.uploads).toHaveLength(1);
+}, 20_000);
+
+dbIt("a burst of duplicate and distinct voice notes during a slow provider is one message each", async h => {
+  const f = await fixture(h);
+  const bot = await h.bot("Burst DM");
+  const release = gate();
+  let calls = 0;
+  f.respond(async () => {
+    calls += 1;
+    await release.promise;
+    return Response.json({ text: "burst" });
+  });
+  const notes = await Promise.all(["a", "b", "c"].map((seed) => f.voiceNote(m4a(`burst-${seed}`))));
+  const inputs = notes.map((voiceNote) => ({ clientId: crypto.randomUUID(), content: "", voiceNote }));
+  // Six tries of each, as from flaky connections retrying on top of one another.
+  const sends = inputs.flatMap((input) =>
+    Array.from({ length: 6 }, () =>
+      direct(f.service, bot.conversationId, input).then(
+        (value) => ({ clientId: input.clientId, id: (value as { message: { id: string } }).message.id }),
+        (cause: { status?: number; code?: string }) => ({ clientId: input.clientId, status: cause.status, code: cause.code })
+      )
+    )
+  );
+  // Two notes reach the provider at once; the third waits for a slot. All three are pending.
+  while (calls < 2) await Bun.sleep(5);
+  await Bun.sleep(30);
+  expect(calls).toBe(2);
+  for (const input of inputs) {
+    expect(await Effect.runPromise(f.service.messageDeliveryStatus(bot.channelId!, input.clientId))).toMatchObject({ status: "pending" });
+  }
+  release.resolve();
+  const results = await Promise.all(sends);
+  for (const input of inputs) {
+    const mine = results.filter((result) => result.clientId === input.clientId);
+    const ids = new Set(mine.flatMap((result) => ("id" in result ? [result.id] : [])));
+    expect(ids.size).toBe(1);
+    // A try that lost the race may only be told the message is already being accepted.
+    for (const result of mine) if (!("id" in result)) expect(result).toMatchObject({ status: 409, code: "request_in_progress" });
+    expect(await Effect.runPromise(f.service.messageDeliveryStatus(bot.channelId!, input.clientId))).toMatchObject({ status: "accepted" });
+  }
+  expect(await h.db.channelMessage.count({ where: { channelId: bot.channelId! } })).toBe(3);
+  expect(calls).toBe(3);
+  expect(f.uploads).toHaveLength(3);
+}, 30_000);

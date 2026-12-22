@@ -1040,8 +1040,17 @@ final class AppStore {
     }
     progressTicker = (token, task)
   }
-  nonisolated private static func stagedBytes(_ url: URL) async throws -> Data {
-    try Data(contentsOf: url)
+  nonisolated private static func stagedBytes(_ url: URL, voiceNote: Bool = false) async throws
+    -> Data
+  {
+    do {
+      return try Data(contentsOf: url)
+    } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+      throw APIError(
+        voiceNote
+          ? "This recording is no longer on this iPhone. Discard it and record it again."
+          : "This attachment is no longer on this iPhone. Discard the message and attach it again.")
+    }
   }
   private static func assetFileNameHeader(_ name: String) -> String {
     name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "File"
@@ -1493,7 +1502,7 @@ final class AppStore {
   }
   private func confirmDelivery(_ incoming: [Message]) {
     let accepted = Set(incoming.compactMap(\.clientId))
-    let files = state.outbox.filter { accepted.contains($0.id) }.flatMap { $0.stagedFiles ?? [] }
+    let files = state.outbox.filter { accepted.contains($0.id) }.flatMap(\.localFiles)
     state.outbox.removeAll { accepted.contains($0.id) }
     for file in files {
       forgetUpload(file.id)
@@ -1889,7 +1898,7 @@ final class AppStore {
     await flush()
   }
   func discard(_ id: String) {
-    let files = state.outbox.first(where: { $0.id == id })?.stagedFiles ?? []
+    let files = state.outbox.first(where: { $0.id == id })?.localFiles ?? []
     var next = savedSnapshot
     next.outbox.removeAll { $0.id == id }
     do {
@@ -2002,6 +2011,8 @@ final class AppStore {
       var uncertainBeforeSubmission = false
       // When this voice note went to the server, or was first found still transcribing.
       var voiceNoteSubmittedAt: ContinuousClock.Instant?
+      // A voice note whose upload the server pruned is uploaded again once per attempt.
+      var restagedRecording = false
       var tries = 0
       sendAttempt: while true {
         guard epoch == generation, !Task.isCancelled else { return }
@@ -2056,7 +2067,8 @@ final class AppStore {
             var uploaded = try await preuploadedAsset(
               file, sendID: pending.id, epoch: epoch, budget: budget)
             if uploaded == nil {
-              let bytes = try await Self.stagedBytes(disk.fileURL(file))
+              let bytes = try await Self.stagedBytes(
+                disk.fileURL(file), voiceNote: current.isVoiceRecording(file))
               let counter = uploadCounter(file.id)
               counter.reset()
               let (data, _) = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
@@ -2082,7 +2094,8 @@ final class AppStore {
             try commit(next)
             preuploads[file.id] = nil
             finishedUploads.insert(file.id)
-            try? disk.removeFile(file)
+            // A voice note's recording is kept until the message is accepted (localFiles).
+            if !current.isVoiceRecording(file) { try? disk.removeFile(file) }
             budget.progress()
           }
           guard let committed = state.outbox.first(where: { $0.id == pending.id }) else {
@@ -2119,6 +2132,24 @@ final class AppStore {
             }
           } catch {
             budget.endWait()
+            // The server no longer has the recording: it prunes uploads no message uses after
+            // a day. Upload the copy kept on this iPhone again and resubmit.
+            if !restagedRecording, input.voiceNote != nil, let failure = error as? APIError,
+              failure.status == 404, ["asset_not_found", "voice_note_missing"].contains(failure.code),
+              let index = state.outbox.firstIndex(where: { $0.id == pending.id }),
+              let kept = state.outbox[index].voiceNote?.uploadedRecording, let disk,
+              let url = try? disk.fileURL(kept), FileManager.default.fileExists(atPath: url.path)
+            {
+              restagedRecording = true
+              var next = savedSnapshot
+              _ = next.outbox[index].restageVoiceRecording()
+              // A 404 proves this submission was not accepted.
+              if !uncertainBeforeSubmission { next.outbox[index].deliveryUnconfirmed = false }
+              try commit(next)
+              submitting = false
+              finishedUploads.remove(kept.id)
+              continue sendAttempt
+            }
             throw error
           }
           submitting = false

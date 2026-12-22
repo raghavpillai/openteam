@@ -32,6 +32,13 @@ public enum PhotoUpload {
   }
 
   public static func prepare(_ data: Data, type: UTType?) -> PreparedPhoto {
+    // ImageIO autoreleases its decode buffers. A thread from the concurrency pool may not drain
+    // them between photos, so a batch of large photos would pile up past a share extension's
+    // memory limit.
+    autoreleasepool { encode(data, type: type) }
+  }
+
+  private static func encode(_ data: Data, type: UTType?) -> PreparedPhoto {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil),
       CGImageSourceGetCount(source) > 0
     else { return original(data, type: type) }

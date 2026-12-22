@@ -307,8 +307,10 @@ describe("voice notes in the durable outbox", () => {
   test("uploads the recording with the attachments, then submits it as the voice note, not an attachment", async () => {
     const memory = memoryStorage();
     const dispatched: DurableSendRecord[] = [];
+    const discarded: string[][] = [];
     const controller = createDurableSendController("account-voice", memory.storage, {
       createNonce: () => "nonce-voice-1",
+      discardStagedAttachments: async (staged) => { discarded.push(staged.map(({ stagingId }) => stagingId)); },
       commitStagedAttachments: async (record) => {
         expect(record.payload.stagedAttachments?.map(({ stagingId }) => stagingId)).toEqual(["stage-photo-1", "stage-voice-1"]);
         return [photoAsset, voiceAsset];
@@ -327,12 +329,14 @@ describe("voice notes in the durable outbox", () => {
     expect((pending.clientStagedAttachments as unknown[]).length).toBe(1);
     await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
     expect(dispatched[0]?.payload.attachments).toEqual([photoAsset]);
-    expect(dispatched[0]?.payload.voiceNote).toEqual({ durationMs: 12_400, asset: voiceAsset });
+    // The recording stays on the device until the message is accepted.
+    expect(dispatched[0]?.payload.voiceNote).toEqual({ durationMs: 12_400, asset: voiceAsset, recording });
     expect(dispatched[0]?.payload.stagedAttachments).toEqual([]);
+    expect(discarded).toEqual([["stage-photo-1"], ["stage-voice-1"]]);
     // The journal written after acceptance restores, transcript and all.
     const restored = parseDurableSendJournal(memory.writes.at(-1), "account-voice");
     expect(restored.records[0]?.phase).toBe("accepted-awaiting-echo");
-    expect(restored.records[0]?.payload.voiceNote?.asset).toEqual(voiceAsset);
+    expect(restored.records[0]?.payload.voiceNote).toEqual({ durationMs: 12_400, asset: voiceAsset });
     // The transcript echo retires the send.
     await controller.reconcile([transcriptEcho()]);
     expect(controller.getSnapshot()).toEqual([]);
@@ -399,6 +403,131 @@ describe("voice notes in the durable outbox", () => {
     });
     await expect(strict.enqueue({ ...voiceInput, payload: { ...voiceInput.payload, voiceNote: undefined } })).rejects.toThrow();
     strict.dispose();
+  });
+
+  test("uploads the kept recording again when the server pruned the first upload", async () => {
+    const memory = memoryStorage();
+    const uploads: string[][] = [];
+    const submissions: Array<DurableSendRecord["payload"]> = [];
+    const discarded: string[][] = [];
+    const controller = createDurableSendController("account-voice-pruned", memory.storage, {
+      createNonce: () => "nonce-voice-1",
+      retryTimeoutMs: 60_000,
+      commitStagedAttachments: async (record) => {
+        const staged = record.payload.stagedAttachments ?? [];
+        uploads.push(staged.map(({ stagingId }) => stagingId));
+        return staged.map((attachment) => (attachment.voiceNote ? voiceAsset : photoAsset));
+      },
+      discardStagedAttachments: async (staged) => { discarded.push(staged.map(({ stagingId }) => stagingId)); },
+      dispatch: async (record) => {
+        submissions.push(record.payload);
+        if (submissions.length === 1) {
+          throw Object.assign(new Error("Attachment is missing"), { code: "asset_not_found", status: 404 });
+        }
+        return { message: transcriptEcho() };
+      },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await controller.enqueue(voiceInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    // Put back to upload, not failed: the 404 would otherwise be fatal.
+    const queued = controller.getSnapshot()[0]!;
+    expect(queued.payload.stagedAttachments).toEqual([recording]);
+    expect(queued.payload.voiceNote).toEqual({ durationMs: 12_400 });
+    expect(queued.payload.attachments).toEqual([photoAsset]);
+    expect(parseDurableSendJournal(memory.writes.at(-1), "account-voice-pruned").records[0]?.payload).toEqual(queued.payload);
+    await controller.flush();
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(uploads).toEqual([["stage-photo-1", "stage-voice-1"], ["stage-voice-1"]]);
+    expect(submissions.map((payload) => payload.voiceNote)).toEqual([
+      { durationMs: 12_400, asset: voiceAsset, recording },
+      { durationMs: 12_400, asset: voiceAsset, recording },
+    ]);
+    expect(submissions[1]?.attachments).toEqual([photoAsset]);
+    // The photo after its upload; the recording only once the message was accepted.
+    expect(discarded).toEqual([["stage-photo-1"], ["stage-voice-1"]]);
+    controller.dispose();
+  });
+
+  test("does not loop when the kept recording is gone or the 404 means something else", async () => {
+    const attempts: string[] = [];
+    const controller = createDurableSendController("account-voice-gone", memoryStorage().storage, {
+      createNonce: () => "nonce-voice-1",
+      commitStagedAttachments: async (record) =>
+        (record.payload.stagedAttachments ?? []).map((attachment) => (attachment.voiceNote ? voiceAsset : photoAsset)),
+      dispatch: async () => {
+        attempts.push("dispatch");
+        throw Object.assign(new Error("Conversation not found"), { code: "not_found", status: 404 });
+      },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await controller.enqueue(voiceInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "failed");
+    expect(attempts).toEqual(["dispatch"]);
+    expect(controller.getSnapshot()[0]?.failure?.message).toBe("Conversation not found");
+    controller.dispose();
+
+    // A server that still can't find the recording after it uploads again gets one more try.
+    const uploads: number[] = [];
+    const stubborn = createDurableSendController("account-voice-stubborn", memoryStorage().storage, {
+      createNonce: () => "nonce-voice-2",
+      retryTimeoutMs: 60_000,
+      commitStagedAttachments: async (record) => {
+        const staged = record.payload.stagedAttachments ?? [];
+        uploads.push(staged.length);
+        return staged.map((attachment) => (attachment.voiceNote ? voiceAsset : photoAsset));
+      },
+      dispatch: async () => { throw Object.assign(new Error("Attachment is missing"), { code: "asset_not_found", status: 404 }); },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await stubborn.enqueue(voiceInput);
+    await waitFor(() => stubborn.getSnapshot()[0]?.phase === "queued");
+    await stubborn.flush();
+    await waitFor(() => stubborn.getSnapshot()[0]?.phase === "failed");
+    expect(uploads).toEqual([2, 1]);
+    expect(stubborn.getSnapshot()[0]?.failure?.code).toBe("asset_not_found");
+    stubborn.dispose();
+  });
+
+  test("a kept recording survives a restart and is discarded with a failed send", async () => {
+    const memory = memoryStorage();
+    const controller = createDurableSendController("account-voice-kept", memory.storage, {
+      createNonce: () => "nonce-voice-1",
+      commitStagedAttachments: async () => [photoAsset, voiceAsset],
+      dispatch: async () => { throw Object.assign(new Error("Too long"), { code: "voice_note_too_long", status: 413 }); },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await controller.enqueue(voiceInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "failed");
+    controller.dispose();
+    const journal = memory.writes.at(-1)!;
+    const restoredRecord = parseDurableSendJournal(journal, "account-voice-kept").records[0];
+    expect(restoredRecord?.payload.voiceNote).toEqual({ durationMs: 12_400, asset: voiceAsset, recording });
+    // A kept recording needs its upload, and must be the voice recording.
+    const tamper = (change: (voiceNote: Record<string, unknown>) => void) => {
+      const copy = structuredClone(journal) as unknown as { records: Array<{ payload: { voiceNote: Record<string, unknown> } }> };
+      change(copy.records[0]!.payload.voiceNote);
+      return parseDurableSendJournal(copy, "account-voice-kept").records;
+    };
+    expect(tamper((voiceNote) => { delete voiceNote.asset; })).toEqual([]);
+    expect(tamper((voiceNote) => { voiceNote.recording = { ...recording, voiceNote: undefined }; })).toEqual([]);
+    expect(tamper((voiceNote) => { voiceNote.recording = { stagingId: 1 }; })).toEqual([]);
+
+    const discarded: string[][] = [];
+    const reopened = createDurableSendController("account-voice-kept", memory.storage, {
+      dispatch: async () => { throw new Error("unreachable"); },
+      discardStagedAttachments: async (staged) => { discarded.push(staged.map(({ stagingId }) => stagingId)); },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await reopened.restore();
+    await reopened.deleteFailed("nonce-voice-1");
+    expect(discarded).toEqual([["stage-voice-1"]]);
+    reopened.dispose();
   });
 
   test("waits for the transcript past the usual acknowledgement timeout", async () => {

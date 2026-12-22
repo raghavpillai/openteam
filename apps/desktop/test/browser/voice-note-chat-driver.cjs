@@ -225,6 +225,30 @@ module.exports = async (fixture) => {
     reports.push("cancelling a queued voice note returns its text to the draft and deletes the recording");
   }
 
+  // 2c. The server pruned the uploaded recording (it drops uploads no message uses after a day):
+  // the copy kept on disk uploads again and the note is delivered once.
+  {
+    await begin({ prunedRecording: true });
+    await recordAndSend();
+    await composerFreed();
+    await js("window.fixture.releaseUpload(); window.fixture.releaseSend()");
+    await until(
+      `!${pill} && [...document.querySelectorAll('[data-role=user]')].some(row => row.textContent.trim().includes('pick up oat milk on the way home'))`,
+      "The note whose upload was pruned was not delivered",
+      15_000
+    );
+    const seen = await state();
+    const voiceUploads = seen.uploads.filter((upload) => upload.voiceNote);
+    assert.equal(voiceUploads.length, 2, "the kept recording was uploaded again");
+    assert.equal(voiceUploads[0].hash, voiceUploads[1].hash, "the same recording");
+    assert.equal(seen.sends.length, 2, "submitted, refused for the missing recording, submitted again");
+    await check("!document.body.textContent.includes('Attachment is missing')",
+      "The pruned recording surfaced as a failure");
+    for (let attempt = 0; (await stageCount()) > 0 && attempt < 40; attempt++) await pause(25);
+    assert.equal(await stageCount(), 0, "the kept recording is removed once the note is delivered");
+    reports.push("a recording the server pruned is uploaded again from disk and delivered once");
+  }
+
   // 3. No speech: the failure stays in the timeline with Retry; the draft is not refilled.
   {
     await begin({ noSpeech: true });
@@ -237,7 +261,7 @@ module.exports = async (fixture) => {
     );
     await check(`!!${pill}`, "The failed voice note lost its pill");
     await check("window.fixture.composerText().trim() === ''", "The failed voice note was pushed back into the draft");
-    assert.equal(await stageCount(), 0, "the recording is on the server; nothing is left staged");
+    assert.equal(await stageCount(), 1, "the uploaded recording is kept until the note is delivered");
     await shot("6-failed-no-speech");
     await js("window.fixture.speakAgain()");
     // The failed row may still be settling into place; click where it comes to rest.
@@ -253,6 +277,8 @@ module.exports = async (fixture) => {
     assert.equal(sends.length, 2, "Retry submitted again");
     assert.equal(uploads.length, 1, "Retry reused the uploaded recording");
     assert.equal(sends[1].voiceNote.assetId, sends[0].voiceNote.assetId);
+    for (let attempt = 0; (await stageCount()) > 0 && attempt < 40; attempt++) await pause(25);
+    assert.equal(await stageCount(), 0, "the kept recording is removed once the note is delivered");
     reports.push("no speech: failed row with Retry (draft untouched); Retry resubmits the same upload");
   }
 
@@ -268,7 +294,9 @@ module.exports = async (fixture) => {
     await js("[...document.querySelectorAll('[role=menuitem]')].find(i => i.textContent.trim() === 'Delete message').click()");
     await until(`!${pill} && !document.querySelector('[data-failed-send-actions]')`, "Delete did not remove the voice note");
     await check("window.fixture.composerText().trim() === ''", "Delete pushed the voice note into the draft");
-    reports.push("failed voice note can be deleted");
+    for (let attempt = 0; (await stageCount()) > 0 && attempt < 40; attempt++) await pause(25);
+    assert.equal(await stageCount(), 0, "deleting the failed note removes its kept recording");
+    reports.push("failed voice note can be deleted, recording and all");
   }
 
   // 5. Recorded offline, then the app restarts: the journal and staged recording survive.

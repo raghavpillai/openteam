@@ -11,9 +11,17 @@ module.exports = async (fixture) => {
   const { DurableSendJournalStore } = require(join(directory, "journal.cjs"));
   const journal = new DurableSendJournalStore(join(directory, "journal"));
   const stageDirectory = join(directory, "staged-files");
-  ipcMain.handle("openteam:files:stage-delivery", (_, request) =>
-    stageDeliveryFile(stageDirectory, request)
-  );
+  // Scenarios can make the next stage fail, or hold every stage until released.
+  let failNextStage = false;
+  let stageGate = null;
+  ipcMain.handle("openteam:files:stage-delivery", async (_, request) => {
+    if (failNextStage) {
+      failNextStage = false;
+      throw new Error("The disk is full.");
+    }
+    if (stageGate) await stageGate.promise;
+    return stageDeliveryFile(stageDirectory, request);
+  });
   ipcMain.handle("openteam:files:read-delivery-stage", (_, id) =>
     readDeliveryFile(stageDirectory, id)
   );
@@ -346,6 +354,58 @@ module.exports = async (fixture) => {
     assert.equal(seen.sends.length, 0, "dictation at the limit sent nothing");
     await check(`!${pill}`, "Dictation at the limit showed a voice note");
     reports.push("recording at the length limit: a voice note is sent as one; dictation lands in the draft");
+  }
+
+  // 7b. A voice note that can't be queued keeps its recording: Retry transcribes it into the draft.
+  {
+    await begin({ draft: "Ask the landlord" });
+    await js("window.fixture.prepareDraft()");
+    await until("window.fixture.composerText().includes('Ask the landlord')", "The draft text did not land");
+    failNextStage = true;
+    await recordAndSend({ draft: true });
+    await until(
+      "document.body.textContent.includes('Voice note not sent') && window.fixture.composerText().includes('Ask the landlord')",
+      "A voice note that could not be queued did not come back with the draft"
+    );
+    await until("[...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Retry transcription')", "No Retry for the recording");
+    await js("[...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Retry transcription').click()");
+    await until(
+      "window.fixture.composerText().includes('Ask the landlord') && window.fixture.composerText().includes('pick up oat milk')",
+      "Retry did not add the transcript to the draft"
+    );
+    const seen = await state();
+    assert.equal(seen.transcriptions, 1);
+    assert.equal(seen.sends.length, 0, "nothing was sent");
+    assert.equal(seen.uploads.length, 0, "nothing was uploaded");
+    assert.equal(await stageCount(), 0, "no recording left staged");
+    reports.push("a voice note that can't be queued keeps its recording; Retry transcribes it into the draft");
+  }
+
+  // 7c. Cancel while a finished voice note waits for the composer (a pasted file still staging).
+  {
+    await begin({ attachImage: true });
+    await until("!!document.querySelector('.composer-primary-action:not([disabled])')", "The microphone button never became available");
+    await click("document.querySelector('.composer-primary-action')");
+    await until(
+      "[...document.querySelectorAll('[role=status]')].some(s => s.textContent.startsWith('Recording voice note'))",
+      "Recording never started"
+    );
+    stageGate = Promise.withResolvers();
+    await js("window.fixture.prepareDraft()");
+    await pause(1600);
+    await click("document.querySelector('[aria-label=\"Send voice note\"]')");
+    await until("!!document.querySelector('[aria-label=\"Cancel voice note\"]')", "The finished voice note did not wait for the composer");
+    await js("document.querySelector('[aria-label=\"Cancel voice note\"]').click()");
+    await until("!document.querySelector('[data-voice-memo]')", "Cancel did not dismiss the waiting voice note");
+    stageGate.resolve();
+    stageGate = null;
+    await until("!!document.querySelector('[data-prompt-surface] img')", "The pasted photo never finished staging");
+    await pause(500);
+    const seen = await state();
+    assert.equal(seen.sends.length, 0, "the cancelled voice note was sent");
+    assert.equal(seen.uploads.filter((upload) => upload.voiceNote).length, 0, "the cancelled voice note was uploaded");
+    await check(`!${pill}`, "The cancelled voice note shows in the timeline");
+    reports.push("cancelling a voice note waiting for the composer drops it");
   }
 
   // 8. What the recorder writes for speech, at MediaRecorder's default rate and at ours.

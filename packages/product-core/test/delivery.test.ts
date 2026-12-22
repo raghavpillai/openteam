@@ -189,6 +189,44 @@ describe("durable send controller", () => {
     offline.dispose();
   });
 
+  test("a retried upload still moving is not cut short by the retry window", async () => {
+    let clock = 1_000;
+    let commits = 0;
+    const second = deferred<AssetRef[]>();
+    const committed: AssetRef = { assetId: "d".repeat(64), fileName: "big.mov", mimeType: "video/quicktime", byteSize: 20_000_000, kind: "video" };
+    let dispatched: DurableSendRecord | undefined;
+    const controller = createDurableSendController("account-upload-retry", memoryStorage().storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      createNonce: () => "nonce-upload-retry",
+      commitStagedAttachments: () => {
+        commits += 1;
+        if (commits === 1) return Promise.reject(Object.assign(new Error("timed out"), { status: 408 }));
+        return second.promise;
+      },
+      dispatch: async (record) => {
+        dispatched = record;
+        return { message: accepted("message-upload-retry", { metadata: { type: "text", attachments: [committed] } }) };
+      },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: classifyDurableSendError,
+    });
+    await controller.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [{
+      stagingId: "stage-big", fileName: "big.mov", mimeType: "video/quicktime", byteSize: 20_000_000, kind: "video", position: 0,
+    }] } });
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    expect(controller.getSnapshot()[0]?.retryStartedAtMs).toBe(1_000);
+    void controller.flush();
+    await waitFor(() => commits === 2);
+    clock += 60_000;
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]?.phase).toBe("queued");
+    second.resolve([committed]);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(dispatched?.retryStartedAtMs).toBeUndefined();
+    controller.dispose();
+  });
+
   test("bounds an attachment upload by its size, or by the platform's own budget", async () => {
     const delays: number[] = [];
     const realSetTimeout = globalThis.setTimeout;

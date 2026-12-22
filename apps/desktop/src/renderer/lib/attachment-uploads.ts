@@ -55,10 +55,10 @@ const notify = () => {
 };
 
 const acquire = async (signal: AbortSignal) => {
-  if (active >= MAX_PARALLEL_UPLOADS) {
-    await new Promise<void>((resolve) => slots.push(resolve));
-  }
-  active += 1;
+  // A finished upload hands its slot straight to the next waiter, so a new upload started in
+  // between can't slip past the limit.
+  if (active >= MAX_PARALLEL_UPLOADS) await new Promise<void>((resolve) => slots.push(resolve));
+  else active += 1;
   if (signal.aborted) {
     release();
     throw signal.reason;
@@ -66,8 +66,9 @@ const acquire = async (signal: AbortSignal) => {
 };
 
 const release = () => {
-  active -= 1;
-  slots.shift()?.();
+  const next = slots.shift();
+  if (next) next();
+  else active -= 1;
 };
 
 const begin = (

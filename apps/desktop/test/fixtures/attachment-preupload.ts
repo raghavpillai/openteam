@@ -131,6 +131,24 @@ test("attach-time uploads run two at a time", async () => {
   await settle();
 });
 
+test("an upload started just as another finishes still waits its turn", async () => {
+  // Start the new upload at every point in the hand-over to the next waiting upload.
+  for (let yields = 0; yields < 12; yields++) {
+    const files = [source(), source(), source()];
+    for (const file of files) uploads.preuploadAttachment(file, blob(), "owner");
+    await tick();
+    calls.shift()!.resolve(asset(`hand-over-${yields}`));
+    for (let i = 0; i < yields; i++) await Promise.resolve();
+    uploads.preuploadAttachment(source(), blob(), "owner");
+    await tick();
+    await tick();
+    expect(calls).toHaveLength(2);
+    await settle();
+    await tick();
+    await settle();
+  }
+});
+
 test("fraction weighs files by size and prunes finished sends", async () => {
   const small = source(100), large = source(300);
   uploads.trackSendUploads("send-f", [small, large]);

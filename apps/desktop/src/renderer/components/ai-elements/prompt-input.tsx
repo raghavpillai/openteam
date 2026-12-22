@@ -262,6 +262,8 @@ export function PromptInput({
     textareaRef.current?.focus({ preventScroll: true });
   };
   const cancelVoice = () => {
+    // Also a finished recording still waiting for the composer to free up.
+    setRecordedVoiceNote(null);
     voiceBookmark.current = null;
     sendAfterVoice.current = false;
     setVoiceReadyToSend(false);
@@ -805,8 +807,11 @@ export function PromptInput({
       }
       onCancelReply?.();
     } catch (error) {
-      // The draft comes back; a recording that never made it into the outbox does not.
+      // The draft comes back, and so does the recording: Retry transcribes it into the draft.
       if (stagedVoiceNote) void onDiscardStages?.([stagedVoiceNote]);
+      if (voiceNote) {
+        voice.hold(voiceNote.audio, "Voice note not sent. Retry transcription to add it to your draft.");
+      }
       setValue(content);
       setRichText(pendingRichText);
       replaceAttachments(recoverableAttachments);

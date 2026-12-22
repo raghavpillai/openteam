@@ -262,6 +262,13 @@ export function useVoiceRecorder(
       setState("error");
       setError(message);
     },
+    /** Shows `message` with Retry, which transcribes `audio` into the draft as dictation would. */
+    hold: (audio: Blob, message: string) => {
+      cancel();
+      pendingAudio.current = audio;
+      setState("error");
+      setError(message);
+    },
     retry: () => {
       if (pendingAudio.current && state === "error")
         void processAudio(pendingAudio.current, generation.current);

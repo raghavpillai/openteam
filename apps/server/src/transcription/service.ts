@@ -1,3 +1,4 @@
+import { readFile, stat } from "node:fs/promises";
 import { isTranscriptionModel } from "@openteam/contracts/model-kind";
 import { ApiError } from "@openteam/contracts";
 import {
@@ -457,15 +458,15 @@ export class TranscriptionService {
     settings: Awaited<ReturnType<TranscriptionStore["credentials"]>>,
     read: () => Promise<Uint8Array>
   ): Promise<string> {
-    const bytes = await read().catch(() => {
+    const bytes = await read().catch((error) => {
+      if (error instanceof ApiError) throw error;
       throw new ApiError(
         404,
         "voice_note_missing",
         "This voice note's recording is no longer on the server. Record it again."
       );
     });
-    if (bytes.length > MAX_VOICE_NOTE_BYTES)
-      throw new ApiError(413, "audio_too_large", "Voice notes must be 25 MB or smaller.");
+    if (bytes.length > MAX_VOICE_NOTE_BYTES) throw voiceNoteTooLarge();
     const mimeType = sniffAudioFormat(bytes);
     if (!mimeType)
       throw new ApiError(
@@ -619,3 +620,12 @@ export class TranscriptionService {
     return text;
   }
 }
+
+const voiceNoteTooLarge = () =>
+  new ApiError(413, "audio_too_large", "Voice notes must be 25 MB or smaller.");
+
+/** Reads a stored voice note, refusing one too large to transcribe before buffering it. */
+export const readStoredVoiceNote = async (path: string): Promise<Uint8Array> => {
+  if ((await stat(path)).size > MAX_VOICE_NOTE_BYTES) throw voiceNoteTooLarge();
+  return readFile(path);
+};

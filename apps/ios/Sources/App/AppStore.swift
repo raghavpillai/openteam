@@ -2000,6 +2000,8 @@ final class AppStore {
       var lastDeliveryStatus: String?
       var submitting = false
       var uncertainBeforeSubmission = false
+      // When this voice note went to the server, or was first found still transcribing.
+      var voiceNoteSubmittedAt: ContinuousClock.Instant?
       var tries = 0
       sendAttempt: while true {
         guard epoch == generation, !Task.isCancelled else { return }
@@ -2020,6 +2022,14 @@ final class AppStore {
           if delivery.status != lastDeliveryStatus {
             if lastDeliveryStatus != nil || delivery.status != "not_found" { budget.progress() }
             lastDeliveryStatus = delivery.status
+          }
+          if delivery.status == "pending", current.voiceNote != nil || current.input.voiceNote != nil {
+            // Still transcribing a submission whose connection dropped: wait for it like the
+            // submission itself would have, rather than give up on the stall rule.
+            let submitted = voiceNoteSubmittedAt ?? .now
+            voiceNoteSubmittedAt = submitted
+            let left = VoiceNoteUpload.submitTimeout - submitted.duration(to: .now)
+            if left > .zero { budget.allowWait(left) }
           }
           if ["pending", "unknown_durability", "accepted"].contains(delivery.status) {
             checkingSendID = pending.id
@@ -2096,6 +2106,7 @@ final class AppStore {
             // The server transcribes the note before it accepts the message, which sends
             // nothing back for a while. The indicator sweeps instead of sitting full.
             budget.allowWait(VoiceNoteUpload.submitTimeout)
+            voiceNoteSubmittedAt = .now
             if sendUploadPlan?.id == pending.id { sendUploadPlan = nil }
             refreshSendProgress()
           }

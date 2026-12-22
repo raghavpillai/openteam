@@ -992,6 +992,8 @@ export const createDurableSendController = (
   const listeners = new Set<() => void>();
   const records = new Map<string, DurableSendRecord>();
   const inFlight = new Map<string, Promise<void>>();
+  // Sends whose staged attachments are uploading. Bytes still moving are not an outage.
+  const committing = new Set<string>();
   const cancelAttachmentCommits = new Set<() => void>();
   let snapshot: readonly DurableSendRecord[] = [];
   let visibleSnapshot: readonly DurableSendRecord[] = [];
@@ -1252,10 +1254,12 @@ export const createDurableSendController = (
     }
   };
 
-  // A voice note's submission waits for its transcript; the retry window never cuts it short.
+  // An upload in progress and a voice note's submission waiting for its transcript are never
+  // cut short by the retry window.
   const retryExpired = (record: DurableSendRecord) => runtime.retryTimeoutMs !== undefined
     && record.retryStartedAtMs !== undefined
     && now() - record.retryStartedAtMs >= runtime.retryTimeoutMs
+    && !committing.has(record.nonce)
     && !(record.payload.voiceNote && record.phase === "dispatching" && inFlight.has(record.nonce));
   // The server reports a voice note it is still transcribing as pending. Its submission was
   // cut off (a dropped connection, say), but the transcript is on its way: wait for it rather
@@ -1336,7 +1340,12 @@ export const createDurableSendController = (
         }
         let committed: AssetRef[];
         try {
-          committed = await commitAttachments(current);
+          committing.add(record.nonce);
+          try {
+            committed = await commitAttachments(current);
+          } finally {
+            committing.delete(record.nonce);
+          }
           if (disposed || records.get(record.nonce) !== current) return;
           if (committed.length !== staged.length || !committed.every(assetRef)) {
             throw Object.assign(new Error("The attachment commit returned an invalid result."), {
@@ -1367,6 +1376,8 @@ export const createDurableSendController = (
           payload: committedPayload,
           phase: "prepared",
           updatedAtMs: now(),
+          // The upload got through, so a later failure starts a fresh retry window.
+          retryStartedAtMs: undefined,
         });
         try {
           await persist();

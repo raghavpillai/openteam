@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TranscriptionStore } from "../src/transcription/store";
-import { TranscriptionService, sniffAudioFormat } from "../src/transcription/service";
+import { TranscriptionService, readStoredVoiceNote, sniffAudioFormat } from "../src/transcription/service";
 import { MAX_VOICE_NOTE_BYTES } from "@openteam/contracts/transcription";
 
 const directories: string[] = [];
@@ -402,6 +402,14 @@ describe("stored voice notes", () => {
     await expect(service.transcribeStored("d".repeat(64), async () => { throw new Error("ENOENT"); })).rejects.toMatchObject({ status: 404, code: "voice_note_missing" });
     await expect(service.transcribeStored("e".repeat(64), async () => new TextEncoder().encode("plain text, not a recording"))).rejects.toMatchObject({ status: 415 });
     await expect(service.transcribeStored("f".repeat(64), async () => new Uint8Array(MAX_VOICE_NOTE_BYTES + 1))).rejects.toMatchObject({ status: 413 });
+    // A large stored file (say a video sent as a voice note) is refused before it is read.
+    const root = await mkdtemp(join(tmpdir(), "openteam-voice-note-"));
+    directories.push(root);
+    const large = join(root, "large");
+    await writeFile(large, m4a());
+    await truncate(large, 200 * 1024 * 1024);
+    await expect(service.transcribeStored("0".repeat(64), () => readStoredVoiceNote(large))).rejects.toMatchObject({ status: 413, code: "audio_too_large" });
+    await expect(service.transcribeStored("1".repeat(64), () => readStoredVoiceNote(join(root, "gone")))).rejects.toMatchObject({ status: 404, code: "voice_note_missing" });
     expect(called).toBe(0);
   });
 

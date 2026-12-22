@@ -13,9 +13,8 @@ import {
   userTimeZoneView,
 } from "@openteam/messaging";
 import { Effect } from "effect";
-import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { TranscriptionService } from "./transcription/service";
+import { readStoredVoiceNote, TranscriptionService } from "./transcription/service";
 import { TranscriptionStore } from "./transcription/store";
 import { PgBoss } from "pg-boss";
 import { EventWakeup } from "./event-wakeup";
@@ -174,7 +173,7 @@ export class AppService {
       this.assets,
       (voiceNote) =>
         this.transcription.transcribeStored(voiceNote.assetId, () =>
-          readFile(this.assets.contentPath(voiceNote.assetId))
+          readStoredVoiceNote(this.assets.contentPath(voiceNote.assetId))
         )
     );
     this.plugins = new PluginService(
@@ -588,7 +587,7 @@ export class AppService {
   /** A voice note's upload: start transcribing it before the message that carries it arrives. */
   prefetchVoiceNote = (asset: Pick<AssetRef, "assetId">) =>
     this.transcription.prefetchStored(asset.assetId, () =>
-      readFile(this.assets.contentPath(asset.assetId))
+      readStoredVoiceNote(this.assets.contentPath(asset.assetId))
     );
 
   uploadBinaryAsset = (

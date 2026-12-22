@@ -37,6 +37,10 @@ struct OutboxView: View {
       ForEach(store.state.outbox) { pending in
         Section(store.channel(pending.channelId)?.name ?? "Unavailable conversation") {
           if !pending.input.content.isEmpty { Text(pending.input.content).textSelection(.enabled) }
+          if let note = pending.voiceNote {
+            Label("Voice note · " + VoiceMemoText.duration(note.duration), systemImage: "mic.fill")
+              .accessibilityIdentifier("queued-voice-note")
+          }
           PendingAttachments(pending: pending)
           if store.channel(pending.channelId) == nil {
             Button("Recover to a draft") { recovering = pending }
@@ -84,11 +88,17 @@ struct PendingSendStatus: View {
   private var unconfirmed: Bool {
     pending.deliveryUnconfirmed == true && store.activeSendID != pending.id
   }
+  private var label: String {
+    if unconfirmed { return "Delivery unconfirmed" }
+    guard let failure = pending.failure else { return "Sending…" }
+    // A voice note can fail for a reason worth reading, such as no speech in the recording.
+    return pending.voiceNote != nil ? "Not delivered: " + failure : "Not delivered"
+  }
   var body: some View {
     HStack(alignment: .top, spacing: 10) {
       if pending.failure != nil || unconfirmed || showsSending {
-        Text(unconfirmed ? "Delivery unconfirmed" : pending.failure != nil ? "Not delivered" : "Sending…")
-          .foregroundStyle(NativePalette.muted)
+        Text(label).foregroundStyle(NativePalette.muted).lineLimit(3)
+          .accessibilityIdentifier("send-status-" + pending.id)
       }
       if pending.failure != nil || unconfirmed {
         Button {
@@ -105,22 +115,39 @@ struct PendingSendStatus: View {
   }
 }
 
-/// A delayed retry indicator; it does not replay the bubble's arrival.
-struct SendingRetryBar: View {
+/// The delayed sending indicator; it does not replay the bubble's arrival. It fills with
+/// upload progress when the message carries files, and sweeps while that is unknown.
+struct SendingProgressBar: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var sweeping = false
+  var fraction: Double?
   var body: some View {
     Capsule().fill(NativePalette.muted.opacity(0.15))
       .overlay(alignment: .leading) {
-        Capsule().fill(NativePalette.muted).frame(width: 8, height: 2)
-          .offset(x: reduceMotion ? 8 : sweeping ? 24 : -8)
-          .animation(reduceMotion ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: 1.2)
-            .repeatForever(autoreverses: false), value: sweeping)
+        if let fraction {
+          Capsule().fill(NativePalette.muted)
+            .frame(width: max(2, 24 * min(1, max(0, fraction))), height: 2)
+            .animation(reduceMotion ? nil : .linear(duration: 0.1), value: fraction)
+        } else {
+          SendingSweep()
+        }
       }
       .frame(width: 24, height: 2).clipped()
       .accessibilityElement(children: .ignore)
-      .accessibilityLabel("Retrying message")
+      .accessibilityLabel("Sending…")
+      .accessibilityValue(fraction.map { "\(Int(($0 * 100).rounded())) percent" } ?? "")
       .accessibilityIdentifier("send-progress")
+  }
+}
+
+/// Its own view, so the sweep starts whenever it appears, including after a fill.
+private struct SendingSweep: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var sweeping = false
+  var body: some View {
+    Capsule().fill(NativePalette.muted).frame(width: 8, height: 2)
+      .offset(x: reduceMotion ? 8 : sweeping ? 24 : -8)
+      .animation(reduceMotion ? nil : .timingCurve(0.42, 0, 0.58, 1, duration: 1.2)
+        .repeatForever(autoreverses: false), value: sweeping)
       .onAppear { sweeping = true }
   }
 }

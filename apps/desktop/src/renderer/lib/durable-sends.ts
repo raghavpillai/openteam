@@ -15,6 +15,13 @@ import { AUTH_CREDENTIALS_CHANGED_EVENT, getAuthCredentialGeneration, getAuthSna
 import { API_BASE } from "../client/http";
 import { api } from "../client/openteam-api";
 import { recordPerformance } from "./performance";
+import {
+  discardAttachmentUploads,
+  preuploadAttachment,
+  pruneSendUploads,
+  trackSendUploads,
+  uploadStagedAttachment,
+} from "./attachment-uploads";
 
 export const DURABLE_SEND_ACCEPTED_EVENT = "openteam:durable-send-accepted";
 
@@ -22,7 +29,6 @@ const controllers = new Map<string, DurableSendController>();
 const controllerCleanups = new Map<DurableSendController, () => void>();
 let transportDownUntilMs = 0;
 const ephemeralStages = new Map<string, Blob>();
-const ATTACHMENT_COMMIT_TIMEOUT_MS = 120_000;
 const SEND_RETRY_TIMEOUT_MS = 10_000;
 
 class InactiveDeliveryScopeError extends Error {}
@@ -34,6 +40,9 @@ const accountScope = (): string => {
   const auth = getAuthSnapshot();
   return `desktop:${API_BASE}:${auth.user?.id ?? (auth.mode === "disabled" ? "local" : "signed-out")}`;
 };
+
+/** Uploads belong to one account and one sign-in; a later sign-in never reuses them. */
+const uploadOwner = (): string => `${accountScope()}\u0000${getAuthCredentialGeneration()}`;
 
 const storageKey = (scope: string): string => `openteam:send-journal:v1:${scope}`;
 
@@ -63,9 +72,15 @@ export const setDesktopSendLiveTransportHealthy = (healthy: boolean): void => {
   }
 };
 
+export interface StageDeliveryOptions {
+  /** The recording of a voice note sent with the message, rather than an attachment. */
+  voiceNote?: boolean;
+}
+
 export const stageDesktopDeliveryFile = async (
   file: Blob,
-  fileName = file instanceof File ? file.name : "attachment"
+  fileName = file instanceof File ? file.name : "attachment",
+  { voiceNote = false }: StageDeliveryOptions = {}
 ): Promise<DurableStagedAttachment> => {
   const rejection = attachmentSizeRejection(fileName, file.size);
   if (rejection) throw new Error(attachmentRejectionMessage(fileName, rejection));
@@ -79,6 +94,17 @@ export const stageDesktopDeliveryFile = async (
     await window.openteam.files.stageDelivery({ stagingId, bytes: await file.arrayBuffer() });
   } else {
     ephemeralStages.set(stagingId, file);
+  }
+  // Offline, the send uploads it later; there is nothing to gain from failing now.
+  if (!desktopSendTransportDown()) {
+    preuploadAttachment(
+      { stagingId, fileName: normalizedName, mimeType, byteSize: file.size, voiceNote },
+      file,
+      uploadOwner()
+    );
+  }
+  if (voiceNote) {
+    return { stagingId, fileName: normalizedName, mimeType, byteSize: file.size, kind: "audio", voiceNote: true };
   }
   const kind = attachmentAssetKind({ fileName: normalizedName, mimeType });
   const size = kind === "image" ? await imagePixelSize(file) : null;
@@ -114,6 +140,7 @@ export const discardDesktopDeliveryStages = async (
   attachments: readonly DurableStagedAttachment[]
 ): Promise<void> => {
   const ids = attachments.map(({ stagingId }) => stagingId);
+  discardAttachmentUploads(ids);
   for (const id of ids) ephemeralStages.delete(id);
   if (ids.length > 0) await window.openteam?.files.discardDeliveryStages(ids);
 };
@@ -143,30 +170,6 @@ const readDesktopDeliveryStage = async (attachment: DurableStagedAttachment): Pr
   return new Blob([Uint8Array.from(bytes).buffer], { type: attachment.mimeType });
 };
 
-const withAttachmentCommitDeadline = <T>(operation: Promise<T>): Promise<T> =>
-  new Promise<T>((resolve, reject) => {
-    const timeout = window.setTimeout(
-      () =>
-        reject(
-          Object.assign(new Error("Attachment upload timed out."), {
-            code: "attachment_commit_timeout",
-            status: 422,
-          })
-        ),
-      ATTACHMENT_COMMIT_TIMEOUT_MS
-    );
-    void operation.then(
-      (value) => {
-        window.clearTimeout(timeout);
-        resolve(value);
-      },
-      (cause) => {
-        window.clearTimeout(timeout);
-        reject(cause);
-      }
-    );
-  });
-
 const classifyError = (cause: unknown): "offline" | "ambiguous" | "fatal" => {
   if (cause instanceof InactiveDeliveryScopeError) return "offline";
   const disposition = classifyDurableSendError(cause);
@@ -182,9 +185,18 @@ const resolveAcceptance = async (record: DurableSendRecord): Promise<MessageDeli
 
 const dispatch = async (record: DurableSendRecord) => {
   const { payload, target } = record;
+  const voiceNote = payload.voiceNote?.asset;
+  if (payload.voiceNote && !voiceNote) {
+    throw Object.assign(new Error("The voice note was not uploaded."), {
+      code: "voice_note_missing",
+      status: 422,
+    });
+  }
   const options = {
-    ...(payload.richText ? { richText: payload.richText } : {}),
+    // The server writes a voice note's message as plain text: typed text, then the transcript.
+    ...(payload.richText && !voiceNote ? { richText: payload.richText } : {}),
     ...(payload.isFork !== undefined ? { isFork: payload.isFork } : {}),
+    ...(voiceNote ? { voiceNote } : {}),
     clientId: record.nonce,
   };
   const accepted = target.conversationId
@@ -253,6 +265,7 @@ const startLifecycle = (controller: DurableSendController) => {
     }
   };
   const unsubscribeExpiry = controller.subscribe(() => {
+    pruneSendUploads(new Set(controller.getSnapshot().map(({ nonce }) => nonce)));
     scheduleRetryExpiry();
     syncPolling();
   });
@@ -308,21 +321,30 @@ export const desktopDurableSendController = (): DurableSendController => {
     },
     classifyError,
     retryTimeoutMs: SEND_RETRY_TIMEOUT_MS,
-    commitStagedAttachments: (record) =>
-      withAttachmentCommitDeadline(
-        mapWithConcurrency(
-          record.payload.stagedAttachments ?? [],
-          MAX_PARALLEL_UPLOADS,
-          async (attachment) => {
-            if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
+    // The controller bounds this by the size-scaled upload budget; a timeout is retried.
+    commitStagedAttachments: (record) => {
+      const staged = record.payload.stagedAttachments ?? [];
+      trackSendUploads(record.nonce, staged);
+      const owner = uploadOwner();
+      return mapWithConcurrency(staged, MAX_PARALLEL_UPLOADS, async (attachment) => {
+        if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
+        const asset = await uploadStagedAttachment(
+          record.nonce,
+          attachment,
+          async () => {
             const file = await readDesktopDeliveryStage(attachment);
             if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
-            const asset = await api.uploadAsset(file, attachment.fileName, attachment.mimeType);
-            if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
-            return attachment.alt ? { ...asset, alt: attachment.alt } : asset;
-          }
-        )
-      ),
+            return file;
+          },
+          owner
+        );
+        if (!scopeIsActive()) throw new InactiveDeliveryScopeError("Delivery account changed");
+        // The recording stays on disk until the message is accepted, but this upload of it is
+        // not reused: if the server loses it, the recording must really upload again.
+        if (attachment.voiceNote) discardAttachmentUploads([attachment.stagingId]);
+        return attachment.alt ? { ...asset, alt: attachment.alt } : asset;
+      });
+    },
     discardStagedAttachments: discardDesktopDeliveryStages,
     isTransportDown: () => !scopeIsActive() || desktopSendTransportDown(),
     createNonce: () => crypto.randomUUID(),

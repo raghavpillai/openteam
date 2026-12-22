@@ -150,7 +150,7 @@ private struct PendingAttachmentMetadata {
       staged = []
       uploaded = [:]
     }
-    let remaining = pending.stagedFiles ?? []
+    let remaining = pending.attachmentFiles
     for file in remaining where !staged.contains(where: { $0.asset.id == file.id }) {
       staged.append(LocalAttachmentPreview(file: file, url: fileURL(file), api: api))
     }

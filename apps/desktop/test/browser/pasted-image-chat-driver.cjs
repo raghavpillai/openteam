@@ -104,9 +104,26 @@ module.exports = async (fixture) => {
         "Offline paste tried to upload or send"
       );
       assert.equal(await stageCount(), count);
+      await check(
+        "document.querySelector('[data-sent-while-offline]')?.textContent.startsWith('Sent while offline · ')",
+        "The offline message did not say when it was written"
+      );
+      await check(
+        "!document.querySelector('[data-send-progress]')",
+        "An offline message showed sending progress"
+      );
       await js("window.fixture.reconnect()");
     }
     await until("window.fixture.state.uploads > 0", "Staged images did not start uploading");
+    if (offline) {
+      // The upload is held open, so the send outlasts the reveal delay.
+      await until(
+          `(() => { const bar = document.querySelector('[data-send-progress][role="progressbar"]');
+            return bar?.getAttribute("aria-valuenow") === "0" && bar.getAttribute("aria-label") === "Sending…"; })()`,
+        "Upload progress never appeared on the sending message",
+        6_000
+      );
+    }
     await js("window.fixture.releaseUpload()");
     try {
       await until(

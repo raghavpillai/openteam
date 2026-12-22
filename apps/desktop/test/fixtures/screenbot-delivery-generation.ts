@@ -37,7 +37,7 @@ let uploadCalls = 0,
   disposeCalls = 0;
 mock.module("../../src/renderer/client/openteam-api", () => ({
   api: {
-    uploadAsset: async () => {
+    uploadAssetWithProgress: async () => {
       uploadCalls++;
       return upload();
     },
@@ -68,13 +68,15 @@ const deferred = <T>() => {
   });
   return { promise, resolve };
 };
-const record = {
+let nonce = 0;
+const record = () => ({
+  nonce: `owned-send-${++nonce}`,
   payload: {
     stagedAttachments: [
-      { stagingId: "owned-stage", fileName: "Owned.png", mimeType: "image/png", position: 0 },
+      { stagingId: `owned-stage-${nonce}`, fileName: "Owned.png", mimeType: "image/png", byteSize: 1, position: 0 },
     ],
   },
-};
+});
 const replaceCredentials = () => {
   generation++;
   windowFixture.dispatchEvent(new Event("owned-credentials"));
@@ -96,7 +98,7 @@ afterAll(() => {
 });
 
 test("current-generation staged image uploads normally", async () => {
-  expect(await runtime.commitStagedAttachments(record)).toEqual([{ assetId: "owned-asset" }]);
+  expect(await runtime.commitStagedAttachments(record())).toEqual([{ assetId: "owned-asset" }]);
   expect(uploadCalls).toBe(1);
 });
 
@@ -104,7 +106,7 @@ test("relogin while stage read awaits prevents upload under replacement credenti
   const pending = deferred<Uint8Array>();
   readStage = () => pending.promise;
   const oldRuntime = runtime;
-  const result = oldRuntime.commitStagedAttachments(record);
+  const result = oldRuntime.commitStagedAttachments(record());
   replaceCredentials();
   desktopDurableSendController();
   expect(runtime).not.toBe(oldRuntime);
@@ -121,7 +123,7 @@ test("late upload result is fenced after credential replacement", async () => {
     entered.resolve();
     return pending.promise;
   };
-  const result = runtime.commitStagedAttachments(record);
+  const result = runtime.commitStagedAttachments(record());
   await entered.promise;
   replaceCredentials();
   pending.resolve({ assetId: "old-account-asset" });

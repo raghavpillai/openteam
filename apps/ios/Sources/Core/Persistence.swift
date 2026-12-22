@@ -26,6 +26,12 @@ public struct PendingSend: Codable, Identifiable, Sendable {
   /// Absent in older caches; previews then fetch the authoritative asset.
   public var uploadedFileIDs: [String: String]?
   public var draftKey: String?
+  /// Set when the message was composed during a confirmed outage, for "Sent while offline".
+  /// Optional so caches written before it still decode.
+  public var composedOfflineAt: Date?
+  /// A voice note sent with this message. Its recording is one of `stagedFiles` until it
+  /// uploads, then `input.voiceNote`. Optional so caches written before it still decode.
+  public var voiceNote: PendingVoiceNote?
   public init(
     channelId: String, input: SendInput, stagedFiles: [StagedFile] = [], draftKey: String? = nil
   ) {
@@ -36,6 +42,75 @@ public struct PendingSend: Codable, Identifiable, Sendable {
     self.draftKey = draftKey
   }
 }
+/// A recorded voice note waiting in the outbox.
+public struct PendingVoiceNote: Codable, Sendable, Equatable, Hashable {
+  /// The staged recording's ID, while it still has to upload.
+  public var fileID: String
+  /// Recorded length in seconds, for the pending row.
+  public var duration: TimeInterval
+  /// The recording kept on this device after it uploaded, until the message is accepted. The
+  /// server prunes an upload no message uses after a day; the note is then uploaded again.
+  /// Absent in caches written before it was kept.
+  public var uploadedRecording: StagedFile?
+  public init(fileID: String, duration: TimeInterval) {
+    self.fileID = fileID
+    self.duration = max(0, duration)
+  }
+}
+
+extension PendingSend {
+  /// The staged files shown as attachments: every staged file except the voice recording.
+  public var attachmentFiles: [StagedFile] {
+    (stagedFiles ?? []).filter { $0.id != voiceNote?.fileID }
+  }
+  /// Whether `file` is this message's voice recording.
+  public func isVoiceRecording(_ file: StagedFile) -> Bool { voiceNote?.fileID == file.id }
+  /// Records a finished upload: the voice recording becomes `input.voiceNote`, any other file
+  /// an attachment. The file leaves the staged list either way.
+  public mutating func commitUpload(_ asset: Asset, of file: StagedFile) {
+    if isVoiceRecording(file) {
+      input.voiceNote = asset
+      voiceNote?.uploadedRecording = file
+    } else {
+      input.attachments.append(asset)
+      uploadedFileIDs = uploadedFileIDs ?? [:]
+      uploadedFileIDs?[asset.assetId + ":" + asset.fileName] = file.id
+    }
+    stagedFiles?.removeAll { $0.id == file.id }
+  }
+  /// Every file this message keeps on the device: what is left to upload and the voice note's
+  /// kept recording. All are removed once the message is accepted or discarded.
+  public var localFiles: [StagedFile] {
+    (stagedFiles ?? []) + (voiceNote?.uploadedRecording.map { [$0] } ?? [])
+  }
+  /// Puts the voice note's kept recording back to be uploaded again, after the server lost
+  /// its copy. False when there is no kept recording.
+  public mutating func restageVoiceRecording() -> Bool {
+    guard input.voiceNote != nil, let file = voiceNote?.uploadedRecording else { return false }
+    input.voiceNote = nil
+    voiceNote?.uploadedRecording = nil
+    stagedFiles = (stagedFiles ?? []) + [file]
+    return true
+  }
+}
+
+/// Voice notes sent with their message (servers advertising `voiceNoteMessages`).
+/// Same values as packages/contracts/src/transcription.ts.
+public enum VoiceNoteUpload {
+  /// Sent with the recording's asset upload, so the server starts transcribing at once.
+  public static let header = "x-openteam-voice-note"
+  public static let fileName = "voice-note.m4a"
+  public static let mimeType = "audio/mp4"
+  /// The server may take up to two minutes to transcribe before it accepts the message.
+  public static let submitTimeout: Duration = .seconds(150)
+  /// Request headers for uploading `file`.
+  public static func headers(fileName encoded: String, voice: Bool) -> [String: String] {
+    var headers = ["x-file-name": encoded]
+    if voice { headers[header] = "1" }
+    return headers
+  }
+}
+
 public struct SavedState: Codable, Sendable {
   public var bootstrap: Bootstrap?
   public var sidebar: JSON?
@@ -142,7 +217,7 @@ public struct DiskStore: Sendable {
   }
 }
 
-public struct StagedFile: Codable, Sendable, Equatable, Identifiable {
+public struct StagedFile: Codable, Sendable, Hashable, Identifiable {
   public var id: String
   public var fileName: String
   public var mimeType: String

@@ -215,6 +215,8 @@ final class ActionFailureTests: SystemIntentFixture {
     let health = try await API(server: proxy).request("/__qa/proxy-health")
     XCTAssertEqual(health["bytesPerSecond"].int, 1024 * 1024)
     let store = try await connectedStore(server: proxy)
+    // This measures the upload Send performs itself.
+    store.preuploadsEnabled = false
     let channel = try XCTUnwrap(store.channels.first)
     try store.stage(
       Data(repeating: 65, count: 16 * 1024 * 1024),
@@ -236,6 +238,8 @@ final class ActionFailureTests: SystemIntentFixture {
     let store = try await connectedStore()
     let channel = try XCTUnwrap(store.channels.first)
     store.sendStallTimeout = .seconds(2)
+    // The delayed uploads are injected after staging; Send must perform them.
+    store.preuploadsEnabled = false
     for index in 0..<3 {
       try store.stage(
         Data("file \(index)".utf8), name: "file-\(index).txt",
@@ -269,6 +273,42 @@ final class ActionFailureTests: SystemIntentFixture {
     XCTAssertTrue(store.state.outbox.isEmpty)
     let state = try await fixtureState()
     XCTAssertEqual(state["contentReceipts"].array.count, 3, "Retry must reuse uploaded assets")
+  }
+
+  func testAttachedFileUploadsBeforeSendAndSendReusesIt() async throws {
+    let store = try await connectedStore()
+    let channel = try XCTUnwrap(store.channels.first)
+    try store.stage(Data("early".utf8), name: "early.txt", mime: "text/plain", channel: channel.id)
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while try await fixtureState()["contentReceipts"].array.isEmpty, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    let receipts = try await fixtureState()["contentReceipts"].array
+    XCTAssertEqual(receipts.count, 1, "Attaching a file starts its upload")
+    await store.enqueue(channel)
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    let uploads = try await requests().filter {
+      $0["method"].string == "POST" && $0["path"].string == "/api/v0/assets"
+    }
+    XCTAssertEqual(uploads.count, 1, "Send uses the upload begun at attach time")
+  }
+
+  func testRemovingAnAttachedFileForgetsItsEarlyUpload() async throws {
+    let store = try await connectedStore()
+    let channel = try XCTUnwrap(store.channels.first)
+    try await control(.object([
+      "failures": .object(["POST /api/v0/assets": .object(["delayMs": .number(1500), "count": .number(1)])])
+    ]))
+    try store.stage(Data("gone".utf8), name: "gone.txt", mime: "text/plain", channel: channel.id)
+    let file = try XCTUnwrap(store.draft(channel.id).stagedFiles?.first)
+    store.removeStagedFile(file, channel: channel.id)
+    var draft = store.draft(channel.id)
+    draft.text = "Only text"
+    store.saveDraft(draft, channel: channel.id)
+    await store.enqueue(channel)
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    let sent = try XCTUnwrap(store.messages(channel.id).last(where: { $0.content == "Only text" }))
+    XCTAssertTrue(sent.attachments.isEmpty)
   }
 
   func testAccountGenerationChangeCancelsOldDeliveryRequest() async throws {

@@ -36,6 +36,19 @@ describe("mobile-safe OpenTeam client", () => {
     expect(calls[2]?.url).toBe("http://openteam.test/api/v0/channels/channel%2F1/message-deliveries/durable-nonce-0001");
   });
 
+  test("a voice note travels with its message to the server that transcribes it", async () => {
+    const { calls, fetch } = recordingFetch();
+    const client = createOpenTeamClient({ baseUrl: "http://openteam.test", fetch, createId: () => "voice-request-1" });
+    const voiceNote = { assetId: "d".repeat(64), fileName: "voice-note.weba", mimeType: "audio/webm", byteSize: 4_000, kind: "audio" as const };
+    await client.sendDirectMessage("conversation", "Note:", [], undefined, { clientId: "voice-nonce-0001", voiceNote });
+    await client.sendChannelMessage("channel", "", [], undefined, { voiceNote });
+    await client.sendChannelMessage("channel", "plain");
+    const bodies = calls.map((call) => JSON.parse(String(call.init?.body)));
+    expect(bodies[0]).toMatchObject({ content: "Note:", clientId: "voice-nonce-0001", voiceNote });
+    expect(bodies[1]).toMatchObject({ content: "", voiceNote });
+    expect("voiceNote" in bodies[2]).toBe(false);
+  });
+
   test("a send carries the device location while sharing is on, and a failed read never holds it up", async () => {
     const { calls, fetch } = recordingFetch();
     const location = { latitude: 40.75, longitude: -73.99, accuracyMeters: 30, capturedAt: "2026-11-14T10:00:00.000Z", device: "computer" as const };

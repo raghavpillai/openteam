@@ -1,7 +1,9 @@
 import { recordUserLocation } from "./user-location";
 import { nextMessageAddress, lockAgentLifecycle, lockGroupExecution, supersedeGroupUserTurns, lockQuestions, dismissQuestions, questionScopeForReply } from "@openteam/messaging";
+import { appendVoiceTranscript } from "@openteam/contracts/transcription";
 import {
   ApiError,
+  type AssetRef,
   type ReactToChannelMessageInput,
   type ReactToChannelMessageView,
   type RenameChannelInput,
@@ -43,8 +45,13 @@ const recoveryShaped = (run: { origin: string; inboxEvents: Array<{ payload: unk
   return run.origin === "user" && !payload.attachments?.length && !payload.replyToMessageId && payload.isFork !== true;
 };
 
+/** Turns a stored voice note into its transcript (TranscriptionService.transcribeStored). */
+export type VoiceNoteTranscriber = (voiceNote: AssetRef) => Promise<string>;
+
 export class ChannelService {
   private readonly groups: GroupAdministration;
+  /** Voice-note sends being transcribed, by idempotency scope and client ID. */
+  private readonly transcribing = new Map<string, number>();
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -52,7 +59,8 @@ export class ChannelService {
     private readonly workspaceRoot: string,
     private readonly computerFetch: ComputerFetch,
     private readonly agentData?: AgentDataStore,
-    private readonly assets?: AssetStore
+    private readonly assets?: AssetStore,
+    private readonly transcribeVoiceNote?: VoiceNoteTranscriber
   ) {
     this.groups = new GroupAdministration(
       prisma,
@@ -100,6 +108,9 @@ export class ChannelService {
         where: { scope_key: { scope, key: clientId } },
       });
       if (!idempotency) {
+        // A voice note is not recorded until it is transcribed; until then it is on its way.
+        if (this.transcribing.has(`${scope}\n${clientId}`))
+          return { clientId, status: "pending" as const, acceptedAtMs: null, message: null };
         return { clientId, status: "not_found" as const, acceptedAtMs: null, message: null };
       }
       if (idempotency.status === "processing") {
@@ -124,7 +135,7 @@ export class ChannelService {
     });
 
   sendDirectMessage = (conversationId: string, input: SendMessageInput) =>
-    serviceEffect(async () => {
+    serviceEffect(() => this.whileVoiceNote(`conversation:${conversationId}:message`, input, async () => {
       input = await this.normalizeMessageAttachments(input);
       const scope = `conversation:${conversationId}:message`;
       // Enrollment can finish between delivery retries. Origin is routing metadata,
@@ -144,6 +155,7 @@ export class ChannelService {
         if (existing.response) return serialize(existing.response);
         throw new ApiError(409, "request_in_progress", "This message is already being accepted");
       }
+      input = await this.withVoiceTranscript(input);
 
       // Copy/hash files and acquire their advisory locks before message acceptance
       // locks Bot. File reconciliation may hold those locks while updating Bot.
@@ -285,7 +297,7 @@ export class ChannelService {
         if (accepted.interruptRunId) await this.interruptRun(accepted.interruptRunId, true, input.isFork !== true);
       });
       return accepted.response;
-    });
+    }));
 
   createGroup = forwardServiceMethod(() => this.groups.createGroup);
 
@@ -314,7 +326,7 @@ export class ChannelService {
   setGroupMembers = forwardServiceMethod(() => this.groups.setGroupMembers);
 
   sendGroupMessage = (channelId: string, input: SendMessageInput) =>
-    serviceEffect(async () => {
+    serviceEffect(() => this.whileVoiceNote(`channel:${channelId}:message`, input, async () => {
       input = await this.normalizeMessageAttachments(input);
       const scope = `channel:${channelId}:message`;
       const requestHash = hashRequest({ ...input, sourceMachineId: undefined, location: undefined });
@@ -328,6 +340,7 @@ export class ChannelService {
         if (existing.response) return serialize(existing.response);
         throw new ApiError(409, "request_in_progress", "This message is already being accepted");
       }
+      input = await this.withVoiceTranscript(input);
       let supersededRunIds: string[] = [];
       const response = await this.prisma.$transaction(async (tx) => {
         await lockGroupExecution(tx, channelId);
@@ -425,7 +438,7 @@ export class ChannelService {
         await this.messaging.advanceRound(response.round.id);
       });
       return serialize(response);
-    });
+    }));
 
   reactToMessage = (messageId: string, input: ReactToChannelMessageInput) =>
     serviceEffect(async () => {
@@ -611,11 +624,52 @@ export class ChannelService {
   private async normalizeMessageAttachments(input: SendMessageInput): Promise<SendMessageInput> {
     if (!input.attachments?.length) return input;
 
+    const assets = this.assetStore();
+    return { ...input, attachments: await assets.normalizeRefs(input.attachments) };
+  }
+
+  /**
+   * A send carrying a voice note has no delivery record until it is transcribed and accepted,
+   * which can take a while. Until then its delivery status is pending, not unknown, so a
+   * client does not resend or restore what the server is still working on.
+   */
+  private async whileVoiceNote<T>(scope: string, input: SendMessageInput, send: () => Promise<T>): Promise<T> {
+    if (!input.voiceNote) return send();
+    const key = `${scope}\n${input.clientId}`;
+    this.transcribing.set(key, (this.transcribing.get(key) ?? 0) + 1);
+    try {
+      return await send();
+    } finally {
+      const left = (this.transcribing.get(key) ?? 1) - 1;
+      if (left > 0) this.transcribing.set(key, left);
+      else this.transcribing.delete(key);
+    }
+  }
+
+  private assetStore(): AssetStore {
     const assets = this.assets ?? this.messaging.assets;
     if (!assets) {
       throw new ApiError(503, "asset_store_unavailable", "Attachments are temporarily unavailable");
     }
-    return { ...input, attachments: await assets.normalizeRefs(input.attachments) };
+    return assets;
+  }
+
+  /**
+   * A voice note becomes text before the message is accepted: its transcript follows any
+   * typed text, and the audio itself is not kept on the message. The request hash covers the
+   * recording's reference as sent, so a retry with the same client ID matches however it is
+   * transcribed, and an accepted retry is answered before the recording is looked up.
+   */
+  private async withVoiceTranscript(input: SendMessageInput): Promise<SendMessageInput> {
+    if (!input.voiceNote) return input;
+    if (!this.transcribeVoiceNote) {
+      throw new ApiError(503, "voice_notes_unavailable", "Voice notes are temporarily unavailable");
+    }
+    const [voiceNote] = await this.assetStore().normalizeRefs([input.voiceNote]);
+    const transcript = await this.transcribeVoiceNote(voiceNote!);
+    const { voiceNote: _voiceNote, richText: _richText, ...rest } = input;
+    // Rich text mirrors the typed text only; the plain content is what carries the transcript.
+    return { ...rest, content: appendVoiceTranscript(input.content, transcript) };
   }
 }
 

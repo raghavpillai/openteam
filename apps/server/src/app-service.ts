@@ -2,7 +2,7 @@ import { clearUserLocation } from "./services/user-location";
 import { ApnsSettingsStore } from "@openteam/db/apns-settings";
 import { MachineService } from "./services/machine-service";
 import { RoutineWebhooksService } from "./services/routine-webhooks";
-import { ApiError, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
+import { ApiError, type AssetRef, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
 import { createPrismaClient, Prisma, type PrismaClient } from "@openteam/db";
 import {
   AgentDataStore,
@@ -14,7 +14,7 @@ import {
 } from "@openteam/messaging";
 import { Effect } from "effect";
 import { join, resolve } from "node:path";
-import { TranscriptionService } from "./transcription/service";
+import { readStoredVoiceNote, TranscriptionService } from "./transcription/service";
 import { TranscriptionStore } from "./transcription/store";
 import { PgBoss } from "pg-boss";
 import { EventWakeup } from "./event-wakeup";
@@ -170,7 +170,11 @@ export class AppService {
       this.workspaceRoot,
       (path, init) => this.computerFetch(path, init),
       this.agentData,
-      this.assets
+      this.assets,
+      (voiceNote) =>
+        this.transcription.transcribeStored(voiceNote.assetId, () =>
+          readStoredVoiceNote(this.assets.contentPath(voiceNote.assetId))
+        )
     );
     this.plugins = new PluginService(
       this.prisma,
@@ -579,6 +583,12 @@ export class AppService {
   clientRuntime = forwardServiceMethod(() => this.snapshots.clientRuntime);
 
   uploadAsset = (input: UploadAssetInput) => serviceEffect(() => this.assets.decodeUpload(input));
+
+  /** A voice note's upload: start transcribing it before the message that carries it arrives. */
+  prefetchVoiceNote = (asset: Pick<AssetRef, "assetId">) =>
+    this.transcription.prefetchStored(asset.assetId, () =>
+      readStoredVoiceNote(this.assets.contentPath(asset.assetId))
+    );
 
   uploadBinaryAsset = (
     stream: ReadableStream<Uint8Array>,

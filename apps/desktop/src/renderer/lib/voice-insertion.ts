@@ -34,3 +34,15 @@ export function insertVoiceTranscript(editor: HTMLElement, bookmark: Range | nul
   selection?.addRange(range);
   editor.dispatchEvent(new Event("input", { bubbles: true }));
 }
+
+/**
+ * The file name a voice note's recording is uploaded under. `.weba` keeps WebM audio filed
+ * as audio rather than as a WebM video.
+ */
+export function voiceNoteFileName(mimeType: string): string {
+  const type = mimeType.split(";")[0]!.trim().toLowerCase();
+  if (type === "audio/mp4" || type === "audio/x-m4a" || type === "audio/m4a") return "voice-note.m4a";
+  if (type === "audio/ogg") return "voice-note.ogg";
+  if (type === "audio/wav" || type === "audio/x-wav" || type === "audio/wave") return "voice-note.wav";
+  return "voice-note.weba";
+}

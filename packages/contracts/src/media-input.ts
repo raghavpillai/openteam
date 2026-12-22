@@ -24,6 +24,13 @@ export const attachmentLimitForName = (
   limits: ClientCapabilities["uploads"] = CLIENT_CAPABILITIES.uploads
 ): number => (videoMimeForName(name) ? limits.maxVideoBytes : limits.maxRegularBytes);
 
+/**
+ * How long an attachment upload may take: two minutes plus one second per 64 KiB, so
+ * a send keeps going at about 0.5 Mbps instead of failing every large file on a slow link.
+ */
+export const attachmentUploadBudgetMs = (totalBytes: number): number =>
+  120_000 + Math.ceil(Math.max(0, Number.isFinite(totalBytes) ? totalBytes : 0) / (64 * 1024)) * 1_000;
+
 /** The reference's SendToUser refusal for an attachment path with no file behind it. */
 export const missingAttachmentMessage = (path: string): string =>
   `No file at ${path} on your box, so nothing was sent. Attachments come from the box. For a file on one of the user's computers, copy it to the box with CopyToBox and attach the box path it returns; otherwise check the path and send again.`;

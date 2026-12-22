@@ -7,10 +7,13 @@ import Foundation
 public struct APIError: Error, LocalizedError, Sendable {
   public let status: Int
   public let message: String
+  /// The server's error code, such as "asset_not_found", when it sent one.
+  public let code: String?
   public var errorDescription: String? { message }
-  public init(_ message: String, status: Int = 0) {
+  public init(_ message: String, status: Int = 0, code: String? = nil) {
     self.status = status
     self.message = UserFacingError.redact(message)
+    self.code = code
   }
   public var unauthorized: Bool { status == 401 }
 }
@@ -272,13 +275,14 @@ public struct API: Sendable {
     if http.statusCode < 500, !Task.isCancelled { await onReachable?() }
     guard (200..<300).contains(http.statusCode) else {
       let json = (try? JSONDecoder().decode(JSON.self, from: result)) ?? .null
+      let code = json["error"]["code"].string
       let message = [json["error"]["message"].string, json["message"].string].first {
         !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       }
       throw APIError(
         message
           ?? UserFacingError.fallback(status: http.statusCode, signingIn: path == "/api/auth/login"),
-        status: http.statusCode)
+        status: http.statusCode, code: code.isEmpty ? nil : code)
     }
     return (result, http)
   }

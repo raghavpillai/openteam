@@ -13,6 +13,23 @@ import {
 } from "../lib/microphone";
 
 export type Transcriber = (audio: Blob, signal: AbortSignal) => Promise<Pick<TranscriptionResult, "text">>;
+/** Takes a finished recording to send as a voice note; the server transcribes it. */
+export type RecordingHandler = (audio: Blob, durationMs: number) => void;
+
+export interface VoiceRecordingOptions {
+  /**
+   * Where a recording goes when it reaches MAX_VOICE_NOTE_MS and stops itself: the handler
+   * its own Send would have used, read at that moment. Null (or no option) transcribes it
+   * into the draft, as dictation does.
+   */
+  atLimit?: () => RecordingHandler | null;
+}
+
+/**
+ * Speech needs far less than MediaRecorder's default; at this rate Opus stays clear for
+ * transcription and a minute of audio is about 240 KB to upload.
+ */
+export const VOICE_NOTE_BITS_PER_SECOND = 32_000;
 
 /**
  * Records from the chosen microphone and turns the recording into text. The caller supplies
@@ -39,6 +56,8 @@ export function useVoiceRecorder(
   const transcriber = useRef(transcribe);
   transcriber.current = transcribe;
   const pendingAudio = useRef<Blob | null>(null);
+  const handOff = useRef<RecordingHandler | null>(null);
+  const limitHandOff = useRef<VoiceRecordingOptions["atLimit"]>(undefined);
   const starting = useRef(false);
   const detachTracks = useRef<(() => void) | null>(null);
   callback.current = onTranscript;
@@ -55,6 +74,8 @@ export function useVoiceRecorder(
   const cancel = () => {
     generation.current++;
     starting.current = false;
+    handOff.current = null;
+    limitHandOff.current = undefined;
     controller.current?.abort();
     cleanup();
     pendingAudio.current = null;
@@ -97,12 +118,14 @@ export function useVoiceRecorder(
     configured &&
     typeof MediaRecorder !== "undefined" &&
     Boolean(navigator.mediaDevices?.getUserMedia);
-  const start = async () => {
+  const start = async ({ atLimit }: VoiceRecordingOptions = {}) => {
     if (!available || starting.current || ["requesting", "recording", "processing"].includes(state))
       return;
     starting.current = true;
     const session = ++generation.current;
     pendingAudio.current = null;
+    handOff.current = null;
+    limitHandOff.current = atLimit;
     setError(null);
     setElapsedMs(0);
     setNotice(null);
@@ -122,7 +145,10 @@ export function useVoiceRecorder(
       const mimeType = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4"].find((type) =>
         MediaRecorder.isTypeSupported(type)
       );
-      const recording = new MediaRecorder(media, mimeType ? { mimeType } : undefined);
+      const recording = new MediaRecorder(media, {
+        ...(mimeType ? { mimeType } : {}),
+        audioBitsPerSecond: VOICE_NOTE_BITS_PER_SECOND,
+      });
       recorder.current = recording;
       const chunks: Blob[] = [];
       let size = 0;
@@ -159,15 +185,22 @@ export function useVoiceRecorder(
         cleanup();
         starting.current = false;
         const duration = (stoppedAt || Date.now()) - startedAt;
+        const deliver = handOff.current;
+        handOff.current = null;
+        limitHandOff.current = undefined;
         if (failure || duration < MIN_VOICE_NOTE_MS) {
           setState("error");
           setError(failure ?? "Voice note was too short. Try speaking for longer.");
           return;
         }
-        void processAudio(
-          new Blob(chunks, { type: recording.mimeType || mimeType || "audio/webm" }),
-          session
-        );
+        const audio = new Blob(chunks, { type: recording.mimeType || mimeType || "audio/webm" });
+        if (deliver) {
+          setState("idle");
+          setElapsedMs(0);
+          deliver(audio, Math.min(duration, MAX_VOICE_NOTE_MS));
+          return;
+        }
+        void processAudio(audio, session);
       };
       recording.start(1000);
       starting.current = false;
@@ -177,6 +210,9 @@ export function useVoiceRecorder(
         setElapsedMs(Math.min(elapsed, MAX_VOICE_NOTE_MS));
         if (elapsed >= MAX_VOICE_NOTE_MS && recording.state === "recording") {
           stoppedAt = Date.now();
+          // End it the way its own Send would have: a voice-note recording goes out as one.
+          handOff.current ??= limitHandOff.current?.() ?? null;
+          setState("processing");
           recording.stop();
         }
       }, 200);
@@ -197,7 +233,7 @@ export function useVoiceRecorder(
     available,
     active: state === "requesting" || state === "recording" || state === "processing",
     canRetry: state === "error" && Boolean(pendingAudio.current),
-    start: () => void start(),
+    start: (options?: VoiceRecordingOptions) => void start(options),
     stop: () => {
       if (state === "requesting") {
         cancel();
@@ -208,10 +244,28 @@ export function useVoiceRecorder(
         recorder.current.stop();
       }
     },
+    /**
+     * Stops recording and hands the recording to `deliver` instead of transcribing it here.
+     * Returns false when nothing was recording.
+     */
+    finish: (deliver: RecordingHandler): boolean => {
+      if (recorder.current?.state !== "recording") return false;
+      handOff.current = deliver;
+      setState("processing");
+      recorder.current.stop();
+      return true;
+    },
     cancel,
     /** Ends it with a message instead of a recording (say, released before the mic was live). */
     fail: (message: string) => {
       cancel();
+      setState("error");
+      setError(message);
+    },
+    /** Shows `message` with Retry, which transcribes `audio` into the draft as dictation would. */
+    hold: (audio: Blob, message: string) => {
+      cancel();
+      pendingAudio.current = audio;
       setState("error");
       setError(message);
     },

@@ -8,6 +8,7 @@ import {
   type SearchCategory,
   UploadAssetInput,
 } from "@openteam/contracts";
+import { VOICE_NOTE_UPLOAD_HEADER } from "@openteam/contracts/transcription";
 import { chatJson, json, parseBody } from "../http";
 import { chatViewJson } from "../chat-view-delta";
 import {
@@ -90,10 +91,9 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
       throw new ApiError(413, "asset_too_large", `Attachment exceeds ${byteLimit} bytes`);
     }
     const stream = requireAssetBody(request.body);
-    return json(
-      await run(app.uploadBinaryAsset(stream, contentType, fileName, request.signal)),
-      201
-    );
+    const asset = await run(app.uploadBinaryAsset(stream, contentType, fileName, request.signal));
+    if (request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1") app.prefetchVoiceNote(asset);
+    return json(asset, 201);
   }
   if (request.method === "GET" && path === "/api/search") {
     const startedAt = performance.now();

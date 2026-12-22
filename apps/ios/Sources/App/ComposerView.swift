@@ -479,14 +479,22 @@ struct ComposerView: View {
     configureVoice()
     startLockedRecording()
   }
-  /// The recording is transcribed, appended to the draft, and the draft is sent. Nothing
-  /// here reads the view: the note may finish after its chat has closed.
+  /// The draft is sent with the recording, and the server appends its transcript. A server
+  /// that can't transcribe a note sent with its message gets the transcript appended here
+  /// first. Nothing here reads the view: the note may finish after its chat has closed.
   private func configureVoice() {
     let store = self.store, channel = self.channel, key = self.key
     let threadRootID = self.threadRootID, replyRootID = self.replyRootID
+    memo.enqueue = { url, duration in
+      guard store.voiceNoteMessages else { return false }
+      try store.sendVoiceNote(
+        fileAt: url, duration: duration, channel: channel, draftKey: key,
+        threadRootID: threadRootID, replyRootID: replyRootID)
+      return true
+    }
     memo.transcribe = { url in
       guard let api = store.api else { return nil }
-      let data = try Data(contentsOf: url)
+      let data = RecordedAudioFile.compacted(try Data(contentsOf: url))
       let (response, _) = try await api.raw(
         "/api/v0/transcriptions", method: "POST", data: data, contentType: "audio/mp4",
         timeout: 135)
@@ -525,7 +533,13 @@ struct ComposerView: View {
       camera: { data in
         focused = true
         Task {
-          do { try await upload(data, name: "Camera.jpg", mime: "image/jpeg") } catch {
+          // Sending waits while the photo is resized, so it cannot leave without it.
+          uploading = true
+          defer { uploading = false }
+          let photo = await PhotoUpload.prepared(data, type: .jpeg)
+          do {
+            try await upload(photo.data, name: "Camera.\(photo.fileExtension)", mime: photo.mimeType)
+          } catch {
             NativeHaptics.failure(error, source: "composer.error")
             store.handle(error)
           }
@@ -554,8 +568,10 @@ struct ComposerView: View {
           }
           switch media {
           case .data(let data, let type):
-            try store.stage(data, name: "Photo.\(type.preferredFilenameExtension ?? "jpg")",
-              mime: type.preferredMIMEType ?? "image/jpeg", channel: key)
+            // Resized and re-encoded off the main actor; HEIC becomes JPEG.
+            let photo = await PhotoUpload.prepared(data, type: type)
+            try store.stage(photo.data, name: "Photo.\(photo.fileExtension)",
+              mime: photo.mimeType, channel: key)
           case .file(let url, let type):
             defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
             try store.stage(fileAt: url, name: "Video.\(type.preferredFilenameExtension ?? "mov")",

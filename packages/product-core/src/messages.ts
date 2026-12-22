@@ -216,7 +216,18 @@ interface MessageDisplayProjection {
   files: AssetRef[];
   images: AssetRef[];
   richMessage: boolean;
+  /** A voice note still on its way: the server has not transcribed it into the message yet. */
+  voiceNote: { durationMs: number } | null;
 }
+
+const messageVoiceNote = (metadata: Record<string, unknown>): { durationMs: number } | null => {
+  const candidate = metadata.clientVoiceNote;
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
+  const durationMs = (candidate as { durationMs?: unknown }).durationMs;
+  return typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
+    ? { durationMs }
+    : null;
+};
 
 export const messageDisplayProjection = (message: ChannelMessageView): MessageDisplayProjection => {
   const metadata = messageMetadata(message);
@@ -247,6 +258,7 @@ export const messageDisplayProjection = (message: ChannelMessageView): MessageDi
     files: attachments.filter((attachment) => attachment.kind !== "image"),
     images: attachments.filter((attachment) => attachment.kind === "image"),
     richMessage,
+    voiceNote: messageVoiceNote(metadata),
   };
 };
 

@@ -102,6 +102,11 @@ interface SendMessageOptions {
   isFork?: boolean;
   /** Stable idempotency nonce supplied by the durable client send journal. */
   clientId?: string;
+  /**
+   * An uploaded voice note the server transcribes into the message. Only for servers that
+   * advertise `capabilities.voiceNoteMessages`; acceptance waits for the transcript.
+   */
+  voiceNote?: AssetRef;
 }
 
 const fallbackId = (): string =>
@@ -654,6 +659,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
         ...(location ? { location } : {}),
@@ -682,6 +688,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
         ...(location ? { location } : {}),

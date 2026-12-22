@@ -1289,17 +1289,20 @@ struct MessageDeliveryRow<Content: View>: View {
   /// The store reveals the indicator two seconds into a send, so a quick send shows nothing
   /// and a rebuilt row does not restart the wait.
   private var isSending: Bool {
-    guard status == nil, case .pending(let pending) = row.content else { return false }
+    guard case .pending(let pending) = row.content else { return false }
     return store.sendIndicatorID == pending.id && store.activeSendID == pending.id
       && !store.connectionUnavailable
   }
   private var offlineCaption: String? {
-    guard status == nil, case .pending(let pending) = row.content,
-      let composed = pending.composedOfflineAt
+    guard case .pending(let pending) = row.content, let composed = pending.composedOfflineAt
     else { return nil }
     return OfflineSendCaption.text(composedAt: composed)
   }
   var body: some View {
+    // Each is read once per update: the caption formats a date.
+    let status = self.status
+    let isSending = status == nil && self.isSending
+    let offlineCaption = status == nil ? self.offlineCaption : nil
     VStack(alignment: .trailing, spacing: 0) {
       content
       if let status {

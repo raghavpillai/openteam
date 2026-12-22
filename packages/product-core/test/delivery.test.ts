@@ -71,6 +71,26 @@ describe("durable send controller", () => {
     expect(memory.writes.at(-1)?.records).toEqual([]);
   });
 
+  test("a send without files publishes one snapshot per phase, its start with its dispatch", async () => {
+    // Every snapshot re-renders the conversation on desktop.
+    const controller = createDurableSendController("account-1", memoryStorage().storage, {
+      createNonce: () => "nonce-snapshots-1",
+      dispatch: async () => ({ message: accepted("message-snapshots-1") }),
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "fatal",
+    });
+    await controller.restore();
+    const seen: string[] = [];
+    controller.subscribe(() => {
+      const record = controller.getSnapshot()[0];
+      seen.push(record ? `${record.phase}${record.sendStartedAtMs === undefined ? "" : "+started"}` : "none");
+    });
+    await controller.enqueue(input);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(seen).toEqual(["prepared", "dispatching+started", "accepted-awaiting-echo"]);
+    controller.dispose();
+  });
+
   test("expires an unconfirmed send and resends it with a fresh linked nonce", async () => {
     let clock = 1_000;
     let nonceIndex = 0;

@@ -25,6 +25,24 @@ export const formatRosterTimestamp = (
   return date.toLocaleDateString([], { month: "numeric", day: "numeric" });
 };
 
+// Building a formatter costs over 100 µs and each offline row formats on every render.
+const offlineLabelFormats = new Map<string, Intl.DateTimeFormat>();
+const offlineLabelFormat = (locale?: Intl.LocalesArgument): Intl.DateTimeFormat => {
+  const key = locale === undefined ? "" : String(locale);
+  let format = offlineLabelFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, {
+      month: "short",
+      day: "numeric",
+      hour: "numeric",
+      minute: "2-digit",
+    });
+    if (offlineLabelFormats.size >= 8) offlineLabelFormats.clear();
+    offlineLabelFormats.set(key, format);
+  }
+  return format;
+};
+
 /** "Sent while offline · Dec 21, 3:42 PM" under a message written without a connection. */
 export const formatOfflineDeliveryLabel = (
   timestampMs: number,
@@ -32,12 +50,7 @@ export const formatOfflineDeliveryLabel = (
 ): string => {
   let time: string;
   try {
-    time = new Intl.DateTimeFormat(locale, {
-      month: "short",
-      day: "numeric",
-      hour: "numeric",
-      minute: "2-digit",
-    }).format(new Date(timestampMs));
+    time = offlineLabelFormat(locale).format(new Date(timestampMs));
   } catch {
     time = new Date(timestampMs).toISOString();
   }

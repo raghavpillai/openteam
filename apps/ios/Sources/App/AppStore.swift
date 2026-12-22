@@ -1044,7 +1044,11 @@ final class AppStore {
     -> Data
   {
     do {
-      return try Data(contentsOf: url)
+      // Mapped, not copied: up to two uploads begun at attach time can run beside a send, and
+      // three 200 MB videos read into memory would add ~600 MB (mapped: under 40 MB). Staged
+      // files are written once, never changed in place, and stay readable while locked
+      // (complete until first unlock); deleting one leaves an open mapping valid.
+      return try Data(contentsOf: url, options: .mappedIfSafe)
     } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
       throw APIError(
         voiceNote

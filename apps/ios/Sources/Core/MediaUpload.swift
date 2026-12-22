@@ -80,14 +80,41 @@ public enum OfflineSendCaption {
   ) -> String {
     // Day and time are formatted apart: one combined template reads "Dec 21 at 3:42 PM"
     // on newer systems, and desktop shows "Dec 21, 3:42 PM".
-    let parts = ["MMMd", "jmm"].map { template in
-      let formatter = DateFormatter()
-      formatter.locale = locale
-      formatter.timeZone = timeZone
-      formatter.setLocalizedDateFormatFromTemplate(template)
-      return formatter.string(from: date)
+    let (day, time) = formatters(locale: locale, timeZone: timeZone)
+    return "Sent while offline · " + day.string(from: date) + ", " + time.string(from: date)
+  }
+
+  /// Building a formatter from a template is far slower than formatting, and each offline row
+  /// formats on every update. Formatters are only read once made, which is thread-safe.
+  nonisolated(unsafe) private static var cache: [String: (DateFormatter, DateFormatter)] = [:]
+  private static let lock = NSLock()
+  /// A changed region or 24-hour setting starts over.
+  nonisolated(unsafe) private static let localeChanges = NotificationCenter.default.addObserver(
+    forName: NSLocale.currentLocaleDidChangeNotification, object: nil, queue: nil
+  ) { _ in lock.withLock { cache.removeAll() } }
+
+  private static func formatters(locale: Locale, timeZone: TimeZone)
+    -> (DateFormatter, DateFormatter)
+  {
+    _ = localeChanges
+    let key = locale.identifier + "|" + timeZone.identifier
+    return lock.withLock {
+      if let cached = cache[key] { return cached }
+      let made = (formatter("MMMd", locale, timeZone), formatter("jmm", locale, timeZone))
+      if cache.count >= 8 { cache.removeAll() }
+      cache[key] = made
+      return made
     }
-    return "Sent while offline · " + parts.joined(separator: ", ")
+  }
+
+  private static func formatter(_ template: String, _ locale: Locale, _ timeZone: TimeZone)
+    -> DateFormatter
+  {
+    let formatter = DateFormatter()
+    formatter.locale = locale
+    formatter.timeZone = timeZone
+    formatter.setLocalizedDateFormatFromTemplate(template)
+    return formatter
   }
 }
 

@@ -158,7 +158,9 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // Its buttons reuse the permission-button styles.
 // Loading the Markdown renderers and common plugins with the first snapshot, and the
 // early workspace import, measure 1,438,218 B on that base (+391).
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_438_600);
+// Main at 34e1142a measures 1,440,351 B (over its own limit). Upload-on-attach, send progress,
+// the durable voice note and its journal, which restores at startup: 1,453,901 B (+13,550).
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_454_500);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -171,7 +173,9 @@ const startupCssBytes = result.renderer.startup.files
 // Main at 2090e228: 201,404 B; ScreenBot' settings row adds 450 (201,854).
 // Main at f17447de (#315 file previews): 220,564 B; with this branch, 220,625.
 // v0.0.18 measured startup CSS: 221,640 B.
-atMost("startup CSS bytes", startupCssBytes, 223_000);
+// Main at 34e1142a measures 224,402 B (over its own limit); send progress and the voice note
+// pill add 387 (224,789).
+atMost("startup CSS bytes", startupCssBytes, 225_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -232,9 +236,9 @@ atMost("startup CSS bytes", startupCssBytes, 223_000);
 // Live bot avatars on that base: 17,968,276 B / 4,502,509 gzip.
 // The map credit that folds into a button brings the renderer to 17,973,455 bytes.
 // v0.0.20 independent updates and plugin defaults: 17,990,164 B total renderer.
-// Upload-on-attach, send progress and voice notes sent with their message: 18,011,003 B
-// (+14,364 on 34e1142a).
-atMost("renderer bytes", result.renderer.bytes, 18_012_000);
+// Upload-on-attach, send progress and voice notes sent with their message: 18,012,370 B
+// (+15,731 on 34e1142a, which measures 17,996,639).
+atMost("renderer bytes", result.renderer.bytes, 18_013_000);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -272,7 +276,9 @@ atMost("renderer bytes", result.renderer.bytes, 18_012_000);
 // settings and view delta handling bring the production build to 4,518,322 B gzip.
 // v0.0.22 measures 4,535,475 B after isolating routine types, webhook settings and plugin Select.
 // The user-form card redesign and its lazily loaded seal motion: 4,538,097 B.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_539_000);
+// Main at 34e1142a measures 4,539,563 B; upload-on-attach, send progress and voice notes sent
+// with their message, 4,544,961 B (+5,398).
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_545_500);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -313,8 +319,8 @@ if (result.renderer.violations.wasm.length > 0) {
 const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
   // redesign and its motion, 854,131 B. Upload-on-attach, send progress and voice notes
-  // sent with their message, 865,771 B (+11,435 on 34e1142a).
-  workspace: 866_500,
+  // sent with their message, 867,138 B (+12,802 on 34e1142a, which measures 854,336).
+  workspace: 868_000,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,

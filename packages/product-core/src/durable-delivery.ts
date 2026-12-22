@@ -717,10 +717,13 @@ const parseFailure = (value: unknown): DurableSendFailure | null => {
     : null;
 };
 
-const withoutSendStart = ({
-  sendStartedAtMs: _sendStartedAtMs,
-  ...record
-}: DurableSendRecord): DurableSendRecord => record;
+/** A copy without the in-memory send start. Every save copies every record, and only the
+ * running send has a start; a spread is several times cheaper than rest destructuring. */
+const withoutSendStart = (record: DurableSendRecord): DurableSendRecord => {
+  if (!("sendStartedAtMs" in record)) return { ...record };
+  const { sendStartedAtMs: _sendStartedAtMs, ...rest } = record;
+  return rest;
+};
 
 const stagedByteTotal = (record: Pick<DurableSendRecord, "payload">): number =>
   (record.payload.stagedAttachments ?? []).reduce(
@@ -1387,11 +1390,13 @@ export const createDurableSendController = (
         if (retryExpired(latest)) { await finishRetryWindow(latest); return; }
         current = latest;
       }
-      if (current.sendStartedAtMs === undefined) {
-        current = replace({ ...current, sendStartedAtMs: now() });
-      }
       const staged = current.payload.stagedAttachments ?? [];
       if (staged.length > 0) {
+        // The bar can show while files upload. A send without files gets its start with the
+        // dispatch below, saving every subscriber a snapshot (and a render) per send.
+        if (current.sendStartedAtMs === undefined) {
+          current = replace({ ...current, sendStartedAtMs: now() });
+        }
         if (!runtime.commitStagedAttachments) {
           await fail(current, {
             code: "attachment_staging_unavailable",
@@ -1462,6 +1467,7 @@ export const createDurableSendController = (
       const startedAtMs = now();
       const dispatching = replace({
         ...current,
+        sendStartedAtMs: current.sendStartedAtMs ?? startedAtMs,
         phase: "dispatching",
         updatedAtMs: startedAtMs,
         dispatchStartedAtMs: startedAtMs,

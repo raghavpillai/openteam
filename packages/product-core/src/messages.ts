@@ -220,8 +220,8 @@ interface MessageDisplayProjection {
   voiceNote: { durationMs: number } | null;
 }
 
-const messageVoiceNote = (message: ChannelMessageView): { durationMs: number } | null => {
-  const candidate = messageMetadata(message).clientVoiceNote;
+const messageVoiceNote = (metadata: Record<string, unknown>): { durationMs: number } | null => {
+  const candidate = metadata.clientVoiceNote;
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return null;
   const durationMs = (candidate as { durationMs?: unknown }).durationMs;
   return typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0
@@ -258,7 +258,7 @@ export const messageDisplayProjection = (message: ChannelMessageView): MessageDi
     files: attachments.filter((attachment) => attachment.kind !== "image"),
     images: attachments.filter((attachment) => attachment.kind === "image"),
     richMessage,
-    voiceNote: messageVoiceNote(message),
+    voiceNote: messageVoiceNote(metadata),
   };
 };
 

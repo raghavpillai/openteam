@@ -40,7 +40,8 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown, 
   try {
     parsed = reply.body ? JSON.parse(reply.body) : {};
   } catch {}
-  if (!reply.ok) throw new Error(parsed?.error?.message ?? `Request failed (${reply.status})`);
+  if (!reply.ok)
+    throw new Error(parsed?.error?.message ?? (reply.status ? `Request failed (${reply.status})` : "Couldn't reach OpenTeam."));
   return parsed as T;
 }
 

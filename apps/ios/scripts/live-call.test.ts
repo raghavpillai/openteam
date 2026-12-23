@@ -130,7 +130,10 @@ describe("the Live call engine outside a browser", () => {
     const waiting = posted.find((m) => m.type === "request")!;
     expect(() => live.respond(waiting.id, null)).not.toThrow();
     await settle();
-    expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("error");
+    const failed = posted.filter((m) => m.type === "state").at(-1)!.state;
+    expect(failed.status).toBe("error");
+    // No server on the other end reads as that, not as a request and a number.
+    expect(failed.error).toBe("Couldn't reach OpenTeam.");
     live.dismiss();
     live.start(bot, {});
     await settle();

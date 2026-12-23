@@ -413,13 +413,13 @@ import UIKit
         let (data, response) = try await api.raw(
           components.path, method: method, data: body, query: query, timeout: 30)
         reply = ["ok": true, "status": response.statusCode, "body": String(decoding: data, as: UTF8.self)]
-      } catch let error as APIError {
-        let message = error.errorDescription ?? "The request failed."
+      } catch {
+        // A server that can't be reached says so in the phone's own words ("Could not connect to the server.").
+        let failure = error as? APIError
+        let message = failure.map { $0.errorDescription ?? "The request failed." } ?? error.localizedDescription
         let json = (try? JSONSerialization.data(withJSONObject: ["error": ["message": message]]))
           .map { String(decoding: $0, as: UTF8.self) } ?? ""
-        reply = ["ok": false, "status": error.status, "body": json]
-      } catch {
-        reply = ["ok": false, "status": 0, "body": ""]
+        reply = ["ok": false, "status": failure?.status ?? 0, "body": json]
       }
     } else {
       reply["status"] = 403

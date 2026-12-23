@@ -585,6 +585,8 @@
 .live-call-line {
   margin: 0;
   color: var(--foreground);
+  /* A word longer than the line (an address read out) breaks, rather than run out under the glass's edge. */
+  overflow-wrap: anywhere;
 }
 .live-call-line + .live-call-line {
   margin-top: 6px;

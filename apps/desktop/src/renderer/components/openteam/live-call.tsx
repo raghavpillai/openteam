@@ -818,12 +818,21 @@ export function LiveCallBar({
 
   // The lift-out and the settle: the glass starts as the composer's call button and ends as it.
   const born = useRef(false);
+  const settling = useRef<Animation | null>(null);
   useLayoutEffect(() => {
     const el = glass.current;
     const host = anchor.current?.parentElement;
     if (!bar) born.current = false;
     if (!el || !host || !phase) return;
-    const entering = !born.current;
+    // A call begun while the last one's bar was still settling back into its button: that flight is called off (it
+    // ends as the button's dot, and would hold the bar there for the whole call), and the bar lifts out again.
+    const back = phase !== "leaving" && !!settling.current;
+    if (back) {
+      settling.current?.cancel();
+      delete el.dataset.flight;
+    }
+    settling.current = null;
+    const entering = !born.current || back;
     born.current = true;
     if (!entering && phase !== "leaving") return;
     const spot = here ? callButtonSpot(host) : null;
@@ -832,7 +841,8 @@ export function LiveCallBar({
     if (!spot || reducedMotion()) {
       el.dataset.flight = "fade";
       const fade = [{ opacity: 0, scale: reducedMotion() ? 1 : 0.92 }, { opacity: 1, scale: 1 }];
-      el.animate(entering ? fade : fade.reverse(), { duration: entering ? 260 : 200, easing: "ease-out", fill: "both" });
+      const faded = el.animate(entering ? fade : fade.reverse(), { duration: entering ? 260 : 200, easing: "ease-out", fill: "both" });
+      if (!entering) settling.current = faded;
       return;
     }
     const seed = {
@@ -848,6 +858,7 @@ export function LiveCallBar({
       fill: entering ? "backwards" : "forwards",
     });
     if (entering) void flight.finished.then(() => delete el.dataset.flight, () => undefined);
+    else settling.current = flight;
   }, [!!bar, phase]);
 
   if (!bar || !call) return <div className="live-call-bar" ref={anchor} />;

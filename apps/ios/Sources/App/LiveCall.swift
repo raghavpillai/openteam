@@ -1170,13 +1170,19 @@ struct LiveCaption: Hashable {
 private struct LiveWordFlow: Layout {
   var space: CGFloat = 4.1
   var leading: CGFloat = 2
+  /// A word's size: its own, unless it is longer than a whole line (an address read out), which wraps within one.
+  private func size(_ subview: LayoutSubview, in width: CGFloat) -> CGSize {
+    let size = subview.sizeThatFits(.unspecified)
+    guard size.width > width, width.isFinite, width > 0 else { return size }
+    return subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+  }
   private func rows(_ width: CGFloat, _ subviews: Subviews) -> [(range: Range<Int>, width: CGFloat, height: CGFloat)] {
     var rows: [(range: Range<Int>, width: CGFloat, height: CGFloat)] = []
     var start = 0
     var used: CGFloat = 0
     var tall: CGFloat = 0
     for (index, subview) in subviews.enumerated() {
-      let size = subview.sizeThatFits(.unspecified)
+      let size = size(subview, in: width)
       if index > start, used + space + size.width > width {
         rows.append((start..<index, used, tall))
         start = index
@@ -1200,7 +1206,7 @@ private struct LiveWordFlow: Layout {
     for row in rows(bounds.width + 1, subviews) {
       var x = bounds.minX
       for index in row.range {
-        let size = subviews[index].sizeThatFits(.unspecified)
+        let size = size(subviews[index], in: bounds.width + 1)
         subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
         x += size.width + space
       }

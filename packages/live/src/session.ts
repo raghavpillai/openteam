@@ -504,7 +504,10 @@ export class LiveSession {
         prior.lastAt = line.lastAt;
       } else merged.push({ who: line.who, text, lastAt: line.lastAt });
     }
-    return merged.map(({ who, text }) => ({ who, text: tidy(text) })).filter((l) => l.text);
+    // The end of a sentence that arrived too late to join it ("." then "Goodbye.") doesn't open a line with its full stop.
+    return merged
+      .map(({ who, text }) => ({ who, text: tidy(text).replace(/^[.,;:!?]+\s*/, "") }))
+      .filter((l) => l.text);
   }
 
   /** Whether the assistant is audible (the host's measurement, else modeled from WebSocket audio). */

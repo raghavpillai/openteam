@@ -220,6 +220,22 @@ describe("LiveSession", () => {
     void one.session.close();
   });
 
+  test("a line never opens with the full stop of the sentence before it", () => {
+    const t = setup();
+    t.socket.emit(caller("Thanks, that's all I needed"));
+    t.clock.now = 400;
+    t.socket.emit(voice("You're welcome. Goodbye."));
+    t.clock.now = 3000;
+    t.socket.emit(caller("."));
+    t.socket.emit(caller(" Goodbye."));
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "Thanks, that's all I needed" },
+      { who: "assistant", text: "You're welcome. Goodbye." },
+      { who: "caller", text: "Goodbye." },
+    ]);
+    void t.session.close();
+  });
+
   test("the transcript spaces punctuation as written", () => {
     const t = setup();
     t.socket.emit(caller("A list for six people ,and send it at 10:30 for 1,000 people. That's perfect,thanks .Bye. I like it —is it ready — or not?"));

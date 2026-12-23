@@ -295,15 +295,36 @@ four profiles from the `IOS_APP_PROFILE_BASE64`, `IOS_EXTENSION_PROFILE_BASE64`,
 
 ## Calls
 
-A call with a Bot runs the desktop's call engine in a hidden web view
-(`Sources/App/LiveCall.swift`). It carries on after you leave the app or lock the
-phone: the `audio` background mode keeps the app and its microphone running, and the
-call shows as a Live Activity in the Dynamic Island and on the Lock Screen, with the
+A call with a Bot runs the desktop's call engine (`packages/live`, bundled as
+`Sources/App/Resources/LiveCall.js` by `scripts/export-live-call.ts`) inside the app, in
+JavaScriptCore (`Sources/App/LiveCallRuntime.swift`). The engine decides what the call
+does; native code does everything else:
+
+- `LiveCallMedia.swift` makes the WebRTC connection to the voice, captures the
+  microphone and plays the voice, with the WebRTC framework (a pinned Swift package).
+  The engine drives it through messages, as it would a browser's `RTCPeerConnection`
+  (`scripts/live-call-media.ts`).
+- `LiveCallSystem.swift` makes the call one the phone knows about, with CallKit: the
+  system's call screen on the Lock Screen and in the Dynamic Island, its mute and hang
+  up, a car's and a headset's buttons, a place in Recents (picking a call there calls
+  the Bot again), and a turn with other calls, which can hold this one. CallKit needs
+  the `voip` background mode. It is left out where it isn't allowed (mainland China)
+  and in the simulator, which has no call screen; calls work the same there without it.
+- `LiveCall.swift` draws the call in the app and owns everything private: the engine
+  never sees the owner token and reaches only the few endpoints a call uses.
+
+A call carries on after you leave the app or lock the phone: the engine and the sound
+are in the app's own process, which the `audio` background mode keeps running. The call
+also shows as a Live Activity in the Dynamic Island and on the Lock Screen, with the
 Bot, the call's length, mute and hang up, and what the Bot's agent is working on.
 Tapping it opens the call's chat. `Sources/App/LiveCallActivity.swift` starts and
 updates the activity; the `OpenTeamCalls` widget extension (`CallActivity/`) draws it,
 and its buttons are App Intents that the system runs in the app. People can turn Live
 Activities off for the app in Settings; calls work the same without them.
+
+CallKit and the phone's audio can't be tried in the simulator: it has no call screen,
+so its call service hangs up every call at once. `scripts/live-call.test.ts` covers the
+engine outside a browser and its side of the native connection.
 
 ## Product boundaries
 

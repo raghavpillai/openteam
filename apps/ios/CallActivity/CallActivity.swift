@@ -20,6 +20,8 @@ struct LiveCallActivityAttributes: ActivityAttributes {
     /// When the call connected: the clock counts from here.
     var startedAt: Date?
     var muted = false
+    /// The phone has the call on hold (the caller took another call).
+    var held = false
     /// What the Bot's agent is on, if anything: how many requests, and the newest one.
     var working = 0
     var workTitle: String?

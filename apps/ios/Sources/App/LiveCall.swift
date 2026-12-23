@@ -3,14 +3,14 @@ import AVKit
 import Observation
 import SwiftUI
 import UIKit
-import WebKit
 
-/// Live calls on iOS: a full-duplex voice call with a Bot. The call itself (WebRTC to the voice, the echo-cancelled
-/// microphone, handoffs to the Bot's agent and its results) is the desktop's call engine, bundled as
-/// `LiveCall.html` and run in a hidden web view, so both apps make the same call. Native code draws the call (a glass
-/// bar on the chat's composer) and owns everything private: the owner token never enters WebKit, and the engine
-/// reaches only the few endpoints a call uses.
-@MainActor @Observable final class LiveCallEngine: NSObject {
+/// Live calls on iOS: a full-duplex voice call with a Bot. What the call does (the session with the voice, handoffs to
+/// the Bot's agent and their results) is the desktop's call engine, bundled as `LiveCall.js` and run inside the app
+/// (`LiveCallRuntime`), so both apps make the same call. Native code carries the call's connection and sound
+/// (`LiveCallMedia`), makes it a call the phone knows about (`LiveCallSystem`), draws it (a glass bar on the chat's
+/// composer) and owns everything private: the owner token never reaches the engine, which gets only the few endpoints
+/// a call uses.
+@MainActor @Observable final class LiveCallEngine {
   struct Line: Decodable, Equatable, Hashable {
     let who: String
     let text: String
@@ -54,7 +54,7 @@ import WebKit
   static let shared = LiveCallEngine()
 
   private(set) var state = State() {
-    didSet { if state != oldValue { activity.sync(state, was: oldValue, bot: bot) } }
+    didSet { if state != oldValue { activity.sync(state, was: oldValue, bot: bot, held: held) } }
   }
   /// The call that just ended, held on screen for a moment as "Call ended", and how long it ran ("4:58").
   private(set) var ended: State?
@@ -90,17 +90,25 @@ import WebKit
   }
   /// A call is up, has just ended, or failed to start: the bar is on screen.
   var showsBar: Bool { state.active || state.status == "error" || ended != nil }
-  /// The web view the engine runs in, made at the first call; `LiveCallHost` keeps it in the window so its audio and
-  /// timers run.
-  private(set) var webView: WKWebView?
+  /// The phone has this call on hold (the caller took another): neither side is heard until it's resumed.
+  private(set) var held = false {
+    didSet { if held != oldValue, state.active { activity.sync(state, was: state, bot: bot, held: held) } }
+  }
+  /// The engine, made at the first call.
+  @ObservationIgnored private var runtime: LiveCallRuntime?
+  @ObservationIgnored private let media = LiveCallMedia()
+  /// The phone's side of calls, where calls go through it.
+  @ObservationIgnored private var system: LiveCallSystem?
+  /// This call is one the phone has (it went through CallKit), and whether the phone has handed it the audio session.
+  @ObservationIgnored private var onPhone = false
+  @ObservationIgnored private var audible = false
+  /// Counts calls asked for and hung up, so a call ended while it was still starting doesn't start after all.
+  @ObservationIgnored private var asked = 0
   @ObservationIgnored private var api: API?
-  @ObservationIgnored private var ready = false
-  @ObservationIgnored private var queued: [String] = []
   /// The call outside the app: the Dynamic Island and the Lock Screen.
   @ObservationIgnored private let activity = LiveCallActivity()
 
-  private override init() {
-    super.init()
+  private init() {
     // The buttons on the call's Live Activity.
     LiveCallControls.toggleMute = { [weak self] in
       guard let self, self.state.active else { return }
@@ -114,30 +122,33 @@ import WebKit
   static let languageKey = "live.language"
   private static let engineKey = "live.engine"
 
-  private func prepare() {
-    guard webView == nil else { return }
-    let configuration = WKWebViewConfiguration()
-    configuration.allowsInlineMediaPlayback = true
-    configuration.mediaTypesRequiringUserActionForPlayback = []
-    configuration.websiteDataStore = .nonPersistent()
-    configuration.userContentController.add(LiveCallMessages(owner: self), name: "live")
-    let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: configuration)
-    webView.isUserInteractionEnabled = false
-    webView.alpha = 0.01
-    webView.uiDelegate = self
-    webView.navigationDelegate = self
-    self.webView = webView
-    load()
-  }
-
-  private func load() {
-    ready = false
-    guard let webView, let url = Bundle.main.url(forResource: "LiveCall", withExtension: "html"),
-      let html = try? String(contentsOf: url, encoding: .utf8)
-    else { return }
-    // An https base makes the document a secure context, which WebRTC and the microphone need. It never loads
-    // anything from there: server requests go through native, media goes straight to the voice.
-    webView.loadHTMLString(html, baseURL: URL(string: "https://live.openteam.invalid/"))
+  /// Loads the engine and joins it to the call's sound and, where calls go through it, the phone.
+  private func prepare() -> Bool {
+    if runtime != nil { return true }
+    guard let runtime = LiveCallRuntime() else { return false }
+    self.runtime = runtime
+    runtime.received = { [weak self] body in self?.received(body) }
+    media.send = { [weak self] event in self?.call("media", event) }
+    guard LiveCallSystem.available else { return true }
+    let system = LiveCallSystem()
+    self.system = system
+    system.prepare = { [weak self] in self?.media.prepare(system: true) }
+    system.audio = { [weak self] session, active in
+      self?.audible = active
+      self?.media.activated(session, active)
+    }
+    // The phone has spoken (whoever asked it): the engine does it.
+    system.mute = { [weak self] muted in self?.call("mute", muted) }
+    system.hangUp = { [weak self] in
+      // Also a call still on its way up: it doesn't start after all.
+      self?.asked += 1
+      self?.call("end")
+    }
+    system.hold = { [weak self] held in
+      self?.held = held
+      self?.media.setHeld(held)
+    }
+    return true
   }
 
   // MARK: Calls
@@ -152,17 +163,41 @@ import WebKit
     ended = nil
     size = .bar
     spoken = Self.language ?? ""
-    prepare()
+    func failed(_ message: String) {
+      state = State(status: "error", botId: bot.id, botName: bot.name, error: message)
+    }
+    guard prepare() else { return failed("Calls aren't available in this version of OpenTeam.") }
     state = State(status: "connecting", botId: bot.id, botName: bot.name)
+    asked += 1
+    let mine = asked
     Task {
-      // Recording permission first, so the engine's microphone request doesn't wait on the system prompt.
-      let granted = await AVAudioApplication.requestRecordPermission()
-      guard granted else {
-        state = State(status: "error", botId: bot.id, botName: bot.name,
-          error: "Allow microphone access for OpenTeam in Settings to make calls.")
+      guard await AVAudioApplication.requestRecordPermission() else {
+        if mine == asked { failed("Allow microphone access for OpenTeam in Settings to make calls.") }
         return
       }
-      configureAudioSession()
+      guard mine == asked else { return }
+      held = false
+      media.setHeld(false)
+      audible = false
+      // The phone first: once it has the call, the call's sound is its to give.
+      var onPhone = false
+      if let system {
+        switch await system.begin(botID: bot.id, name: bot.name) {
+        case .started: onPhone = true
+        case .unavailable: break
+        case .refused(let message):
+          if mine == asked { failed(message) }
+          return
+        }
+      }
+      guard mine == asked else {
+        if onPhone { system?.finished(failed: false) }
+        return
+      }
+      self.onPhone = onPhone
+      // A call the phone has already given the audio session to was set up as the phone started it.
+      if !(onPhone && audible) { media.prepare(system: onPhone) }
+      if onPhone { watchAudio(for: mine) }
       sendPreferences()
       let values = UserDefaults.standard.dictionary(forKey: Self.engineKey) as? [String: String] ?? [:]
       call("start", [
@@ -171,7 +206,21 @@ import WebKit
     }
   }
 
-  func end() { call("end") }
+  /// The phone hands a call its audio session a moment after starting it. If it never does, the call takes the
+  /// session itself rather than stay silent.
+  private func watchAudio(for call: Int) {
+    Task {
+      try? await Task.sleep(for: .seconds(4))
+      if call == asked, onPhone, !audible, state.active { media.activate() }
+    }
+  }
+
+  func end() {
+    asked += 1
+    // A call the phone has is the phone's to hang up; the engine follows.
+    if onPhone, system?.requestEnd() == true { return }
+    call("end")
+  }
 
   func dismissError() {
     call("dismiss")
@@ -211,7 +260,11 @@ import WebKit
     if !atHome, size != .bar { size = .bar }
   }
 
-  func setMuted(_ muted: Bool) { call("mute", muted) }
+  func setMuted(_ muted: Bool) {
+    // Through the phone when it has the call, so its own mute button stays in step.
+    if onPhone, system?.requestMute(muted) == true { return }
+    call("mute", muted)
+  }
 
   // MARK: Preferences (this device's; the engine reads them at the start of each call, and a voice or pace picked
   // mid-call applies right away)
@@ -244,45 +297,29 @@ import WebKit
     call("preferences", ["voice": voices, "speed": Self.speed, "language": Self.language ?? NSNull()] as [String: Any])
   }
 
-  private func configureAudioSession() {
-    // A call: both directions at once, voice processing, the speaker unless headphones are in.
-    let session = AVAudioSession.sharedInstance()
-    try? session.setCategory(.playAndRecord, mode: .voiceChat,
-      options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
-    try? session.setActive(true)
-  }
-
   // MARK: Engine bridge
 
-  private func call(_ method: String, _ arguments: Any...) {
-    guard let data = try? JSONSerialization.data(withJSONObject: arguments, options: [.fragmentsAllowed]),
-      let json = String(data: data, encoding: .utf8)
-    else { return }
-    let script = "window.openteamLive.\(method)(...\(json))"
-    if ready, let webView { webView.evaluateJavaScript(script) } else if webView != nil { queued.append(script) }
-  }
+  private func call(_ method: String, _ arguments: Any...) { runtime?.call(method, arguments) }
 
-  fileprivate func received(_ body: [String: Any]) {
+  private func received(_ body: [String: Any]) {
     switch body["type"] as? String {
     case "ready":
-      ready = true
       if let raw = body["options"],
         let data = try? JSONSerialization.data(withJSONObject: raw),
         let options = try? JSONDecoder().decode(Options.self, from: data)
       { self.options = options }
-      let pending = queued
-      queued = []
-      for script in pending { webView?.evaluateJavaScript(script) }
+    case "media":
+      media.handle(body)
     case "state":
       guard let raw = body["state"], let data = try? JSONSerialization.data(withJSONObject: raw),
         let next = try? JSONDecoder().decode(State.self, from: data)
       else { return }
       let previous = state
       state = next
+      tellPhone(next, was: previous)
       if previous.active && next.status == "idle" {
         levels = Levels()
         sound.reset()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         // Like a phone call: the bar says the call ended, then leaves. (One that never got through just leaves.)
         guard let startedAt = previous.startedAt else { return }
         ended = previous
@@ -314,6 +351,19 @@ import WebKit
       #endif
     default:
       break
+    }
+  }
+
+  /// Keeps the phone's idea of the call in step with the call.
+  private func tellPhone(_ state: State, was previous: State) {
+    guard onPhone, let system else { return }
+    if state.status == "live" { system.answered() }
+    if state.active, let id = state.botId, let name = state.botName { system.renamed(botID: id, name: name) }
+    if previous.active, !state.active {
+      // Hung up through the phone, it already knows; otherwise the voice ended the call, or it dropped.
+      system.finished(failed: state.status == "error")
+      onPhone = false
+      held = false
     }
   }
 
@@ -366,53 +416,7 @@ import WebKit
   }
 }
 
-extension LiveCallEngine: WKUIDelegate, WKNavigationDelegate {
-  /// The engine's own document asks for the microphone once a call starts (the app already holds the permission).
-  func webView(
-    _ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-    initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-    decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void
-  ) {
-    decisionHandler(type == .microphone && origin.host == "live.openteam.invalid" ? .grant : .deny)
-  }
-  func webView(
-    _ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
-    decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
-  ) {
-    // Only the bundled document itself.
-    decisionHandler(navigationAction.navigationType == .other && navigationAction.targetFrame?.isMainFrame == true ? .allow : .cancel)
-  }
-  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-    if state.active { state = State(status: "error", botId: state.botId, botName: state.botName, error: "The call dropped.") }
-    load()
-  }
-}
-
-@MainActor private final class LiveCallMessages: NSObject, WKScriptMessageHandler {
-  weak var owner: LiveCallEngine?
-  init(owner: LiveCallEngine) { self.owner = owner }
-  func userContentController(
-    _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
-  ) {
-    guard let body = message.body as? [String: Any] else { return }
-    owner?.received(body)
-  }
-}
-
-/// Keeps the engine's web view in the window (hidden), so its audio plays and its timers run while the app is open.
-private struct LiveCallHost: UIViewRepresentable {
-  let webView: WKWebView?
-  func makeUIView(context: Context) -> UIView {
-    let view = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-    view.isUserInteractionEnabled = false
-    return view
-  }
-  func updateUIView(_ uiView: UIView, context: Context) {
-    if let webView, webView.superview !== uiView { uiView.addSubview(webView) }
-  }
-}
-
-/// At the app's root: hosts the call engine and floats the call's bar over whatever is open.
+/// At the app's root: floats the call's bar over whatever is open.
 struct LiveCallPresenter: ViewModifier {
   @Bindable var engine = LiveCallEngine.shared
   @Environment(\.accessibilityReduceMotion) private var still
@@ -434,10 +438,6 @@ struct LiveCallPresenter: ViewModifier {
 
   func body(content: Content) -> some View {
     content
-      .background {
-        LiveCallHost(webView: engine.webView).frame(width: 1, height: 1).allowsHitTesting(false)
-          .accessibilityHidden(true)
-      }
       .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { root = $0 }
       // Only the bar itself, so nothing else here can take a touch meant for the app under it.
       .overlay(alignment: .topLeading) {
@@ -683,6 +683,7 @@ struct LiveCallBar: View {
     default:
       // The call saying what it's doing (changing voice, moving to another Bot).
       if let note = state.note { return .text(note) }
+      if engine.held { return .text("On hold") }
       if let landed { return .landed(landed.title) }
       return state.muted ? .muted : .timer
     }

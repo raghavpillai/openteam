@@ -38,10 +38,15 @@ assert isinstance(share['NSExtension']['NSExtensionAttributes']['NSExtensionActi
 # The extension reads the app's session item, which lives in the app's default access group.
 assert share_entitlements['keychain-access-groups'] == ['$(AppIdentifierPrefix)$(APP_BUNDLE_IDENTIFIER)']
 assert 'APP_BUNDLE_IDENTIFIER' in project and 'OpenTeamShare.appex' in project
-# A call carries on, and shows as a Live Activity, once the app is out of sight: it needs background audio (WebKit
-# mutes the microphone in the background without it) and the calls extension to draw it.
+# A call carries on, and shows as a Live Activity, once the app is out of sight: it needs background audio and the
+# calls extension to draw it.
 calls = plistlib.loads((root / 'CallActivity/Info.plist').read_bytes())
 assert 'audio' in info['UIBackgroundModes'], 'A call must keep running in the background'
+# A call is one the phone knows about (CallKit), which refuses apps without the VoIP background mode; a call picked
+# from the phone's Recents comes back to the app as this intent. Its connection and sound are native WebRTC.
+assert 'voip' in info['UIBackgroundModes'], 'CallKit takes calls only from apps with the VoIP background mode'
+assert 'INStartCallIntent' in info['NSUserActivityTypes'], 'Calling back from Recents needs INStartCallIntent'
+assert re.search(r'productName = "?WebRTC"?;', project), 'The app must link WebRTC for calls'
 assert info.get('NSSupportsLiveActivities') is True
 assert calls['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.widgetkit-extension'
 for name in ['CallActivity/CallActivity.swift', 'CallActivity/CallActivityWidget.swift']:
@@ -58,6 +63,6 @@ resolved = json.loads((root / 'OpenTeamNative.xcodeproj/project.xcworkspace/xcsh
 locked = {pin['location']: pin['state'].get('revision') for pin in resolved['pins']}
 for url, kind, revision in pins:
     assert kind == 'revision' and locked.get(url) == revision, f'Package.resolved disagrees with the pinned {url}'
-for name in ['MessageRenderer.html', 'TextDocumentRenderer.html', 'ComputerVNC.html', 'LiveCall.html']:
+for name in ['MessageRenderer.html', 'TextDocumentRenderer.html', 'ComputerVNC.html', 'LiveCall.js']:
     assert (root / 'Sources/App/Resources' / name).is_file(), f'Missing generated renderer: {name}'
 print(f'iOS native configuration passes (version {release["version"]}, build {release["buildNumber"]}).')

@@ -130,7 +130,9 @@ private struct CallStatus: View {
       case .ended: Text("Call ended" + (length ? state.length.map { " · " + $0 } ?? "" : ""))
       case .dropped: Text("Call dropped")
       case .live:
-        if state.muted {
+        if state.held {
+          Text("On hold")
+        } else if state.muted {
           Text("Muted").foregroundStyle(.red)
         } else {
           CallClock(startedAt: state.startedAt, snug: snug).foregroundStyle(.green)
@@ -172,6 +174,8 @@ private struct CallMark: View {
     Group {
       if state.over {
         Image(systemName: "phone.down.fill").foregroundStyle(.secondary)
+      } else if state.held {
+        Image(systemName: "pause.fill").foregroundStyle(.secondary)
       } else if state.muted {
         Image(systemName: "mic.slash.fill").foregroundStyle(.red)
       } else if state.landedTitle != nil {

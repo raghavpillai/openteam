@@ -46,7 +46,7 @@ import UIKit
   }
 
   /// The call changed.
-  func sync(_ state: LiveCallEngine.State, was previous: LiveCallEngine.State, bot: Bot?) {
+  func sync(_ state: LiveCallEngine.State, was previous: LiveCallEngine.State, bot: Bot?, held: Bool = false) {
     if !state.active { declined = false }
     if state.active {
       let done = Set(state.work.filter { $0.landedAt != nil }.map(\.id))
@@ -54,7 +54,7 @@ import UIKit
         announce(work.title)
       }
       landings = done
-      show(content(state, bot: bot))
+      show(content(state, bot: bot, held: held))
     } else if previous.active, var final = shown {
       // Like a phone call: it says the call is over, then leaves. One that never connected just leaves.
       let dropped = state.status == "error"
@@ -70,7 +70,7 @@ import UIKit
     }
   }
 
-  private func content(_ state: LiveCallEngine.State, bot: Bot?) -> Content {
+  private func content(_ state: LiveCallEngine.State, bot: Bot?, held: Bool) -> Content {
     // After a transfer the call is with another Bot than the one it started with.
     let bot = bot?.id == state.botId ? bot : nil
     let out = state.work.filter { $0.landedAt == nil }
@@ -82,6 +82,7 @@ import UIKit
       link: bot.flatMap { Self.link(to: $0.dmChannelId) },
       startedAt: state.startedAt.map { Date(timeIntervalSince1970: $0 / 1000) },
       muted: state.muted,
+      held: held,
       working: out.count,
       workTitle: out.last?.title,
       landedTitle: landedTitle)

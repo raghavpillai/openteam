@@ -115,10 +115,19 @@ export interface LiveCallPlatform {
   timeZone?(): string;
   /** Plays the assistant's audio (default: a new Audio element). */
   createPlayer?(): HTMLAudioElement;
+  /** Opens a connection to the voice (default: the browser's RTCPeerConnection). */
+  createPeer?(): RTCPeerConnection;
+  /** Measures a stream's level (default: a Web Audio analyser on it). */
+  meter?(stream: MediaStream): LiveCallMeter;
   /** Connect and hang-up chimes (default on). */
   chimes?: boolean;
+  /** Plays a chime (default: two soft notes through Web Audio). */
+  chime?(direction: "up" | "down"): void;
   log?(message: string, detail?: unknown): void;
 }
+
+/** A stream's level right now (RMS, 0 to about 0.3), and what to close once it's no longer measured. */
+export type LiveCallMeter = { context: { close(): Promise<void> }; level: () => number };
 
 export type LiveCallPreferences = {
   voice: (provider: LiveProvider) => string | undefined;
@@ -174,7 +183,7 @@ const timeout = <T>(promise: Promise<T>, ms: number, message: string) =>
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Measures a stream's level: the assistant's (voice indicator, goodbye hang-up) or the caller's (handoff holds). */
-function meter(stream: MediaStream): { context: AudioContext; level: () => number } {
+function meter(stream: MediaStream): LiveCallMeter {
   const context = new AudioContext();
   void context.resume().catch(() => {});
   const analyser = context.createAnalyser();
@@ -239,8 +248,8 @@ type Call = {
   stream?: MediaStream;
   peer?: RTCPeerConnection;
   player?: HTMLAudioElement;
-  meter?: AudioContext;
-  micMeter?: AudioContext;
+  meter?: LiveCallMeter["context"];
+  micMeter?: LiveCallMeter["context"];
   session?: LiveSession;
   /** The voice's session (OpenAI) or interaction (Gemini). */
   sessionId?: string | null;
@@ -275,6 +284,8 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
   const timeZone = () => platform.timeZone?.() ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
   const log = (message: string, detail?: unknown) => platform.log?.(message, detail);
   const chimes = platform.chimes !== false;
+  const playChime = platform.chime ?? chime;
+  const measure = platform.meter ?? meter;
 
   /** When this device's last call with the bot ended, so the next call can lead with what landed since. */
   const lastCallEndedAt = (botId: string): number | undefined => {
@@ -312,7 +323,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       void current.micMeter?.close().catch(() => {});
     };
     if (current.session) {
-      if (chimes) chime("down");
+      if (chimes) playChime("down");
       // The call ends once what it handed off has been posted: anything the bot posts after that is news next call.
       void current.session.close().finally(() => {
         try {
@@ -344,7 +355,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
    */
   const dial = async (current: Call, input: Partial<LiveDialInput>) => {
     const stream = current.stream!;
-    const peer = new RTCPeerConnection();
+    const peer = platform.createPeer?.() ?? new RTCPeerConnection();
     current.peer = peer;
     for (const track of stream.getAudioTracks()) peer.addTrack(track, stream);
     // Events ride a data channel next to the audio; it must exist before the offer.
@@ -355,7 +366,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       current.player.srcObject = remote;
       void current.player.play().catch(() => {});
       void current.meter?.close().catch(() => {});
-      const measured = meter(remote);
+      const measured = measure(remote);
       current.meter = measured.context;
       current.level = measured.level;
     });
@@ -497,7 +508,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       const feed = new LiveChatFeed((m) => !!m.clientId && sentByCall.has(m.clientId));
       const others = bots.filter((b) => b.id !== bot.id);
 
-      const mic = meter(stream);
+      const mic = measure(stream);
       current.micMeter = mic.context;
       current.micLevel = mic.level;
       const player = platform.createPlayer?.() ?? new Audio();
@@ -577,7 +588,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
       await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't connect.");
       if (!alive()) return;
-      if (chimes) chime("up");
+      if (chimes) playChime("up");
       current.startedAt = Date.now();
       set({ status: "live", startedAt: current.startedAt });
 

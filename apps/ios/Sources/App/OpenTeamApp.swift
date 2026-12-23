@@ -56,6 +56,11 @@ struct OpenTeamApp: App {
         } while !Task.isCancelled
       }
       .onOpenURL { url in Task { await store.deepLink(url) } }
+      // A call with a Bot picked from the phone's Recents.
+      .onContinueUserActivity("INStartCallIntent") { activity in
+        guard let botID = LiveCallSystem.botID(from: activity) else { return }
+        Task { await store.call(botID: botID) }
+      }
       // The call's bar sits outside the content above, so it is handed the store again.
       .modifier(LiveCallPresenter()).environment(store)
       .sheet(item: $store.systemDraft) { draft in

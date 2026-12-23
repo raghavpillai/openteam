@@ -1,21 +1,26 @@
 /**
- * The iOS app's Live call engine: the same call controller the desktop runs (@openteam/live/call), in a hidden
- * WKWebView for its WebRTC, echo-cancelled microphone and audio. Native code draws the call and owns everything
- * private: the owner token never enters WebKit, so every server request goes through native ("request" messages,
- * answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
+ * The iOS app's Live call engine: the same call controller the desktop runs (@openteam/live/call), in JavaScriptCore
+ * inside the app. Native code draws the call, carries its connection and sound (see live-call-media.ts), and owns
+ * everything private: the owner token never reaches the engine, so every server request goes through native
+ * ("request" messages, answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
  *
- * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.preferences(p)`, `.respond(…)`.
- * Engine → native (`webkit.messageHandlers.live`): `ready`, `state`, `levels`, `request`, `store`, `speed`, `log`.
+ * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.preferences(p)`, `.respond(…)`,
+ * `.media(event)`.
+ * Engine → native (`__openteamPost`, as JSON): `ready`, `state`, `levels`, `request`, `media`, `store`, `speed`, `log`.
  */
+import "./live-call-runtime";
 import type { LiveProvider } from "../../../packages/live/src/protocol";
 import { LIVE_LANGUAGES, LIVE_SPEEDS, liveVoices } from "../../../packages/live/src/config";
 import { createLiveCalls, type LiveCallBot, type LiveCallMessage } from "../../../packages/live/src/call";
+import { createNativeMedia } from "./live-call-media";
+
+declare const __openteamPost: (json: string) => void;
 
 type Preferences = { voice: Partial<Record<LiveProvider, string>>; speed: number; language: string | null };
 type Reply = { ok: boolean; status: number; body: string };
 
-const post = (message: Record<string, unknown>) =>
-  (window as any).webkit?.messageHandlers?.live?.postMessage(message);
+const post = (message: Record<string, unknown>) => __openteamPost(JSON.stringify(message));
+const media = createNativeMedia(post);
 
 const pending = new Map<number, { resolve: (reply: Reply) => void; reject: (error: Error) => void }>();
 let nextRequest = 0;
@@ -91,28 +96,13 @@ const calls = createLiveCalls(
     bots: () => request<LiveCallBot[]>("GET", "/api/v0/bots"),
   },
   {
-    openMicrophone: (signal) => {
-      if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
-      return navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-    },
-    microphoneError: (error) =>
-      error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError")
-        ? "Allow microphone access for OpenTeam in Settings to make calls."
-        : "Couldn't start the microphone.",
+    ...media.platform,
     storage: {
       getItem: (key) => stored.get(key) ?? null,
       setItem: (key, value) => {
         stored.set(key, value);
         post({ type: "store", key, value });
       },
-    },
-    createPlayer: () => {
-      const player = document.createElement("audio");
-      player.setAttribute("playsinline", "");
-      document.body.appendChild(player);
-      return player;
     },
     log: (message, detail) => post({ type: "log", message: `${message} ${detail ? String(detail) : ""}`.trim() }),
   },
@@ -144,7 +134,7 @@ calls.subscribe(() => {
   }
 });
 
-(window as any).openteamLive = {
+(globalThis as any).openteamLive = {
   /** `values`: what native persisted for the engine (see storage). */
   start: (bot: LiveCallBot, values: Record<string, string> = {}) => {
     for (const [key, value] of Object.entries(values)) stored.set(key, value);
@@ -163,6 +153,7 @@ calls.subscribe(() => {
     pending.get(id)?.resolve(reply);
     pending.delete(id);
   },
+  media: (event: Record<string, unknown>) => media.receive(event),
 };
 
 // What native's settings offer, from the same lists the desktop uses.

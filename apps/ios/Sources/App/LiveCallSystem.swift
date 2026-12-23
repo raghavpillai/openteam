@@ -1,0 +1,219 @@
+import AVFoundation
+@preconcurrency import CallKit
+import Intents
+import UIKit
+
+/// The call as the phone knows it (CallKit): a real call, with the system's own call screen on the Lock Screen and in
+/// the Dynamic Island, its mute and hang-up, a place in Recents, a car's and a headset's buttons, and a proper turn
+/// with other calls (an incoming phone call holds this one or ends it, as the caller chooses).
+///
+/// The phone decides and the app follows: mute, hold and hang-up are asked of the system, which then tells the call to
+/// do them, whether the app asked or the caller used the system's own controls.
+@MainActor final class LiveCallSystem: NSObject {
+  /// Whether calls go through the phone here.
+  static let available: Bool = {
+    #if targetEnvironment(simulator)
+      // The simulator has no call screen, so its phone hangs up every call at once. Tests turn it on.
+      return ProcessInfo.processInfo.environment["OPENTEAM_LIVE_CALLKIT"] == "1"
+    #else
+      // CallKit isn't allowed in apps offered in mainland China.
+      let region = Locale.current.region?.identifier ?? ""
+      return region != "CN" && region != "CHN"
+    #endif
+  }()
+
+  /// How a call's start went with the phone.
+  enum Start: Equatable {
+    /// The phone has the call.
+    case started
+    /// The phone can't take calls from the app right now; the call can go ahead without it.
+    case unavailable
+    /// The phone refused this call, and why, for the caller.
+    case refused(String)
+  }
+
+  /// The phone says: mute or unmute, hold or resume, hang up.
+  var mute: ((Bool) -> Void)?
+  var hold: ((Bool) -> Void)?
+  var hangUp: (() -> Void)?
+  /// The phone is about to start the call: set its sound up now, before the audio session is handed over.
+  var prepare: (() -> Void)?
+  /// The audio session became the call's, or stopped being.
+  var audio: ((AVAudioSession, Bool) -> Void)?
+
+  private let provider: CXProvider
+  private let controller = CXCallController(queue: .main)
+  /// The call the phone has, and who it's with.
+  private(set) var call: UUID?
+  private var botID = ""
+  private var name = ""
+  private var connected = false
+
+  override init() {
+    let configuration = CXProviderConfiguration()
+    configuration.supportsVideo = false
+    configuration.maximumCallGroups = 1
+    configuration.maximumCallsPerCallGroup = 1
+    // A Bot isn't a phone number or an address: its ID, with its name given as the caller's name.
+    configuration.supportedHandleTypes = [.generic]
+    configuration.includesCallsInRecents = true
+    configuration.iconTemplateImageData = Self.icon
+    provider = CXProvider(configuration: configuration)
+    super.init()
+    provider.setDelegate(self, queue: .main)
+  }
+
+  /// The Bot to call, from the activity the phone opens the app with when one of its calls is picked from Recents.
+  static func botID(from activity: NSUserActivity) -> String? {
+    guard let intent = activity.interaction?.intent as? INStartCallIntent else { return nil }
+    return intent.contacts?.first?.personHandle?.value
+  }
+
+  /// The app's mark on the system's call screen: the same glyph its call button has.
+  private static var icon: Data? {
+    let side: CGFloat = 40
+    let symbol = UIImage(
+      systemName: "waveform", withConfiguration: UIImage.SymbolConfiguration(pointSize: 26, weight: .semibold))
+    guard let symbol else { return nil }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 3
+    format.opaque = false
+    return UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).pngData { _ in
+      let size = symbol.size
+      symbol.withTintColor(.black, renderingMode: .alwaysOriginal)
+        .draw(at: CGPoint(x: (side - size.width) / 2, y: (side - size.height) / 2))
+    }
+  }
+
+  private func update() -> CXCallUpdate {
+    let update = CXCallUpdate()
+    update.remoteHandle = CXHandle(type: .generic, value: botID)
+    update.localizedCallerName = name
+    update.hasVideo = false
+    update.supportsHolding = true
+    update.supportsGrouping = false
+    update.supportsUngrouping = false
+    update.supportsDTMF = false
+    return update
+  }
+
+  // MARK: The app tells the phone
+
+  /// Asks the phone to start a call with a Bot.
+  func begin(botID: String, name: String) async -> Start {
+    // A call the phone still holds from before (one that ended while this was being asked) is over.
+    finished(failed: false)
+    let id = UUID()
+    let action = CXStartCallAction(call: id, handle: CXHandle(type: .generic, value: botID))
+    action.isVideo = false
+    self.botID = botID
+    self.name = name
+    call = id
+    connected = false
+    let error: Error? = await withCheckedContinuation { done in
+      controller.request(CXTransaction(action: action)) { error in done.resume(returning: error) }
+    }
+    guard let error else { return .started }
+    if call == id { call = nil }
+    #if DEBUG
+      print("[live] the phone didn't take the call:", error)
+    #endif
+    if (error as? CXErrorCodeRequestTransactionError)?.code == .maximumCallGroupsReached {
+      return .refused("End your other call to start this one.")
+    }
+    return .unavailable
+  }
+
+  /// The voice answered.
+  func answered() {
+    guard let call, !connected else { return }
+    connected = true
+    provider.reportOutgoingCall(with: call, connectedAt: nil)
+  }
+
+  /// The call was put through to another Bot.
+  func renamed(botID: String, name: String) {
+    guard let call, botID != self.botID || name != self.name else { return }
+    self.botID = botID
+    self.name = name
+    provider.reportCall(with: call, updated: update())
+  }
+
+  /// The call ended some other way than the phone hanging it up: the voice said goodbye, or it dropped.
+  func finished(failed: Bool) {
+    guard let call else { return }
+    self.call = nil
+    provider.reportCall(with: call, endedAt: nil, reason: failed ? .failed : .remoteEnded)
+  }
+
+  /// Asks the phone to mute or unmute; `mute` follows when it does. False when the phone has no call to ask about.
+  func requestMute(_ muted: Bool) -> Bool {
+    guard let call else { return false }
+    controller.request(CXTransaction(action: CXSetMutedCallAction(call: call, muted: muted))) { [weak self] error in
+      // The phone wouldn't: the call still does what the caller asked.
+      if error != nil { MainActor.assumeIsolated { self?.mute?(muted) } }
+    }
+    return true
+  }
+
+  /// Asks the phone to hang up; `hangUp` follows when it does. False when the phone has no call to hang up.
+  func requestEnd() -> Bool {
+    guard let call else { return false }
+    controller.request(CXTransaction(action: CXEndCallAction(call: call))) { [weak self] error in
+      guard error != nil else { return }
+      MainActor.assumeIsolated {
+        guard let self, self.call == call else { return }
+        self.hangUp?()
+        self.finished(failed: false)
+      }
+    }
+    return true
+  }
+}
+
+extension LiveCallSystem: @preconcurrency CXProviderDelegate {
+  /// The phone dropped every call it had (its call service restarted).
+  func providerDidReset(_ provider: CXProvider) {
+    guard call != nil else { return }
+    call = nil
+    hangUp?()
+  }
+
+  func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+    guard action.callUUID == call else { return action.fail() }
+    prepare?()
+    action.fulfill()
+    provider.reportCall(with: action.callUUID, updated: update())
+    provider.reportOutgoingCall(with: action.callUUID, startedConnectingAt: nil)
+  }
+
+  func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+    if action.callUUID == call {
+      call = nil
+      hangUp?()
+    }
+    action.fulfill()
+  }
+
+  func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+    if action.callUUID == call { mute?(action.isMuted) }
+    action.fulfill()
+  }
+
+  func provider(_ provider: CXProvider, perform action: CXSetHeldCallAction) {
+    if action.callUUID == call { hold?(action.isOnHold) }
+    action.fulfill()
+  }
+
+  func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+    audio?(audioSession, true)
+  }
+
+  func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+    audio?(audioSession, false)
+  }
+
+  func provider(_ provider: CXProvider, timedOutPerforming action: CXAction) {
+    action.fulfill()
+  }
+}

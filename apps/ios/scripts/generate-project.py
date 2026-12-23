@@ -123,6 +123,8 @@ objects[uid('embed-extensions')]['files'].append(add('embed-calls-build', dict(i
 # plus a PBXBuildFile in that target's Frameworks phase; SwiftPM links them statically.
 packages = {
     'libraries-dev': dict(url='https://github.com/Jakubantalik/Libraries.dev', revision='bfcb86329da15235a5ee2dcdb6417c8a80f82bb1'),
+    # Google's WebRTC, prebuilt (release 159.0.0): the package is a manifest naming the framework and its checksum.
+    'webrtc': dict(url='https://github.com/stasel/WebRTC', revision='bd2581ba9b7303ce058fc29bf8b387736991a930'),
 }
 package_refs = {name: add('package-'+name, dict(isa='XCRemoteSwiftPackageReference', repositoryURL=spec['url'], requirement=dict(kind='revision', revision=spec['revision']))) for name, spec in packages.items()}
 def link_package(target_name, target, package, product):
@@ -133,6 +135,8 @@ def link_package(target_name, target, package, product):
 link_package('app', app_target, 'libraries-dev', 'ThinkingOrbsKit')
 link_package('app', app_target, 'libraries-dev', 'VoiceGlowKit')
 link_package('share', share_target, 'libraries-dev', 'ThinkingOrbsKit')
+# A call's connection and sound are made natively (Sources/App/LiveCallMedia.swift).
+link_package('app', app_target, 'webrtc', 'WebRTC')
 proxy = add('proxy', dict(isa='PBXContainerItemProxy', containerPortal=uid('project'), proxyType=1, remoteGlobalIDString=app_target, remoteInfo='OpenTeamNative'))
 dependency = add('dependency', dict(isa='PBXTargetDependency', target=app_target, targetProxy=proxy))
 test_target = add('test-target', dict(isa='PBXNativeTarget', name='OpenTeamNativeUITests', buildConfigurationList=test_config, buildPhases=phases('test'), buildRules=[], dependencies=[dependency], fileSystemSynchronizedGroups=[ui_tests], productName='OpenTeamNativeUITests', productReference=test, productType='com.apple.product-type.bundle.ui-testing'))

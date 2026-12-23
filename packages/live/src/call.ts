@@ -263,6 +263,8 @@ type Call = {
   startedAt?: number;
   reconnecting?: boolean;
   transferring?: boolean;
+  /** On hold: how much had been said when it began, and what landed since and waits to be told. */
+  held?: { lines: number; waiting: string[] };
   poll?: ReturnType<typeof setInterval>;
   speakingTimer?: ReturnType<typeof setInterval>;
   disconnectedTimer?: ReturnType<typeof setTimeout>;
@@ -611,7 +613,9 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
             seen = m.sequence;
             const item = feed.next(m);
             if (item?.speak) {
-              session.deliver(item.text);
+              // On hold the caller wouldn't hear it: it's told when they're back.
+              if (current.held) current.held.waiting.push(item.text);
+              else session.deliver(item.text);
               // Like the session, which settles its oldest open handoff: the result is the oldest open work's.
               const open = state.work.find((w) => w.landedAt === null);
               if (open && alive())
@@ -634,8 +638,40 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
 
   const setMuted = (muted: boolean) => {
     call?.stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
-    call?.session?.mute(muted);
+    call?.session?.mute(muted || !!call?.held);
     set({ muted, listening: false });
+  };
+
+  /**
+   * The call went on hold, or came back (a phone holds a call while its owner takes another). On hold neither side
+   * hears the other, which is the platform's to see to; here the voice isn't given the caller's side, what lands in
+   * the chat waits to be told, and once they're back the voice learns what they missed.
+   */
+  const setHeld = (held: boolean) => {
+    const current = call;
+    if (!current || !!current.held === held) return;
+    if (held) {
+      current.held = { lines: current.session?.transcript().length ?? 0, waiting: [] };
+      current.session?.mute(true);
+      return;
+    }
+    const was = current.held!;
+    current.held = undefined;
+    const session = current.session;
+    if (!session) return;
+    session.mute(state.muted);
+    const missed = session
+      .transcript()
+      .slice(was.lines)
+      .filter((line) => line.who === "assistant")
+      .map((line) => line.text)
+      .join(" ")
+      .trim();
+    if (missed)
+      session.note(
+        `The caller had this call on hold and heard none of what you said meanwhile: "${missed}" They're back on the line now. Don't take it that they heard any of it.`
+      );
+    for (const text of was.waiting) session.deliver(text);
   };
 
   /** The caller picked a pace (settings, or asked on the call): it applies now and sticks. */
@@ -663,6 +699,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       if (state.status === "error") end();
     },
     setMuted,
+    setHeld,
     setSpeed,
     voiceChanged,
     /**

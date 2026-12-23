@@ -39,6 +39,7 @@ import {
   GEMINI_RECEIPT_MS,
   GEMINI_CHECK_MS,
   transferTarget,
+  putThroughTo,
   LIVE_VOICE_CHANGED,
 } from "../src/index";
 
@@ -1630,6 +1631,51 @@ describe("putting a call through", () => {
     t.socket.emit(voice("Atlas handles your growth numbers. Want me to put you through?"));
     await t.tick(2000);
     expect(asked).toEqual([]);
+    void t.session.close();
+  });
+
+  test("only a line that says the call is moving now counts as putting the caller through", () => {
+    const bots = ["Atlas", "Atlas Two", "Ledger"];
+    expect(putThroughTo("Putting you through to Atlas now.", bots)).toBe("Atlas");
+    expect(putThroughTo("Sure. I’ll connect you with Ledger, one moment.", bots)).toBe("Ledger");
+    expect(putThroughTo("Let me transfer you over to Atlas Two.", bots)).toBe("Atlas Two");
+    // An offer, a refusal, a plan, a question, or an account of what happened.
+    expect(putThroughTo("Want me to pass anything on before I put you through to Atlas?", bots)).toBeNull();
+    expect(putThroughTo("I can't connect you with Atlas right now.", bots)).toBeNull();
+    expect(putThroughTo("I'll put you through to Atlas once the list is in the chat.", bots)).toBeNull();
+    expect(putThroughTo("Ledger put you through to me because you asked about growth.", bots)).toBeNull();
+    expect(putThroughTo("Should I be putting you through to Atlas?", bots)).toBeNull();
+    // Someone who isn't one of the caller's bots.
+    expect(putThroughTo("Putting you through to the billing team now.", bots)).toBeNull();
+  });
+
+  test("a caller's last word landing after the voice began its line still moves the call", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    // As gpt-live sends it: both sides in pieces, each other's in between.
+    t.socket.emit(voice("Hi, what can I help with?"));
+    await t.tick(3000);
+    t.socket.emit(caller("Please put me through to"));
+    await t.tick(300);
+    t.socket.emit(voice("Putting you"));
+    await t.tick(100);
+    t.socket.emit(caller(" Atlas"));
+    await t.tick(100);
+    t.socket.emit(voice(" through to Atlas."));
+    await t.tick(2000);
+    expect(asked).toEqual(["Atlas"]);
+    void t.session.close();
+  });
+
+  test("the caller talking over the voice's line doesn't stop the call moving", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Please put me through to Atlas."));
+    t.socket.emit(voice("Putting you through to Atlas now."));
+    await t.tick(400);
+    t.socket.emit(caller("Thanks."));
+    await t.tick(2000);
+    expect(asked).toEqual(["Atlas"]);
     void t.session.close();
   });
 

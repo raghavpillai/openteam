@@ -81,7 +81,7 @@ export type LiveSessionOptions = {
   now?: () => number;
 };
 
-type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean; weighed?: boolean };
+type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
 
 export const DEFAULT_HOLD_MS = 2000;
 /** After this long since the latest addition, a held handoff goes as soon as the caller pauses, even mid-conversation. */
@@ -225,9 +225,29 @@ export const isRecallQuestion = (text: string) => {
 const TRANSFER =
   /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this call|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
 
-/** The voice telling the caller the call is moving: "Putting you through to Atlas now." */
+/**
+ * The voice telling the caller the call is moving, as it happens: "Putting you through to Atlas now.", "I'll connect
+ * you with Atlas." What follows "to" is who.
+ */
 const PUTTING_THROUGH =
-  /\b(putting|put|patching|transferring|transfer|connecting|connect|switching|switch|handing|passing) you( (back|over|across|through))* (to|with)\b/i;
+  /\b(?:(?:putting|patching|transferring|connecting|switching|handing|passing)|(?:i['’]ll|i will|let me|i['’]m going to|i am going to)(?: just| now| go ahead and)? (?:put|patch|transfer|connect|switch|hand|pass)) you(?: (?:back|over|across|through|on))* (?:to|with) (.+)/i;
+/** A sentence that talks about moving the call without doing it: an offer, a refusal, a plan, a question. */
+const NOT_MOVING =
+  /\?\s*$|\b(can['’]?t|cannot|couldn['’]?t|won['’]?t|wouldn['’]?t|isn['’]?t|aren['’]?t|don['’]?t|not|unable|before|after|once|if|unless|when|whether|should|shall|want|would)\b/i;
+
+/** The bot (one of `bots`) a line of the voice's says the call is moving to right now, or null. */
+export function putThroughTo(text: string, bots: readonly string[]): string | null {
+  const plain = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  for (const sentence of tidy(text).split(/(?<=[.!?…])\s+/)) {
+    const told = PUTTING_THROUGH.exec(sentence);
+    if (!told || NOT_MOVING.test(sentence)) continue;
+    const who = ` ${plain(told[1]!)} `;
+    // The longest name that fits, so "Atlas Two" isn't taken for "Atlas".
+    const named = bots.filter((b) => plain(b) && who.startsWith(` ${plain(b)} `)).sort((a, b) => b.length - a.length)[0];
+    if (named) return named;
+  }
+  return null;
+}
 /** How long the voice's "putting you through" may stand with no handoff behind it before the call moves anyway. */
 const PUT_THROUGH_MS = 1500;
 
@@ -266,6 +286,8 @@ export class LiveSession {
   private lastAssistantAt = 0;
   /** The call is being put through to another bot. */
   private moving = false;
+  /** The voice's words as of this moment have been weighed as a "putting you through". */
+  private weighedAt = -1;
   /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
   private lastHeardVoiceAt = 0;
   /** When the caller's mic last picked up speech (ahead of the transcript). */
@@ -648,24 +670,25 @@ export class LiveSession {
     }
     // The voice told the caller it's putting them through and handed nothing off (it does, now and then, and the
     // caller would wait on a line that never moves). They asked for that bot and were told: the call moves.
-    const told = this.lines.at(-1);
+    // Weighed once per thing the voice says, when it has stood for a moment.
     if (
-      told?.who === "assistant" &&
-      !told.weighed &&
-      now - told.lastAt >= PUT_THROUGH_MS &&
       this.host.transfer &&
       this.options.bots?.length &&
-      !this.moving
+      !this.moving &&
+      this.weighedAt !== this.lastAssistantAt &&
+      now - this.lastAssistantAt >= PUT_THROUGH_MS
     ) {
-      told.weighed = true;
-      const line = this.lastCallerLine();
-      const asked = this.lines
-        .slice(Math.max(this.turnStart(line), 0), line + 1)
-        .filter((l) => l.who === "caller")
-        .map((l) => l.text)
-        .join(" ");
-      const target = PUTTING_THROUGH.test(told.text) ? transferTarget(asked, this.options.bots) : null;
-      if (target && ` ${told.text.toLowerCase()} `.includes(` ${target.toLowerCase()}`)) {
+      this.weighedAt = this.lastAssistantAt;
+      // As sentences, not raw fragments: the caller's last word often lands after the voice has begun its line, which
+      // leaves both in pieces.
+      const lines = this.transcript();
+      let at = lines.length - 1;
+      while (at >= 0 && lines[at]!.who !== "assistant") at--;
+      const target = at >= 0 ? putThroughTo(lines[at]!.text, this.options.bots) : null;
+      // What the caller asked just before it (a "thanks" said over the voice's line changes nothing).
+      let line = at - 1;
+      while (line >= 0 && lines[line]!.who !== "caller") line--;
+      if (target && line >= 0 && transferTarget(lines[line]!.text, this.options.bots) === target) {
         this.moving = true;
         this.host.transfer(target).catch(() => (this.moving = false));
       }

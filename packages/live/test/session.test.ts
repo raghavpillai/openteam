@@ -1597,6 +1597,54 @@ describe("putting a call through", () => {
     void t.session.close();
   });
 
+  test("a voice that says it's putting the caller through, and hands nothing off, still moves the call", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas", "Ledger"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Please put me through to Atlas."));
+    t.socket.emit(voice("Putting you through to Atlas now."));
+    await t.tick(1000);
+    expect(asked).toEqual([]);
+    await t.tick(1000);
+    expect(asked).toEqual(["Atlas"]);
+    // Once: a handoff that turns up late, and the line standing longer, move nothing more.
+    t.socket.emit(delegation("d1"));
+    await t.tick(4000);
+    expect(asked).toEqual(["Atlas"]);
+    expect(t.delegated).toEqual([]);
+    void t.session.close();
+  });
+
+  test("the voice's own line moves the call only to the bot the caller asked for", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas", "Ledger"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    // Work passed along, with the voice saying so in a transfer's words.
+    t.socket.emit(caller("Tell Atlas the meeting moved."));
+    t.socket.emit(voice("Passing you over to Atlas with that."));
+    await t.tick(2000);
+    // Another bot than the one asked for.
+    t.socket.emit(caller("Put me through to Ledger."));
+    t.socket.emit(voice("Putting you through to Atlas."));
+    await t.tick(2000);
+    // Asked, and answered with something else.
+    t.socket.emit(caller("Can I talk to Atlas?"));
+    t.socket.emit(voice("Atlas handles your growth numbers. Want me to put you through?"));
+    await t.tick(2000);
+    expect(asked).toEqual([]);
+    void t.session.close();
+  });
+
+  test("a handoff's transfer isn't made a second time by the line the voice then says", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Put me through to Atlas."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(5);
+    t.socket.emit(voice("Putting you through to Atlas."));
+    await t.tick(4000);
+    expect(asked).toEqual(["Atlas"]);
+    void t.session.close();
+  });
+
   test("on Gemini, transfer_call's result says the line is moving, or why not", async () => {
     const t = setup({
       protocol: geminiLiveProtocol(),

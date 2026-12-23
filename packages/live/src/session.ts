@@ -81,7 +81,7 @@ export type LiveSessionOptions = {
   now?: () => number;
 };
 
-type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
+type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean; weighed?: boolean };
 
 export const DEFAULT_HOLD_MS = 2000;
 /** After this long since the latest addition, a held handoff goes as soon as the caller pauses, even mid-conversation. */
@@ -225,6 +225,12 @@ export const isRecallQuestion = (text: string) => {
 const TRANSFER =
   /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this call|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
 
+/** The voice telling the caller the call is moving: "Putting you through to Atlas now." */
+const PUTTING_THROUGH =
+  /\b(putting|put|patching|transferring|transfer|connecting|connect|switching|switch|handing|passing) you( (back|over|across|through))* (to|with)\b/i;
+/** How long the voice's "putting you through" may stand with no handoff behind it before the call moves anyway. */
+const PUT_THROUGH_MS = 1500;
+
 /** The bot a turn asks to be put through to (one of `bots`, named in the turn), or null. */
 export function transferTarget(text: string, bots: readonly string[]): string | null {
   const said = tidy(text);
@@ -258,6 +264,8 @@ export class LiveSession {
   private lines: Line[] = [];
   private lastCallerAt = 0;
   private lastAssistantAt = 0;
+  /** The call is being put through to another bot. */
+  private moving = false;
   /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
   private lastHeardVoiceAt = 0;
   /** When the caller's mic last picked up speech (ahead of the transcript). */
@@ -545,6 +553,8 @@ export class LiveSession {
         // "Put me through to Atlas": the call moves to that bot; nothing for this one's agent.
         const target = this.host.transfer && this.options.bots?.length ? transferTarget(said, this.options.bots) : null;
         if (target) {
+          // Already on its way there (the voice said so before handing it off): the call moves once.
+          if (this.moving) return;
           void this.releaseHeld(start);
           void this.transfer(event.id, target);
           return;
@@ -635,6 +645,30 @@ export class LiveSession {
         (isStatusCheck(next.said) || isFarewell(next.said) || isPaceAsk(next.said));
       if (movedOn) void this.releaseHeld(next.start);
       else if (quiet || overdue) void this.releaseHeld();
+    }
+    // The voice told the caller it's putting them through and handed nothing off (it does, now and then, and the
+    // caller would wait on a line that never moves). They asked for that bot and were told: the call moves.
+    const told = this.lines.at(-1);
+    if (
+      told?.who === "assistant" &&
+      !told.weighed &&
+      now - told.lastAt >= PUT_THROUGH_MS &&
+      this.host.transfer &&
+      this.options.bots?.length &&
+      !this.moving
+    ) {
+      told.weighed = true;
+      const line = this.lastCallerLine();
+      const asked = this.lines
+        .slice(Math.max(this.turnStart(line), 0), line + 1)
+        .filter((l) => l.who === "caller")
+        .map((l) => l.text)
+        .join(" ");
+      const target = PUTTING_THROUGH.test(told.text) ? transferTarget(asked, this.options.bots) : null;
+      if (target && ` ${told.text.toLowerCase()} `.includes(` ${target.toLowerCase()}`)) {
+        this.moving = true;
+        this.host.transfer(target).catch(() => (this.moving = false));
+      }
     }
     // A caller line that has settled: did they ask for another pace?
     for (const line of this.lines) {
@@ -739,10 +773,12 @@ export class LiveSession {
       return;
     }
     try {
+      this.moving = true;
       const name = await this.host.transfer(bot);
       const note = `Say in one short line that you're putting them through to ${name}. Nothing else.`;
       reply({ transferred_to: name, note }, note);
     } catch (error) {
+      this.moving = false;
       const message = (error as Error).message;
       reply({ error: message }, `That transfer didn't go through: ${message} Tell the caller.`);
     }

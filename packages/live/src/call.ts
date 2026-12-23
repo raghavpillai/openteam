@@ -560,7 +560,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
           transfer: async (name) => {
             const target = others.find((b) => b.name.toLowerCase() === name.trim().toLowerCase());
             if (!target) throw new Error(`There's no bot called ${name}.`);
-            void putThrough(current, target);
+            if (!current.transferring) void putThrough(current, target);
             return target.name;
           },
           ended: () => {

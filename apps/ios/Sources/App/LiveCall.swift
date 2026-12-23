@@ -527,6 +527,22 @@ struct LiveCallAnchor: View {
   }
 }
 
+/// No wider than `width`, and told so: text that would be longer wraps (a frame's maximum only cuts it off, when
+/// what's around it takes its ideal size, as the bar away from its chat does). With no width, it changes nothing.
+private struct LiveCallCap: Layout {
+  let width: CGFloat?
+  private func offer(_ proposal: ProposedViewSize) -> ProposedViewSize {
+    guard let width else { return proposal }
+    return ProposedViewSize(width: min(proposal.width ?? width, width), height: proposal.height)
+  }
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    subviews.first?.sizeThatFits(offer(proposal)) ?? .zero
+  }
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+  }
+}
+
 /// The room a chat keeps for the bar. Its height is laid out anew on every frame of its animation, so the messages
 /// above glide to make way; a height that only looked animated would move them in one step.
 private struct LiveCallRoom: View, Animatable {
@@ -810,14 +826,17 @@ struct LiveCallBar: View {
         engine.size = size == .bar ? .open : .bar
       }
     } label: {
-      HStack(spacing: 10) {
-        LiveCallFace(engine: engine, color: color)
-        VStack(alignment: .leading, spacing: 1) {
-          Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(NativePalette.text).lineLimit(1)
-          status(state, line: line, color: color)
+      // Away it's as wide as what it says, up to a point; past that an error wraps onto its second line.
+      LiveCallCap(width: away ? 190 : nil) {
+        HStack(spacing: 10) {
+          LiveCallFace(engine: engine, color: color)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(name).font(.subheadline.weight(.semibold)).foregroundStyle(NativePalette.text).lineLimit(1)
+            status(state, line: line, color: color)
+          }
         }
       }
-      .frame(maxWidth: away ? 190 : .infinity, alignment: .leading)
+      .frame(maxWidth: away ? nil : .infinity, alignment: .leading)
       .contentShape(Rectangle())
     }
     .buttonStyle(LiveCallPress(scale: 0.97))

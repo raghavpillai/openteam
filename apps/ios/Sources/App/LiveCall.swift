@@ -104,6 +104,9 @@ import UIKit
   @ObservationIgnored private var audible = false
   /// Counts calls asked for and hung up, so a call ended while it was still starting doesn't start after all.
   @ObservationIgnored private var asked = 0
+  /// The call (by its count in `asked`) the engine has been given, and a mute asked for before it was.
+  @ObservationIgnored private var given = 0
+  @ObservationIgnored private var muteFirst = false
   @ObservationIgnored private var api: API?
   /// The call outside the app: the Dynamic Island and the Lock Screen.
   @ObservationIgnored private let activity = LiveCallActivity()
@@ -174,6 +177,7 @@ import UIKit
     state = State(status: "connecting", botId: bot.id, botName: bot.name)
     asked += 1
     let mine = asked
+    muteFirst = false
     Task {
       guard await AVAudioApplication.requestRecordPermission() else {
         if mine == asked { failed("Allow microphone access for OpenTeam in Settings to make calls.") }
@@ -203,6 +207,10 @@ import UIKit
       call("start", [
         "id": bot.id, "name": bot.name, "dmChannelId": bot.dmChannelId, "conversationId": bot.conversationId,
       ], values)
+      given = mine
+      // Begun while the phone has the last call on hold, it is the same call to the phone, and still on hold.
+      if held { call("hold", true) }
+      if muteFirst { setMuted(true) }
     }
   }
 
@@ -223,13 +231,16 @@ import UIKit
   }
 
   func dismissError() {
+    // Only a call that failed is put away like this: one that is up is hung up, never just taken out of sight.
+    guard state.status == "error" else { return }
     call("dismiss")
     state = State()
   }
 
   /// The same call again, after one that failed.
   func retry() {
-    guard state.status == "error", let bot, let api else { return dismissError() }
+    guard state.status == "error" else { return }
+    guard let bot, let api else { return dismissError() }
     dismissError()
     start(bot, api: api)
   }
@@ -268,6 +279,11 @@ import UIKit
   }
 
   func setMuted(_ muted: Bool) {
+    // Asked of a call the engine doesn't have yet (the phone is still being asked for it): it starts that way.
+    guard given == asked else {
+      muteFirst = muted
+      return
+    }
     // Through the phone when it has the call, so its own mute button stays in step.
     if onPhone, system?.requestMute(muted) == true { return }
     call("mute", muted)

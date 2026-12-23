@@ -100,6 +100,18 @@ describe("the Live call engine outside a browser", () => {
     expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
   });
 
+  test("muted before the microphone opens is muted once it has", async () => {
+    const { live, posted, settle } = engine();
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    live.mute(true);
+    await settle();
+    expect(posted.filter((m) => m.type === "state").at(-1)?.state).toMatchObject({ status: "connecting", muted: true });
+    expect(posted.filter((m) => m.op === "microphone").at(-1)).toMatchObject({ enabled: false });
+    live.end();
+    await settle();
+  });
+
   test("messages it has no use for are let go: nothing throws, and a call still starts and ends", async () => {
     const { live, posted, settle, context } = engine();
     const stray: unknown[] = [

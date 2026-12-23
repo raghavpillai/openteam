@@ -469,19 +469,31 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
     if (call?.id !== current.id) return;
     const summary = transferSummary(session.transcript(), current.bot.name);
     const from = current.bot.name;
+    // It's the same call to the caller: muted or on hold, it still is with whoever picks up.
+    const carried = { muted: state.muted, held: !!current.held };
     end();
-    await start(target, { handoff: { from, summary } });
+    await start(target, { handoff: { from, summary }, carried });
   };
 
   /**
    * Start a Live call with a bot. Anything that needs doing is posted into the bot's chat for its agent, and what the
    * agent posts back is told to the caller.
    */
-  const start = async (bot: LiveCallBot, options: { handoff?: { from: string; summary: string } } = {}) => {
+  const start = async (
+    bot: LiveCallBot,
+    options: { handoff?: { from: string; summary: string }; carried?: { muted: boolean; held: boolean } } = {}
+  ) => {
     if (call) end();
     const current: Call = { id: ++nextId, abort: new AbortController(), bot, provider: "openai" };
+    if (options.carried?.held) current.held = { lines: 0, waiting: [] };
     call = current;
-    state = { ...IDLE_LIVE_CALL, status: "connecting", botId: bot.id, botName: bot.name };
+    state = {
+      ...IDLE_LIVE_CALL,
+      status: "connecting",
+      botId: bot.id,
+      botName: bot.name,
+      muted: options.carried?.muted ?? false,
+    };
     listeners.forEach((listener) => listener());
     const alive = () => call?.id === current.id;
     try {
@@ -489,8 +501,11 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
         platform.openMicrophone(current.abort.signal).then(
           (opened) => {
             // Kept the moment it opens: a call that fails or is hung up while the rest loads still lets go of the mic.
-            if (alive()) current.stream = opened;
-            else opened.getTracks().forEach((track) => track.stop());
+            if (alive()) {
+              current.stream = opened;
+              // Muted before the microphone opened (while connecting, or on the call this one carries on) is muted.
+              if (state.muted) opened.getAudioTracks().forEach((track) => (track.enabled = false));
+            } else opened.getTracks().forEach((track) => track.stop());
             return opened;
           },
           (error) => {
@@ -590,6 +605,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
       await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't connect.");
       if (!alive()) return;
+      if (state.muted || current.held) session.mute(true);
       if (chimes) playChime("up");
       current.startedAt = Date.now();
       set({ status: "live", startedAt: current.startedAt });

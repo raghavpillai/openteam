@@ -181,6 +181,45 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a turn after a pause is its own line when the reply beat the last word of the turn before", () => {
+    // As gpt-live sent it: the voice's answer arrives before the caller's last word is written down.
+    const t = setup();
+    t.socket.emit(voice("Hey, how can I help?"));
+    t.clock.now = 7000;
+    for (const d of [" Now", " please", " say", " the", " word"]) t.socket.emit(caller(d));
+    t.clock.now = 7200;
+    t.socket.emit(voice(" Banana."));
+    t.clock.now = 7400;
+    t.socket.emit(caller(" banana"));
+    t.socket.emit(caller("."));
+    t.clock.now = 13800;
+    for (const d of [" What is", " seven", " plus"]) t.socket.emit(caller(d));
+    t.clock.now = 14500;
+    t.socket.emit(voice(" Twelve."));
+    t.clock.now = 14700;
+    t.socket.emit(caller(" five"));
+    t.socket.emit(caller(" ?"));
+    expect(t.session.transcript()).toEqual([
+      { who: "assistant", text: "Hey, how can I help?" },
+      { who: "caller", text: "Now please say the word banana." },
+      { who: "assistant", text: "Banana." },
+      { who: "caller", text: "What is seven plus five?" },
+      { who: "assistant", text: "Twelve." },
+    ]);
+    void t.session.close();
+    // The same pause with nothing said in between is still one line.
+    const one = setup();
+    one.socket.emit(voice("Hey, how can I help?"));
+    one.socket.emit(caller("Give me a second"));
+    one.clock.now = 6000;
+    one.socket.emit(caller("Okay, what is seven plus five?"));
+    expect(one.session.transcript()).toEqual([
+      { who: "assistant", text: "Hey, how can I help?" },
+      { who: "caller", text: "Give me a second Okay, what is seven plus five?" },
+    ]);
+    void one.session.close();
+  });
+
   test("the transcript spaces punctuation as written", () => {
     const t = setup();
     t.socket.emit(caller("A list for six people ,and send it at 10:30 for 1,000 people. That's perfect,thanks .Bye. I like it —is it ready — or not?"));

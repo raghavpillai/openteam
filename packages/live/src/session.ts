@@ -626,7 +626,16 @@ export class LiveSession {
     const last = this.lines.at(-1);
     const newVoice = who === "assistant" && this.newVoice;
     if (who === "assistant") this.newVoice = false;
-    if (last?.who === who) {
+    // The other side can answer before the last words of a turn are written down ("…say the word" / "Banana." /
+    // "banana."), which leaves those words as the newest line. What the same side says after a long pause is a new
+    // turn, not more of the one the other side already answered.
+    const before = this.lines.at(-3);
+    const tail =
+      last?.who === who &&
+      before?.who === who &&
+      last.at - before.lastAt < LINE_GAP_MS &&
+      now - last.lastAt > LINE_GAP_MS;
+    if (last?.who === who && !tail) {
       // A new sentence from the same side can start with no space ("…brisk." then "It's in the chat"), as can a new
       // voice taking over mid-sentence ("…in the chat" then "My voice is a little different now").
       const gap =

@@ -122,16 +122,25 @@ const calls = createLiveCalls(
 const LEVELS_MS = 60;
 let meter: ReturnType<typeof setInterval> | undefined;
 
+// Native hears of the state once per turn, as the turn left it. A call put through to another Bot (or begun while
+// another is up) ends and begins in one step: native, and the phone with it, sees one call carry on with someone
+// else, not a call that ended and another that started.
+let told = true;
 calls.subscribe(() => {
-  const state = calls.state();
-  post({ type: "state", state });
-  const live = state.status === "live";
-  if (live && !meter) meter = setInterval(() => post({ type: "levels", ...calls.levels() }), LEVELS_MS);
-  if (!live && meter) {
-    clearInterval(meter);
-    meter = undefined;
-    post({ type: "levels", voice: 0, mic: 0 });
-  }
+  if (!told) return;
+  told = false;
+  void Promise.resolve().then(() => {
+    told = true;
+    const state = calls.state();
+    post({ type: "state", state });
+    const live = state.status === "live";
+    if (live && !meter) meter = setInterval(() => post({ type: "levels", ...calls.levels() }), LEVELS_MS);
+    if (!live && meter) {
+      clearInterval(meter);
+      meter = undefined;
+      post({ type: "levels", voice: 0, mic: 0 });
+    }
+  });
 });
 
 (globalThis as any).openteamLive = {

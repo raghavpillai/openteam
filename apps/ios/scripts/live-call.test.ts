@@ -99,6 +99,21 @@ describe("the Live call engine outside a browser", () => {
     await settle();
     expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
   });
+
+  test("a call begun while another is up reaches native as one call that carries on", async () => {
+    const { live, posted, settle } = engine();
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    await settle();
+    // The engine ends the first call and starts the second in one step; native is told how the step ended.
+    live.start({ id: "bot-2", name: "Atlas", dmChannelId: "dm-2", conversationId: "conversation-2" }, {});
+    await settle();
+    const states = posted.filter((m) => m.type === "state").map((m) => `${m.state.status} ${m.state.botName}`);
+    expect(states).toEqual(["connecting Juniper", "connecting Atlas"]);
+    live.end();
+    await settle();
+    expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
+  });
 });
 
 describe("the native connection's stand-ins", () => {

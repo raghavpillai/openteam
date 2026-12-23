@@ -209,9 +209,13 @@ import AVFoundation
       // Stats are cached for a moment: a reading with no new sound in it says nothing.
       seconds > 0.001 ? (max(0, energy) / seconds).squareRoot() * Self.levelScale : nil
     }
-    let mic = level(sound.micEnergy - last.micEnergy, sound.micSeconds - last.micSeconds)
-    let voice = level(sound.voiceEnergy - last.voiceEnergy, sound.voiceSeconds - last.voiceSeconds)
+    var mic = level(sound.micEnergy - last.micEnergy, sound.micSeconds - last.micSeconds)
+    var voice = level(sound.voiceEnergy - last.voiceEnergy, sound.voiceSeconds - last.voiceSeconds)
     guard mic != nil || voice != nil else { return }
+    // The readings are of what was captured and decoded. What isn't passed on isn't shown: a muted microphone, and
+    // either side of a call on hold.
+    if !open || held { mic = 0 }
+    if held { voice = 0 }
     levels = (mic ?? levels.mic, voice ?? levels.voice)
     send?(["event": "levels", "mic": levels.mic, "voice": levels.voice])
   }

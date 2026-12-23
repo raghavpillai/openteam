@@ -7,8 +7,9 @@ import UIKit
 /// the Dynamic Island, its mute and hang-up, a place in Recents, a car's and a headset's buttons, and a proper turn
 /// with other calls (an incoming phone call holds this one or ends it, as the caller chooses).
 ///
-/// The phone decides and the app follows: mute, hold and hang-up are asked of the system, which then tells the call to
-/// do them, whether the app asked or the caller used the system's own controls.
+/// The phone decides and the app follows: mute and hold are asked of the system, which then tells the call to do
+/// them, whether the app asked or the caller used the system's own controls. A hang-up in the app is the exception:
+/// the call ends at once and the phone is told.
 @MainActor final class LiveCallSystem: NSObject {
   /// Whether calls go through the phone here.
   static let available: Bool = {
@@ -26,10 +27,8 @@ import UIKit
   enum Start: Equatable {
     /// The phone has the call.
     case started
-    /// The phone can't take calls from the app right now; the call can go ahead without it.
+    /// The phone can't take calls from the app right now; the call goes ahead without it.
     case unavailable
-    /// The phone refused this call, and why, for the caller.
-    case refused(String)
   }
 
   /// The phone says: mute or unmute, hold or resume, hang up.
@@ -48,6 +47,10 @@ import UIKit
   private var botID = ""
   private var name = ""
   private var connected = false
+  /// Calls hung up in the app that the phone hasn't finished ending.
+  private var leaving: Set<UUID> = []
+  /// Whether the phone has the call muted.
+  private(set) var muted = false
 
   override init() {
     let configuration = CXProviderConfiguration()
@@ -103,23 +106,29 @@ import UIKit
   func begin(botID: String, name: String) async -> Start {
     // A call the phone still holds from before (one that ended while this was being asked) is over.
     finished(failed: false)
-    let id = UUID()
-    let action = CXStartCallAction(call: id, handle: CXHandle(type: .generic, value: botID))
-    action.isVideo = false
-    self.botID = botID
-    self.name = name
-    call = id
-    connected = false
-    let error: Error? = await withCheckedContinuation { done in
-      controller.request(CXTransaction(action: action)) { error in done.resume(returning: error) }
-    }
-    guard let error else { return .started }
-    if call == id { call = nil }
-    #if DEBUG
-      print("[live] the phone didn't take the call:", error)
-    #endif
-    if (error as? CXErrorCodeRequestTransactionError)?.code == .maximumCallGroupsReached {
-      return .refused("End your other call to start this one.")
+    // The app has one call at a time, so the phone refusing for having one already means the last call, hung up a
+    // moment ago, is still on its way out: wait for that, and ask again.
+    for attempt in 0..<3 {
+      let waited = ContinuousClock.now
+      while !leaving.isEmpty, ContinuousClock.now - waited < .seconds(2) { try? await Task.sleep(for: .milliseconds(30)) }
+      let id = UUID()
+      let action = CXStartCallAction(call: id, handle: CXHandle(type: .generic, value: botID))
+      action.isVideo = false
+      self.botID = botID
+      self.name = name
+      call = id
+      connected = false
+      muted = false
+      let error: Error? = await withCheckedContinuation { done in
+        controller.request(CXTransaction(action: action)) { error in done.resume(returning: error) }
+      }
+      guard let error else { return .started }
+      if call == id { call = nil }
+      #if DEBUG
+        print("[live] the phone didn't take the call:", error)
+      #endif
+      guard (error as? CXErrorCodeRequestTransactionError)?.code == .maximumCallGroupsReached, attempt < 2 else { break }
+      try? await Task.sleep(for: .milliseconds(300))
     }
     return .unavailable
   }
@@ -131,12 +140,14 @@ import UIKit
     provider.reportOutgoingCall(with: call, connectedAt: nil)
   }
 
-  /// The call was put through to another Bot.
-  func renamed(botID: String, name: String) {
-    guard let call, botID != self.botID || name != self.name else { return }
+  /// The call is with another Bot now (it was put through, or the caller rang another): the same call, as the phone
+  /// sees it, with someone else. True when that was news to the phone.
+  @discardableResult func renamed(botID: String, name: String) -> Bool {
+    guard let call, botID != self.botID || name != self.name else { return false }
     self.botID = botID
     self.name = name
     provider.reportCall(with: call, updated: update())
+    return true
   }
 
   /// The call ended some other way than the phone hanging it up: the voice said goodbye, or it dropped.
@@ -156,24 +167,27 @@ import UIKit
     return true
   }
 
-  /// Asks the phone to hang up; `hangUp` follows when it does. False when the phone has no call to hang up.
-  func requestEnd() -> Bool {
-    guard let call else { return false }
+  /// The call was hung up in the app: the phone ends its side. It has nothing more to say about this call
+  /// (`hangUp` doesn't follow), so one begun right after isn't taken for it.
+  func hungUp() {
+    guard let call else { return }
+    self.call = nil
+    leaving.insert(call)
     controller.request(CXTransaction(action: CXEndCallAction(call: call))) { [weak self] error in
       guard error != nil else { return }
       MainActor.assumeIsolated {
-        guard let self, self.call == call else { return }
-        self.hangUp?()
-        self.finished(failed: false)
+        // The phone wouldn't take the hang-up as one: it's told the call is over the other way.
+        guard let self, self.leaving.remove(call) != nil else { return }
+        self.provider.reportCall(with: call, endedAt: nil, reason: .remoteEnded)
       }
     }
-    return true
   }
 }
 
 extension LiveCallSystem: @preconcurrency CXProviderDelegate {
   /// The phone dropped every call it had (its call service restarted).
   func providerDidReset(_ provider: CXProvider) {
+    leaving = []
     guard call != nil else { return }
     call = nil
     hangUp?()
@@ -193,10 +207,14 @@ extension LiveCallSystem: @preconcurrency CXProviderDelegate {
       hangUp?()
     }
     action.fulfill()
+    leaving.remove(action.callUUID)
   }
 
   func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
-    if action.callUUID == call { mute?(action.isMuted) }
+    if action.callUUID == call {
+      muted = action.isMuted
+      mute?(action.isMuted)
+    }
     action.fulfill()
   }
 

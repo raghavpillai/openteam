@@ -158,6 +158,8 @@ import UIKit
       size = .open
       return
     }
+    // Already on a call the phone has: that call carries on as this one, and the phone is told who it's with now.
+    let carried = onPhone && state.active
     self.api = api
     self.bot = bot
     ended = nil
@@ -176,28 +178,27 @@ import UIKit
         return
       }
       guard mine == asked else { return }
-      held = false
-      media.setHeld(false)
-      audible = false
-      // The phone first: once it has the call, the call's sound is its to give.
-      var onPhone = false
-      if let system {
-        switch await system.begin(botID: bot.id, name: bot.name) {
-        case .started: onPhone = true
-        case .unavailable: break
-        case .refused(let message):
-          if mine == asked { failed(message) }
+      if !(carried && self.onPhone && system?.call != nil) {
+        held = false
+        media.setHeld(false)
+        audible = false
+        // The phone first: once it has the call, the call's sound is its to give.
+        var onPhone = false
+        if let system {
+          switch await system.begin(botID: bot.id, name: bot.name) {
+          case .started: onPhone = true
+          case .unavailable: break
+          }
+        }
+        guard mine == asked else {
+          if onPhone { system?.finished(failed: false) }
           return
         }
+        self.onPhone = onPhone
+        // A call the phone has already given the audio session to was set up as the phone started it.
+        if !(onPhone && audible) { media.prepare(system: onPhone) }
+        if onPhone { watchAudio(for: mine) }
       }
-      guard mine == asked else {
-        if onPhone { system?.finished(failed: false) }
-        return
-      }
-      self.onPhone = onPhone
-      // A call the phone has already given the audio session to was set up as the phone started it.
-      if !(onPhone && audible) { media.prepare(system: onPhone) }
-      if onPhone { watchAudio(for: mine) }
       sendPreferences()
       let values = UserDefaults.standard.dictionary(forKey: Self.engineKey) as? [String: String] ?? [:]
       call("start", [
@@ -217,8 +218,8 @@ import UIKit
 
   func end() {
     asked += 1
-    // A call the phone has is the phone's to hang up; the engine follows.
-    if onPhone, system?.requestEnd() == true { return }
+    // Hung up here and now, whatever the phone is busy with; it's told, and ends its side.
+    system?.hungUp()
     call("end")
   }
 
@@ -232,6 +233,13 @@ import UIKit
     guard state.status == "error", let bot, let api else { return dismissError() }
     dismissError()
     start(bot, api: api)
+  }
+
+  /// The call was put through to another Bot: the bar and the Live Activity are that Bot's now.
+  func adopt(_ bot: Bot?) {
+    guard let bot, bot.id != self.bot?.id, bot.id == state.botId else { return }
+    self.bot = bot
+    if state.active { activity.sync(state, was: state, bot: bot, held: held) }
   }
 
   /// The language this call began in ("" for automatic): the one it keeps, whatever is picked during it.
@@ -358,7 +366,12 @@ import UIKit
   private func tellPhone(_ state: State, was previous: State) {
     guard onPhone, let system else { return }
     if state.status == "live" { system.answered() }
-    if state.active, let id = state.botId, let name = state.botName { system.renamed(botID: id, name: name) }
+    if state.active, let id = state.botId, let name = state.botName, system.renamed(botID: id, name: name),
+      system.muted != state.muted
+    {
+      // The call with the next Bot starts unmuted, whatever the last one was.
+      _ = system.requestMute(state.muted)
+    }
     if previous.active, !state.active {
       // Hung up through the phone, it already knows; otherwise the voice ended the call, or it dropped.
       system.finished(failed: state.status == "error")
@@ -419,6 +432,7 @@ import UIKit
 /// At the app's root: floats the call's bar over whatever is open.
 struct LiveCallPresenter: ViewModifier {
   @Bindable var engine = LiveCallEngine.shared
+  @Environment(AppStore.self) private var store: AppStore?
   @Environment(\.accessibilityReduceMotion) private var still
   /// The root's place on screen; the bar is placed from a chat's anchor, which is in screen coordinates.
   @State private var root = CGRect.zero
@@ -477,6 +491,7 @@ struct LiveCallPresenter: ViewModifier {
         }
       }
       .onChange(of: engine.atHome) { _, home in if engine.showsBar { wasHome = home } }
+      .onChange(of: engine.state.botId) { _, id in engine.adopt(store?.bots.first { $0.id == id }) }
       .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
         keyboard = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect)?.minY ?? .infinity
         // Typing: the chat needs the room.

@@ -309,8 +309,8 @@ does; native code does everything else:
   up, a car's and a headset's buttons, a place in Recents (picking a call there calls
   the Bot again), and a turn with other calls, which can hold this one. On hold neither
   side hears the other; a result that lands meanwhile is told once the caller is back.
-  A call that moves to another Bot stays the same call to the phone. CallKit needs
-  the `voip` background mode. It is left out where it isn't allowed (mainland China)
+  A call that moves to another Bot stays the same call to the phone, still muted or on
+  hold if it was. CallKit needs the `voip` background mode. It is left out where it isn't allowed (mainland China)
   and in the simulator, which has no call screen; calls work the same there without it.
 - `LiveCall.swift` draws the call in the app and owns everything private: the engine
   never sees the owner token and reaches only the few endpoints a call uses.

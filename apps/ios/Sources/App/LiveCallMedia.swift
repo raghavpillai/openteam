@@ -182,6 +182,8 @@ import UIKit
       send?(["peer": id, "event": "connection", "state": "failed"])
       return
     }
+    // A connection made while the call is on hold (the call moved to another Bot meanwhile) is on hold too.
+    peer.setVoice(!held)
     peers[id] = peer
     if meter == nil {
       let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in

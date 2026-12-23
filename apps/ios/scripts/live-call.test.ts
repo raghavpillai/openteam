@@ -156,6 +156,29 @@ describe("the Live call engine outside a browser", () => {
     expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
   });
 
+  test("an answer that isn't the server's fails the call in words, not with the engine's own error", async () => {
+    const { live, posted, settle } = engine();
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    await settle();
+    // A proxy's error page, served as if all were well.
+    for (const request of posted.filter((m) => m.type === "request"))
+      live.respond(request.id, { ok: true, status: 200, body: "<html>502 Bad Gateway</html>" });
+    await settle();
+    const failed = posted.filter((m) => m.type === "state").at(-1)!.state;
+    expect(failed.status).toBe("error");
+    expect(failed.error).toBe("Couldn't read the server's reply.");
+    live.dismiss();
+    await settle();
+  });
+
+  test("mute with no call changes nothing", async () => {
+    const { live, posted, settle } = engine();
+    live.mute(true);
+    await settle();
+    expect(posted.filter((m) => m.type === "state")).toEqual([]);
+  });
+
   test("a call begun while another is up reaches native as one call that carries on", async () => {
     const { live, posted, settle } = engine();
     live.preferences({ voice: {}, speed: 1, language: null });

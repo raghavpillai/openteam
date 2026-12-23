@@ -444,7 +444,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
         await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
         await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't reconnect.");
         if (!alive()) return;
-        if (state.muted) session.mute(true);
+        if (state.muted || current.held) session.mute(true);
         current.reconnecting = false;
         set({ status: "live", note: null });
         return;
@@ -653,8 +653,10 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
   };
 
   const setMuted = (muted: boolean) => {
-    call?.stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
-    call?.session?.mute(muted || !!call?.held);
+    // Mute is a call's: with none there is nothing to mute, and no state to change.
+    if (!call) return;
+    call.stream?.getAudioTracks().forEach((track) => (track.enabled = !muted));
+    call.session?.mute(muted || !!call.held);
     set({ muted, listening: false });
   };
 

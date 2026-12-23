@@ -37,11 +37,16 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown, 
     post({ type: "request", id, method, path, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   });
   let parsed: any = {};
+  let read = true;
   try {
     parsed = reply.body ? JSON.parse(reply.body) : {};
-  } catch {}
+  } catch {
+    read = false;
+  }
   if (!reply.ok)
     throw new Error(parsed?.error?.message ?? (reply.status ? `Request failed (${reply.status})` : "Couldn't reach OpenTeam."));
+  // Something else answered in the server's place (a proxy's error page, a sign-in wall): not a reply to work from.
+  if (!read) throw new Error("Couldn't read the server's reply.");
   return parsed as T;
 }
 

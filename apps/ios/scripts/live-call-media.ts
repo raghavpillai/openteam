@@ -110,27 +110,31 @@ export function createNativeMedia(post: Post) {
       post({ type: "media", op: "close", peer: this.id });
     }
     receive(event: Record<string, any>) {
+      // Only what's whole: an event missing its part is let go, not guessed at.
+      const state = typeof event.state === "string" ? event.state : undefined;
       switch (event.event) {
         case "local":
           // The offer again, with the candidates found so far.
-          this.localDescription = { type: "offer", sdp: String(event.sdp) };
+          if (typeof event.sdp === "string") this.localDescription = { type: "offer", sdp: event.sdp };
           break;
         case "gathering":
-          this.iceGatheringState = event.state;
+          if (!state) break;
+          this.iceGatheringState = state as RTCIceGatheringState;
           this.emit("icegatheringstatechange");
           break;
         case "connection":
-          this.connectionState = event.state;
+          if (!state) break;
+          this.connectionState = state as RTCPeerConnectionState;
           this.emit("connectionstatechange");
           break;
         case "track":
           this.emit("track", { streams: [voice], track: voice.getTracks()[0] });
           break;
         case "channel":
-          this.channel?.changed(event.state);
+          if (state) this.channel?.changed(state);
           break;
         case "message":
-          this.channel?.received(String(event.data));
+          if (typeof event.data === "string") this.channel?.received(event.data);
           break;
       }
     }
@@ -174,6 +178,7 @@ export function createNativeMedia(post: Post) {
 
   /** A message from native. */
   const receive = (event: Record<string, any>) => {
+    if (!event || typeof event !== "object") return;
     if (typeof event.reply === "number") {
       const waiting = asked.get(event.reply);
       asked.delete(event.reply);

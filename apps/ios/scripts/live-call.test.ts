@@ -100,6 +100,47 @@ describe("the Live call engine outside a browser", () => {
     expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
   });
 
+  test("messages it has no use for are let go: nothing throws, and a call still starts and ends", async () => {
+    const { live, posted, settle, context } = engine();
+    const stray: unknown[] = [
+      {}, null, "text", 7, { reply: 999, ok: true, value: "late" }, { reply: "x" }, { peer: 99, event: "connection", state: "failed" },
+      { peer: 99, event: "message", data: "not json" }, { peer: 1, event: "channel", state: "open" }, { event: "levels" },
+      { event: "levels", mic: "loud", voice: null }, { peer: 1, event: "local" }, { peer: 1, event: "nothing known" },
+    ];
+    // With no call, during one, and after it.
+    const all = () => {
+      for (const event of stray) expect(() => live.media(event)).not.toThrow();
+      expect(() => live.respond(12345, { ok: true, status: 200, body: "{}" })).not.toThrow();
+      expect(() => live.respond(99999, null)).not.toThrow();
+      expect(() => live.mute(true)).not.toThrow();
+      expect(() => live.hold(true)).not.toThrow();
+      expect(() => live.hold(false)).not.toThrow();
+      expect(() => live.mute(false)).not.toThrow();
+      expect(() => live.dismiss()).not.toThrow();
+      expect(() => vm.runInContext("__openteamFire(424242)", context)).not.toThrow();
+    };
+    all();
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    await settle();
+    all();
+    await settle();
+    expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("connecting");
+    // A reply that isn't one, to a request the call is waiting on, is a request that failed.
+    const waiting = posted.find((m) => m.type === "request")!;
+    expect(() => live.respond(waiting.id, null)).not.toThrow();
+    await settle();
+    expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("error");
+    live.dismiss();
+    live.start(bot, {});
+    await settle();
+    live.end();
+    await settle();
+    all();
+    await settle();
+    expect(posted.filter((m) => m.type === "state").at(-1)?.state.status).toBe("idle");
+  });
+
   test("a call begun while another is up reaches native as one call that carries on", async () => {
     const { live, posted, settle } = engine();
     live.preferences({ voice: {}, speed: 1, language: null });

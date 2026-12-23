@@ -161,7 +161,9 @@ calls.subscribe(() => {
     if (JSON.stringify(next.voice) !== JSON.stringify(before.voice)) calls.voiceChanged();
   },
   respond: (id: number, reply: Reply) => {
-    pending.get(id)?.resolve(reply);
+    // A reply that isn't one counts as a request that failed.
+    const whole = reply && typeof reply === "object" && typeof reply.body === "string";
+    pending.get(id)?.resolve(whole ? reply : { ok: false, status: 0, body: "" });
     pending.delete(id);
   },
   media: (event: Record<string, unknown>) => media.receive(event),

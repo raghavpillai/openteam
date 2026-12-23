@@ -1,4 +1,5 @@
 import AVFoundation
+import UIKit
 @preconcurrency import WebRTC
 
 /// The call's connection and sound, made natively: the WebRTC connection to the voice, the echo-cancelled microphone
@@ -19,6 +20,11 @@ import AVFoundation
   private var open = true
   private var held = false
   private var meter: Timer?
+  private var ticks = 0
+  /// When a reading last had sound in it.
+  private var soundAt = Date.distantPast
+  /// This call has been put on the speaker (see `activated`).
+  private var routed = false
   private var chime: Chime?
   /// Taking the audio session and starting a sound can each wait on the system: neither is done on the main thread.
   private static let audio = DispatchQueue(label: "live-call-audio", qos: .userInitiated)
@@ -38,11 +44,15 @@ import AVFoundation
     // A call: both directions at once, voice processing, the speaker unless headphones are in.
     configuration.category = AVAudioSession.Category.playAndRecord.rawValue
     configuration.mode = AVAudioSession.Mode.voiceChat.rawValue
-    configuration.categoryOptions = [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+    // A call the phone has is routed like one: the phone's own Speaker button has to be able to move it to the
+    // earpiece, which "speaker by default" would undo. It starts on the speaker all the same (see `activated`).
+    configuration.categoryOptions =
+      system ? [.allowBluetooth, .allowBluetoothA2DP] : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
     RTCAudioSessionConfiguration.setWebRTC(configuration)
     let session = RTCAudioSession.sharedInstance()
     session.useManualAudio = system
     session.isAudioEnabled = !system
+    routed = false
     guard system else { return }
     session.lockForConfiguration()
     try? session.setConfiguration(configuration)
@@ -54,8 +64,17 @@ import AVFoundation
     let rtc = RTCAudioSession.sharedInstance()
     if active {
       rtc.audioSessionDidActivate(session)
+      // The call is with the phone in hand, looking at the chat: it starts on the speaker unless something else is
+      // connected. Once, so the caller's own choice of the earpiece stands.
+      if !routed {
+        routed = true
+        if session.currentRoute.outputs.contains(where: { $0.portType == .builtInReceiver }) {
+          try? session.overrideOutputAudioPort(.speaker)
+        }
+      }
     } else {
       rtc.audioSessionDidDeactivate(session)
+      quiet()
     }
     rtc.isAudioEnabled = active
   }
@@ -64,10 +83,8 @@ import AVFoundation
   func activate() {
     Self.audio.async {
       let rtc = RTCAudioSession.sharedInstance()
+      // Enabling is enough: WebRTC then takes the session itself, and gives it back when the call's sound stops.
       guard rtc.useManualAudio, !rtc.isAudioEnabled else { return }
-      rtc.lockForConfiguration()
-      try? rtc.setActive(true)
-      rtc.unlockForConfiguration()
       rtc.isAudioEnabled = true
     }
   }
@@ -76,6 +93,15 @@ import AVFoundation
   func setHeld(_ held: Bool) {
     self.held = held
     applySound()
+    if held { quiet() }
+  }
+
+  /// Nothing is heard right now (on hold, or the phone took the sound away): the levels say so at once, rather than
+  /// stand where they were until the next reading that has sound in it.
+  private func quiet() {
+    guard levels != (0, 0) else { return }
+    levels = (0, 0)
+    send?(["event": "levels", "mic": 0, "voice": 0])
   }
 
   private func applySound() {
@@ -167,7 +193,8 @@ import AVFoundation
   }
 
   private func close(_ id: Int) {
-    peers.removeValue(forKey: id)?.close()
+    // Closing a connection waits on its threads: not on the main one, where the call's bar is saying goodbye.
+    if let peer = peers.removeValue(forKey: id) { DispatchQueue.global(qos: .userInitiated).async { peer.close() } }
     heard[id] = nil
     guard peers.isEmpty else { return }
     meter?.invalidate()
@@ -195,6 +222,9 @@ import AVFoundation
 
   /// How loud each side has been since the last reading, from the newest connection.
   private func measure() {
+    // With the app out of sight nothing draws the levels; the engine still listens to them, at a slower pace.
+    ticks += 1
+    guard UIApplication.shared.applicationState == .active || ticks % 3 == 0 else { return }
     guard let id = peers.keys.max(), let peer = peers[id] else { return }
     peer.sound { [weak self] sound in
       DispatchQueue.main.async { MainActor.assumeIsolated { self?.measured(id, sound) } }
@@ -211,7 +241,12 @@ import AVFoundation
     }
     var mic = level(sound.micEnergy - last.micEnergy, sound.micSeconds - last.micSeconds)
     var voice = level(sound.voiceEnergy - last.voiceEnergy, sound.voiceSeconds - last.voiceSeconds)
-    guard mic != nil || voice != nil else { return }
+    guard mic != nil || voice != nil else {
+      // No sound is coming through at all (the phone has it, for another call): that's silence, not the last level.
+      if Date().timeIntervalSince(soundAt) > 0.3 { quiet() }
+      return
+    }
+    soundAt = Date()
     // The readings are of what was captured and decoded. What isn't passed on isn't shown: a muted microphone, and
     // either side of a call on hold.
     if !open || held { mic = 0 }
@@ -233,8 +268,9 @@ import AVFoundation
   private func play(up: Bool) {
     // A call the phone has plays nothing until the phone has handed it the audio session: a sound before that would
     // take the session for itself.
+    // And nothing as it ends: the phone is taking the session back, and a sound then would take it again.
     let rtc = RTCAudioSession.sharedInstance()
-    guard !rtc.useManualAudio || rtc.isAudioEnabled else { return }
+    guard !rtc.useManualAudio || (up && rtc.isAudioEnabled) else { return }
     let rate = 44_100.0
     let notes = up ? [659.25, 987.77] : [987.77, 659.25]
     var samples = [Int16](repeating: 0, count: Int(rate * 0.36))

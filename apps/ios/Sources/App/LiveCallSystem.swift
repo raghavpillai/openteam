@@ -25,8 +25,8 @@ import UIKit
 
   /// How a call's start went with the phone.
   enum Start: Equatable {
-    /// The phone has the call.
-    case started
+    /// The phone has the call, as this one of its calls.
+    case started(UUID)
     /// The phone can't take calls from the app right now; the call goes ahead without it.
     case unavailable
   }
@@ -66,10 +66,17 @@ import UIKit
     provider.setDelegate(self, queue: .main)
   }
 
-  /// The Bot to call, from the activity the phone opens the app with when one of its calls is picked from Recents.
+  /// The activities the phone opens the app with when one of its calls is picked from Recents: the current one, and
+  /// the one it replaced, which some versions still send.
+  static let redials = ["INStartCallIntent", "INStartAudioCallIntent"]
+
+  /// The Bot to call, from such an activity.
   static func botID(from activity: NSUserActivity) -> String? {
-    guard let intent = activity.interaction?.intent as? INStartCallIntent else { return nil }
-    return intent.contacts?.first?.personHandle?.value
+    guard let intent = activity.interaction?.intent else { return nil }
+    if let intent = intent as? INStartCallIntent { return intent.contacts?.first?.personHandle?.value }
+    // The older intent, read without naming its (deprecated) class.
+    guard intent.responds(to: NSSelectorFromString("contacts")) else { return nil }
+    return (intent.value(forKey: "contacts") as? [INPerson])?.first?.personHandle?.value
   }
 
   /// The app's mark on the system's call screen: the same glyph its call button has.
@@ -122,7 +129,7 @@ import UIKit
       let error: Error? = await withCheckedContinuation { done in
         controller.request(CXTransaction(action: action)) { error in done.resume(returning: error) }
       }
-      guard let error else { return .started }
+      guard let error else { return .started(id) }
       if call == id { call = nil }
       #if DEBUG
         print("[live] the phone didn't take the call:", error)
@@ -150,9 +157,10 @@ import UIKit
     return true
   }
 
-  /// The call ended some other way than the phone hanging it up: the voice said goodbye, or it dropped.
-  func finished(failed: Bool) {
-    guard let call else { return }
+  /// The call ended some other way than the phone hanging it up: the voice said goodbye, or it dropped. With `id`,
+  /// only if that is still the call the phone has (a start that was overtaken by another must not end the other's).
+  func finished(_ id: UUID? = nil, failed: Bool) {
+    guard let call, id == nil || id == call else { return }
     self.call = nil
     provider.reportCall(with: call, endedAt: nil, reason: failed ? .failed : .remoteEnded)
   }

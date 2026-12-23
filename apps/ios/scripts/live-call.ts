@@ -4,8 +4,8 @@
  * everything private: the owner token never reaches the engine, so every server request goes through native
  * ("request" messages, answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
  *
- * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.preferences(p)`, `.respond(…)`,
- * `.media(event)`.
+ * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.hold(on)`, `.preferences(p)`,
+ * `.respond(…)`, `.media(event)`.
  * Engine → native (`__openteamPost`, as JSON): `ready`, `state`, `levels`, `request`, `media`, `store`, `speed`, `log`.
  */
 import "./live-call-runtime";
@@ -152,6 +152,8 @@ calls.subscribe(() => {
   end: () => calls.end(),
   dismiss: () => calls.dismiss(),
   mute: (muted: boolean) => calls.setMuted(muted),
+  /** The phone put the call on hold, or took it off. */
+  hold: (held: boolean) => calls.setHeld(held),
   preferences: (next: Preferences) => {
     const before = preferences;
     preferences = next;

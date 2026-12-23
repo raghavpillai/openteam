@@ -147,6 +147,8 @@ import UIKit
     system.hold = { [weak self] held in
       self?.held = held
       self?.media.setHeld(held)
+      // The engine too: what lands meanwhile waits to be told, and the voice learns what the caller missed.
+      self?.call("hold", held)
     }
     return true
   }
@@ -183,17 +185,14 @@ import UIKit
         media.setHeld(false)
         audible = false
         // The phone first: once it has the call, the call's sound is its to give.
-        var onPhone = false
-        if let system {
-          switch await system.begin(botID: bot.id, name: bot.name) {
-          case .started: onPhone = true
-          case .unavailable: break
-          }
-        }
+        var phone: UUID?
+        if let system, case .started(let id) = await system.begin(botID: bot.id, name: bot.name) { phone = id }
         guard mine == asked else {
-          if onPhone { system?.finished(failed: false) }
+          // Hung up, or overtaken by another call, while the phone was being asked: this one is over.
+          if let phone { system?.finished(phone, failed: false) }
           return
         }
+        let onPhone = phone != nil
         self.onPhone = onPhone
         // A call the phone has already given the audio session to was set up as the phone started it.
         if !(onPhone && audible) { media.prepare(system: onPhone) }
@@ -211,7 +210,7 @@ import UIKit
   /// session itself rather than stay silent.
   private func watchAudio(for call: Int) {
     Task {
-      try? await Task.sleep(for: .seconds(4))
+      try? await Task.sleep(for: .seconds(2))
       if call == asked, onPhone, !audible, state.active { media.activate() }
     }
   }

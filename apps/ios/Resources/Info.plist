@@ -54,6 +54,7 @@
 	<array>
 		<string>INSendMessageIntent</string>
 		<string>INStartCallIntent</string>
+		<string>INStartAudioCallIntent</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

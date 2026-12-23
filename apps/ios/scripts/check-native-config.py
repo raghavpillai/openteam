@@ -45,7 +45,8 @@ assert 'audio' in info['UIBackgroundModes'], 'A call must keep running in the ba
 # A call is one the phone knows about (CallKit), which refuses apps without the VoIP background mode; a call picked
 # from the phone's Recents comes back to the app as this intent. Its connection and sound are native WebRTC.
 assert 'voip' in info['UIBackgroundModes'], 'CallKit takes calls only from apps with the VoIP background mode'
-assert 'INStartCallIntent' in info['NSUserActivityTypes'], 'Calling back from Recents needs INStartCallIntent'
+for redial in ('INStartCallIntent', 'INStartAudioCallIntent'):
+    assert redial in info['NSUserActivityTypes'], f'Calling back from Recents needs {redial}'
 assert re.search(r'productName = "?WebRTC"?;', project), 'The app must link WebRTC for calls'
 assert info.get('NSSupportsLiveActivities') is True
 assert calls['NSExtension']['NSExtensionPointIdentifier'] == 'com.apple.widgetkit-extension'

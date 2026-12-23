@@ -57,7 +57,11 @@ struct OpenTeamApp: App {
       }
       .onOpenURL { url in Task { await store.deepLink(url) } }
       // A call with a Bot picked from the phone's Recents.
-      .onContinueUserActivity("INStartCallIntent") { activity in
+      .onContinueUserActivity(LiveCallSystem.redials[0]) { activity in
+        guard let botID = LiveCallSystem.botID(from: activity) else { return }
+        Task { await store.call(botID: botID) }
+      }
+      .onContinueUserActivity(LiveCallSystem.redials[1]) { activity in
         guard let botID = LiveCallSystem.botID(from: activity) else { return }
         Task { await store.call(botID: botID) }
       }

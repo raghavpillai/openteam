@@ -307,7 +307,9 @@ does; native code does everything else:
 - `LiveCallSystem.swift` makes the call one the phone knows about, with CallKit: the
   system's call screen on the Lock Screen and in the Dynamic Island, its mute and hang
   up, a car's and a headset's buttons, a place in Recents (picking a call there calls
-  the Bot again), and a turn with other calls, which can hold this one. CallKit needs
+  the Bot again), and a turn with other calls, which can hold this one. On hold neither
+  side hears the other; a result that lands meanwhile is told once the caller is back.
+  A call that moves to another Bot stays the same call to the phone. CallKit needs
   the `voip` background mode. It is left out where it isn't allowed (mainland China)
   and in the simulator, which has no call screen; calls work the same there without it.
 - `LiveCall.swift` draws the call in the app and owns everything private: the engine
@@ -324,7 +326,8 @@ Activities off for the app in Settings; calls work the same without them.
 
 CallKit and the phone's audio can't be tried in the simulator: it has no call screen,
 so its call service hangs up every call at once. `scripts/live-call.test.ts` covers the
-engine outside a browser and its side of the native connection.
+engine outside a browser and its side of the native connection, and
+`Tests/SystemTests/LiveCallRuntimeTests.swift` the bundled engine in the app.
 
 ## Product boundaries
 

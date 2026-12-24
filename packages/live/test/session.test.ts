@@ -271,6 +271,23 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("words a bad line held up aren't split, and a pause that arrived all at once is still one", () => {
+    const at = (delta: string, start_ms: number) => ({ ...voice(delta), start_ms, end_ms: start_ms + 200 });
+    const t = setup();
+    t.socket.emit(at("T", 7400));
+    // The rest of the word, two seconds late on the line and right behind it in the call's sound.
+    t.clock.now += 2000;
+    t.socket.emit(at("welve.", 7600));
+    expect(t.session.transcript()[0]!.text).toBe("Twelve.");
+    void t.session.close();
+    const burst = setup();
+    burst.socket.emit(at("It's in the chat", 1000));
+    // Said four seconds on, and delivered in the same moment.
+    burst.socket.emit(at("anything else", 5000));
+    expect(burst.session.transcript()[0]!.text).toBe("It's in the chat anything else");
+    void burst.session.close();
+  });
+
   test("a pick-up line that the next drop cut off gives way to the next one", () => {
     const t = setup();
     t.socket.emit(caller("What is seven plus five?"));

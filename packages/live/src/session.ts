@@ -89,6 +89,8 @@ type Line = {
   checked?: boolean;
   /** Where in the line a session that picked the call up began talking. */
   pickup?: number;
+  /** When its latest words ended in the session's own time, where the voice says. */
+  endMs?: number;
 };
 
 export const DEFAULT_HOLD_MS = 2000;
@@ -355,6 +357,8 @@ export class LiveSession {
     this.socket = socket;
     this.started = false;
     this.closed = false;
+    // Its time starts over: what was said before is placed by when it arrived.
+    for (const line of this.lines) line.endMs = undefined;
     // A new session doesn't know the old one's delegations or open tool calls; a reattached one still does.
     if (options.fresh !== false) {
       for (const id of [...this.awaiting, ...this.held.map((h) => h.id)]) this.stale.add(id);
@@ -563,7 +567,11 @@ export class LiveSession {
         this.onStarted();
         return;
       case "transcript":
-        this.heard(event.who, event.delta);
+        this.heard(
+          event.who,
+          event.delta,
+          event.startMs !== undefined && event.endMs !== undefined ? { startMs: event.startMs, endMs: event.endMs } : undefined
+        );
         return;
       case "audio": {
         const ms = (Math.floor((event.base64.length * 3) / 4) / 2 / 24_000) * 1000;
@@ -627,7 +635,7 @@ export class LiveSession {
     }
   }
 
-  private heard(who: Line["who"], delta: string) {
+  private heard(who: Line["who"], delta: string, said?: { startMs: number; endMs: number }) {
     // A space that only ends an utterance (Gemini) joins that side's line; after the other side spoke it's no line of
     // its own, or it would pass for the caller's latest turn.
     if (!delta.trim() && this.lines.at(-1)?.who !== who) return;
@@ -655,15 +663,27 @@ export class LiveSession {
     if (last?.who === who && !tail) {
       // A new sentence from the same side can start with no space ("…brisk." then "It's in the chat"), as can a new
       // voice taking over mid-sentence ("…in the chat" then "My voice is a little different now").
+      // How long this side said nothing before these words: by the session's own time where the voice gives it, since
+      // a line that held the words up doesn't make a pause ("T", two seconds late, "welve."); else by their arrival.
+      const pause = said && last.endMs !== undefined ? said.startMs - last.endMs : now - last.lastAt;
       const gap =
         !/\s$/.test(last.text) &&
         /^[\p{L}\p{N}]/u.test(delta) &&
-        (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || now - last.lastAt > NEW_SENTENCE_MS);
+        (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || pause > NEW_SENTENCE_MS);
       if (newVoice) last.pickup = last.text.length;
       last.text += gap ? ` ${delta}` : delta;
       last.lastAt = now;
+      last.endMs = said?.endMs;
       last.checked = false;
-    } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now, ...(newVoice ? { pickup: 0 } : {}) });
+    } else
+      this.lines.push({
+        who,
+        text: delta.trimStart(),
+        at: now,
+        lastAt: now,
+        ...(newVoice ? { pickup: 0 } : {}),
+        ...(said ? { endMs: said.endMs } : {}),
+      });
     this.host.heard?.(this.transcript());
   }
 

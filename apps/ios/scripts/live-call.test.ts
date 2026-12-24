@@ -271,7 +271,8 @@ describe("the Live call engine outside a browser", () => {
       fire(15_000, waits);
       await settle();
       if (!connects) {
-        expect(status()).toMatchObject({ status: "error", error: "The call couldn't connect." });
+        // The server answered and the call's sound never got through: it's the network, and the call says so.
+        expect(status()).toMatchObject({ status: "error", error: "This network can't carry a call." });
         continue;
       }
       // Losing packets, the events channel opens well after the sound does.
@@ -281,6 +282,18 @@ describe("the Live call engine outside a browser", () => {
       await settle();
       expect(status().status).toBe("live");
       live.end();
+      await settle();
+    }
+    // A line that is refused outright says the same, without the wait.
+    {
+      const { live, settle, peer, status, take, session } = await up();
+      live.respond(session.id, { ok: true, status: 200, body: JSON.stringify({ sdp: "v=0 answer", sessionId: "s1", conversationId: "c" }) });
+      await settle();
+      live.media({ reply: take((m) => m.op === "answer")!.request, ok: true });
+      live.media({ peer, event: "connection", state: "failed" });
+      await settle();
+      expect(status()).toMatchObject({ status: "error", error: "This network can't carry a call." });
+      live.dismiss();
       await settle();
     }
     // Connected, and the voice never starts: the second wait ends the call.

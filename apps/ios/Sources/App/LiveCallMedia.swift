@@ -333,6 +333,9 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
   private let lock = NSLock()
   private var voice: RTCMediaStreamTrack?
   private var voiceOn = true
+  /// The offer's routes are all in: said once, when they stop coming (see `settle`).
+  private var gathered = false
+  private var settling: DispatchWorkItem?
 
   init?(
     factory: RTCPeerConnectionFactory, microphone: RTCAudioTrack, channel label: String,
@@ -340,6 +343,10 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
   ) {
     let configuration = RTCConfiguration()
     configuration.sdpSemantics = .unifiedPlan
+    // A phone changes networks mid-call (out of Wi-Fi range, onto another Wi-Fi). Routes gathered only at the start
+    // can't include a network that turns up later; gathered throughout, the same call moves over to it by itself,
+    // with no word to the far end needed. If it can't, the engine still redials as it does for any dead line.
+    configuration.continualGatheringPolicy = .gatherContinually
     let none = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
     guard let connection = factory.peerConnection(with: configuration, constraints: none, delegate: nil) else {
       return nil
@@ -388,9 +395,40 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
   }
 
   func close() {
+    lock.withLock {
+      settling?.cancel()
+      settling = nil
+      gathered = true
+    }
     connection.delegate = nil
     channel.delegate = nil
     connection.close()
+  }
+
+  /// Gathering throughout the call never reports itself complete, and the engine holds its offer for that (or a second
+  /// and a half). The offer is complete once routes stop turning up for a moment: on a phone they're all there within
+  /// a few milliseconds.
+  private func settle(after seconds: Double) {
+    let work = DispatchWorkItem { [weak self] in self?.complete() }
+    let waiting: Bool = lock.withLock {
+      if gathered { return false }
+      settling?.cancel()
+      settling = work
+      return true
+    }
+    if waiting { DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds, execute: work) }
+  }
+
+  private func complete() {
+    let first: Bool = lock.withLock {
+      if gathered { return false }
+      gathered = true
+      settling = nil
+      return true
+    }
+    guard first else { return }
+    if let sdp = connection.localDescription?.sdp { emit(Event(name: "local", text: sdp)) }
+    emit(Event(name: "gathering", state: "complete"))
   }
 
   func sound(_ done: @escaping @Sendable (Sound) -> Void) {
@@ -429,20 +467,21 @@ private final class Peer: NSObject, RTCPeerConnectionDelegate, RTCDataChannelDel
 
   func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
     // The offer as it stands, then the state: by "complete" the engine has every candidate.
-    if let sdp = peerConnection.localDescription?.sdp { emit(Event(name: "local", text: sdp)) }
-    let state: String
     switch newState {
-    case .new: state = "new"
-    case .gathering: state = "gathering"
-    case .complete: state = "complete"
-    @unknown default: state = "new"
+    case .gathering:
+      if let sdp = peerConnection.localDescription?.sdp { emit(Event(name: "local", text: sdp)) }
+      emit(Event(name: "gathering", state: "gathering"))
+      settle(after: 0.3)
+    case .complete: complete()
+    case .new: break
+    @unknown default: break
     }
-    emit(Event(name: "gathering", state: state))
   }
 
   func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
     // The engine sends its offer after a short wait whether or not gathering is done: keep what it has current.
     if let sdp = peerConnection.localDescription?.sdp { emit(Event(name: "local", text: sdp)) }
+    settle(after: 0.15)
   }
 
   func peerConnection(

@@ -196,11 +196,18 @@ const timeout = <T>(promise: Promise<T>, ms: number, message: string) => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
+ * What a call says when the server answered and its sound still couldn't get through: a line that drops half its
+ * packets, one too thin for speech (a dozen kbps), a network that lets no calls out. Waiting longer doesn't help
+ * (given a minute and a half, such lines failed all the same), so the caller is told it's the network, not the app.
+ */
+const NO_LINE = "This network can't carry a call.";
+
+/**
  * Waits for the voice to come up on `peer`: so long for the connection, and from there as long again for its session
  * to start. A line losing packets has the voice audible well before its events get through, and a call that is
- * getting there isn't one to give up on; a line that carries nothing still fails as soon as before.
+ * getting there isn't one to give up on; a line that carries nothing still fails as soon as before, as `noLine`.
  */
-const voiceUp = (peer: RTCPeerConnection, opened: Promise<void>, message: string) => {
+const voiceUp = (peer: RTCPeerConnection, opened: Promise<void>, message: string, noLine = message) => {
   const connected = new Promise<void>((resolve) => {
     const check = () => {
       if (peer.connectionState !== "connected") return;
@@ -212,7 +219,7 @@ const voiceUp = (peer: RTCPeerConnection, opened: Promise<void>, message: string
   });
   return Promise.race([
     opened,
-    timeout(connected, START_TIMEOUT_MS, message).then(() => timeout(opened, START_TIMEOUT_MS, message)),
+    timeout(connected, START_TIMEOUT_MS, noLine).then(() => timeout(opened, START_TIMEOUT_MS, message)),
   ]);
 };
 
@@ -496,7 +503,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       }
       if (peer.connectionState !== "failed" && peer.connectionState !== "closed") return;
       if (up) void reconnect(current, "dropped");
-      else if (state.status === "connecting") end("The call couldn't connect.");
+      else if (state.status === "connecting") end(NO_LINE);
     });
 
   /**
@@ -696,7 +703,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       current.session = session;
       watch(current, peer);
       await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
-      await voiceUp(peer, session.opened, "The call couldn't connect.");
+      await voiceUp(peer, session.opened, "The call couldn't connect.", NO_LINE);
       if (!alive()) return;
       if (state.muted || current.held) session.mute(true);
       if (chimes) playChime("up");

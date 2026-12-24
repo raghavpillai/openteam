@@ -160,7 +160,13 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // early workspace import, measure 1,438,218 B on that base (+391).
 // Main at 34e1142a measures 1,440,351 B (over its own limit). Upload-on-attach, send progress,
 // the durable voice note and its journal, which restores at startup: 1,453,901 B (+13,550).
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_454_500);
+// Resumable uploads that retry by themselves, the upload badge on a composer chip and
+// sending a message with files again when the connection returns: 1,461,994 B (+8,093).
+// Their chaos-test fixes, and a time limit on the message request and on the delivery lookup
+// so that one which never answers cannot hold the outbox: 1,462,895 B.
+// A send with files whose delivery could not be confirmed is checked and sent again by
+// itself, and an upload the server cannot store is given up: 1,464,196 B.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_464_700);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -238,7 +244,10 @@ atMost("startup CSS bytes", startupCssBytes, 225_000);
 // v0.0.20 independent updates and plugin defaults: 17,990,164 B total renderer.
 // Upload-on-attach, send progress and voice notes sent with their message: 18,012,370 B
 // (+15,731 on 34e1142a, which measures 17,996,639).
-atMost("renderer bytes", result.renderer.bytes, 18_013_000);
+// Resumable uploads, their retries and the upload badge: 18,020,354 B (+7,984).
+// With the time limit on the message request and the delivery lookup: 18,021,255 B.
+// With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
+atMost("renderer bytes", result.renderer.bytes, 18_023_100);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -278,7 +287,9 @@ atMost("renderer bytes", result.renderer.bytes, 18_013_000);
 // The user-form card redesign and its lazily loaded seal motion: 4,538,097 B.
 // Main at 34e1142a measures 4,539,563 B; upload-on-attach, send progress and voice notes sent
 // with their message, 4,544,961 B (+5,398).
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_545_500);
+// Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
+// With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_548_900);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -320,7 +331,10 @@ const lazyBudgets: Record<string, number> = {
   // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
   // redesign and its motion, 854,131 B. Upload-on-attach, send progress and voice notes
   // sent with their message, 867,138 B (+12,802 on 34e1142a, which measures 854,336).
-  workspace: 868_000,
+  // Resumable uploads, their retries and the upload badge: 875,226 B (+8,088).
+  // With the time limit on the message request and the delivery lookup: 876,127 B.
+  // With unconfirmed sends that carry files sent again by themselves: 877,428 B.
+  workspace: 877_900,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,

@@ -48,6 +48,7 @@ import {
   voiceNoteFileName,
 } from "../../lib/voice-insertion";
 import { FileGlyph, fileGlyphVariant, formatAttachmentSize } from "../openteam/attachment-visuals";
+import { AttachmentUploadBadge } from "../openteam/attachment-upload-badge";
 import { ImageAttachment } from "../openteam/image-attachment";
 import { MentionEditor } from "../openteam/mention-editor";
 import type { VoiceMemoMode } from "../openteam/voice-memo/voice-memo-layer";
@@ -986,6 +987,13 @@ export function PromptInput({
                       image={{ url: attachment.previewUrl, alt: attachment.file.name }}
                       key={attachment.id}
                       onRemove={remove}
+                      overlay={
+                        <AttachmentUploadBadge
+                          className="pointer-events-none absolute bottom-0.5 left-0.5"
+                          name={attachment.file.name}
+                          stagingId={attachment.staged?.stagingId}
+                        />
+                      }
                     />
                   ) : (
                     <div
@@ -1002,6 +1010,10 @@ export function PromptInput({
                           {formatAttachmentSize(attachment.asset?.byteSize ?? attachment.file.size)}
                         </div>
                       </div>
+                      <AttachmentUploadBadge
+                        name={attachment.file.name}
+                        stagingId={attachment.staged?.stagingId}
+                      />
                       <ButtonPrimitive
                         aria-label={`Remove ${attachment.file.name}`}
                         className="absolute right-0.5 top-0.5 grid size-5 place-items-center rounded-full bg-[#1c1c1c] text-[#fcfcfc] opacity-0 transition focus-visible:opacity-100 group-hover/file:opacity-100 dark:bg-[#f5f5f5] dark:text-[#121212]"

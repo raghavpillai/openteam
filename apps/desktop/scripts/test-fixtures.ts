@@ -47,7 +47,8 @@ async function pastedImages() {
     name: "pasted images",
     page: "pasted-image-chat",
     driver: "pasted-image-chat-driver.cjs",
-    timeoutMs: 60_000,
+    // The last two scenarios upload over a throttled link that drops, with the app's real waits.
+    timeoutMs: 180_000,
     async prepare(directory) {
       await bundle("src/preload/index.ts", directory, "preload.cjs");
       await bundle("src/main/delivery-file-stage.ts", directory, "staging.cjs");

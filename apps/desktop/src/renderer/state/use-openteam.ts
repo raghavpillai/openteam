@@ -17,6 +17,7 @@ import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { startTransition, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createDesktopLiveSyncController, shouldRefreshForEvent } from "../client/event-stream";
 import { api, type ChannelClientState, type ClientBootstrapView } from "../client/openteam-api";
+import { setResumableUploads } from "../lib/asset-upload";
 import {
   DURABLE_SEND_ACCEPTED_EVENT,
   setDesktopSendLiveTransportHealthy,
@@ -83,7 +84,8 @@ const sameCapabilities = (left: ClientCapabilities, right: ClientCapabilities) =
   left.uploads.maxAttachmentsPerMessage === right.uploads.maxAttachmentsPerMessage &&
   left.uploads.maxRegularBytes === right.uploads.maxRegularBytes &&
   left.uploads.maxVideoBytes === right.uploads.maxVideoBytes &&
-  left.voiceNoteMessages === right.voiceNoteMessages;
+  left.voiceNoteMessages === right.voiceNoteMessages &&
+  left.resumableUploads === right.resumableUploads;
 
 const sameStringSet = (left: ReadonlySet<string>, right: ReadonlySet<string>) => {
   if (left.size !== right.size) return false;
@@ -189,6 +191,8 @@ export function useOpenTeam() {
       const bootstrap = bootstrapRef.current;
       if (!bootstrap) return;
       const nextCapabilities = bootstrap.capabilities ?? CLIENT_CAPABILITIES;
+      // Only a server that says so takes uploads in resumable chunks.
+      setResumableUploads(bootstrap.capabilities?.resumableUploads === true);
       setCapabilities((current) =>
         sameCapabilities(current, nextCapabilities) ? current : nextCapabilities
       );

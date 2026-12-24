@@ -1,6 +1,7 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { Download, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react";
 import {
+  type ReactNode,
   type RefObject,
   useEffect,
   useLayoutEffect,
@@ -100,12 +101,15 @@ export function ImageAttachment({
   image,
   onOpen,
   onRemove,
+  overlay,
   previewSize,
   variant = "composer",
 }: {
   image: DisplayImage;
   onOpen?: () => void;
   onRemove?: () => void;
+  /** Drawn over the image, such as its upload state in the composer. */
+  overlay?: ReactNode;
   previewSize?: PreviewSize;
   variant?: "composer" | "message" | "message-grid" | "tile";
 }) {
@@ -223,6 +227,7 @@ export function ImageAttachment({
             </span>
           ) : null}
         </ButtonPrimitive>
+        {overlay}
         {onRemove && (
           <ButtonPrimitive
             aria-label={`Remove ${label}`}

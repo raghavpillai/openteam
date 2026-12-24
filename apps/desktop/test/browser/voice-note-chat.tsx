@@ -202,7 +202,7 @@ const fixture = {
         state.transcriptions++;
         return { text: TRANSCRIPT };
       },
-      uploadAssetWithProgress: async (
+      uploadAttachment: async (
         blob: Blob,
         fileName: string,
         mimeType: string,

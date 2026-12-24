@@ -89,7 +89,11 @@ type Line = {
   checked?: boolean;
   /** Where in the line a session that picked the call up began talking. */
   pickup?: number;
-  /** When its latest words ended in the session's own time, where the voice says. */
+  /** Where the pick-up before that one began, and whether this one has been read against it yet. */
+  earlier?: number;
+  compared?: boolean;
+  /** When its first and latest words were said in the session's own time, where the voice says. */
+  startMs?: number;
   endMs?: number;
 };
 
@@ -358,7 +362,7 @@ export class LiveSession {
     this.started = false;
     this.closed = false;
     // Its time starts over: what was said before is placed by when it arrived.
-    for (const line of this.lines) line.endMs = undefined;
+    for (const line of this.lines) line.startMs = line.endMs = undefined;
     // A new session doesn't know the old one's delegations or open tool calls; a reattached one still does.
     if (options.fresh !== false) {
       for (const id of [...this.awaiting, ...this.held.map((h) => h.id)]) this.stale.add(id);
@@ -492,7 +496,7 @@ export class LiveSession {
    * "list here"): a piece that carries on a sentence joins it.
    */
   transcript(): LiveTranscriptLine[] {
-    const merged: { who: Line["who"]; text: string; lastAt: number }[] = [];
+    const merged: { who: Line["who"]; text: string; lastAt: number; endMs?: number }[] = [];
     for (const line of this.lines) {
       const text = line.text.trim();
       if (!text) continue;
@@ -504,17 +508,25 @@ export class LiveSession {
         }
       const prior = merged[own];
       const between = merged.slice(own + 1);
+      // How long after that side's last words these began: for the caller by the session's own time where the voice
+      // gives it (their speech is heard as it happens, so a line that held the words up doesn't part "…seven plus"
+      // from "five?"); else by when they arrived.
+      const gap = !prior
+        ? 0
+        : line.who === "caller" && line.startMs !== undefined && prior.endMs !== undefined
+          ? line.startMs - prior.endMs
+          : line.at - prior.lastAt;
       const joins =
         prior &&
         (own === merged.length - 1 ||
           !/[\p{L}\p{N}]/u.test(text) ||
-          (line.at - prior.lastAt < CUT_GAP_MS && !/[.!?…]["”')\]]*$/.test(prior.text)) ||
-          (line.at - prior.lastAt < LINE_GAP_MS &&
-            (/^[a-z—–,;:)]/.test(text) || between.every((l) => BACKCHANNEL.test(tidy(l.text))))));
+          (gap < CUT_GAP_MS && !/[.!?…]["”')\]]*$/.test(prior.text)) ||
+          (gap < LINE_GAP_MS && (/^[a-z—–,;:)]/.test(text) || between.every((l) => BACKCHANNEL.test(tidy(l.text))))));
       if (joins) {
         prior.text += /^[—–,;:.!?…)]/.test(text) || /[—–(]$/.test(prior.text) ? text : ` ${text}`;
         prior.lastAt = line.lastAt;
-      } else merged.push({ who: line.who, text, lastAt: line.lastAt });
+        prior.endMs = line.endMs;
+      } else merged.push({ who: line.who, text, lastAt: line.lastAt, endMs: line.endMs });
     }
     // The end of a sentence that arrived too late to join it ("." then "Goodbye.") doesn't open a line with its full stop.
     return merged
@@ -655,11 +667,16 @@ export class LiveSession {
     // "banana."), which leaves those words as the newest line. What the same side says after a long pause is a new
     // turn, not more of the one the other side already answered.
     const before = this.lines.at(-3);
+    // The caller's pauses are read in the session's own time where the voice gives it, as in transcript().
+    const heardAt = who === "caller" ? said : undefined;
     const tail =
+      !newVoice &&
       last?.who === who &&
       before?.who === who &&
-      last.at - before.lastAt < LINE_GAP_MS &&
-      now - last.lastAt > LINE_GAP_MS;
+      (last.startMs !== undefined && before.endMs !== undefined && who === "caller"
+        ? last.startMs - before.endMs
+        : last.at - before.lastAt) < LINE_GAP_MS &&
+      (heardAt && last.endMs !== undefined ? heardAt.startMs - last.endMs : now - last.lastAt) > LINE_GAP_MS;
     if (last?.who === who && !tail) {
       // A new sentence from the same side can start with no space ("…brisk." then "It's in the chat"), as can a new
       // voice taking over mid-sentence ("…in the chat" then "My voice is a little different now").
@@ -670,11 +687,17 @@ export class LiveSession {
         !/\s$/.test(last.text) &&
         /^[\p{L}\p{N}]/u.test(delta) &&
         (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || pause > NEW_SENTENCE_MS);
-      if (newVoice) last.pickup = last.text.length;
+      if (newVoice) {
+        // A pick-up that was cut off has already given way: the one before it is the one to read this against.
+        if (last.pickup !== undefined && last.pickup < last.text.length) last.earlier = last.pickup;
+        last.compared = false;
+        last.pickup = last.text.length;
+      }
       last.text += gap ? ` ${delta}` : delta;
       last.lastAt = now;
       last.endMs = said?.endMs;
       last.checked = false;
+      this.samePickup(last, this.lines.length - 1);
     } else
       this.lines.push({
         who,
@@ -682,9 +705,31 @@ export class LiveSession {
         at: now,
         lastAt: now,
         ...(newVoice ? { pickup: 0 } : {}),
-        ...(said ? { endMs: said.endMs } : {}),
+        ...(said ? { startMs: said.startMs, endMs: said.endMs } : {}),
       });
     this.host.heard?.(this.transcript());
+  }
+
+  /**
+   * A line that drops again and again is picked up again and again, each session saying it's back before anyone has
+   * said anything else: a pick-up that opens with all the one before it said ("I'm back." / "I'm back—the list is…")
+   * takes its place, so the transcript reads as one pick-up. One that said more than that stays.
+   */
+  private samePickup(line: Line, index: number) {
+    if (line.compared || line.earlier === undefined || line.pickup === undefined) return;
+    const words = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    const was = words(line.text.slice(line.earlier, line.pickup));
+    const now = words(line.text.slice(line.pickup));
+    if (now.length < was.length && was.startsWith(now)) return;
+    if (now === was || now.startsWith(`${was} `)) {
+      const cut = line.pickup - line.earlier;
+      line.text = line.text.slice(0, line.earlier) + line.text.slice(line.pickup);
+      line.pickup = line.earlier;
+      if (this.quoted.line === index && this.quoted.chars > line.pickup)
+        this.quoted.chars = Math.max(line.pickup, this.quoted.chars - cut);
+      line.earlier = undefined;
+    }
+    line.compared = true;
   }
 
   private tick() {

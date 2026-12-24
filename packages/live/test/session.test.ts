@@ -39,6 +39,7 @@ import {
   GEMINI_RECEIPT_MS,
   GEMINI_CHECK_MS,
   transferTarget,
+  putThroughTo,
   LIVE_VOICE_CHANGED,
 } from "../src/index";
 
@@ -180,6 +181,61 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a turn after a pause is its own line when the reply beat the last word of the turn before", () => {
+    // As gpt-live sent it: the voice's answer arrives before the caller's last word is written down.
+    const t = setup();
+    t.socket.emit(voice("Hey, how can I help?"));
+    t.clock.now = 7000;
+    for (const d of [" Now", " please", " say", " the", " word"]) t.socket.emit(caller(d));
+    t.clock.now = 7200;
+    t.socket.emit(voice(" Banana."));
+    t.clock.now = 7400;
+    t.socket.emit(caller(" banana"));
+    t.socket.emit(caller("."));
+    t.clock.now = 13800;
+    for (const d of [" What is", " seven", " plus"]) t.socket.emit(caller(d));
+    t.clock.now = 14500;
+    t.socket.emit(voice(" Twelve."));
+    t.clock.now = 14700;
+    t.socket.emit(caller(" five"));
+    t.socket.emit(caller(" ?"));
+    expect(t.session.transcript()).toEqual([
+      { who: "assistant", text: "Hey, how can I help?" },
+      { who: "caller", text: "Now please say the word banana." },
+      { who: "assistant", text: "Banana." },
+      { who: "caller", text: "What is seven plus five?" },
+      { who: "assistant", text: "Twelve." },
+    ]);
+    void t.session.close();
+    // The same pause with nothing said in between is still one line.
+    const one = setup();
+    one.socket.emit(voice("Hey, how can I help?"));
+    one.socket.emit(caller("Give me a second"));
+    one.clock.now = 6000;
+    one.socket.emit(caller("Okay, what is seven plus five?"));
+    expect(one.session.transcript()).toEqual([
+      { who: "assistant", text: "Hey, how can I help?" },
+      { who: "caller", text: "Give me a second Okay, what is seven plus five?" },
+    ]);
+    void one.session.close();
+  });
+
+  test("a line never opens with the full stop of the sentence before it", () => {
+    const t = setup();
+    t.socket.emit(caller("Thanks, that's all I needed"));
+    t.clock.now = 400;
+    t.socket.emit(voice("You're welcome. Goodbye."));
+    t.clock.now = 3000;
+    t.socket.emit(caller("."));
+    t.socket.emit(caller(" Goodbye."));
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "Thanks, that's all I needed" },
+      { who: "assistant", text: "You're welcome. Goodbye." },
+      { who: "caller", text: "Goodbye." },
+    ]);
+    void t.session.close();
+  });
+
   test("the transcript spaces punctuation as written", () => {
     const t = setup();
     t.socket.emit(caller("A list for six people ,and send it at 10:30 for 1,000 people. That's perfect,thanks .Bye. I like it —is it ready — or not?"));
@@ -212,6 +268,49 @@ describe("LiveSession", () => {
     t.socket.emit(voice("It’s in the chat: a 3"));
     t.socket.emit(voice(".5-day list."));
     expect(t.session.transcript()).toEqual([{ who: "assistant", text: "Sure, I'll keep it brisk. It's in the chat: a 3.5-day list." }]);
+    void t.session.close();
+  });
+
+  test("words a bad line held up aren't split, and a pause that arrived all at once is still one", () => {
+    const at = (delta: string, start_ms: number) => ({ ...voice(delta), start_ms, end_ms: start_ms + 200 });
+    const t = setup();
+    t.socket.emit(at("T", 7400));
+    // The rest of the word, two seconds late on the line and right behind it in the call's sound.
+    t.clock.now += 2000;
+    t.socket.emit(at("welve.", 7600));
+    expect(t.session.transcript()[0]!.text).toBe("Twelve.");
+    void t.session.close();
+    const burst = setup();
+    burst.socket.emit(at("It's in the chat", 1000));
+    // Said four seconds on, and delivered in the same moment.
+    burst.socket.emit(at("anything else", 5000));
+    expect(burst.session.transcript()[0]!.text).toBe("It's in the chat anything else");
+    void burst.session.close();
+  });
+
+  test("a pick-up line that the next drop cut off gives way to the next one", () => {
+    const t = setup();
+    t.socket.emit(caller("What is seven plus five?"));
+    t.socket.emit(voice("Twelve."));
+    const pickUp = (said: string[]) => {
+      const next = new FakeSocket();
+      t.session.reconnect(next, LIVE_RESUMED);
+      next.open();
+      next.emit({ type: "session.started", session: { id: "s" } });
+      t.clock.now += 3000;
+      for (const delta of said) next.emit(voice(delta));
+      return next;
+    };
+    pickUp(["I'm back", "—"]);
+    pickUp(["Sorry, ", "the line"]);
+    pickUp(["Sorry, the line dropped. ", "Where were we?"]);
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "What is seven plus five?" },
+      { who: "assistant", text: "Twelve. Sorry, the line dropped. Where were we?" },
+    ]);
+    // One that was said whole stays, whatever comes after the next drop.
+    pickUp(["I'm back."]);
+    expect(t.session.transcript()[1]!.text).toBe("Twelve. Sorry, the line dropped. Where were we? I'm back.");
     void t.session.close();
   });
 
@@ -1257,6 +1356,35 @@ describe("call notes", () => {
     expect(gaveUp).toBe(false);
     expect(posted).toEqual(["notes"]);
   });
+
+  test("a post that fails is tried again, and given up on if it keeps failing", async () => {
+    let clock = 0;
+    const timed = { now: () => clock, sleep: async (ms: number) => void (clock += ms) };
+    let tries = 0;
+    const ok = await postWhenIdle({
+      busy: async () => false,
+      post: async () => {
+        if (++tries < 3) throw new Error("Couldn't reach OpenTeam.");
+      },
+      quietMs: 1000,
+      ...timed,
+    });
+    expect(ok).toBe(true);
+    expect(tries).toBe(3);
+    tries = 0;
+    const refused = postWhenIdle({
+      busy: async () => false,
+      post: async () => {
+        tries++;
+        throw new Error("No.");
+      },
+      quietMs: 1000,
+      ...timed,
+    });
+    expect(refused).rejects.toThrow("No.");
+    await refused.catch(() => {});
+    expect(tries).toBe(3);
+  });
 });
 
 describe("landed since the last call", () => {
@@ -1594,6 +1722,99 @@ describe("putting a call through", () => {
     expect(t.delegated).toEqual([]);
     expect(t.socket.sent.at(-1)).toMatchObject({ type: "session.thinking.append", delegation_id: "d1" });
     expect(t.socket.sent.at(-1).content).toContain("putting them through to Atlas");
+    void t.session.close();
+  });
+
+  test("a voice that says it's putting the caller through, and hands nothing off, still moves the call", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas", "Ledger"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Please put me through to Atlas."));
+    t.socket.emit(voice("Putting you through to Atlas now."));
+    await t.tick(1000);
+    expect(asked).toEqual([]);
+    await t.tick(1000);
+    expect(asked).toEqual(["Atlas"]);
+    // Once: a handoff that turns up late, and the line standing longer, move nothing more.
+    t.socket.emit(delegation("d1"));
+    await t.tick(4000);
+    expect(asked).toEqual(["Atlas"]);
+    expect(t.delegated).toEqual([]);
+    void t.session.close();
+  });
+
+  test("the voice's own line moves the call only to the bot the caller asked for", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas", "Ledger"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    // Work passed along, with the voice saying so in a transfer's words.
+    t.socket.emit(caller("Tell Atlas the meeting moved."));
+    t.socket.emit(voice("Passing you over to Atlas with that."));
+    await t.tick(2000);
+    // Another bot than the one asked for.
+    t.socket.emit(caller("Put me through to Ledger."));
+    t.socket.emit(voice("Putting you through to Atlas."));
+    await t.tick(2000);
+    // Asked, and answered with something else.
+    t.socket.emit(caller("Can I talk to Atlas?"));
+    t.socket.emit(voice("Atlas handles your growth numbers. Want me to put you through?"));
+    await t.tick(2000);
+    expect(asked).toEqual([]);
+    void t.session.close();
+  });
+
+  test("only a line that says the call is moving now counts as putting the caller through", () => {
+    const bots = ["Atlas", "Atlas Two", "Ledger"];
+    expect(putThroughTo("Putting you through to Atlas now.", bots)).toBe("Atlas");
+    expect(putThroughTo("Sure. I’ll connect you with Ledger, one moment.", bots)).toBe("Ledger");
+    expect(putThroughTo("Let me transfer you over to Atlas Two.", bots)).toBe("Atlas Two");
+    // An offer, a refusal, a plan, a question, or an account of what happened.
+    expect(putThroughTo("Want me to pass anything on before I put you through to Atlas?", bots)).toBeNull();
+    expect(putThroughTo("I can't connect you with Atlas right now.", bots)).toBeNull();
+    expect(putThroughTo("I'll put you through to Atlas once the list is in the chat.", bots)).toBeNull();
+    expect(putThroughTo("Ledger put you through to me because you asked about growth.", bots)).toBeNull();
+    expect(putThroughTo("Should I be putting you through to Atlas?", bots)).toBeNull();
+    // Someone who isn't one of the caller's bots.
+    expect(putThroughTo("Putting you through to the billing team now.", bots)).toBeNull();
+  });
+
+  test("a caller's last word landing after the voice began its line still moves the call", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    // As gpt-live sends it: both sides in pieces, each other's in between.
+    t.socket.emit(voice("Hi, what can I help with?"));
+    await t.tick(3000);
+    t.socket.emit(caller("Please put me through to"));
+    await t.tick(300);
+    t.socket.emit(voice("Putting you"));
+    await t.tick(100);
+    t.socket.emit(caller(" Atlas"));
+    await t.tick(100);
+    t.socket.emit(voice(" through to Atlas."));
+    await t.tick(2000);
+    expect(asked).toEqual(["Atlas"]);
+    void t.session.close();
+  });
+
+  test("the caller talking over the voice's line doesn't stop the call moving", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Please put me through to Atlas."));
+    t.socket.emit(voice("Putting you through to Atlas now."));
+    await t.tick(400);
+    t.socket.emit(caller("Thanks."));
+    await t.tick(2000);
+    expect(asked).toEqual(["Atlas"]);
+    void t.session.close();
+  });
+
+  test("a handoff's transfer isn't made a second time by the line the voice then says", async () => {
+    const asked: string[] = [];
+    const t = setup({ bots: ["Atlas"], host: { transfer: async (bot) => (asked.push(bot), bot) } });
+    t.socket.emit(caller("Put me through to Atlas."));
+    t.socket.emit(delegation("d1"));
+    await Bun.sleep(5);
+    t.socket.emit(voice("Putting you through to Atlas."));
+    await t.tick(4000);
+    expect(asked).toEqual(["Atlas"]);
     void t.session.close();
   });
 

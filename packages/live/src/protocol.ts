@@ -18,7 +18,8 @@ export const isLiveProvider = (value: unknown): value is LiveProvider =>
 
 export type LiveEvent =
   | { type: "started"; sessionId?: string }
-  | { type: "transcript"; who: "caller" | "assistant"; delta: string }
+  /** `startMs`/`endMs`: when in the call's sound the words were said, where the voice gives it. */
+  | { type: "transcript"; who: "caller" | "assistant"; delta: string; startMs?: number; endMs?: number }
   /** Assistant audio on a primary WebSocket (base64 PCM16 24 kHz). WebRTC plays it on the media track. */
   | { type: "audio"; base64: string }
   /** The voice handed work off; `request` is its own wording of the job, when the API gives one. */
@@ -96,6 +97,12 @@ export function chunkText(text: string, max: number): string[] {
 // 500 tokens per append; ~4 bytes a token in English, with a margin.
 const OPENAI_APPEND_BYTES = 1800;
 
+/** When a transcript delta's words were said, in the session's own time (absent where the voice doesn't say). */
+const said = (m: { start_ms?: unknown; end_ms?: unknown }) =>
+  typeof m.start_ms === "number" && typeof m.end_ms === "number" && m.end_ms > 0
+    ? { startMs: m.start_ms, endMs: m.end_ms }
+    : {};
+
 export const openaiLiveProtocol: LiveProtocol = {
   provider: "openai",
   channel: LIVE_EVENT_CHANNELS.openai,
@@ -106,9 +113,9 @@ export const openaiLiveProtocol: LiveProtocol = {
       case "session.started":
         return [{ type: "started", sessionId: m.session?.id }];
       case "session.input_transcript.delta":
-        return m.delta ? [{ type: "transcript", who: "caller", delta: m.delta }] : [];
+        return m.delta ? [{ type: "transcript", who: "caller", delta: m.delta, ...said(m) }] : [];
       case "session.output_transcript.delta":
-        return m.delta ? [{ type: "transcript", who: "assistant", delta: m.delta }] : [];
+        return m.delta ? [{ type: "transcript", who: "assistant", delta: m.delta, ...said(m) }] : [];
       case "session.output_audio.delta":
         return m.delta ? [{ type: "audio", base64: m.delta }] : [];
       case "session.delegation.created":

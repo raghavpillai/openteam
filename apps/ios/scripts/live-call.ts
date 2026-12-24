@@ -1,21 +1,26 @@
 /**
- * The iOS app's Live call engine: the same call controller the desktop runs (@openteam/live/call), in a hidden
- * WKWebView for its WebRTC, echo-cancelled microphone and audio. Native code draws the call and owns everything
- * private: the owner token never enters WebKit, so every server request goes through native ("request" messages,
- * answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
+ * The iOS app's Live call engine: the same call controller the desktop runs (@openteam/live/call), in JavaScriptCore
+ * inside the app. Native code draws the call, carries its connection and sound (see live-call-media.ts), and owns
+ * everything private: the owner token never reaches the engine, so every server request goes through native
+ * ("request" messages, answered with `openteamLive.respond`), restricted there to the few endpoints a call uses.
  *
- * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.preferences(p)`, `.respond(…)`.
- * Engine → native (`webkit.messageHandlers.live`): `ready`, `state`, `levels`, `request`, `store`, `speed`, `log`.
+ * Native → engine: `openteamLive.start(bot)`, `.end()`, `.dismiss()`, `.mute(on)`, `.hold(on)`, `.preferences(p)`,
+ * `.respond(…)`, `.media(event)`.
+ * Engine → native (`__openteamPost`, as JSON): `ready`, `state`, `levels`, `request`, `media`, `store`, `speed`, `log`.
  */
+import "./live-call-runtime";
 import type { LiveProvider } from "../../../packages/live/src/protocol";
 import { LIVE_LANGUAGES, LIVE_SPEEDS, liveVoices } from "../../../packages/live/src/config";
 import { createLiveCalls, type LiveCallBot, type LiveCallMessage } from "../../../packages/live/src/call";
+import { createNativeMedia } from "./live-call-media";
+
+declare const __openteamPost: (json: string) => void;
 
 type Preferences = { voice: Partial<Record<LiveProvider, string>>; speed: number; language: string | null };
 type Reply = { ok: boolean; status: number; body: string };
 
-const post = (message: Record<string, unknown>) =>
-  (window as any).webkit?.messageHandlers?.live?.postMessage(message);
+const post = (message: Record<string, unknown>) => __openteamPost(JSON.stringify(message));
+const media = createNativeMedia(post);
 
 const pending = new Map<number, { resolve: (reply: Reply) => void; reject: (error: Error) => void }>();
 let nextRequest = 0;
@@ -32,10 +37,22 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown, 
     post({ type: "request", id, method, path, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
   });
   let parsed: any = {};
+  let read = true;
   try {
     parsed = reply.body ? JSON.parse(reply.body) : {};
-  } catch {}
-  if (!reply.ok) throw new Error(parsed?.error?.message ?? `Request failed (${reply.status})`);
+  } catch {
+    read = false;
+  }
+  if (!reply.ok)
+    // With its status: the call asks again when the server couldn't be reached, not when it said no.
+    throw Object.assign(
+      new Error(
+        parsed?.error?.message ?? (reply.status ? `Request failed (${reply.status})` : "Couldn't reach OpenTeam.")
+      ),
+      { status: reply.status }
+    );
+  // Something else answered in the server's place (a proxy's error page, a sign-in wall): not a reply to work from.
+  if (!read) throw new Error("Couldn't read the server's reply.");
   return parsed as T;
 }
 
@@ -88,31 +105,16 @@ const calls = createLiveCalls(
       );
       return context.messages.find((m) => m.id === context.targetMessageId) ?? null;
     },
-    bots: () => request<LiveCallBot[]>("GET", "/api/v0/bots"),
+    bots: (signal) => request<LiveCallBot[]>("GET", "/api/v0/bots", undefined, signal),
   },
   {
-    openMicrophone: (signal) => {
-      if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
-      return navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-    },
-    microphoneError: (error) =>
-      error instanceof Error && (error.name === "NotAllowedError" || error.name === "SecurityError")
-        ? "Allow microphone access for OpenTeam in Settings to make calls."
-        : "Couldn't start the microphone.",
+    ...media.platform,
     storage: {
       getItem: (key) => stored.get(key) ?? null,
       setItem: (key, value) => {
         stored.set(key, value);
         post({ type: "store", key, value });
       },
-    },
-    createPlayer: () => {
-      const player = document.createElement("audio");
-      player.setAttribute("playsinline", "");
-      document.body.appendChild(player);
-      return player;
     },
     log: (message, detail) => post({ type: "log", message: `${message} ${detail ? String(detail) : ""}`.trim() }),
   },
@@ -132,19 +134,28 @@ const calls = createLiveCalls(
 const LEVELS_MS = 60;
 let meter: ReturnType<typeof setInterval> | undefined;
 
+// Native hears of the state once per turn, as the turn left it. A call put through to another Bot (or begun while
+// another is up) ends and begins in one step: native, and the phone with it, sees one call carry on with someone
+// else, not a call that ended and another that started.
+let told = true;
 calls.subscribe(() => {
-  const state = calls.state();
-  post({ type: "state", state });
-  const live = state.status === "live";
-  if (live && !meter) meter = setInterval(() => post({ type: "levels", ...calls.levels() }), LEVELS_MS);
-  if (!live && meter) {
-    clearInterval(meter);
-    meter = undefined;
-    post({ type: "levels", voice: 0, mic: 0 });
-  }
+  if (!told) return;
+  told = false;
+  void Promise.resolve().then(() => {
+    told = true;
+    const state = calls.state();
+    post({ type: "state", state });
+    const live = state.status === "live";
+    if (live && !meter) meter = setInterval(() => post({ type: "levels", ...calls.levels() }), LEVELS_MS);
+    if (!live && meter) {
+      clearInterval(meter);
+      meter = undefined;
+      post({ type: "levels", voice: 0, mic: 0 });
+    }
+  });
 });
 
-(window as any).openteamLive = {
+(globalThis as any).openteamLive = {
   /** `values`: what native persisted for the engine (see storage). */
   start: (bot: LiveCallBot, values: Record<string, string> = {}) => {
     for (const [key, value] of Object.entries(values)) stored.set(key, value);
@@ -153,6 +164,8 @@ calls.subscribe(() => {
   end: () => calls.end(),
   dismiss: () => calls.dismiss(),
   mute: (muted: boolean) => calls.setMuted(muted),
+  /** The phone put the call on hold, or took it off. */
+  hold: (held: boolean) => calls.setHeld(held),
   preferences: (next: Preferences) => {
     const before = preferences;
     preferences = next;
@@ -160,9 +173,12 @@ calls.subscribe(() => {
     if (JSON.stringify(next.voice) !== JSON.stringify(before.voice)) calls.voiceChanged();
   },
   respond: (id: number, reply: Reply) => {
-    pending.get(id)?.resolve(reply);
+    // A reply that isn't one counts as a request that failed.
+    const whole = reply && typeof reply === "object" && typeof reply.body === "string";
+    pending.get(id)?.resolve(whole ? reply : { ok: false, status: 0, body: "" });
     pending.delete(id);
   },
+  media: (event: Record<string, unknown>) => media.receive(event),
 };
 
 // What native's settings offer, from the same lists the desktop uses.

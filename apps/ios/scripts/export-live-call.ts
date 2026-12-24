@@ -1,24 +1,24 @@
 import { resolve } from "node:path";
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 
-// The Live call engine: the desktop's call controller (packages/live), bundled for the app's hidden WKWebView.
+// The Live call engine: the desktop's call controller (packages/live), bundled as one script for the app to run in
+// JavaScriptCore. It reaches nothing by itself: server requests, the connection and the sound all go through native.
 const root = resolve(import.meta.dir, "../../..");
 const result = await Bun.build({
   entrypoints: [resolve(import.meta.dir, "live-call.ts")],
   target: "browser",
-  format: "esm",
+  format: "iife",
   minify: true,
 });
 if (!result.success) throw new Error(String(result.logs));
-const source = (await result.outputs[0]!.text()).replace(/<\/script/gi, "<\\/script");
-// The document loads with an https base URL (a secure context, which WebRTC and the microphone need); it reaches the
-// network only through WebRTC media to the voice. Server requests go through native.
-const html = `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob: mediastream:; connect-src 'none'; form-action 'none'; base-uri 'none'"></head><body><script type="module">${source}</script></body></html>`;
-const output = resolve(root, "apps/ios/Sources/App/Resources/LiveCall.html");
+const source = await result.outputs[0]!.text();
+const output = resolve(root, "apps/ios/Sources/App/Resources/LiveCall.js");
 if (process.argv.includes("--check")) {
-  if ((await Bun.file(output).text().catch(() => "")) !== html) throw new Error("LiveCall.html is stale: run bun scripts/export-live-call.ts");
-  console.log("LiveCall.html is current.");
+  if ((await Bun.file(output).text().catch(() => "")) !== source) throw new Error("LiveCall.js is stale: run bun scripts/export-live-call.ts");
+  console.log("LiveCall.js is current.");
 } else {
-  await writeFile(output, html);
-  console.log(`Generated the Live call engine (${Buffer.byteLength(html)} bytes).`);
+  await writeFile(output, source);
+  // The engine used to ship as a page for a hidden web view.
+  await rm(resolve(root, "apps/ios/Sources/App/Resources/LiveCall.html"), { force: true });
+  console.log(`Generated the Live call engine (${Buffer.byteLength(source)} bytes).`);
 }

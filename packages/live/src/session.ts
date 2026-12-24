@@ -81,7 +81,17 @@ export type LiveSessionOptions = {
   now?: () => number;
 };
 
-type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
+type Line = {
+  who: "caller" | "assistant";
+  text: string;
+  at: number;
+  lastAt: number;
+  checked?: boolean;
+  /** Where in the line a session that picked the call up began talking. */
+  pickup?: number;
+  /** When its latest words ended in the session's own time, where the voice says. */
+  endMs?: number;
+};
 
 export const DEFAULT_HOLD_MS = 2000;
 /** After this long since the latest addition, a held handoff goes as soon as the caller pauses, even mid-conversation. */
@@ -225,6 +235,32 @@ export const isRecallQuestion = (text: string) => {
 const TRANSFER =
   /\b((put|patch|transfer|connect|switch|hand|pass) (me|us|this call|the call)( (back|over|across))? (through )?(to|with|over to)|(let me|can i|could i|i want to|i'd like to|i need to) (talk|speak) (to|with)|(get|bring) [\w' ]{0,12}on the (line|call))\b/i;
 
+/**
+ * The voice telling the caller the call is moving, as it happens: "Putting you through to Atlas now.", "I'll connect
+ * you with Atlas." What follows "to" is who.
+ */
+const PUTTING_THROUGH =
+  /\b(?:(?:putting|patching|transferring|connecting|switching|handing|passing)|(?:i['’]ll|i will|let me|i['’]m going to|i am going to)(?: just| now| go ahead and)? (?:put|patch|transfer|connect|switch|hand|pass)) you(?: (?:back|over|across|through|on))* (?:to|with) (.+)/i;
+/** A sentence that talks about moving the call without doing it: an offer, a refusal, a plan, a question. */
+const NOT_MOVING =
+  /\?\s*$|\b(can['’]?t|cannot|couldn['’]?t|won['’]?t|wouldn['’]?t|isn['’]?t|aren['’]?t|don['’]?t|not|unable|before|after|once|if|unless|when|whether|should|shall|want|would)\b/i;
+
+/** The bot (one of `bots`) a line of the voice's says the call is moving to right now, or null. */
+export function putThroughTo(text: string, bots: readonly string[]): string | null {
+  const plain = (value: string) => value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  for (const sentence of tidy(text).split(/(?<=[.!?…])\s+/)) {
+    const told = PUTTING_THROUGH.exec(sentence);
+    if (!told || NOT_MOVING.test(sentence)) continue;
+    const who = ` ${plain(told[1]!)} `;
+    // The longest name that fits, so "Atlas Two" isn't taken for "Atlas".
+    const named = bots.filter((b) => plain(b) && who.startsWith(` ${plain(b)} `)).sort((a, b) => b.length - a.length)[0];
+    if (named) return named;
+  }
+  return null;
+}
+/** How long the voice's "putting you through" may stand with no handoff behind it before the call moves anyway. */
+const PUT_THROUGH_MS = 1500;
+
 /** The bot a turn asks to be put through to (one of `bots`, named in the turn), or null. */
 export function transferTarget(text: string, bots: readonly string[]): string | null {
   const said = tidy(text);
@@ -258,6 +294,10 @@ export class LiveSession {
   private lines: Line[] = [];
   private lastCallerAt = 0;
   private lastAssistantAt = 0;
+  /** The call is being put through to another bot. */
+  private moving = false;
+  /** The voice's words as of this moment have been weighed as a "putting you through". */
+  private weighedAt = -1;
   /** When the voice was last audible (its words are transcribed a little ahead of the sound). */
   private lastHeardVoiceAt = 0;
   /** When the caller's mic last picked up speech (ahead of the transcript). */
@@ -317,6 +357,8 @@ export class LiveSession {
     this.socket = socket;
     this.started = false;
     this.closed = false;
+    // Its time starts over: what was said before is placed by when it arrived.
+    for (const line of this.lines) line.endMs = undefined;
     // A new session doesn't know the old one's delegations or open tool calls; a reattached one still does.
     if (options.fresh !== false) {
       for (const id of [...this.awaiting, ...this.held.map((h) => h.id)]) this.stale.add(id);
@@ -474,7 +516,10 @@ export class LiveSession {
         prior.lastAt = line.lastAt;
       } else merged.push({ who: line.who, text, lastAt: line.lastAt });
     }
-    return merged.map(({ who, text }) => ({ who, text: tidy(text) })).filter((l) => l.text);
+    // The end of a sentence that arrived too late to join it ("." then "Goodbye.") doesn't open a line with its full stop.
+    return merged
+      .map(({ who, text }) => ({ who, text: tidy(text).replace(/^[.,;:!?]+\s*/, "") }))
+      .filter((l) => l.text);
   }
 
   /** Whether the assistant is audible (the host's measurement, else modeled from WebSocket audio). */
@@ -522,7 +567,11 @@ export class LiveSession {
         this.onStarted();
         return;
       case "transcript":
-        this.heard(event.who, event.delta);
+        this.heard(
+          event.who,
+          event.delta,
+          event.startMs !== undefined && event.endMs !== undefined ? { startMs: event.startMs, endMs: event.endMs } : undefined
+        );
         return;
       case "audio": {
         const ms = (Math.floor((event.base64.length * 3) / 4) / 2 / 24_000) * 1000;
@@ -545,6 +594,8 @@ export class LiveSession {
         // "Put me through to Atlas": the call moves to that bot; nothing for this one's agent.
         const target = this.host.transfer && this.options.bots?.length ? transferTarget(said, this.options.bots) : null;
         if (target) {
+          // Already on its way there (the voice said so before handing it off): the call moves once.
+          if (this.moving) return;
           void this.releaseHeld(start);
           void this.transfer(event.id, target);
           return;
@@ -584,7 +635,7 @@ export class LiveSession {
     }
   }
 
-  private heard(who: Line["who"], delta: string) {
+  private heard(who: Line["who"], delta: string, said?: { startMs: number; endMs: number }) {
     // A space that only ends an utterance (Gemini) joins that side's line; after the other side spoke it's no line of
     // its own, or it would pass for the caller's latest turn.
     if (!delta.trim() && this.lines.at(-1)?.who !== who) return;
@@ -594,17 +645,45 @@ export class LiveSession {
     const last = this.lines.at(-1);
     const newVoice = who === "assistant" && this.newVoice;
     if (who === "assistant") this.newVoice = false;
-    if (last?.who === who) {
+    // A session's first words after a drop that the next drop cut off ("Sorry, the line") give way to the next
+    // session's: a line that drops three times in a row reads as one pick-up, not three starts of one.
+    if (newVoice && last?.who === who && last.pickup !== undefined && !/[.!?…]["”')\]]*\s*$/.test(last.text)) {
+      last.text = last.text.slice(0, last.pickup);
+      if (this.quoted.line === this.lines.length - 1) this.quoted.chars = Math.min(this.quoted.chars, last.text.length);
+    }
+    // The other side can answer before the last words of a turn are written down ("…say the word" / "Banana." /
+    // "banana."), which leaves those words as the newest line. What the same side says after a long pause is a new
+    // turn, not more of the one the other side already answered.
+    const before = this.lines.at(-3);
+    const tail =
+      last?.who === who &&
+      before?.who === who &&
+      last.at - before.lastAt < LINE_GAP_MS &&
+      now - last.lastAt > LINE_GAP_MS;
+    if (last?.who === who && !tail) {
       // A new sentence from the same side can start with no space ("…brisk." then "It's in the chat"), as can a new
       // voice taking over mid-sentence ("…in the chat" then "My voice is a little different now").
+      // How long this side said nothing before these words: by the session's own time where the voice gives it, since
+      // a line that held the words up doesn't make a pause ("T", two seconds late, "welve."); else by their arrival.
+      const pause = said && last.endMs !== undefined ? said.startMs - last.endMs : now - last.lastAt;
       const gap =
         !/\s$/.test(last.text) &&
         /^[\p{L}\p{N}]/u.test(delta) &&
-        (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || now - last.lastAt > NEW_SENTENCE_MS);
+        (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || pause > NEW_SENTENCE_MS);
+      if (newVoice) last.pickup = last.text.length;
       last.text += gap ? ` ${delta}` : delta;
       last.lastAt = now;
+      last.endMs = said?.endMs;
       last.checked = false;
-    } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now });
+    } else
+      this.lines.push({
+        who,
+        text: delta.trimStart(),
+        at: now,
+        lastAt: now,
+        ...(newVoice ? { pickup: 0 } : {}),
+        ...(said ? { endMs: said.endMs } : {}),
+      });
     this.host.heard?.(this.transcript());
   }
 
@@ -635,6 +714,31 @@ export class LiveSession {
         (isStatusCheck(next.said) || isFarewell(next.said) || isPaceAsk(next.said));
       if (movedOn) void this.releaseHeld(next.start);
       else if (quiet || overdue) void this.releaseHeld();
+    }
+    // The voice told the caller it's putting them through and handed nothing off (it does, now and then, and the
+    // caller would wait on a line that never moves). They asked for that bot and were told: the call moves.
+    // Weighed once per thing the voice says, when it has stood for a moment.
+    if (
+      this.host.transfer &&
+      this.options.bots?.length &&
+      !this.moving &&
+      this.weighedAt !== this.lastAssistantAt &&
+      now - this.lastAssistantAt >= PUT_THROUGH_MS
+    ) {
+      this.weighedAt = this.lastAssistantAt;
+      // As sentences, not raw fragments: the caller's last word often lands after the voice has begun its line, which
+      // leaves both in pieces.
+      const lines = this.transcript();
+      let at = lines.length - 1;
+      while (at >= 0 && lines[at]!.who !== "assistant") at--;
+      const target = at >= 0 ? putThroughTo(lines[at]!.text, this.options.bots) : null;
+      // What the caller asked just before it (a "thanks" said over the voice's line changes nothing).
+      let line = at - 1;
+      while (line >= 0 && lines[line]!.who !== "caller") line--;
+      if (target && line >= 0 && transferTarget(lines[line]!.text, this.options.bots) === target) {
+        this.moving = true;
+        this.host.transfer(target).catch(() => (this.moving = false));
+      }
     }
     // A caller line that has settled: did they ask for another pace?
     for (const line of this.lines) {
@@ -739,10 +843,12 @@ export class LiveSession {
       return;
     }
     try {
+      this.moving = true;
       const name = await this.host.transfer(bot);
       const note = `Say in one short line that you're putting them through to ${name}. Nothing else.`;
       reply({ transferred_to: name, note }, note);
     } catch (error) {
+      this.moving = false;
       const message = (error as Error).message;
       reply({ error: message }, `That transfer didn't go through: ${message} Tell the caller.`);
     }

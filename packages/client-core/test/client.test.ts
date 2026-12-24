@@ -36,6 +36,44 @@ describe("mobile-safe OpenTeam client", () => {
     expect(calls[2]?.url).toBe("http://openteam.test/api/v0/channels/channel%2F1/message-deliveries/durable-nonce-0001");
   });
 
+  test("a message request and a delivery lookup the caller gives up are cut off at the server too", async () => {
+    // A real server that takes each request and never answers it.
+    const closed: string[] = [];
+    let open = 0;
+    const server = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch: (request) => {
+        open += 1;
+        return new Promise<Response>(() => {
+          request.signal.addEventListener("abort", () => closed.push(`${request.method} ${new URL(request.url).pathname}`));
+        });
+      },
+    });
+    try {
+      const client = createOpenTeamClient({ baseUrl: `http://127.0.0.1:${server.port}` });
+      const requests: Array<[string, (signal: AbortSignal) => Promise<unknown>]> = [
+        ["POST /api/v0/channels/channel/messages", (signal) => client.sendChannelMessage("channel", "hello", [], undefined, { clientId: "durable-nonce-0001", signal })],
+        ["POST /api/v0/conversations/conversation/messages", (signal) => client.sendDirectMessage("conversation", "hello", [], undefined, { clientId: "durable-nonce-0002", signal })],
+        ["GET /api/v0/channels/channel/message-deliveries/durable-nonce-0001", (signal) => client.messageDeliveryStatus("channel", "durable-nonce-0001", signal)],
+      ];
+      for (const [name, start] of requests) {
+        const limit = new AbortController();
+        const taken = open;
+        const outcome = start(limit.signal).then(() => "answered", (cause: Error) => cause.name);
+        for (let waited = 0; open === taken && waited < 30_000; waited += 5) await Bun.sleep(5);
+        limit.abort();
+        // The abort itself, not a report that the server is unreachable.
+        expect(await outcome).toBe("AbortError");
+        for (let waited = 0; !closed.includes(name) && waited < 30_000; waited += 5) await Bun.sleep(5);
+        expect(closed).toContain(name);
+      }
+    } finally {
+      // Not awaited: stopping waits on the replies that never come.
+      void server.stop(true);
+    }
+  }, 120_000);
+
   test("a voice note travels with its message to the server that transcribes it", async () => {
     const { calls, fetch } = recordingFetch();
     const client = createOpenTeamClient({ baseUrl: "http://openteam.test", fetch, createId: () => "voice-request-1" });

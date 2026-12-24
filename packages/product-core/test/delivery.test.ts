@@ -6,8 +6,14 @@ import {
   DURABLE_SEND_SCHEMA_VERSION,
   type DurableSendJournal,
   type DurableSendRecord,
+  DURABLE_SEND_RESEND_DELAYS_MS,
+  DURABLE_SEND_RESEND_WINDOW_MS,
+  DURABLE_SEND_UNSENT_CODE,
+  DURABLE_SEND_UPLOAD_IDLE_TIMEOUT_MS,
+  durableSendAwaitsConnection,
   durableSendIsInFlight,
   durableSendPromptDigest,
+  durableSendResendsAtMs,
   durableSendMessage,
   durableSendVisualState,
   isVoiceNoteTranscriptOf,
@@ -30,6 +36,15 @@ const waitFor = async (predicate: () => boolean) => {
   }
   throw new Error("condition did not settle");
 };
+/** For waits on real timers: allows for a busy machine. */
+const eventually = async (predicate: () => boolean, ms = 30_000) => {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("condition did not settle");
+    await Bun.sleep(5);
+  }
+};
+const never = <T,>() => new Promise<T>(() => undefined);
 const memoryStorage = () => {
   let value: unknown = null;
   const writes: DurableSendJournal[] = [];
@@ -131,6 +146,142 @@ describe("durable send controller", () => {
     expect(posts).toBe(1);
     controller.dispose();
   });
+
+  test("a success reply that is not OpenTeam's leaves the outcome unknown: the server is asked, then the send repeats", async () => {
+    // A hotspot sign-in page or a proxy's own page answers 200 with something that is not ours.
+    const page = () => Object.assign(new Error("OpenTeam returned an invalid response"), { code: "invalid_response" });
+    expect(classifyDurableSendError(page())).toBe("ambiguous");
+    // A server that holds a whole file and cannot store it has said something definite.
+    expect(classifyDurableSendError({ code: "upload_store_failed", status: 500 })).toBe("fatal");
+    expect(classifyDurableSendError({ code: "internal_error", status: 500 })).toBe("ambiguous");
+    // The message did arrive; only the reply was replaced.
+    let posts = 0;
+    const taken = createDurableSendController("page-taken", memoryStorage().storage, {
+      createNonce: () => "nonce-page-taken", retryTimeoutMs: 60_000,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: async () => ({ status: "accepted", message: accepted("message-page-taken"), acceptedAtMs: 1 }),
+      dispatch: async () => { posts += 1; throw page(); },
+    });
+    await taken.enqueue(input);
+    await waitFor(() => taken.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(posts).toBe(1);
+    taken.dispose();
+    // The message never arrived: it stays queued, not failed, and goes out on the next try.
+    posts = 0;
+    const lost = createDurableSendController("page-lost", memoryStorage().storage, {
+      createNonce: () => "nonce-page-lost", retryTimeoutMs: 60_000,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      dispatch: async () => {
+        posts += 1;
+        if (posts === 1) throw page();
+        return { message: accepted("message-page-lost") };
+      },
+    });
+    await lost.enqueue(input);
+    await waitFor(() => lost.getSnapshot()[0]?.phase === "queued");
+    expect(lost.getSnapshot()[0]?.failure).toBeNull();
+    void lost.flush();
+    await waitFor(() => lost.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(posts).toBe(2);
+    lost.dispose();
+  });
+
+  test("a message request that never answers is given up: it is aborted, the server is asked, and the send repeats", async () => {
+    const signals: AbortSignal[] = [];
+    const nonces: string[] = [];
+    let lookups = 0;
+    const controller = createDurableSendController("request-unanswered", memoryStorage().storage, {
+      createNonce: () => "nonce-unanswered", requestTimeoutMs: 60, retryTimeoutMs: 60_000,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: async () => { lookups += 1; return { status: "not_found" }; },
+      dispatch: (record, signal) => {
+        signals.push(signal);
+        nonces.push(record.nonce);
+        return signals.length === 1 ? never() : Promise.resolve({ message: accepted("message-unanswered") });
+      },
+    });
+    await controller.enqueue(input);
+    await eventually(() => controller.getSnapshot()[0]?.phase === "queued");
+    expect(signals[0]?.aborted).toBe(true);
+    expect(lookups).toBe(1);
+    // Still on its way as far as the person can tell, and not a failure.
+    expect(controller.getSnapshot()[0]?.failure).toBeNull();
+    void controller.flush();
+    await eventually(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    // The same nonce, so a first request the server did take is not a second message.
+    expect(nonces).toEqual(["nonce-unanswered", "nonce-unanswered"]);
+    expect(signals[1]?.aborted).toBe(false);
+    controller.dispose();
+  }, 35_000);
+
+  test("a message request that was taken but never answered is not sent twice", async () => {
+    let posts = 0;
+    const controller = createDurableSendController("request-taken-unanswered", memoryStorage().storage, {
+      createNonce: () => "nonce-taken-unanswered", requestTimeoutMs: 60, retryTimeoutMs: 60_000,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: async () => ({ status: "accepted", message: accepted("message-taken-unanswered"), acceptedAtMs: 1 }),
+      dispatch: () => { posts += 1; return never(); },
+    });
+    await controller.enqueue(input);
+    await eventually(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(posts).toBe(1);
+    controller.dispose();
+  }, 35_000);
+
+  test("one unanswered message request does not hold the sends queued in other conversations", async () => {
+    let down = false, nonce = 0;
+    const delivered: string[] = [];
+    const controller = createDurableSendController("request-unanswered-others", memoryStorage().storage, {
+      createNonce: () => `nonce-others-${nonce += 1}`, requestTimeoutMs: 150, retryTimeoutMs: 60_000,
+      isTransportDown: () => down,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      dispatch: (record) => {
+        if (record.target.channelId === "chat") return never();
+        delivered.push(record.target.channelId);
+        return Promise.resolve({ message: accepted(`message-${record.nonce}`) });
+      },
+    });
+    const stuck = await controller.enqueue(input);
+    await eventually(() => controller.getSnapshot()[0]?.phase === "dispatching");
+    // A flush now waits on the request that will never answer.
+    void controller.flush();
+    down = true;
+    const other = await controller.enqueue({ ...input, target: { channelId: "other", conversationId: "conversation-2" } });
+    expect(other.phase).toBe("queued");
+    down = false;
+    void controller.flush();
+    await eventually(() => delivered.includes("other"));
+    await eventually(() => controller.getSnapshot().find(({ nonce }) => nonce === other.nonce)?.phase === "accepted-awaiting-echo");
+    expect(controller.getSnapshot().find(({ nonce }) => nonce === stuck.nonce)?.failure).toBeNull();
+    controller.dispose();
+  }, 35_000);
+
+  test("asking the server what became of a send has a time limit, and nothing waits on it after", async () => {
+    let clock = 1_000;
+    const signals: AbortSignal[] = [];
+    const controller = createDurableSendController("lookup-unanswered", memoryStorage().storage, {
+      now: () => clock, createNonce: () => "nonce-lookup-unanswered", lookupTimeoutMs: 60, retryTimeoutMs: 10_000,
+      classifyError: classifyDurableSendError,
+      resolveAcceptance: (_record, signal) => { signals.push(signal); return never(); },
+      dispatch: async () => { throw Object.assign(new Error("Bad gateway"), { status: 502 }); },
+    });
+    await controller.enqueue(input);
+    // The request failed and the lookup after it never answers: the send is queued all the same.
+    await eventually(() => controller.getSnapshot()[0]?.phase === "queued");
+    expect(signals[0]?.aborted).toBe(true);
+    // The retry window ends with the server still silent. The outcome is unknown, and said so.
+    clock += 10_001;
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]?.phase).toBe("failed");
+    expect(controller.getSnapshot()[0]?.failure).toMatchObject({ code: "retry_exhausted", uncertain: true });
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    // Retry cannot confirm either, and says so instead of waiting for ever or sending twice.
+    await expect(controller.resendFailed("nonce-lookup-unanswered")).rejects.toThrow("Delivery is still unconfirmed");
+    await controller.flush();
+    controller.dispose();
+  }, 35_000);
 
   test("fails closed on a corrupt or cross-account journal", () => {
     expect(parseDurableSendJournal({ schemaVersion: 1, scope: "other", records: [] }, "mine")).toEqual({ schemaVersion: DURABLE_SEND_SCHEMA_VERSION, scope: "mine", records: [] });
@@ -247,44 +398,515 @@ describe("durable send controller", () => {
     controller.dispose();
   });
 
-  test("bounds an attachment upload by its size, or by the platform's own budget", async () => {
+  const stagedVideo = { stagingId: "stage-budget", fileName: "big.mov", mimeType: "video/quicktime", byteSize: 20 * 1024 * 1024, kind: "video" as const, position: 0 };
+  const videoAsset: AssetRef = { assetId: "e".repeat(64), fileName: "big.mov", mimeType: "video/quicktime", byteSize: stagedVideo.byteSize, kind: "video" };
+  const videoInput = { ...input, payload: { ...input.payload, stagedAttachments: [stagedVideo] } };
+  const videoEcho = (id: string) => accepted(id, { metadata: { type: "text", attachments: [videoAsset] } });
+
+  test("an upload has no time limit while it moves: only the wait for progress is bounded", async () => {
     const delays: number[] = [];
     const realSetTimeout = globalThis.setTimeout;
     globalThis.setTimeout = ((handler: () => void, ms?: number) => {
       delays.push(ms ?? 0);
       return realSetTimeout(handler, Math.min(ms ?? 0, 5));
     }) as typeof setTimeout;
-    const staged = { stagingId: "stage-budget", fileName: "big.mov", mimeType: "video/quicktime", byteSize: 20 * 1024 * 1024, kind: "video" as const, position: 0 };
     try {
-      const sized = createDurableSendController("account-budget", memoryStorage().storage, {
+      const idle = createDurableSendController("account-budget", memoryStorage().storage, {
         createNonce: () => "nonce-budget",
         commitStagedAttachments: () => new Promise<AssetRef[]>(() => {}),
         dispatch: async () => { throw new Error("unreachable"); },
         resolveAcceptance: async () => ({ status: "not_found" }),
         classifyError: () => "ambiguous",
       });
-      await sized.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [staged] } });
-      await waitFor(() => sized.getSnapshot()[0]?.phase === "queued");
-      expect(delays).toContain(attachmentUploadBudgetMs(staged.byteSize));
-      sized.dispose();
-
-      const seen: string[] = [];
-      const custom = createDurableSendController("account-budget-custom", memoryStorage().storage, {
-        createNonce: () => "nonce-budget-custom",
-        attachmentCommitTimeoutMs: (record) => { seen.push(record.nonce); return 1; },
-        commitStagedAttachments: () => new Promise<AssetRef[]>(() => {}),
-        dispatch: async () => { throw new Error("unreachable"); },
-        resolveAcceptance: async () => ({ status: "not_found" }),
-        classifyError: () => "ambiguous",
-      });
-      await custom.enqueue({ ...input, payload: { ...input.payload, stagedAttachments: [staged] } });
-      await waitFor(() => custom.getSnapshot()[0]?.phase === "queued");
-      expect(seen).toEqual(["nonce-budget-custom"]);
-      expect(custom.getSnapshot()[0]?.failure).toBeNull();
-      custom.dispose();
+      await idle.enqueue(videoInput);
+      await waitFor(() => idle.getSnapshot()[0]?.phase === "queued");
+      // The same wait whatever the file's size, and no size-scaled cap on the whole upload.
+      expect(delays).toContain(DURABLE_SEND_UPLOAD_IDLE_TIMEOUT_MS);
+      expect(delays).not.toContain(attachmentUploadBudgetMs(stagedVideo.byteSize));
+      idle.dispose();
     } finally {
       globalThis.setTimeout = realSetTimeout;
     }
+
+    // Three times the idle timeout, but a byte moves every few milliseconds.
+    let attempts = 0;
+    const slow = createDurableSendController("account-slow", memoryStorage().storage, {
+      createNonce: () => "nonce-slow",
+      attachmentCommitTimeoutMs: 200,
+      commitStagedAttachments: async (_record, { onProgress }) => {
+        attempts += 1;
+        for (let tick = 0; tick < 40; tick += 1) {
+          await Bun.sleep(15);
+          onProgress();
+        }
+        return [videoAsset];
+      },
+      dispatch: async () => ({ message: videoEcho("message-slow") }),
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: classifyDurableSendError,
+    });
+    await slow.enqueue(videoInput);
+    await Bun.sleep(400);
+    expect(slow.getSnapshot()[0]).toMatchObject({ phase: "prepared", failure: null });
+    expect(slow.getSnapshot()[0]?.retryStartedAtMs).toBeUndefined();
+    await eventually(() => slow.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(attempts).toBe(1);
+    slow.dispose();
+  }, 35_000);
+
+  test("an attempt is given up, retryably, only after no byte has moved; its upload carries on and is reused", async () => {
+    // The platform's upload outlives attempts: each attempt only waits on it.
+    const upload = deferred<AssetRef[]>();
+    const attempts: AbortSignal[] = [];
+    const causes: unknown[] = [];
+    let dispatches = 0;
+    const controller = createDurableSendController("account-stall", memoryStorage().storage, {
+      createNonce: () => "nonce-stall",
+      attachmentCommitTimeoutMs: (record) => (record.nonce === "nonce-stall" ? 150 : 1),
+      commitStagedAttachments: (_record, { signal, onProgress }) => {
+        attempts.push(signal);
+        // The first attempt moves for a while, then stalls.
+        if (attempts.length === 1) for (const delay of [40, 80, 120]) setTimeout(onProgress, delay);
+        return upload.promise;
+      },
+      dispatch: async () => { dispatches += 1; return { message: videoEcho("message-stall") }; },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: (cause) => { causes.push(cause); return classifyDurableSendError(cause); },
+    });
+    const startedAt = Date.now();
+    await controller.enqueue(videoInput);
+    await Bun.sleep(200);
+    // Past the 150 ms wait, but bytes moved until 120 ms: still sending.
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "prepared", failure: null });
+    await Bun.sleep(40);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    // 120 ms of progress, then the 150 ms wait.
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(265);
+    expect(causes).toHaveLength(1);
+    expect(causes[0]).toMatchObject({ code: "attachment_commit_timeout", status: 408 });
+    expect(classifyDurableSendError(causes[0])).toBe("ambiguous");
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "queued", failure: null, attemptCount: 0 });
+    // The attempt stopped waiting; nothing told the platform to cancel its upload.
+    expect(attempts[0]?.aborted).toBe(true);
+    // The next attempt waits on the same upload, which finishes.
+    void controller.flush();
+    await waitFor(() => attempts.length === 2);
+    expect(attempts[1]?.aborted).toBe(false);
+    upload.resolve([videoAsset]);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(dispatches).toBe(1);
+    expect(attempts).toHaveLength(2);
+    controller.dispose();
+  });
+
+  test("the retry window never fails a send whose upload is moving, and starts over after progress", async () => {
+    let clock = 1_000;
+    const commits: Array<{ onProgress: () => void; settle: ReturnType<typeof deferred<AssetRef[]>> }> = [];
+    const controller = createDurableSendController("account-window", memoryStorage().storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      attachmentCommitTimeoutMs: 150,
+      createNonce: () => "nonce-window",
+      commitStagedAttachments: (_record, { onProgress }) => {
+        const settle = deferred<AssetRef[]>();
+        commits.push({ onProgress, settle });
+        return settle.promise;
+      },
+      dispatch: async () => ({ message: videoEcho("message-window") }),
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: classifyDurableSendError,
+    });
+    await controller.enqueue(videoInput);
+    // The first attempt stalls from the start.
+    await Bun.sleep(100);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    expect(controller.getSnapshot()[0]?.retryStartedAtMs).toBe(1_000);
+    // The second moves for far longer than the retry window.
+    clock = 5_000;
+    void controller.flush();
+    await waitFor(() => commits.length === 2);
+    commits[1]!.onProgress();
+    const moving = setInterval(() => commits[1]!.onProgress(), 10);
+    clock = 600_000;
+    await Bun.sleep(400);
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "queued", failure: null });
+    // Then it stalls too. Having moved, it earns a fresh window rather than failing at once.
+    clearInterval(moving);
+    await Bun.sleep(100);
+    await waitFor(() => controller.getSnapshot()[0]?.retryStartedAtMs === 600_000);
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "queued", failure: null });
+    // The window ending does not fail it either: its upload may be moving between attempts.
+    clock = 611_000;
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "queued", failure: null });
+    expect(commits).toHaveLength(2);
+    // One more attempt in which nothing moves, and the send gives up for now.
+    void controller.flush();
+    await Bun.sleep(100);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "failed");
+    expect(commits).toHaveLength(3);
+    expect(controller.getSnapshot()[0]).toMatchObject({
+      phase: "failed",
+      attemptCount: 0,
+      failure: { code: DURABLE_SEND_UNSENT_CODE, uncertain: false },
+    });
+    controller.dispose();
+  });
+
+  test("only a send with files is sent again by itself; text alone is left to the person", () => {
+    const failure = { code: DURABLE_SEND_UNSENT_CODE, message: "", uncertain: false };
+    const unsent = (payload: Record<string, unknown>) =>
+      durableSendAwaitsConnection({
+        phase: "failed",
+        attemptCount: 0,
+        failure,
+        payload: { content: "words", attachments: [], ...payload },
+      } as Parameters<typeof durableSendAwaitsConnection>[0]);
+    expect(unsent({})).toBe(false);
+    expect(unsent({ stagedAttachments: [] })).toBe(false);
+    expect(unsent({ stagedAttachments: [stagedVideo] })).toBe(true);
+    expect(unsent({ attachments: [videoAsset] })).toBe(true);
+    expect(unsent({ voiceNote: { durationMs: 3_000 } })).toBe(true);
+    // Submitted at least once, or refused: never by itself.
+    expect(
+      durableSendAwaitsConnection({
+        phase: "failed",
+        attemptCount: 1,
+        failure: { ...failure, uncertain: true },
+        payload: { content: "", attachments: [videoAsset] },
+      })
+    ).toBe(false);
+    expect(
+      durableSendAwaitsConnection({
+        phase: "failed",
+        attemptCount: 0,
+        failure: { code: "asset_too_large", message: "", uncertain: false },
+        payload: { content: "", attachments: [videoAsset] },
+      })
+    ).toBe(false);
+  });
+
+  test("a send that gave up waiting for the connection goes out by itself when it returns, once", async () => {
+    let clock = 1_000;
+    let connected = false;
+    let nonces = 0;
+    const lookups: string[] = [];
+    const dispatched: string[] = [];
+    const memory = memoryStorage();
+    const controller = createDurableSendController("account-reconnect", memory.storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      attachmentCommitTimeoutMs: 20,
+      createNonce: () => `nonce-reconnect-${++nonces}`,
+      commitStagedAttachments: () => (connected ? Promise.resolve([videoAsset]) : new Promise<AssetRef[]>(() => {})),
+      dispatch: async (record) => {
+        dispatched.push(record.nonce);
+        return { message: videoEcho(`message-${record.nonce}`) };
+      },
+      resolveAcceptance: async (record) => { lookups.push(record.nonce); return { status: "not_found" }; },
+      classifyError: classifyDurableSendError,
+    });
+    const sent = await controller.enqueue(videoInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    clock += 11_000;
+    void controller.flush();
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "failed");
+    const failed = controller.getSnapshot()[0]!;
+    expect(failed).toMatchObject({ phase: "failed", nonce: sent.nonce, attemptCount: 0 });
+    expect(failed.failure).toEqual({
+      code: DURABLE_SEND_UNSENT_CODE,
+      message: "Couldn't reach the server. This will send when the connection is back.",
+      uncertain: false,
+    });
+    expect(durableSendAwaitsConnection(failed)).toBe(true);
+    // It stays in the timeline: a copy restored to the draft could be sent a second time.
+    expect(controller.getRecoverySnapshot()).toEqual([]);
+    expect(dispatched).toEqual([]);
+
+    connected = true;
+    lookups.length = 0;
+    // Several signs of the connection arrive together.
+    await Promise.all([controller.retryUnsent(), controller.retryUnsent(), controller.retryUnsent()]);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    await controller.retryUnsent();
+    await controller.flush();
+    // The same send, looked up on the server before it was submitted, and submitted once.
+    expect(dispatched).toEqual([sent.nonce]);
+    expect(lookups[0]).toBe(sent.nonce);
+    expect(controller.getSnapshot()).toHaveLength(1);
+    expect(parseDurableSendJournal(memory.writes.at(-1), "account-reconnect").records).toHaveLength(1);
+    controller.dispose();
+  });
+
+  test("reconnecting leaves an unconfirmed send alone until it is due, and looks a retried one's whole lineage up first", async () => {
+    let clock = 1_000;
+    let nonces = 0;
+    let stalled = false;
+    const events: string[] = [];
+    const controller = createDurableSendController("account-reconnect-lineage", memoryStorage().storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      attachmentCommitTimeoutMs: 20,
+      createNonce: () => `nonce-lineage-${++nonces}`,
+      commitStagedAttachments: () => (stalled ? new Promise<AssetRef[]>(() => {}) : Promise.resolve([videoAsset])),
+      dispatch: async (record) => {
+        events.push(`submit:${record.nonce}`);
+        if (record.target.channelId === "chat") throw Object.assign(new Error("Response lost"), { status: 503 });
+        return { message: videoEcho(`message-${record.nonce}`) };
+      },
+      resolveAcceptance: async (record) => { events.push(`lookup:${record.nonce}`); return { status: "not_found" }; },
+      classifyError: classifyDurableSendError,
+    });
+    // Submitted, the response lost: unconfirmed, so reconnecting alone does not submit it again
+    // before its own wait is over.
+    const first = await controller.enqueue(videoInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    clock += 11_000;
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]).toMatchObject({ phase: "failed", failure: { code: "retry_exhausted", uncertain: true } });
+    expect(durableSendAwaitsConnection(controller.getSnapshot()[0]!)).toBe(false);
+    await controller.retryUnsent();
+    expect(controller.getSnapshot()[0]?.phase).toBe("failed");
+    expect(events.filter((event) => event.startsWith("submit:"))).toEqual([`submit:${first.nonce}`]);
+
+    // Another send gives up before submitting anything; the user retries it by hand and that
+    // copy gives up too.
+    stalled = true;
+    const second = await controller.enqueue({ ...videoInput, target: { channelId: "other-chat", conversationId: null } });
+    const unsent = () => controller.getSnapshot().find((record) => record.target.channelId === "other-chat")!;
+    const giveUp = async () => {
+      await waitFor(() => unsent().phase === "queued" && unsent().retryStartedAtMs !== undefined);
+      clock += 11_000;
+      void controller.flush();
+      await waitFor(() => unsent().phase === "failed");
+      expect(durableSendAwaitsConnection(unsent())).toBe(true);
+    };
+    await giveUp();
+    const resent = await controller.resendFailed(second.nonce);
+    expect(resent?.priorNonces).toEqual([second.nonce]);
+    await giveUp();
+    // The connection returns: both nonces are looked up on the server before one submission.
+    stalled = false;
+    events.length = 0;
+    await controller.retryUnsent();
+    await waitFor(() => unsent().phase === "accepted-awaiting-echo");
+    expect(events.filter((event) => !event.endsWith(first.nonce)))
+      .toEqual([`lookup:${second.nonce}`, `lookup:${resent!.nonce}`, `submit:${resent!.nonce}`]);
+    expect(unsent().nonce).toBe(resent!.nonce);
+    controller.dispose();
+  });
+
+  test("a send with files whose delivery could not be confirmed is asked about and sent again by itself, under the same nonce", async () => {
+    let clock = 1_000, lost = 2, onServer = false;
+    const events: string[] = [];
+    const controller = createDurableSendController("account-resend-files", memoryStorage().storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      createNonce: () => "nonce-resend-files",
+      commitStagedAttachments: async () => [videoAsset],
+      dispatch: async (record) => {
+        events.push(`submit:${record.nonce}`);
+        if (lost-- > 0) throw Object.assign(new Error("Response lost"), { status: 503 });
+        return { message: videoEcho("message-resend-files") };
+      },
+      resolveAcceptance: async (record) => {
+        events.push(`lookup:${record.nonce}`);
+        return onServer ? { status: "accepted", message: videoEcho("message-resend-files"), acceptedAtMs: clock } : { status: "not_found" };
+      },
+      classifyError: classifyDurableSendError,
+    });
+    const record = () => controller.getSnapshot()[0]!;
+    let submitted = 0;
+    const giveUp = async () => {
+      // Queued by another request that failed, not merely queued to be tried.
+      submitted += 1;
+      await waitFor(() => record().phase === "queued" && events.filter((event) => event.startsWith("submit:")).length >= submitted);
+      clock += 11_000;
+      await controller.expireAcknowledgements();
+      expect(record()).toMatchObject({ phase: "failed", failure: { code: "retry_exhausted", uncertain: true } });
+      expect(record().failure?.message).toContain("by itself");
+    };
+    await controller.enqueue(videoInput);
+    await giveUp();
+    // Not tried by itself yet: the first wait. Not before it is over, whatever the connection does.
+    expect(durableSendResendsAtMs(record())).toBe(clock + DURABLE_SEND_RESEND_DELAYS_MS[0]!);
+    clock += DURABLE_SEND_RESEND_DELAYS_MS[0]! - 1;
+    await controller.retryUnsent();
+    expect(record().phase).toBe("failed");
+    // Due: the server is asked first, and the message goes out again as the same one.
+    events.length = 0;
+    submitted = 0;
+    clock += 1;
+    await controller.retryUnsent();
+    await giveUp();
+    expect(events.slice(0, 3)).toEqual(["lookup:nonce-resend-files", "lookup:nonce-resend-files", "submit:nonce-resend-files"]);
+    expect(record().priorNonces).toEqual([]);
+    // Tried once by itself: a longer wait. This time the server has it, so nothing is sent.
+    expect(durableSendResendsAtMs(record())).toBe(clock + DURABLE_SEND_RESEND_DELAYS_MS[1]!);
+    clock += DURABLE_SEND_RESEND_DELAYS_MS[1]!;
+    onServer = true;
+    events.length = 0;
+    await controller.retryUnsent();
+    await waitFor(() => record().phase === "accepted-awaiting-echo");
+    expect(events.filter((event) => event.startsWith("submit:"))).toEqual([]);
+    controller.dispose();
+  });
+
+  test("an unconfirmed send with files stays unconfirmed, holding nothing up, while the server cannot say or is still handling it", async () => {
+    let clock = 1_000, nonce = 0, answer: "unreachable" | "pending" | "unknown_durability" | "not_found" = "not_found";
+    const submissions: string[] = [];
+    const controller = createDurableSendController("account-resend-waits", memoryStorage().storage, {
+      now: () => clock,
+      retryTimeoutMs: 10_000,
+      createNonce: () => `nonce-resend-waits-${nonce += 1}`,
+      commitStagedAttachments: async () => [videoAsset],
+      dispatch: async (record) => {
+        submissions.push(record.payload.content);
+        if (record.payload.content === "hello") throw Object.assign(new Error("Response lost"), { status: 503 });
+        return { message: accepted(`message-${record.nonce}`, { content: record.payload.content }) };
+      },
+      resolveAcceptance: async () => {
+        if (answer === "unreachable") throw Object.assign(new Error("offline"), { code: "offline" });
+        return { status: answer };
+      },
+      classifyError: classifyDurableSendError,
+    });
+    const first = () => controller.getSnapshot().find((record) => record.payload.content === "hello")!;
+    await controller.enqueue(videoInput);
+    await waitFor(() => first().phase === "queued" && submissions.length === 1);
+    clock += 11_000;
+    await controller.expireAcknowledgements();
+    expect(first()).toMatchObject({ phase: "failed", failure: { uncertain: true } });
+    // Each try that learns nothing leaves it failed, and makes the next wait longer.
+    for (const [index, reply] of (["pending", "unknown_durability", "unreachable"] as const).entries()) {
+      answer = reply;
+      clock = durableSendResendsAtMs(first())!;
+      await controller.retryUnsent();
+      await controller.flush();
+      await controller.expireAcknowledgements();
+      expect(first()).toMatchObject({ phase: "failed", failure: { uncertain: true }, resendCount: index + 1 });
+      expect(durableSendResendsAtMs(first())).toBe(clock + DURABLE_SEND_RESEND_DELAYS_MS[index + 1]!);
+    }
+    expect(submissions).toEqual(["hello"]);
+    // Meanwhile another message in the same conversation goes straight out.
+    answer = "pending";
+    clock = durableSendResendsAtMs(first())!;
+    await controller.retryUnsent();
+    const second = await controller.enqueue({ ...input, payload: { content: "after", attachments: [] } });
+    await waitFor(() => controller.getSnapshot().find(({ nonce }) => nonce === second.nonce)?.phase === "accepted-awaiting-echo");
+    expect(first().phase).toBe("failed");
+    // Sent again by hand, it starts from the first wait.
+    answer = "not_found";
+    const resent = await controller.resendFailed(first().nonce);
+    expect(resent?.resendCount).toBeUndefined();
+    controller.dispose();
+  });
+
+  test("an accepted send with files the server cannot confirm later is asked about again, and its journal stays readable", async () => {
+    // Accepted, but no echo arrives and the server cannot be asked: delivery is unconfirmed.
+    let clock = 1_000, answer: "accepted" | "unreachable" | "not_found" = "accepted", posts = 0;
+    const unreachable = () => Object.assign(new Error("offline"), { code: "offline" });
+    const memory = memoryStorage();
+    const controller = createDurableSendController("account-resend-accepted", memory.storage, {
+      now: () => clock,
+      ackTimeoutMs: 100,
+      retryTimeoutMs: 10_000,
+      createNonce: () => "nonce-resend-accepted",
+      commitStagedAttachments: async () => [videoAsset],
+      dispatch: async () => {
+        if (answer === "unreachable") throw unreachable();
+        posts += 1;
+        return { message: videoEcho("message-resend-accepted") };
+      },
+      resolveAcceptance: async () => {
+        if (answer === "unreachable") throw unreachable();
+        return answer === "accepted"
+          ? { status: "accepted", message: videoEcho("message-resend-accepted"), acceptedAtMs: clock }
+          : { status: "not_found" };
+      },
+      classifyError: classifyDurableSendError,
+    });
+    const record = () => controller.getSnapshot()[0]!;
+    await controller.enqueue(videoInput);
+    await waitFor(() => record().phase === "accepted-awaiting-echo");
+    answer = "unreachable";
+    clock += 200;
+    await controller.expireAcknowledgements();
+    expect(record()).toMatchObject({ phase: "failed", failure: { code: "ack_expired", uncertain: true } });
+    // Due, and still unreachable: it stays as it is.
+    clock = durableSendResendsAtMs(record())!;
+    await controller.retryUnsent();
+    expect(record()).toMatchObject({ phase: "failed", resendCount: 1 });
+    // The server answers that it has no such message after all: the send goes out again, with
+    // the acceptance it once had put aside. Every journal written on the way reads back whole.
+    answer = "not_found";
+    clock = durableSendResendsAtMs(record())!;
+    await controller.retryUnsent();
+    await waitFor(() => record().phase === "accepted-awaiting-echo");
+    expect(posts).toBe(2);
+    expect(memory.writes.some((journal) => journal.records[0]?.phase === "queued" && journal.records[0].acceptedMessage === null)).toBe(true);
+    for (const journal of memory.writes) {
+      expect(parseDurableSendJournal(journal, "account-resend-accepted").records).toHaveLength(journal.records.length);
+    }
+    // The count of tries survives a reload.
+    expect(parseDurableSendJournal(memory.writes.find((journal) => journal.records[0]?.phase === "failed" && journal.records[0].resendCount === 1), "account-resend-accepted").records[0]?.resendCount).toBe(1);
+    controller.dispose();
+  });
+
+  test("the wait before an unconfirmed send is tried again grows with each try and ends after a day; text alone waits for the person", async () => {
+    const failed = { phase: "failed" as const, failure: { code: "retry_exhausted", message: "", uncertain: true }, createdAtMs: 0, failedAtMs: 100_000 };
+    const files = { content: "", attachments: [videoAsset] };
+    const waits = [undefined, 1, 2, 3, 4, 5, 6, 40].map((resendCount) => durableSendResendsAtMs({ ...failed, resendCount, payload: files })! - failed.failedAtMs);
+    expect(waits).toEqual([5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 300_000, 300_000]);
+    expect(durableSendResendsAtMs({ ...failed, resendCount: 3, payload: { content: "", attachments: [], voiceNote: { durationMs: 3_000 } } })).not.toBeNull();
+    // Text alone, a refusal, and a send not failed at all are not sent again by themselves.
+    expect(durableSendResendsAtMs({ ...failed, payload: { content: "hello", attachments: [] } })).toBeNull();
+    expect(durableSendResendsAtMs({ ...failed, payload: files, failure: { ...failed.failure, uncertain: false } })).toBeNull();
+    expect(durableSendResendsAtMs({ ...failed, payload: files, phase: "queued", failure: null, failedAtMs: null })).toBeNull();
+    // A day after it was written, it waits for the person.
+    const old = { ...failed, resendCount: 9, payload: files, failedAtMs: DURABLE_SEND_RESEND_WINDOW_MS - 300_000 };
+    expect(durableSendResendsAtMs({ ...old, failedAtMs: old.failedAtMs - 1 })).not.toBeNull();
+    expect(durableSendResendsAtMs(old)).toBeNull();
+
+    // In the outbox: an unconfirmed send of text stays failed however long the connection is back.
+    let clock = 1_000, posts = 0;
+    const controller = createDurableSendController("account-resend-text", memoryStorage().storage, {
+      now: () => clock, retryTimeoutMs: 10_000, createNonce: () => "nonce-resend-text",
+      dispatch: async () => { posts += 1; throw Object.assign(new Error("Response lost"), { status: 503 }); },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: classifyDurableSendError,
+    });
+    await controller.enqueue(input);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "queued");
+    clock += 11_000;
+    await controller.expireAcknowledgements();
+    expect(controller.getSnapshot()[0]?.failure).toMatchObject({ uncertain: true, message: "Delivery could not be confirmed. Check your connection and retry." });
+    clock += 600_000;
+    await controller.retryUnsent();
+    expect(controller.getSnapshot()[0]?.phase).toBe("failed");
+    expect(posts).toBe(1);
+    controller.dispose();
+  });
+
+  test("a refused upload still fails for good, and returns to the draft", async () => {
+    const controller = createDurableSendController("account-refused", memoryStorage().storage, {
+      createNonce: () => "nonce-refused",
+      retryTimeoutMs: 10_000,
+      commitStagedAttachments: async () => { throw Object.assign(new Error("Too large"), { code: "asset_too_large", status: 413 }); },
+      dispatch: async () => { throw new Error("unreachable"); },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: classifyDurableSendError,
+    });
+    await controller.enqueue(videoInput);
+    await waitFor(() => controller.getRecoverySnapshot().length === 1);
+    const refused = controller.getRecoverySnapshot()[0]!;
+    expect(refused.failure).toMatchObject({ code: "asset_too_large", uncertain: false });
+    expect(durableSendAwaitsConnection(refused)).toBe(false);
+    await controller.retryUnsent();
+    expect(controller.getRecoverySnapshot()).toHaveLength(1);
+    controller.dispose();
   });
 
   test("labels a message written offline with when it was written", () => {
@@ -572,6 +1194,33 @@ describe("voice notes in the durable outbox", () => {
     expect(lookups).toBe(0);
     submission.resolve({ message: transcriptEcho() });
     await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    controller.dispose();
+  });
+
+  test("a voice note's request is not given up at the usual limit while the server transcribes", async () => {
+    const submission = deferred<{ message: ReturnType<typeof transcriptEcho> }>();
+    let posts = 0, aborted = false;
+    const controller = createDurableSendController("account-voice-request", memoryStorage().storage, {
+      requestTimeoutMs: 20,
+      retryTimeoutMs: 10_000,
+      createNonce: () => "nonce-voice-1",
+      commitStagedAttachments: async () => [photoAsset, voiceAsset],
+      dispatch: (_record, signal) => {
+        posts += 1;
+        signal.addEventListener("abort", () => { aborted = true; });
+        return submission.promise;
+      },
+      resolveAcceptance: async () => ({ status: "not_found" }),
+      classifyError: () => "ambiguous",
+    });
+    await controller.enqueue(voiceInput);
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "dispatching");
+    await Bun.sleep(300);
+    expect(controller.getSnapshot()[0]?.phase).toBe("dispatching");
+    expect(aborted).toBe(false);
+    submission.resolve({ message: transcriptEcho() });
+    await waitFor(() => controller.getSnapshot()[0]?.phase === "accepted-awaiting-echo");
+    expect(posts).toBe(1);
     controller.dispose();
   });
 

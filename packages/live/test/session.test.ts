@@ -314,6 +314,60 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a line that drops again and again reads as one pick-up", () => {
+    const t = setup();
+    t.socket.emit(caller("What is seven plus five?"));
+    t.socket.emit(voice("Twelve."));
+    const pickUp = (said: string[]) => {
+      const next = new FakeSocket();
+      t.session.reconnect(next, LIVE_RESUMED);
+      next.open();
+      next.emit({ type: "session.started", session: { id: "s" } });
+      t.clock.now += 3000;
+      for (const delta of said) next.emit(voice(delta));
+      return next;
+    };
+    pickUp(["I'm", " back."]);
+    pickUp(["I'm", " back."]);
+    expect(t.session.transcript()[1]!.text).toBe("Twelve. I'm back.");
+    // One that's cut off gives way, and the next is read against the last whole one.
+    pickUp(["Sorry, the li"]);
+    pickUp(["I'm back", "—the list is still underway."]);
+    expect(t.session.transcript()[1]!.text).toBe("Twelve. I'm back—the list is still underway.");
+    // A pick-up that said more than the next one keeps what it said.
+    const line = pickUp(["I'm back."]);
+    expect(t.session.transcript()[1]!.text).toBe("Twelve. I'm back—the list is still underway. I'm back.");
+    // And one the caller answered is part of the conversation.
+    line.emit(caller("Good."));
+    pickUp(["I'm back."]);
+    expect(t.session.transcript().map((l) => l.text)).toEqual([
+      "What is seven plus five?",
+      "Twelve. I'm back—the list is still underway. I'm back.",
+      "Good.",
+      "I'm back.",
+    ]);
+    void t.session.close();
+  });
+
+  test("the caller's last word, held up by a bad line until after the answer, stays on their line", () => {
+    const heard = (delta: string, start_ms: number) => ({ ...caller(delta), start_ms, end_ms: start_ms + 200 });
+    const t = setup();
+    t.socket.emit(heard("What is seven plus", 4000));
+    t.clock.now += 500;
+    t.socket.emit(voice("Twelve."));
+    // Three seconds late on the line, and right behind "plus" in the call's sound.
+    t.clock.now += 3000;
+    t.socket.emit(heard(" five?", 4200));
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "What is seven plus five?" },
+      { who: "assistant", text: "Twelve." },
+    ]);
+    // What they say after a real pause is a new line, however fast it arrives.
+    t.socket.emit(heard("And six", 9000));
+    expect(t.session.transcript().map((l) => l.text)).toEqual(["What is seven plus five?", "Twelve.", "And six"]);
+    void t.session.close();
+  });
+
   test("the transcript keeps a sentence whole when the other side cuts in mid-way", () => {
     const t = setup();
     const at = (ms: number) => (t.clock.now = ms);

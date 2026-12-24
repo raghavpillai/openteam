@@ -180,6 +180,8 @@ async function storm(seed: number, rounds = 3) {
     }
   }
 
+  /** The connection of a live call that went quiet, while that is the last thing to have happened to it. */
+  let quiet = 0;
   const open = () => [...peers].filter(([, peer]) => peer.open).map(([id]) => id);
   const newest = () => Math.max(0, ...open());
   const voice = (message: Record<string, unknown>) =>
@@ -249,9 +251,32 @@ async function storm(seed: number, rounds = 3) {
     [8, () => act("connection failed", () => media({ peer: newest(), event: "connection", state: "failed" }))],
     [
       5,
-      () => act("connection disconnected", () => media({ peer: newest(), event: "connection", state: "disconnected" })),
+      () =>
+        act("connection disconnected", () => {
+          // A live call's line gone quiet: the call says so, and is the same call if the line comes back by itself.
+          quiet = state.status === "live" ? newest() : 0;
+          media({ peer: newest(), event: "connection", state: "disconnected" });
+        }),
     ],
-    [4, () => act("connection connected", () => media({ peer: newest(), event: "connection", state: "connected" }))],
+    [
+      4,
+      () =>
+        act("connection connected", () => {
+          const peer = newest();
+          const back = quiet === peer && peer > 0;
+          quiet = 0;
+          media({ peer, event: "connection", state: "connected" });
+          if (back)
+            after(
+              1,
+              () => {
+                if (peers.get(peer)?.open && newest() === peer && state.status === "reconnecting")
+                  fail("a line that came back by itself left the call reconnecting, with nothing redialing it");
+              },
+              "a look at a line that came back"
+            );
+        }),
+    ],
     [2, () => act("connection closed", () => media({ peer: newest(), event: "connection", state: "closed" }))],
     [5, () => act("channel closed", () => media({ peer: newest(), event: "channel", state: "closed" }))],
     [
@@ -438,7 +463,7 @@ const seeds = process.env.CHAOS_SEED
   ? [Number(process.env.CHAOS_SEED)]
   : process.env.CHAOS_SEEDS
     ? Array.from({ length: Number(process.env.CHAOS_SEEDS) }, (_, i) => i + 1)
-    : [1, 2, 3, 4, 5, 6, 7, 8, 37, 54];
+    : [1, 2, 3, 4, 5, 6, 7, 8, 17, 37, 54];
 
 test(
   "a call comes through drops, a server that misbehaves and a caller pressing everything",

@@ -44,7 +44,13 @@ async function request<T>(method: "GET" | "POST", path: string, body?: unknown, 
     read = false;
   }
   if (!reply.ok)
-    throw new Error(parsed?.error?.message ?? (reply.status ? `Request failed (${reply.status})` : "Couldn't reach OpenTeam."));
+    // With its status: the call asks again when the server couldn't be reached, not when it said no.
+    throw Object.assign(
+      new Error(
+        parsed?.error?.message ?? (reply.status ? `Request failed (${reply.status})` : "Couldn't reach OpenTeam.")
+      ),
+      { status: reply.status }
+    );
   // Something else answered in the server's place (a proxy's error page, a sign-in wall): not a reply to work from.
   if (!read) throw new Error("Couldn't read the server's reply.");
   return parsed as T;
@@ -99,7 +105,7 @@ const calls = createLiveCalls(
       );
       return context.messages.find((m) => m.id === context.targetMessageId) ?? null;
     },
-    bots: () => request<LiveCallBot[]>("GET", "/api/v0/bots"),
+    bots: (signal) => request<LiveCallBot[]>("GET", "/api/v0/bots", undefined, signal),
   },
   {
     ...media.platform,

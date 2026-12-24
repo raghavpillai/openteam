@@ -172,6 +172,184 @@ describe("the Live call engine outside a browser", () => {
     await settle();
   });
 
+  /** A call brought up: its requests answered, its connection made, its voice started. */
+  async function up() {
+    const made = engine();
+    const { live, posted, settle, take, timers, context } = made;
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    await settle();
+    for (const request of posted.filter((m) => m.type === "request")) {
+      const body = request.path.endsWith("/live") ? { provider: "openai" } : request.path.endsWith("/bots") ? [] : { messages: [] };
+      live.respond(request.id, { ok: true, status: 200, body: JSON.stringify(body) });
+    }
+    await settle();
+    const peer = take((m) => m.op === "open")!.peer;
+    live.media({ reply: take((m) => m.op === "offer")!.request, ok: true, value: "v=0 offer" });
+    live.media({ peer, event: "gathering", state: "complete" });
+    await settle();
+    const session = take((m) => m.type === "request" && m.path.endsWith("/live-session"))!;
+    /** Runs the timers set for `ms` (a wait of that length is over). */
+    const fire = (ms: number, set: { id: number }[] = timers) => {
+      for (const timer of timers.filter((t) => t.ms === ms && set.includes(t))) {
+        timers.splice(timers.indexOf(timer), 1);
+        vm.runInContext(`__openteamFire(${timer.id})`, context);
+      }
+    };
+    const status = () => posted.filter((m) => m.type === "state").at(-1)?.state;
+    const answer = async () => {
+      live.respond(session.id, {
+        ok: true,
+        status: 200,
+        body: JSON.stringify({ sdp: "v=0 answer", sessionId: "s1", provider: "openai", model: "m", conversationId: "conversation-1" }),
+      });
+      await settle();
+      live.media({ reply: take((m) => m.op === "answer")!.request, ok: true });
+      live.media({ peer, event: "connection", state: "connected" });
+      live.media({ peer, event: "channel", state: "open" });
+      live.media({ peer, event: "message", data: JSON.stringify({ type: "session.started", session: { id: "s1" } }) });
+      await settle();
+    };
+    return { ...made, peer, fire, status, answer, session };
+  }
+
+  test("a line gone quiet says so at once, and is the same call if it comes back by itself", async () => {
+    const { live, posted, settle, peer, status, answer } = await up();
+    await answer();
+    expect(status().status).toBe("live");
+    live.media({ peer, event: "connection", state: "disconnected" });
+    await settle();
+    expect(status().status).toBe("reconnecting");
+    live.media({ peer, event: "connection", state: "connected" });
+    await settle();
+    expect(status().status).toBe("live");
+    // Nothing was redialed: the one connection is the call's still.
+    expect(posted.filter((m) => m.op === "open" || m.op === "close")).toEqual([]);
+    live.end();
+    await settle();
+  });
+
+  test("a line that stays quiet is redialed", async () => {
+    const { live, posted, settle, peer, status, answer, fire } = await up();
+    await answer();
+    live.media({ peer, event: "connection", state: "disconnected" });
+    await settle();
+    fire(5000);
+    await settle();
+    expect(status().status).toBe("reconnecting");
+    expect(posted.filter((m) => m.op === "open")).toHaveLength(1);
+    live.end();
+    await settle();
+  });
+
+  test("a server that takes the call's request and never answers it doesn't keep the call connecting", async () => {
+    const { live, settle, status, fire } = await up();
+    expect(status().status).toBe("connecting");
+    fire(15_000);
+    await settle();
+    expect(status()).toMatchObject({ status: "error", error: "The call couldn't connect." });
+    live.dismiss();
+    await settle();
+  });
+
+  test("a line that connects is given as long again for the voice to come up; one that never connects is not", async () => {
+    for (const connects of [true, false]) {
+      const { live, settle, peer, status, fire, take, session, timers } = await up();
+      // The session's answer, without the voice's start.
+      live.respond(session.id, {
+        ok: true,
+        status: 200,
+        body: JSON.stringify({ sdp: "v=0 answer", sessionId: "s1", provider: "openai", model: "m", conversationId: "conversation-1" }),
+      });
+      await settle();
+      live.media({ reply: take((m) => m.op === "answer")!.request, ok: true });
+      await settle();
+      // The wait for the connection, which a connection ends.
+      const waits = [...timers];
+      if (connects) live.media({ peer, event: "connection", state: "connected" });
+      await settle();
+      fire(15_000, waits);
+      await settle();
+      if (!connects) {
+        expect(status()).toMatchObject({ status: "error", error: "The call couldn't connect." });
+        continue;
+      }
+      // Losing packets, the events channel opens well after the sound does.
+      expect(status().status).toBe("connecting");
+      live.media({ peer, event: "channel", state: "open" });
+      live.media({ peer, event: "message", data: JSON.stringify({ type: "session.started", session: { id: "s1" } }) });
+      await settle();
+      expect(status().status).toBe("live");
+      live.end();
+      await settle();
+    }
+    // Connected, and the voice never starts: the second wait ends the call.
+    const { live, settle, peer, status, fire, take, session } = await up();
+    live.respond(session.id, { ok: true, status: 200, body: JSON.stringify({ sdp: "v=0 answer", sessionId: "s1", conversationId: "c" }) });
+    await settle();
+    live.media({ reply: take((m) => m.op === "answer")!.request, ok: true });
+    live.media({ peer, event: "connection", state: "connected" });
+    await settle();
+    fire(15_000);
+    await settle();
+    expect(status()).toMatchObject({ status: "error", error: "The call couldn't connect." });
+    live.dismiss();
+    await settle();
+  });
+
+  test("a look at the chat that is never answered isn't the call's last", async () => {
+    const { live, posted, settle, answer, fire } = await up();
+    await answer();
+    const looks = () => posted.filter((m) => m.type === "request" && m.path.includes("/history")).length;
+    const before = looks();
+    fire(400);
+    await settle();
+    expect(looks()).toBe(before + 1);
+    // Still out: the call doesn't ask twice at once.
+    fire(400);
+    await settle();
+    expect(looks()).toBe(before + 1);
+    fire(15_000);
+    await settle();
+    fire(400);
+    await settle();
+    expect(looks()).toBe(before + 2);
+    live.end();
+    await settle();
+  });
+
+  test("a request the server couldn't be reached for is posted again, once; one it refused is not", async () => {
+    for (const refused of [false, true]) {
+      const { live, posted, settle, peer, answer, fire, take } = await up();
+      await answer();
+      const hear = (event: object) => live.media({ peer, event: "message", data: JSON.stringify(event) });
+      hear({ type: "session.input_transcript.delta", delta: "Put together a packing list for Chicago.", start_ms: 0, end_ms: 0 });
+      hear({ type: "session.delegation.created", delegation: { id: "d1", target: "client", type: "delegation" }, offset_ms: 0 });
+      // Hanging up sends what was asked for at once.
+      live.end();
+      await settle();
+      const sends = () => posted.filter((m) => m.type === "request" && m.method === "POST" && m.path.endsWith("/messages"));
+      const first = take((m) => sends().includes(m))!;
+      expect(JSON.parse(first.body).content).toContain("packing list");
+      live.respond(first.id, refused ? { ok: false, status: 403, body: "{}" } : { ok: false, status: 0, body: "" });
+      await settle();
+      fire(1000);
+      await settle();
+      if (refused) {
+        expect(sends()).toEqual([]);
+        continue;
+      }
+      const again = take((m) => sends().includes(m))!;
+      expect(JSON.parse(again.body).clientId).toBe(JSON.parse(first.body).clientId);
+      live.respond(again.id, { ok: true, status: 200, body: "{}" });
+      await settle();
+      fire(1000);
+      fire(3000);
+      await settle();
+      expect(sends()).toEqual([]);
+    }
+  });
+
   test("mute with no call changes nothing", async () => {
     const { live, posted, settle } = engine();
     live.mute(true);

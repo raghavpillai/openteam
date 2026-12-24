@@ -271,6 +271,32 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a pick-up line that the next drop cut off gives way to the next one", () => {
+    const t = setup();
+    t.socket.emit(caller("What is seven plus five?"));
+    t.socket.emit(voice("Twelve."));
+    const pickUp = (said: string[]) => {
+      const next = new FakeSocket();
+      t.session.reconnect(next, LIVE_RESUMED);
+      next.open();
+      next.emit({ type: "session.started", session: { id: "s" } });
+      t.clock.now += 3000;
+      for (const delta of said) next.emit(voice(delta));
+      return next;
+    };
+    pickUp(["I'm back", "—"]);
+    pickUp(["Sorry, ", "the line"]);
+    pickUp(["Sorry, the line dropped. ", "Where were we?"]);
+    expect(t.session.transcript()).toEqual([
+      { who: "caller", text: "What is seven plus five?" },
+      { who: "assistant", text: "Twelve. Sorry, the line dropped. Where were we?" },
+    ]);
+    // One that was said whole stays, whatever comes after the next drop.
+    pickUp(["I'm back."]);
+    expect(t.session.transcript()[1]!.text).toBe("Twelve. Sorry, the line dropped. Where were we? I'm back.");
+    void t.session.close();
+  });
+
   test("the transcript keeps a sentence whole when the other side cuts in mid-way", () => {
     const t = setup();
     const at = (ms: number) => (t.clock.now = ms);
@@ -1312,6 +1338,35 @@ describe("call notes", () => {
     });
     expect(gaveUp).toBe(false);
     expect(posted).toEqual(["notes"]);
+  });
+
+  test("a post that fails is tried again, and given up on if it keeps failing", async () => {
+    let clock = 0;
+    const timed = { now: () => clock, sleep: async (ms: number) => void (clock += ms) };
+    let tries = 0;
+    const ok = await postWhenIdle({
+      busy: async () => false,
+      post: async () => {
+        if (++tries < 3) throw new Error("Couldn't reach OpenTeam.");
+      },
+      quietMs: 1000,
+      ...timed,
+    });
+    expect(ok).toBe(true);
+    expect(tries).toBe(3);
+    tries = 0;
+    const refused = postWhenIdle({
+      busy: async () => false,
+      post: async () => {
+        tries++;
+        throw new Error("No.");
+      },
+      quietMs: 1000,
+      ...timed,
+    });
+    expect(refused).rejects.toThrow("No.");
+    await refused.catch(() => {});
+    expect(tries).toBe(3);
   });
 });
 

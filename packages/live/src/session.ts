@@ -81,7 +81,15 @@ export type LiveSessionOptions = {
   now?: () => number;
 };
 
-type Line = { who: "caller" | "assistant"; text: string; at: number; lastAt: number; checked?: boolean };
+type Line = {
+  who: "caller" | "assistant";
+  text: string;
+  at: number;
+  lastAt: number;
+  checked?: boolean;
+  /** Where in the line a session that picked the call up began talking. */
+  pickup?: number;
+};
 
 export const DEFAULT_HOLD_MS = 2000;
 /** After this long since the latest addition, a held handoff goes as soon as the caller pauses, even mid-conversation. */
@@ -629,6 +637,12 @@ export class LiveSession {
     const last = this.lines.at(-1);
     const newVoice = who === "assistant" && this.newVoice;
     if (who === "assistant") this.newVoice = false;
+    // A session's first words after a drop that the next drop cut off ("Sorry, the line") give way to the next
+    // session's: a line that drops three times in a row reads as one pick-up, not three starts of one.
+    if (newVoice && last?.who === who && last.pickup !== undefined && !/[.!?…]["”')\]]*\s*$/.test(last.text)) {
+      last.text = last.text.slice(0, last.pickup);
+      if (this.quoted.line === this.lines.length - 1) this.quoted.chars = Math.min(this.quoted.chars, last.text.length);
+    }
     // The other side can answer before the last words of a turn are written down ("…say the word" / "Banana." /
     // "banana."), which leaves those words as the newest line. What the same side says after a long pause is a new
     // turn, not more of the one the other side already answered.
@@ -645,10 +659,11 @@ export class LiveSession {
         !/\s$/.test(last.text) &&
         /^[\p{L}\p{N}]/u.test(delta) &&
         (newVoice || (/[.!?…]$/.test(last.text) && /^\p{Lu}/u.test(delta)) || now - last.lastAt > NEW_SENTENCE_MS);
+      if (newVoice) last.pickup = last.text.length;
       last.text += gap ? ` ${delta}` : delta;
       last.lastAt = now;
       last.checked = false;
-    } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now });
+    } else this.lines.push({ who, text: delta.trimStart(), at: now, lastAt: now, ...(newVoice ? { pickup: 0 } : {}) });
     this.host.heard?.(this.transcript());
   }
 

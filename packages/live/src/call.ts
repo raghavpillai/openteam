@@ -99,7 +99,7 @@ export interface LiveCallApi {
   search(query: string, signal?: AbortSignal): Promise<LiveSearchHit[]>;
   message(messageId: string, signal?: AbortSignal): Promise<LiveChatMessage | null>;
   /** The caller's bots, for transfers. */
-  bots?(): Promise<LiveCallBot[]>;
+  bots?(signal?: AbortSignal): Promise<LiveCallBot[]>;
 }
 
 export interface LiveCallStorage {
@@ -140,12 +140,21 @@ export type LiveCallPreferences = {
 const POLL_MS = 400;
 /** How long the WebRTC offer waits for ICE candidates before going out with what it has. */
 const ICE_GATHER_MS = 1500;
-/** How long the call waits for the voice to come up once connected. */
+/** How long the call waits for its connection to be made, and then as long again for the voice to come up on it. */
 const START_TIMEOUT_MS = 15_000;
-/** Waits before each try at picking a dropped call back up (about 25 s in all, for a network blip); then it ends. */
-const RECONNECT_DELAYS_MS = [0, 1000, 2000, 4000, 8000, 8000];
+/** How long the server may take over a request the call can't go on without (its session, the chat so far). */
+const REQUEST_TIMEOUT_MS = 15_000;
+/**
+ * Waits before each try at picking a dropped call back up: about 40 s in all when each try fails at once (no network),
+ * which with the time a dead line takes to show is a lift ride or a short tunnel; then the call ends.
+ */
+const RECONNECT_DELAYS_MS = [0, 1000, 2000, 4000, 8000, 8000, 8000, 8000];
 /** A connection "disconnected" this long is treated as dropped (ICE takes ~30 s to call it failed). */
 const DISCONNECTED_MS = 5000;
+/** How long one try at posting into the chat may take. */
+const SEND_TIMEOUT_MS = 30_000;
+/** Waits before another try at posting what the server didn't take (a network blip shouldn't lose a request). */
+const SEND_RETRY_MS = [1000, 3000];
 /** Remote audio louder than this counts as the assistant talking. */
 const SPEAKING_LEVEL = 0.01;
 /** The caller's mic level that counts as speech (room noise sits well below; echo cancellation removes the voice). */
@@ -177,10 +186,53 @@ const iceGathered = (peer: RTCPeerConnection, ms: number) =>
     setTimeout(resolve, ms);
   });
 
-const timeout = <T>(promise: Promise<T>, ms: number, message: string) =>
-  Promise.race([promise, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(message)), ms))]);
+const timeout = <T>(promise: Promise<T>, ms: number, message: string) => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new Error(message)), ms)));
+  // The clock stops with the wait: a call asks every moment or so, and none of those leaves a timer behind it.
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+};
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Waits for the voice to come up on `peer`: so long for the connection, and from there as long again for its session
+ * to start. A line losing packets has the voice audible well before its events get through, and a call that is
+ * getting there isn't one to give up on; a line that carries nothing still fails as soon as before.
+ */
+const voiceUp = (peer: RTCPeerConnection, opened: Promise<void>, message: string) => {
+  const connected = new Promise<void>((resolve) => {
+    const check = () => {
+      if (peer.connectionState !== "connected") return;
+      peer.removeEventListener("connectionstatechange", check);
+      resolve();
+    };
+    peer.addEventListener("connectionstatechange", check);
+    check();
+  });
+  return Promise.race([
+    opened,
+    timeout(connected, START_TIMEOUT_MS, message).then(() => timeout(opened, START_TIMEOUT_MS, message)),
+  ]);
+};
+
+/**
+ * A request the call waits on. A server that takes one and never answers would hold the call up for as long as the
+ * platform lets a request run (for good, in a browser): it is given up on here, and called off, as it is when the
+ * call ends (`ended`).
+ */
+const asked = <T>(ended: AbortSignal, request: (signal: AbortSignal) => Promise<T>) => {
+  const asking = new AbortController();
+  const off = () => asking.abort();
+  if (ended.aborted) off();
+  else ended.addEventListener("abort", off);
+  return timeout(request(asking.signal), REQUEST_TIMEOUT_MS, "The call couldn't connect.")
+    .catch((error) => {
+      off();
+      throw error;
+    })
+    .finally(() => ended.removeEventListener("abort", off));
+};
 
 /** Measures a stream's level: the assistant's (voice indicator, goodbye hang-up) or the caller's (handoff holds). */
 function meter(stream: MediaStream): LiveCallMeter {
@@ -262,6 +314,8 @@ type Call = {
   /** When the call connected, for its length in the notes. */
   startedAt?: number;
   reconnecting?: boolean;
+  /** The connection has gone quiet and may yet come back by itself: the caller is told, the line isn't redialed yet. */
+  stalled?: boolean;
   transferring?: boolean;
   /** On hold: how much had been said when it began, and what landed since and waits to be told. */
   held?: { lines: number; waiting: string[] };
@@ -305,11 +359,30 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
   const recordCall = (session: LiveSession, bot: LiveCallBot, durationMs?: number) => {
     const notes = liveCallNotes(session.transcript(), bot.name, { durationMs });
     if (!notes) return;
+    // One id for every try: notes that arrived with their reply lost aren't posted twice.
+    const id = randomId();
     void postWhenIdle({
-      busy: () => api.busy(bot.dmChannelId),
-      post: () => api.send(bot.conversationId, notes, randomId()),
+      busy: () => timeout(api.busy(bot.dmChannelId), REQUEST_TIMEOUT_MS, "Couldn't reach OpenTeam."),
+      post: () => send(bot.conversationId, notes, id),
       timeoutMs: NOTES_TIMEOUT_MS,
     }).catch((error) => log("call notes", error));
+  };
+
+  /**
+   * Posts into the chat (what the caller asked for, the call's notes), again if the server couldn't be reached or
+   * never answered: the same id each time, so it lands once. A server that answered no isn't asked again.
+   */
+  const send = async (conversationId: string, text: string, clientId: string) => {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await timeout(api.send(conversationId, text, clientId), SEND_TIMEOUT_MS, "Couldn't reach OpenTeam.");
+      } catch (error) {
+        const status = Number((error as { status?: unknown } | null)?.status) || 0;
+        if (tries >= SEND_RETRY_MS.length || (status >= 400 && status < 500)) throw error;
+        log("handoff, trying again", error);
+        await sleep(SEND_RETRY_MS[tries]!);
+      }
+    }
   };
 
   const teardown = (current: Call) => {
@@ -375,17 +448,19 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
     await peer.setLocalDescription(await peer.createOffer());
     await iceGathered(peer, ICE_GATHER_MS);
     const voice = input.voice ?? preferences.voice(current.provider);
-    const started = await api.start(
-      current.bot.id,
-      {
-        sdp: peer.localDescription!.sdp,
-        timeZone: timeZone(),
-        ...(voice ? { voice } : {}),
-        speed: preferences.speed(),
-        ...(preferences.language() ? { language: preferences.language() } : {}),
-        ...input,
-      },
-      current.abort.signal
+    const started = await asked(current.abort.signal, (signal) =>
+      api.start(
+        current.bot.id,
+        {
+          sdp: peer.localDescription!.sdp,
+          timeZone: timeZone(),
+          ...(voice ? { voice } : {}),
+          speed: preferences.speed(),
+          ...(preferences.language() ? { language: preferences.language() } : {}),
+          ...input,
+        },
+        signal
+      )
     );
     current.voice = voice;
     return { peer, events: events as unknown as LiveSocket, started };
@@ -397,8 +472,22 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       if (call?.id !== current.id || current.peer !== peer) return;
       if (current.disconnectedTimer) clearTimeout(current.disconnectedTimer);
       current.disconnectedTimer = undefined;
-      // "disconnected" can recover by itself (a network handover), but ICE takes ~30 s to call it failed.
-      if (peer.connectionState === "disconnected" && state.status === "live") {
+      const up = state.status === "live" || !!current.stalled;
+      if (peer.connectionState === "connected" && current.stalled) {
+        // It came back by itself: the same session, with nothing missed but the silence.
+        current.stalled = false;
+        set({ status: "live" });
+        // A voice picked meanwhile had no line to switch on.
+        voiceChanged();
+        return;
+      }
+      // "disconnected" can recover by itself (a network handover), but ICE takes ~30 s to call it failed. The caller
+      // hears nothing from here on either way, so the call says so now, not when the line is given up on.
+      if (peer.connectionState === "disconnected" && up) {
+        if (!current.stalled && !current.transferring) {
+          current.stalled = true;
+          set({ status: "reconnecting", speaking: false, listening: false });
+        }
         current.disconnectedTimer = setTimeout(() => {
           if (call?.id === current.id && current.peer === peer && peer.connectionState !== "connected")
             void reconnect(current, "dropped");
@@ -406,7 +495,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
         return;
       }
       if (peer.connectionState !== "failed" && peer.connectionState !== "closed") return;
-      if (state.status === "live") void reconnect(current, "dropped");
+      if (up) void reconnect(current, "dropped");
       else if (state.status === "connecting") end("The call couldn't connect.");
     });
 
@@ -421,6 +510,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
     if (current.reconnecting || current.transferring || !session) return;
     const alive = () => call?.id === current.id;
     current.reconnecting = true;
+    current.stalled = false;
     set({ status: "reconnecting", speaking: false, note: reason === "voice" ? "Switching voice…" : null });
     // A voice switch retires a working session; a drop has nothing left to tell.
     if (reason === "voice") session.retire();
@@ -442,7 +532,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
         current.sessionId = started.sessionId;
         watch(current, peer);
         await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
-        await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't reconnect.");
+        await voiceUp(peer, session.opened, "The call couldn't reconnect.");
         if (!alive()) return;
         if (state.muted || current.held) session.mute(true);
         current.reconnecting = false;
@@ -512,9 +602,11 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
             throw new Error(platform.microphoneError?.(error) ?? "Could not start the microphone.");
           }
         ),
-        api.history(bot.dmChannelId, 20, current.abort.signal),
-        api.provider(current.abort.signal),
-        api.bots ? api.bots().catch(() => [] as LiveCallBot[]) : Promise.resolve([] as LiveCallBot[]),
+        asked(current.abort.signal, (signal) => api.history(bot.dmChannelId, 20, signal)),
+        asked(current.abort.signal, (signal) => api.provider(signal)),
+        api.bots
+          ? asked(current.abort.signal, (signal) => api.bots!(signal)).catch(() => [] as LiveCallBot[])
+          : Promise.resolve([] as LiveCallBot[]),
       ]);
       current.provider = provider;
       if (!alive()) return;
@@ -550,7 +642,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
             const work = { id: clientId, title: liveWorkTitle(request), startedAt: Date.now(), landedAt: null, messageId: null };
             if (alive()) set({ work: [...state.work, work] });
             try {
-              await api.send(started.conversationId, request, clientId);
+              await send(started.conversationId, request, clientId);
             } catch (error) {
               if (alive()) set({ work: state.work.filter((w) => w.id !== clientId) });
               throw error;
@@ -587,7 +679,8 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
             // While reconnecting, the old connection's close (or a failed try) is the reconnect's to handle.
             if (!alive() || current.reconnecting || current.transferring) return;
             // A dropped connection, a session at its time limit, or one asking to be reattached is picked back up.
-            if (state.status === "live" && ["connection_lost", "expired", "requires_reconnection"].includes(reason))
+            const up = state.status === "live" || !!current.stalled;
+            if (up && ["connection_lost", "expired", "requires_reconnection"].includes(reason))
               void reconnect(current, "dropped");
             else end(reason === "close_requested" ? null : closedMessage(reason));
           },
@@ -603,7 +696,7 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       current.session = session;
       watch(current, peer);
       await peer.setRemoteDescription({ type: "answer", sdp: started.sdp });
-      await timeout(session.opened, START_TIMEOUT_MS, "The call couldn't connect.");
+      await voiceUp(peer, session.opened, "The call couldn't connect.");
       if (!alive()) return;
       if (state.muted || current.held) session.mute(true);
       if (chimes) playChime("up");
@@ -621,7 +714,8 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
         if (polling || !alive()) return;
         polling = true;
         try {
-          const page = await api.history(bot.dmChannelId, 20, current.abort.signal);
+          // Given up on if it's never answered: one stuck look at the chat mustn't be the call's last.
+          const page = await asked(current.abort.signal, (signal) => api.history(bot.dmChannelId, 20, signal));
           const fresh = page
             .filter((m) => sequenceAfter(m.sequence, seen))
             .sort((a, b) => (sequenceAfter(a.sequence, b.sequence) ? 1 : -1));

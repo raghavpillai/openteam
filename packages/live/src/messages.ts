@@ -209,9 +209,13 @@ export function liveCallNotes(
   return `${LIVE_NOTES_PREFIX}${length}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise send no reply: react to this message with 👍 (ReactToMessage) to show you have it, so the chat only gets messages worth reading.\n\n${body}`;
 }
 
+/** How many times a post that fails is tried before it's given up on. */
+const POST_TRIES = 3;
+
 /**
  * Post once the bot has been idle for `quietMs`, so the post can't supersede work still running (a new caller message
- * interrupts the active run). Gives up after `timeoutMs` rather than cut off work. Resolves whether it posted.
+ * interrupts the active run). Gives up after `timeoutMs` rather than cut off work. Resolves whether it posted. A post
+ * that fails is tried again the same way (the server may only have been out of reach), a few times over.
  */
 export async function postWhenIdle(options: {
   busy: () => Promise<boolean>;
@@ -228,14 +232,20 @@ export async function postWhenIdle(options: {
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const deadline = now() + timeoutMs;
   let idleSince: number | null = null;
+  let failed = 0;
   while (now() < deadline) {
     const busy = await options.busy().catch(() => true);
     if (busy) idleSince = null;
     else {
       idleSince ??= now();
       if (now() - idleSince >= quietMs) {
-        await options.post();
-        return true;
+        try {
+          await options.post();
+          return true;
+        } catch (error) {
+          if (++failed >= POST_TRIES) throw error;
+          idleSince = null;
+        }
       }
     }
     await sleep(pollMs);

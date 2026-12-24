@@ -2,6 +2,7 @@ import type { BotView } from "@openteam/contracts";
 import { useEffect, useState } from "react";
 import { isLiveLanguage, isLiveSpeed, isLiveVoice, liveConfig, type LiveProvider } from "@openteam/live";
 import { createLiveCalls, type LiveCallBot } from "@openteam/live/call";
+import { ClientError, request } from "../../client/http";
 import { api } from "../../client/openteam-api";
 import { microphoneErrorMessage, openMicrophone } from "../microphone";
 
@@ -61,14 +62,24 @@ export function setLiveLanguage(language: string) {
   write(LANGUAGE_KEY, isLiveLanguage(language) ? language : null);
 }
 
+/**
+ * What a call says when the server can't be reached: the request never got there (no network, the server down), which
+ * the browser only reports in its own terms ("Failed to fetch").
+ */
+const reached = <T>(asked: Promise<T>): Promise<T> =>
+  asked.catch((error) => {
+    if (error instanceof ClientError && error.code === "offline") throw new ClientError("Couldn't reach OpenTeam.", "offline");
+    throw error;
+  });
+
 const calls = createLiveCalls(
   {
-    provider: async (signal) => (await api.liveSettings(signal)).provider,
-    start: (botId, input, signal) => api.startLiveSession(botId, input, signal),
+    provider: async (signal) => (await reached(api.liveSettings(signal))).provider,
+    start: (botId, input, signal) => reached(api.startLiveSession(botId, input, signal)),
     send: async (conversationId, text, clientId) => {
-      await api.sendMessage(conversationId, text, [], undefined, { clientId });
+      await reached(api.sendMessage(conversationId, text, [], undefined, { clientId }));
     },
-    history: async (channelId, limit, signal) => (await api.channelHistory(channelId, { limit, signal })).messages,
+    history: async (channelId, limit, signal) => (await reached(api.channelHistory(channelId, { limit, signal }))).messages,
     busy: async (channelId) =>
       (await api.channelState(channelId)).runs.some((run) => run.status === "queued" || run.status === "running"),
     search: async (query, signal) => (await api.search(query, "messages", signal)).results,
@@ -76,7 +87,9 @@ const calls = createLiveCalls(
       const context = await api.messageContext(id, { before: 0, after: 0 }, signal);
       return context.messages.find((m) => m.id === context.targetMessageId) ?? null;
     },
-    bots: async () => (await api.bots()) as LiveCallBot[],
+    // Asked for with the call's signal, so it's called off with the call: a list still out when the next call starts
+    // would have that call wait behind it.
+    bots: (signal?: AbortSignal) => request<LiveCallBot[]>("/api/v0/bots", { signal }),
   },
   {
     openMicrophone: async (signal) => (await openMicrophone({ signal })).stream,

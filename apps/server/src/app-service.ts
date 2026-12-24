@@ -9,6 +9,7 @@ import {
   AgentMessaging,
   appendAgentTimelineEvent,
   AssetStore,
+  AssetUploadSessions,
   RoutineService,
   userTimeZoneView,
 } from "@openteam/messaging";
@@ -76,6 +77,7 @@ export class AppService {
   readonly library: ChannelLibraryService;
   readonly snapshots: SnapshotService;
   readonly assets: AssetStore;
+  readonly assetUploads: AssetUploadSessions;
   readonly notifications: NotificationService;
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
@@ -133,6 +135,7 @@ export class AppService {
       agentDataRoot: this.agentData.root,
       allowedFileRoots: [this.workspaceRoot, this.agentData.root],
     });
+    this.assetUploads = new AssetUploadSessions(this.assets);
     this.notifications = new NotificationService(this.prisma, authMode);
     this.messaging = new AgentMessaging(this.prisma, this.boss, this.agentData, this.assets);
     this.agentData.setTimelineEventSink((tx, input) =>
@@ -366,6 +369,7 @@ export class AppService {
       candidates.flatMap(({ assetId }) => (assetId && ASSET_ID.test(assetId) ? [assetId] : []))
     );
     await this.assets.prune(referenced);
+    await this.assetUploads.prune();
   }
 
   createBot = forwardServiceMethod(() => this.bots.create);

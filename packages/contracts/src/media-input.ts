@@ -31,6 +31,39 @@ export const attachmentLimitForName = (
 export const attachmentUploadBudgetMs = (totalBytes: number): number =>
   120_000 + Math.ceil(Math.max(0, Number.isFinite(totalBytes) ? totalBytes : 0) / (64 * 1024)) * 1_000;
 
+/**
+ * Resumable attachment uploads, for servers advertising `capabilities.resumableUploads`.
+ *
+ * The client picks the upload's ID (a UUID) and sends the file in order, in as many requests
+ * as it likes:
+ *
+ *   POST /api/v0/asset-uploads/{id}?offset=N&length=TOTAL[&sha256=HEX]
+ *     content-type: the file's type        x-file-name: URI-encoded name
+ *     body: the file's bytes from N on (any amount, up to the end of the file)
+ *     200 { offset }          the server now holds [0, offset)
+ *     201 { offset, asset }   the file is complete and stored
+ *     409 upload_offset_mismatch { offset }   N is past what the server holds; continue there
+ *     422 upload_corrupt      the finished bytes don't match `sha256`; the upload starts over
+ *
+ *   GET /api/v0/asset-uploads/{id}    200 { offset, asset? }   (offset 0 when unknown)
+ *   DELETE /api/v0/asset-uploads/{id} 204
+ *
+ * The server keeps every byte it receives, including from a request cut off part-way, so
+ * after any failure the client asks GET for the offset and continues from there. A request
+ * that starts before the server's offset is fine: the bytes the server already holds are
+ * skipped. A new request for an upload (GET or POST) ends one still in flight for it.
+ * An upload nobody touches for a day is dropped, as is its finished asset if no message
+ * uses it.
+ */
+export const ASSET_UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** How long the server keeps an upload nobody has touched. */
+export const ASSET_UPLOAD_SESSION_TTL_MS = 24 * 60 * 60_000;
+
+export interface AssetUploadProgress {
+  /** Bytes of the file the server holds, from its start. */
+  offset: number;
+}
+
 /** The reference's SendToUser refusal for an attachment path with no file behind it. */
 export const missingAttachmentMessage = (path: string): string =>
   `No file at ${path} on your box, so nothing was sent. Attachments come from the box. For a file on one of the user's computers, copy it to the box with CopyToBox and attach the box path it returns; otherwise check the path and send again.`;

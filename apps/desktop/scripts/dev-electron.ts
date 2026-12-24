@@ -89,6 +89,18 @@ const bundleCommands = [
     "--external",
     "electron",
   ],
+  [
+    "build",
+    "src/preload/call-pill.ts",
+    "--outfile",
+    "dist-electron/call-pill-preload.cjs",
+    "--target",
+    "node",
+    "--format",
+    "cjs",
+    "--external",
+    "electron",
+  ],
 ] as const;
 
 const delay = (milliseconds: number) =>

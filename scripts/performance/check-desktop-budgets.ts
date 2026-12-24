@@ -284,7 +284,8 @@ const updaterChunks = result.electron.files.filter(file => /^chunks\/main(?:-[^.
 if (updaterChunks.length !== 1) failures.push("Expected exactly one Electron updater chunk");
 else atMost("Electron updater chunk bytes", updaterChunks[0]!.bytes, 600_000);
 // Main with the Share location settings bridge measures 10,154 bytes.
-electronFileBudget("preload.cjs", 10_500);
+// With the call pill's bridge (the call reported to its floating window, and the pill's buttons back): 10,521.
+electronFileBudget("preload.cjs", 10_700);
 // AwaitShell adds the bounded RE2 engine and durable job/environment receipts.
 // Measured unminified utility: 280,140 bytes; retain the total Electron ceiling.
 electronFileBudget("host-utility.js", 285_000);

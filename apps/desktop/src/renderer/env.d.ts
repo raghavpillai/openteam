@@ -39,6 +39,23 @@ interface Window {
       onChange(callback: (view: KeyboardShortcutsView) => void): () => void;
       onShortcut(callback: (action: string) => void): () => void;
     };
+    /** The call's floating pill, shown while this window isn't in use (src/renderer/hooks/use-live-call-pill.ts). */
+    livePill?: {
+      publish(state: {
+        status: "connecting" | "live" | "reconnecting";
+        botName: string;
+        color: string;
+        icon: string;
+        avatarDataUrl?: string;
+        startedAt: number | null;
+        muted: boolean;
+        working: number;
+        landed: boolean;
+      } | null): void;
+      levels(voice: number, mic: number): void;
+      onAction(callback: (action: "mute" | "end" | "open") => void): () => void;
+      onVisible(callback: (visible: unknown) => void): () => void;
+    };
     screenbot?: {
       publishRoster(roster: {
         accountScope: string | null;

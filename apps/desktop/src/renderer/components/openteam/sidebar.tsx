@@ -888,7 +888,7 @@ const ChannelRow = memo(function ChannelRow({
             {pinned && (
               <Pin aria-label="Pinned" className="size-2.5 shrink-0 text-foreground-tertiary" />
             )}
-            {bot ? <LiveCallBadge botId={bot.id} /> : null}
+            {bot ? <LiveCallBadge botId={bot.id} color={bot.color} /> : null}
           </span>
         </span>
         <span className="mt-px flex min-w-0 items-center gap-1.5">

@@ -288,7 +288,7 @@ final class ActionFailureTests: SystemIntentFixture {
     await store.enqueue(channel)
     XCTAssertTrue(store.state.outbox.isEmpty)
     let uploads = try await requests().filter {
-      $0["method"].string == "POST" && $0["path"].string == "/api/v0/assets"
+      $0["method"].string == "POST" && $0["path"].string.hasPrefix("/api/v0/asset-uploads/")
     }
     XCTAssertEqual(uploads.count, 1, "Send uses the upload begun at attach time")
   }

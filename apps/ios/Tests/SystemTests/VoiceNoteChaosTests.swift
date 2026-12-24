@@ -391,7 +391,9 @@ final class VoiceNoteChaosTests: SystemIntentFixture {
 
   // MARK: Broken replies, lost files and a crowded outbox
 
-  func testAGarbledUploadReplyKeepsTheRecordingForRetry() async throws {
+  /// Something between the phone and the server answers the upload with a page of its own.
+  /// The upload is made again by itself; the note needs no Retry and arrives once.
+  func testAGarbledUploadReplyAtSendIsTriedAgainWithoutAFailure() async throws {
     let store = try await connectedStore()
     defer { store.beginReauthentication() }
     let channel = try XCTUnwrap(store.channels.first)
@@ -402,17 +404,21 @@ final class VoiceNoteChaosTests: SystemIntentFixture {
       ])
     ])]))
     try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
-    try await settle { store.state.outbox.first?.failure != nil }
-    let failed = try XCTUnwrap(store.state.outbox.first)
-    XCTAssertEqual(failed.failure, "The server returned an unexpected response. Try again or update your server.")
-    let stored = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(failed.stagedFiles?.first)))
-    XCTAssertTrue(FileManager.default.fileExists(atPath: stored.path))
-    let submissions = try await posts(to: try messagePath(store, channel))
-    XCTAssertEqual(submissions, 0)
-    await store.retry(failed.id)
-    try await settle { store.state.outbox.isEmpty }
-    let sent = try await messages(clientId: failed.id)
+    let id = try XCTUnwrap(store.state.outbox.first?.id)
+    var failed = false
+    let deadline = ContinuousClock.now + .seconds(15)
+    while !store.state.outbox.isEmpty, ContinuousClock.now < deadline {
+      if store.state.outbox.first?.failure != nil { failed = true }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertFalse(failed)
+    XCTAssertTrue(store.state.outbox.isEmpty)
+    let sent = try await messages(clientId: id)
     XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    let uploads = try await voiceUploads()
+    XCTAssertEqual(uploads.count, 1)
+    let submissions = try await posts(to: try messagePath(store, channel))
+    XCTAssertEqual(submissions, 1)
   }
 
   /// An upload begun at once that fails in any way is simply made again when the note sends.
@@ -437,38 +443,38 @@ final class VoiceNoteChaosTests: SystemIntentFixture {
     let sent = try await messages(clientId: id)
     XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
     let uploadAttempts = try await requests().filter {
-      $0["method"].string == "POST" && $0["path"].string == "/api/v0/assets"
+      $0["method"].string == "POST" && $0["path"].string.hasPrefix("/api/v0/asset-uploads/")
     }.count
     XCTAssertEqual(uploadAttempts, 2)
   }
 
-  /// The upload's connection hangs. The app gives up on the stall rule, keeps the recording,
-  /// and a later Retry still sends it once, even though the hung upload lands meanwhile.
-  func testAHungUploadIsAbandonedAndRetried() async throws {
+  /// The upload's connection hangs. The note stops waiting on the stall rule and keeps the
+  /// recording, but the upload is left running; when it lands the note goes out by itself,
+  /// once, from that same upload.
+  func testAHungUploadIsWaitedOutAndTheNoteSendsItself() async throws {
     let store = try await connectedStore()
     defer { store.beginReauthentication() }
     let channel = try XCTUnwrap(store.channels.first)
     store.sendStallTimeout = .milliseconds(1500)
+    store.uploadStallTimeout = .milliseconds(1500)
     store.sendOverallTimeout = .seconds(3)
     try await control(.object(["failures": .object([
       "POST /api/v0/assets": .object(["delayMs": .number(8000), "count": .number(1)])
     ])]))
     try store.sendVoiceNote(fileAt: try recording(), duration: 2, channel: channel)
     try await settle({ store.state.outbox.first?.failure != nil }, within: .seconds(10))
-    let failed = try XCTUnwrap(store.state.outbox.first)
-    XCTAssertEqual(failed.failure, "The server took too long to respond. Please try again.")
-    XCTAssertNotEqual(failed.deliveryUnconfirmed, true, "nothing was submitted")
-    await store.retry(failed.id)
-    try await settle({ store.state.outbox.isEmpty }, within: .seconds(10))
-    // The abandoned upload still lands on the server; it must not send anything.
-    let deadline = ContinuousClock.now + .seconds(12)
-    while try await voiceUploads().count < 2 {
-      guard ContinuousClock.now < deadline else { return XCTFail("The hung upload never landed") }
-      try await Task.sleep(for: .milliseconds(100))
-    }
+    let waiting = try XCTUnwrap(store.state.outbox.first)
+    XCTAssertEqual(waiting.retriesAutomatically, true)
+    XCTAssertNotEqual(waiting.deliveryUnconfirmed, true, "nothing was submitted")
+    let recording = try XCTUnwrap(store.stagedFileURL(try XCTUnwrap(waiting.stagedFiles?.first)))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: recording.path))
+    // Nobody taps Retry.
+    try await settle({ store.state.outbox.isEmpty }, within: .seconds(20))
     try await Task.sleep(for: .milliseconds(500))
-    let sent = try await messages(clientId: failed.id)
+    let sent = try await messages(clientId: waiting.id)
     XCTAssertEqual(sent.map { $0["content"].string }, [transcript])
+    let uploads = try await voiceUploads()
+    XCTAssertEqual(uploads.count, 1, "The upload that hung is the one that is used")
     let submissions = try await posts(to: try messagePath(store, channel))
     XCTAssertEqual(submissions, 1)
   }
@@ -525,8 +531,9 @@ final class VoiceNoteChaosTests: SystemIntentFixture {
     let delivered = try await fixtureState()["messages"].array.filter { ids.contains($0["clientId"].string) }
     XCTAssertEqual(delivered.map { $0["clientId"].string }, ids)
     XCTAssertEqual(delivered.map { $0["content"].string }, (1...5).map { "Note \($0) " + transcript })
+    // Two uploads run at a time, so they can finish in either order; the messages cannot.
     let uploads = try await voiceUploads()
-    XCTAssertEqual(uploads.map { $0["byteSize"].int }, (1...5).map { 4096 + $0 })
+    XCTAssertEqual(uploads.map { $0["byteSize"].int }.sorted(), (1...5).map { 4096 + $0 })
     let submissions = try await posts(to: try messagePath(store, channel))
     XCTAssertEqual(submissions, 5)
   }

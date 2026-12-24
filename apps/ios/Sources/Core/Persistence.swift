@@ -32,6 +32,9 @@ public struct PendingSend: Codable, Identifiable, Sendable {
   /// A voice note sent with this message. Its recording is one of `stagedFiles` until it
   /// uploads, then `input.voiceNote`. Optional so caches written before it still decode.
   public var voiceNote: PendingVoiceNote?
+  /// The failure is one trying again can fix, and the app does so by itself. Cleared by a
+  /// failure that needs the user. Optional so caches written before it still decode.
+  public var retriesAutomatically: Bool?
   public init(
     channelId: String, input: SendInput, stagedFiles: [StagedFile] = [], draftKey: String? = nil
   ) {
@@ -62,6 +65,11 @@ extension PendingSend {
   /// The staged files shown as attachments: every staged file except the voice recording.
   public var attachmentFiles: [StagedFile] {
     (stagedFiles ?? []).filter { $0.id != voiceNote?.fileID }
+  }
+  /// Whether the message has files: staged, already uploaded, or a voice note.
+  public var carriesFiles: Bool {
+    !(stagedFiles ?? []).isEmpty || !input.attachments.isEmpty || voiceNote != nil
+      || input.voiceNote != nil
   }
   /// Whether `file` is this message's voice recording.
   public func isVoiceRecording(_ file: StagedFile) -> Bool { voiceNote?.fileID == file.id }

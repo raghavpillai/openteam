@@ -460,6 +460,13 @@ final class NotificationAppDelegate: NSObject, UIApplicationDelegate,
     NativeNotifications.shared.restoreBackgroundSession()
     return true
   }
+  /// Uploads the system ran while the app was suspended or closed have finished.
+  func application(
+    _ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
+    completionHandler: @escaping () -> Void
+  ) {
+    BackgroundUploads.shared.handleEvents(identifier: identifier, completion: completionHandler)
+  }
   func application(
     _ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
   ) {

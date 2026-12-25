@@ -312,7 +312,10 @@ const startLifecycle = (controller: DurableSendController) => {
           .retryUnsent()
           .then(flush)
           .finally(() => {
-            if (active) resendTimer = window.setTimeout(scheduleResend, 1_000);
+            if (!active) return;
+            // A change published meanwhile has set this timer already; that one is replaced.
+            window.clearTimeout(resendTimer);
+            resendTimer = window.setTimeout(scheduleResend, 1_000);
           });
       }
     }, Math.max(0, due - Date.now()));

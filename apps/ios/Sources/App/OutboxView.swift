@@ -89,10 +89,9 @@ struct PendingSendStatus: View {
     pending.deliveryUnconfirmed == true && store.activeSendID != pending.id
   }
   private var label: String {
-    if unconfirmed { return "Delivery unconfirmed" }
-    guard let failure = pending.failure else { return "Sending…" }
-    // A voice note can fail for a reason worth reading, such as no speech in the recording.
-    return pending.voiceNote != nil ? "Not delivered: " + failure : "Not delivered"
+    PendingSendLabel.text(
+      pending, unconfirmed: unconfirmed,
+      uploadFraction: pending.retriesAutomatically == true ? store.uploadFraction(pending) : nil)
   }
   var body: some View {
     HStack(alignment: .top, spacing: 10) {

@@ -73,6 +73,86 @@ public struct UploadProgressPlan: Sendable, Equatable {
   }
 }
 
+/// What the composer shows on an attached file while it uploads ahead of Send.
+public enum AttachmentUploadState: Sendable, Equatable {
+  /// Queued behind other uploads, or waiting for a connection.
+  case waiting
+  /// Uploading; the fraction the server holds or that is on its way, 0...1.
+  case uploading(Double)
+  /// The last try failed and another follows by itself.
+  case retrying(Double)
+  case done
+  /// The server refused the file; trying again cannot help.
+  case failed(String)
+
+  public var fraction: Double {
+    switch self {
+    case .uploading(let value), .retrying(let value): value
+    case .done: 1
+    case .waiting, .failed: 0
+    }
+  }
+  /// What VoiceOver reads for the attached file.
+  public var accessibilityValue: String? {
+    switch self {
+    case .waiting: "Waiting to upload"
+    case .uploading(let value): "Uploading, \(Int((value * 100).rounded())) percent"
+    case .retrying(let value):
+      "Upload interrupted at \(Int((value * 100).rounded())) percent. Trying again."
+    case .done: "Uploaded"
+    case .failed(let reason): "Couldn't upload. " + reason
+    }
+  }
+  public static func from(
+    phase: UploadProgress.Phase, sent: Int64, total: Int, offline: Bool
+  ) -> AttachmentUploadState {
+    // Whole percents: each change redraws the thumbnail.
+    let fraction = total > 0 ? (min(1, max(0, Double(sent) / Double(total))) * 100).rounded(.down) / 100 : 0
+    switch phase {
+    case .waiting: return .waiting
+    case .uploading: return offline && sent == 0 ? .waiting : .uploading(min(fraction, 0.99))
+    case .retrying: return .retrying(min(fraction, 0.99))
+    }
+  }
+}
+
+/// A message with files that failed for a reason trying again can fix (a timeout, no
+/// connection, a busy server) is sent again by itself: when the connection returns, when one
+/// of its files finishes uploading, and otherwise after a wait that grows with each failure.
+public enum AutomaticSendRetry {
+  /// Past this age a message waits for a tap: nobody expects it to go out by itself any more.
+  public static let window: TimeInterval = 24 * 60 * 60
+  public static let delays: [Duration] = [
+    .seconds(5), .seconds(15), .seconds(30), .seconds(60), .seconds(120), .seconds(300),
+  ]
+  public static func delay(afterFailures failures: Int) -> Duration {
+    delays[max(0, min(failures - 1, delays.count - 1))]
+  }
+  public static func applies(to pending: PendingSend, now: Date = Date()) -> Bool {
+    pending.carriesFiles && now.timeIntervalSince(pending.createdAt) < window
+      && now.timeIntervalSince(pending.createdAt) > -60
+  }
+}
+
+/// The line under a message that has not been delivered yet.
+public enum PendingSendLabel {
+  /// `unconfirmed`: the server may have it. `uploadFraction`: how far its files have
+  /// uploaded, when the message stepped aside for an upload that is still running.
+  public static func text(_ pending: PendingSend, unconfirmed: Bool, uploadFraction: Double?) -> String {
+    if unconfirmed { return "Delivery unconfirmed" }
+    guard let failure = pending.failure else { return "Sending…" }
+    if pending.retriesAutomatically == true {
+      if let uploadFraction {
+        let percent = Int((min(1, max(0, uploadFraction)) * 100).rounded(.down))
+        return "Uploading \(percent)% · sends when done"
+      }
+      return "Not delivered · will retry"
+    }
+    // A voice note can fail for a reason worth reading, such as no speech in the recording.
+    return pending.voiceNote != nil ? "Not delivered: " + failure : "Not delivered"
+  }
+}
+
 /// "Sent while offline · Dec 21, 3:42 PM" under a message composed during an outage.
 public enum OfflineSendCaption {
   public static func text(
@@ -133,18 +213,25 @@ public enum SendPollingError: Error { case awaitingDelivery, deadlineReached }
 /// One send attempt's time limits. Shared with URLSession's delegate queue. Only increasing
 /// bytes per staged file refresh the stall deadline, so retrying the same upload prefix cannot
 /// keep it alive.
+///
+/// While the message's files upload, the limits are looser: an upload may take as long as it
+/// keeps moving, and may pause for longer than a request may (it retries by itself, and a slow
+/// link can sit on one chunk for a while). That time does not count against the overall cap.
 public final class SendProgressBudget: @unchecked Sendable {
   private let lock = NSLock()
   private let clock = ContinuousClock()
-  private let stall: Duration
+  private let baseStall: Duration
   private var overallDeadline: ContinuousClock.Instant
   private var lastProgress: ContinuousClock.Instant
   /// A request allowed to make no progress until then (a voice note being transcribed).
   private var waitUntil: ContinuousClock.Instant?
   private var extended = false
   private var uploaded: [String: Int64] = [:]
+  /// Set while files upload: when that began, and how long it may go without a new byte.
+  private var upload: (began: ContinuousClock.Instant, stall: Duration)?
+  private var stall: Duration { upload?.stall ?? baseStall }
   public init(stall: Duration, overall: Duration) {
-    self.stall = stall
+    self.baseStall = stall
     self.lastProgress = clock.now
     self.overallDeadline = clock.now.advanced(by: overall)
   }
@@ -152,7 +239,33 @@ public final class SendProgressBudget: @unchecked Sendable {
     lock.withLock {
       var end = lastProgress.advanced(by: stall)
       if let waitUntil, waitUntil > end { end = waitUntil }
-      return clock.now.duration(to: min(overallDeadline, end))
+      return clock.now.duration(to: upload == nil ? min(overallDeadline, end) : end)
+    }
+  }
+  /// The message's files start uploading: the stall window is `stall`, counted from now.
+  public func beginUpload(stall: Duration) {
+    lock.withLock {
+      guard upload == nil, clock.now < lastProgress.advanced(by: baseStall), clock.now < overallDeadline
+      else { return }
+      upload = (clock.now, stall)
+      lastProgress = clock.now
+    }
+  }
+  /// The wait for the files ended. `finished`: they are all uploaded, and the requests that
+  /// follow get a fresh stall window and the overall time the upload did not use. Otherwise an
+  /// attempt that stalled stays stalled.
+  public func endUpload(finished: Bool) {
+    lock.withLock {
+      guard let current = upload else { return }
+      let alive = finished || clock.now < lastProgress.advanced(by: current.stall)
+      upload = nil
+      guard alive else {
+        // Out of time under the upload's rule is out of time under the request's too.
+        lastProgress = clock.now.advanced(by: .zero - baseStall)
+        return
+      }
+      overallDeadline = overallDeadline.advanced(by: current.began.duration(to: clock.now))
+      lastProgress = clock.now
     }
   }
   public func check() throws {
@@ -169,6 +282,7 @@ public final class SendProgressBudget: @unchecked Sendable {
       if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
     }
   }
+  /// The most `file`'s upload has sent. Only a new high counts as progress.
   public func uploadProgress(file: String, bytes: Int64) {
     lock.withLock {
       guard bytes > (uploaded[file] ?? 0) else { return }

@@ -1,7 +1,116 @@
 const { ipcMain, protocol } = require("electron");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { readdir, writeFile } = require("node:fs/promises");
+const http = require("node:http");
 const { join } = require("node:path");
+
+/**
+ * The server's resumable upload routes (see ASSET_UPLOAD_ID in contracts) on a slow link that
+ * drops: every upload loses its connection twice, part-way through a request, and the server
+ * keeps what had arrived. While `hold` is set an upload stops short of the end.
+ */
+async function flakyUploadServer({ bytesPerSecond = 400 * 1024, dropAt = [0.2, 0.6], holdAt = 0.8 } = {}) {
+  const uploads = new Map();
+  const state = { log: [], hold: false, url: "" };
+  let held = () => {};
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url, "http://127.0.0.1");
+    const cors = {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+      "access-control-allow-headers": request.headers["access-control-request-headers"] ?? "*",
+      // One request per connection: Chromium quietly sends a request again when a connection
+      // it was reusing is reset, and the app would never see the drop.
+      connection: "close",
+    };
+    const reply = (status, body) => {
+      response.writeHead(status, { ...cors, "content-type": "application/json" });
+      response.end(body === undefined ? undefined : JSON.stringify(body));
+    };
+    if (request.method === "OPTIONS") return reply(204);
+    const id = /^\/api\/v0\/asset-uploads\/([0-9a-f-]{36})$/.exec(url.pathname)?.[1];
+    if (!id) return reply(404, { error: { code: "not_found", message: "Not found" } });
+    const entry = { method: request.method, id, offset: Number(url.searchParams.get("offset")), outcome: "" };
+    state.log.push(entry);
+    const settle = (status, body) => {
+      entry.outcome = String(status);
+      reply(status, body);
+    };
+    if (request.method === "DELETE") {
+      uploads.delete(id);
+      return settle(204);
+    }
+    const length = Number(url.searchParams.get("length"));
+    if (request.method === "GET") {
+      const upload = uploads.get(id);
+      return settle(200, upload?.asset ? { offset: upload.bytes, asset: upload.asset } : { offset: upload?.bytes ?? 0 });
+    }
+    let upload = uploads.get(id);
+    if (!upload) uploads.set(id, (upload = { parts: [], bytes: 0, asset: null, drops: dropAt.map((at) => Math.floor(at * length)) }));
+    if (upload.asset) return settle(201, { offset: upload.bytes, asset: upload.asset });
+    if (entry.offset > upload.bytes) {
+      return settle(409, { error: { code: "upload_offset_mismatch", message: "Continue this upload from its offset" }, offset: upload.bytes });
+    }
+    // Bytes it already holds are read and skipped.
+    let skip = upload.bytes - entry.offset;
+    const keep = (chunk) => {
+      upload.parts.push(chunk);
+      upload.bytes += chunk.length;
+    };
+    request.on("data", (chunk) => {
+      if (entry.outcome) return;
+      const fresh = chunk.subarray(Math.min(skip, chunk.length));
+      skip -= chunk.length - fresh.length;
+      const drop = upload.drops[0];
+      if (drop !== undefined && upload.bytes + fresh.length > drop) {
+        keep(fresh.subarray(0, drop - upload.bytes));
+        upload.drops.shift();
+        entry.outcome = "dropped";
+        request.socket.destroy();
+        return;
+      }
+      keep(fresh);
+      request.pause();
+      if (state.hold && upload.bytes >= holdAt * length) held = () => request.resume();
+      else setTimeout(() => request.resume(), (chunk.length / bytesPerSecond) * 1000);
+    });
+    request.on("close", () => {
+      if (!entry.outcome) entry.outcome = "abandoned";
+    });
+    request.on("end", () => {
+      if (entry.outcome) return;
+      if (upload.bytes < length) return settle(200, { offset: upload.bytes });
+      const sha256 = createHash("sha256").update(Buffer.concat(upload.parts)).digest("hex");
+      if (upload.bytes > length || sha256 !== (url.searchParams.get("sha256") ?? sha256)) {
+        uploads.delete(id);
+        return settle(422, { error: { code: "upload_corrupt", message: "The uploaded file did not match what was sent." } });
+      }
+      upload.asset = {
+        assetId: sha256,
+        fileName: decodeURIComponent(request.headers["x-file-name"] ?? "upload"),
+        mimeType: request.headers["content-type"],
+        kind: "image",
+        byteSize: upload.bytes,
+        width: 920,
+        height: 500,
+      };
+      upload.parts = [];
+      settle(201, { offset: upload.bytes, asset: upload.asset });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  state.url = `http://127.0.0.1:${server.address().port}`;
+  return Object.assign(state, {
+    stored: (id) => uploads.get(id)?.asset ?? null,
+    release() {
+      state.hold = false;
+      held();
+      held = () => {};
+    },
+    close: () => new Promise((resolve) => (server.closeAllConnections(), server.close(resolve))),
+  });
+}
 
 module.exports = async (fixture) => {
   const { directory, open, load, js, until, check, pause } = fixture;
@@ -234,6 +343,95 @@ module.exports = async (fixture) => {
       .join(", ");
   }
 
+  /**
+   * The app's own uploader against a slow link that drops the connection twice. Sent `early`,
+   * the message goes while its image is still uploading; otherwise once the chip says it is done.
+   */
+  async function flaky(server, early) {
+    const seenSoFar = async () =>
+      JSON.stringify({ requests: server.log.slice(first), chip: await js("window.fixture.chip") });
+    const waitFor = async (test, message, timeout = 60_000) => {
+      for (const started = Date.now(); Date.now() - started < timeout; await pause(25)) if (test()) return;
+      throw new Error(`${message}: ${await seenSoFar()}`);
+    };
+    /** `until`, saying what the server and the chip saw when it gives up. */
+    const untilPage = (source, message, timeout = 30_000) =>
+      until(source, message, timeout).catch(async (error) => {
+        throw new Error(`${error.message}: ${await seenSoFar()}`);
+      });
+    const first = server.log.length;
+    const requests = (outcome) => server.log.slice(first).filter((entry) => !outcome || entry.outcome === outcome);
+    const mark = "document.querySelector('[data-prompt-surface] [data-attachment-upload]')";
+    const preview = "document.querySelectorAll('[data-prompt-surface] img[src^=\"blob:\"]').length";
+    server.hold = early;
+    await js(`void window.fixture.begin(${JSON.stringify({ count: 1, mime: "image/png", flaky: true })})`);
+    await untilPage(
+      "document.querySelector('[data-paste-scenario]')?.dataset.pasteScenario === window.fixture.scenarioId && !!document.querySelector('[data-prompt-editor] [contenteditable=true]')",
+      "Composer did not mount",
+      30_000
+    );
+    await js("window.fixture.paste()");
+    await untilPage(`${preview} === 1`, "Pasted preview did not render in the composer", 30_000);
+    await waitFor(() => requests("dropped").length >= 1, "The link never dropped the upload");
+    const id = requests()[0].id;
+    if (early) {
+      await untilPage("window.fixture.chip.includes('retrying')", "The chip never showed the upload retrying", 30_000);
+      await check(`!!${mark}`, "The chip showed no upload while the file was still on its way");
+      assert.equal(server.stored(id), null, "The upload finished before the message could be sent");
+      await js("window.fixture.send()");
+      await untilPage(loaded("openteam-staged:", 1), "Staged preview did not render in the transcript", 30_000);
+      await check("window.fixture.state.sends === 0", "The message was sent before its image was uploaded");
+      assert.equal(server.stored(id), null, "The upload finished before the message was on screen");
+      server.release();
+    } else {
+      await waitFor(() => server.stored(id), "The upload never finished");
+      await untilPage(`!${mark} && ${preview} === 1`, "The chip did not clear once the image was uploaded", 30_000);
+      const chip = await js("window.fixture.chip");
+      const rings = chip.filter((shown) => shown.startsWith("uploading ")).map((shown) => Number(shown.slice(10)));
+      assert.ok(chip.find((shown) => shown !== "none")?.startsWith("uploading "), `The chip did not start as a ring: ${chip}`);
+      assert.ok(rings.some((percent) => percent > 0 && percent < 100), `The ring never showed part of the file: ${chip}`);
+      assert.ok(rings.every((percent) => percent >= 0 && percent < 100), `The ring filled before the server had the file: ${chip}`);
+      assert.ok(chip.filter((shown) => shown === "retrying").length >= 2, `The chip did not show both interruptions: ${chip}`);
+      assert.ok(!chip.includes("failed"), `The chip showed a failure: ${chip}`);
+      assert.equal(chip.at(-1), "none");
+      const before = requests().length;
+      await js("window.fixture.send()");
+      await untilPage("window.fixture.state.sends === 1", "The message with an uploaded image was not sent", 30_000);
+      assert.equal(requests().length, before, "Sending an uploaded image talked to the upload server again");
+    }
+    await untilPage(
+      `document.querySelectorAll('[data-role="user"][data-message-id]').length === 1 && window.fixture.state.sends === 1`,
+      "The send did not settle to one row",
+      90_000
+    );
+    for (let attempt = 0; (await stageCount()) > 0 && attempt < 200; attempt++) await pause(25);
+    assert.equal(await stageCount(), 0);
+    await js("window.fixture.releaseImage()");
+    await untilPage(loaded("blob:", 1), "The uploaded image did not replace the staged one", 30_000);
+    await pause(1_500);
+    await check(
+      `window.fixture.state.sends === 1 && window.fixture.state.uploads === 1 && window.fixture.ordered() && document.querySelectorAll('[data-role="user"][data-message-id]').length === 1`,
+      "The message was sent twice, or without the pasted image"
+    );
+    // What the server saw: one file, whole and undamaged, sent on from where each drop left it.
+    const seen = requests();
+    assert.deepEqual([...new Set(seen.map((entry) => entry.id))], [id]);
+    assert.equal(server.stored(id)?.assetId, (await js("window.fixture.expectedHashes"))[0]);
+    assert.equal(requests("201").length, 1);
+    assert.equal(requests("dropped").length, 2);
+    assert.equal(requests("422").length + requests("409").length, 0);
+    assert.equal(seen.filter((entry) => entry.method === "POST" && entry.offset === 0).length, 1, "The upload started over");
+    for (const [index, entry] of seen.entries()) {
+      if (entry.outcome !== "dropped" && entry.outcome !== "abandoned") continue;
+      assert.equal(seen[index + 1]?.method, "GET", "A lost connection was not followed by asking where the upload stands");
+      assert.ok(seen[index + 2]?.method === "POST" && seen[index + 2].offset > entry.offset, "The upload did not continue past the drop");
+    }
+    const abandoned = requests("abandoned").length;
+    return `image/png over a slow link that dropped twice, ${early ? "sent while uploading" : "sent once the chip cleared"}: ${
+      seen.filter((entry) => entry.method === "POST").length
+    } chunk requests${abandoned ? `, ${abandoned} given up on by the app` : ""}, delivered once`;
+  }
+
   reports.push(await send({ count: 1, mime: "image/png", caption: "Here’s the image I pasted." }));
   if (!baseline) {
     reports.push(await send({ count: 1, mime: "image/jpeg", fallback: true }));
@@ -243,6 +441,17 @@ module.exports = async (fixture) => {
     reports.push(
       await send({ count: 1, mime: "image/png", missingStage: true, unavailable: true })
     );
+    const server = await flakyUploadServer();
+    try {
+      stagePreviewMissing = false;
+      // The page takes its server from the query before the app's modules load.
+      await load(`&server=${encodeURIComponent(server.url)}`);
+      reports.push(await flaky(server, true));
+      reports.push(await flaky(server, false));
+      await js("localStorage.removeItem('openteam:server-url')");
+    } finally {
+      await server.close();
+    }
   }
   return { reports };
 };

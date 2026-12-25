@@ -232,6 +232,8 @@ public struct Bootstrap: Codable, Sendable {
   /// The server transcribes a voice note sent with its message (`SendInput.voiceNote`).
   /// Older servers ignore that field, so the app transcribes first and sends text to them.
   public var voiceNoteMessages: Bool { capabilities?["voiceNoteMessages"].bool == true }
+  /// Whether the server takes attachments in resumable pieces (`/api/v0/asset-uploads`).
+  public var resumableUploads: Bool { capabilities?["resumableUploads"].bool == true }
 }
 public struct History: Codable, Sendable {
   public var channelId: String

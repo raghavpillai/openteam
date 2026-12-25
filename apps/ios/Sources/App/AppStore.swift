@@ -189,16 +189,32 @@ final class AppStore {
   @ObservationIgnored private var sendUploadPlan: (id: String, plan: UploadProgressPlan)?
   /// Staged files whose upload has finished, by staged file ID.
   @ObservationIgnored private var finishedUploads: Set<String> = []
-  /// Bytes sent by each staged file's current upload, by staged file ID.
-  @ObservationIgnored private var uploadCounters: [String: UploadByteCounter] = [:]
   @ObservationIgnored private var progressTicker: (id: UUID, task: Task<Void, Never>)?
   @ObservationIgnored private var sendIndicatorTimer: Task<Void, Never>?
-  /// Uploads begun when a file was attached, by staged file ID. Never saved.
-  @ObservationIgnored private var preuploads: [String: Preupload] = [:]
+  /// Uploads of staged files, by staged file ID: begun when the file is attached, or when its
+  /// message is sent. Never saved; the server keeps what each has received.
+  @ObservationIgnored private var uploads: [String: FileUpload] = [:]
+  /// What the composer and pending messages show for each uploading file, by staged file ID.
+  private(set) var uploadStates: [String: AttachmentUploadState] = [:]
+  @ObservationIgnored private var uploadTicker: Task<Void, Never>?
+  /// Wakes uploads waiting to try again when the connection returns.
+  @ObservationIgnored private let uploadGate = UploadRetryGate()
   @ObservationIgnored private var activePreuploads = 0
   @ObservationIgnored private var preuploadWaiters: [CheckedContinuation<Void, Never>] = []
   /// Attached files start uploading at once, so Send usually has nothing left to upload.
   var preuploadsEnabled = true
+  /// Uploads still running when the app leaves the screen are handed to the system.
+  var backgroundUploadsEnabled =
+    ProcessInfo.processInfo.environment["OPENTEAM_SYSTEM_TEST_HOST"] != "1"
+  /// How long a send waits on its files with no new byte before it steps aside. The upload
+  /// itself carries on, and the message is sent when it finishes.
+  var uploadStallTimeout: Duration = .seconds(90)
+  /// The wait before a failed message with files is sent again by itself.
+  var automaticRetryDelay: @MainActor (Int) -> Duration = { AutomaticSendRetry.delay(afterFailures: $0) }
+  @ObservationIgnored private var automaticRetry: Task<Void, Never>?
+  @ObservationIgnored private var automaticRetryFailures = 0
+  /// Messages already sent again at once because their files finished as the attempt ended.
+  @ObservationIgnored private var promptRetries: Set<String> = []
   /// Messages whose send has begun in this session; only a first try can find the device
   /// offline at compose time.
   @ObservationIgnored private var startedSends: Set<String> = []
@@ -208,6 +224,10 @@ final class AppStore {
   var sendOverallTimeout: Duration = .seconds(120)
   private var foreground = true
   private var testing = false
+  /// `start()` is running.
+  @ObservationIgnored private var starting = false
+  /// The account was restored by `restoreForFinishedUploads()` and `start()` has yet to run.
+  @ObservationIgnored private var restoredForUploads = false
   private let testDirectory: URL = {
     #if targetEnvironment(simulator)
       let args = ProcessInfo.processInfo.arguments
@@ -403,7 +423,29 @@ final class AppStore {
     }
     for id in ended where id != activeChannel && activeRuns(id).isEmpty { channelActivity[id] = nil }
   }
+  /// iOS launched the app with no window because uploads it ran have finished. The saved
+  /// account is restored so those files' messages can be sent. The rest of starting up waits
+  /// for `start()`, which a window brings.
+  func restoreForFinishedUploads() {
+    #if canImport(UIKit)
+      #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
+      #endif
+      guard phase == .starting, !starting, backgroundUploadsEnabled,
+        !UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey),
+        let saved = try? SecureSession.read()
+      else { return }
+      server = UserDefaults.standard.string(forKey: "server") ?? server
+      // No window: an upload the system hands back unfinished goes to the system again, since
+      // iOS suspends the app within seconds. A window, when one comes, says so (scenePhase).
+      if BackgroundUploads.appIsOffScreen { foreground = false }
+      guard (try? activate(saved)) != nil else { return }
+      restoredForUploads = true
+    #endif
+  }
   func start() async {
+    starting = true
+    defer { starting = false }
     SystemDiscovery.shared.clear()
     #if DEBUG
       let args = ProcessInfo.processInfo.arguments
@@ -467,7 +509,9 @@ final class AppStore {
       // Restore the established account and its disk cache before doing any
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
-      try activate(saved)
+      // (A launch for finished uploads has restored it already.)
+      if !restoredForUploads || phase != .ready { try activate(saved) }
+      restoredForUploads = false
       #if canImport(UIKit)
         // WebKit takes about half a second to start its first renderer. Start it
         // under the launch cover, so a chat opened as the inbox appears does not
@@ -717,6 +761,11 @@ final class AppStore {
       UserDefaults.standard.bool(forKey: OnboardingDecision.key(server: next.server))
         && !onboardingForcedForQA ? .hidden : .undecided
     phase = .ready
+    #if canImport(UIKit)
+      // Uploads the system finished are taken from here on, not only once the app is on screen:
+      // iOS may have launched it, with no window, to say so.
+      if backgroundUploadsEnabled { attachBackgroundUploads() }
+    #endif
     if systemDiscoveryEnabled { SystemDiscovery.shared.update(session: next, state: nextState) }
     if let pending = pendingSystemItem {
       pendingSystemItem = nil
@@ -860,7 +909,7 @@ final class AppStore {
       try? disk.removeFile(file)
       throw error
     }
-    startPreupload(file)
+    startUpload(file)
   }
   func stagedFileURL(_ file: StagedFile) -> URL? { try? disk?.fileURL(file) }
   func removeStagedFile(_ file: StagedFile, channel: String) {
@@ -868,50 +917,95 @@ final class AppStore {
     next.drafts[channel]?.stagedFiles?.removeAll { $0.id == file.id }
     do {
       try commit(next)
-      forgetUpload(file.id)
+      forgetUpload(file.id, discarding: true)
       try disk?.removeFile(file)
     } catch { self.error = error.localizedDescription }
   }
 
-  // MARK: Uploads begun at attach time
+  // MARK: Attachment uploads
 
   /// Starts uploading a file as soon as it is attached, so on a slow link most of the wait
-  /// passes while the message is still being written. Send uses the result; removing the
-  /// file or changing account cancels it. Assets no message references are pruned by the
-  /// server, so an abandoned upload costs nothing lasting.
-  private func startPreupload(_ file: StagedFile, voiceNote: Bool = false) {
-    guard preuploadsEnabled, phase == .ready, let api, let disk, !connectionUnavailable,
-      preuploads[file.id] == nil
+  /// passes while the message is still being written. The upload keeps itself going: it tries
+  /// again after a failure, waits out an outage and continues from what the server already
+  /// holds. Send awaits it; removing the file or changing account ends it.
+  private func startUpload(_ file: StagedFile, voiceNote: Bool = false, resumed: Bool = false) {
+    guard preuploadsEnabled, phase == .ready, api != nil, disk != nil, uploads[file.id] == nil
     else { return }
-    let epoch = generation
-    let token = UUID()
-    let counter = uploadCounter(file.id)
-    let timeout = Self.seconds(
-      AttachmentUploadBudget.overall(base: sendOverallTimeout, uploadBytes: file.byteSize))
-    let task = Task { @MainActor [weak self] () async throws -> Asset in
-      guard let self else { throw CancellationError() }
-      await self.acquirePreuploadSlot()
-      defer { self.releasePreuploadSlot() }
-      try Task.checkCancellation()
-      guard epoch == self.generation, self.preuploads[file.id]?.token == token else {
-        throw CancellationError()
+    let upload = FileUpload(file: file, voiceNote: voiceNote, epoch: generation)
+    // A file staged by an earlier launch may already be with the server, in part or whole.
+    upload.progress.attempted = resumed
+    uploads[file.id] = upload
+    run(upload, limited: true)
+  }
+  /// Runs the upload in this app, until it finishes, fails for good or is cancelled.
+  private func run(_ upload: FileUpload, limited: Bool) {
+    guard upload.task == nil, upload.result == nil, !upload.inBackground, let api, let disk
+    else { return }
+    let file = upload.file
+    let epoch = upload.epoch
+    let gate = uploadGate
+    startUploadTicker()
+    upload.task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      if limited { await self.acquirePreuploadSlot() }
+      defer { if limited { self.releasePreuploadSlot() } }
+      guard !Task.isCancelled, epoch == self.generation, self.uploads[file.id] === upload else {
+        return
       }
-      self.preuploads[file.id]?.started = true
-      let bytes = try await Self.stagedBytes(disk.fileURL(file))
-      try Task.checkCancellation()
-      counter.reset()
-      let (data, _) = try await api.raw(
-        "/api/v0/assets", method: "POST", data: bytes, contentType: file.mimeType,
-        headers: VoiceNoteUpload.headers(
-          fileName: Self.assetFileNameHeader(file.fileName), voice: voiceNote),
-        timeout: timeout, uploadProgress: { counter.record($0) })
-      let asset = try JSONDecoder().decode(Asset.self, from: data)
-      if epoch == self.generation, self.preuploads[file.id]?.token == token {
-        self.preuploads[file.id]?.finishedAt = Date()
+      upload.started = true
+      let result: Result<Asset, Error>
+      do {
+        let source = UploadSource(
+          file: file, url: try disk.fileURL(file), voiceNote: upload.voiceNote)
+        let uploader = ResumableUploader(
+          api: api, gate: gate,
+          resumable: { [weak self] in await self?.resumableUploads(epoch) ?? false },
+          online: { [weak self] in try await self?.waitForConnection(epoch) })
+        result = .success(try await uploader.upload(source, progress: upload.progress))
+      } catch {
+        result = .failure(error)
       }
-      return asset
+      // Cancelled means handed to the system or forgotten; whoever did that owns what follows.
+      guard !Task.isCancelled, epoch == self.generation, self.uploads[file.id] === upload else {
+        return
+      }
+      upload.task = nil
+      self.finish(upload, result)
     }
-    preuploads[file.id] = Preupload(token: token, epoch: epoch, task: task)
+  }
+  private func resumableUploads(_ epoch: UUID) -> Bool {
+    epoch == generation && state.bootstrap?.resumableUploads == true
+  }
+  /// During a confirmed outage an upload waits for the connection, and looks every half minute.
+  private func waitForConnection(_ epoch: UUID) async throws {
+    guard epoch == generation, connectionUnavailable else { return }
+    try await uploadGate.wait(for: .seconds(30))
+  }
+  private func finish(_ upload: FileUpload, _ result: Result<Asset, Error>) {
+    upload.result = result
+    upload.finishedAt = Date()
+    upload.backgroundAttempt = nil
+    let waiters = upload.waiters
+    upload.waiters = [:]
+    for waiter in waiters.values { waiter.resume(with: result) }
+    refreshUploadStates()
+    let id = upload.file.id
+    switch result {
+    case .success:
+      // A message that stopped waiting for this file goes out now that it is uploaded.
+      retryAutomatically(waitingOn: id)
+    case .failure(let error):
+      if (error as? APIError)?.unauthorized == true { handle(error, quiet: true) }
+      // Nothing will finish this file by itself: its message needs the user.
+      for index in state.outbox.indices
+      where state.outbox[index].retriesAutomatically == true
+        && (state.outbox[index].stagedFiles ?? []).contains(where: { $0.id == id })
+      {
+        state.outbox[index].retriesAutomatically = nil
+        state.outbox[index].failure = UserFacingError.message(error)
+        persist()
+      }
+    }
   }
   /// At most two uploads run ahead of Send, so they do not crowd out the chat itself.
   private func acquirePreuploadSlot() async {
@@ -928,56 +1022,419 @@ final class AppStore {
       preuploadWaiters.removeFirst().resume()
     }
   }
-  /// The asset an upload begun at attach time produced, or nil to upload the file now.
-  /// One still running is awaited under this send's budget, and its bytes count as progress.
-  private func preuploadedAsset(
-    _ file: StagedFile, sendID: String, epoch: UUID, budget: SendProgressBudget
-  ) async throws -> Asset? {
-    guard let early = preuploads[file.id] else { return nil }
-    // Not begun (waiting behind other uploads), too old to trust, or from another account.
-    guard early.epoch == epoch, early.started,
-      early.finishedAt.map({ PreuploadReuse.isFresh(finishedAt: $0) }) ?? true
-    else {
-      preuploads.removeValue(forKey: file.id)?.task.cancel()
-      return nil
+  /// The asset of a staged file, for the message being sent: from the upload begun when it
+  /// was attached, or from one started now. The send waits while bytes keep moving; when they
+  /// stop for `uploadStallTimeout` it steps aside, and the upload carries on without it.
+  private func uploadedAsset(
+    _ file: StagedFile, voiceNote: Bool, sendID: String, epoch: UUID, budget: SendProgressBudget
+  ) async throws -> Asset {
+    // From another account, too old for the server to still have, or refused last time.
+    if let existing = uploads[file.id],
+      existing.epoch != epoch
+        || existing.finishedAt.map({ !PreuploadReuse.isFresh(finishedAt: $0) }) == true
+        || existing.failed
+    {
+      forgetUpload(file.id)
     }
-    let task = early.task
-    let counter = uploadCounter(file.id)
+    let upload: FileUpload
+    if let existing = uploads[file.id] {
+      upload = existing
+      // Still queued behind other uploads: the message being sent goes first.
+      if !existing.started, existing.result == nil, !existing.inBackground {
+        existing.task?.cancel()
+        existing.task = nil
+      }
+    } else {
+      upload = FileUpload(file: file, voiceNote: voiceNote, epoch: epoch)
+      // Staged before this launch, or sent without an upload at attach: the server may hold
+      // some of it, so ask before sending.
+      upload.progress.attempted = preuploadsEnabled
+      uploads[file.id] = upload
+    }
+    run(upload, limited: false)
+    let counter = upload.progress.counter
     counter.observe { budget.uploadProgress(file: file.id, bytes: $0) }
     defer { counter.observe(nil) }
     if counter.bytes > 0 { budget.uploadProgress(file: file.id, bytes: counter.bytes) }
+    budget.beginUpload(stall: uploadStallTimeout)
     do {
-      return try await sendOperation(id: sendID, epoch: epoch, budget: budget) {
-        try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+      let asset = try await sendOperation(id: sendID, epoch: epoch, budget: budget) {
+        try await upload.value()
       }
+      budget.endUpload(finished: true)
+      return asset
     } catch {
-      preuploads.removeValue(forKey: file.id)?.task.cancel()
-      // This send was stopped or ran out of time. Any other failure of the early upload
-      // only means the file is uploaded again now.
-      if error is SendPollingError || Task.isCancelled || epoch != generation
-        || !state.outbox.contains(where: { $0.id == sendID })
-      {
-        throw error
-      }
-      return nil
+      budget.endUpload(finished: false)
+      throw error
     }
   }
-  private func uploadCounter(_ fileID: String) -> UploadByteCounter {
-    if let counter = uploadCounters[fileID] { return counter }
-    let counter = UploadByteCounter()
-    uploadCounters[fileID] = counter
-    return counter
+  /// What the composer shows on an attached file.
+  func uploadState(_ file: StagedFile) -> AttachmentUploadState? { uploadStates[file.id] }
+  /// Whether the system is uploading the file while the app is away.
+  func uploadIsWithSystem(_ file: StagedFile) -> Bool { uploads[file.id]?.inBackground == true }
+  /// How far the files of a message that stepped aside have uploaded, 0...1; nil when none of
+  /// them is moving (all uploaded, or waiting for the connection or the next try).
+  func uploadFraction(_ pending: PendingSend) -> Double? {
+    let files = pending.stagedFiles ?? []
+    guard
+      files.contains(where: {
+        if case .uploading = uploadStates[$0.id] { return true }
+        return false
+      })
+    else { return nil }
+    let total = files.reduce(0) { $0 + max(1, $1.byteSize) }
+    let sent = files.reduce(0.0) {
+      $0 + (uploadStates[$1.id]?.fraction ?? 0) * Double(max(1, $1.byteSize))
+    }
+    return total > 0 ? min(1, sent / Double(total)) : nil
   }
-  private func forgetUpload(_ fileID: String) {
-    preuploads.removeValue(forKey: fileID)?.task.cancel()
-    uploadCounters[fileID] = nil
+  private func startUploadTicker() {
+    guard uploadTicker == nil else { return }
+    uploadTicker = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self, self.refreshUploadStates() else { break }
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { break }
+      }
+      self?.uploadTicker = nil
+    }
+  }
+  /// Publishes each upload's state, in whole percents. Returns whether any is still running.
+  @discardableResult private func refreshUploadStates() -> Bool {
+    var running = false
+    for (id, upload) in uploads {
+      let next: AttachmentUploadState
+      switch upload.result {
+      case .success: next = .done
+      case .failure(let error): next = .failed(UserFacingError.message(error))
+      case nil:
+        running = true
+        next =
+          upload.started
+          ? .from(
+            phase: upload.inBackground ? .uploading : upload.progress.phase,
+            sent: upload.progress.counter.bytes, total: upload.file.byteSize,
+            offline: connectionUnavailable)
+          : .waiting
+      }
+      if uploadStates[id] != next { uploadStates[id] = next }
+    }
+    for id in uploadStates.keys where uploads[id] == nil { uploadStates[id] = nil }
+    return running
+  }
+  /// Ends a file's upload. `discarding` also drops what the server holds of it: the user
+  /// removed the file, so those bytes are of no use to anyone.
+  private func forgetUpload(_ fileID: String, discarding: Bool = false) {
     finishedUploads.remove(fileID)
+    guard let upload = uploads.removeValue(forKey: fileID) else { return }
+    // A request in flight; one still queued behind other uploads has sent nothing.
+    let sending = upload.started ? upload.task : nil
+    upload.task?.cancel()
+    upload.task = nil
+    let waiters = upload.waiters
+    upload.waiters = [:]
+    for waiter in waiters.values { waiter.resume(throwing: CancellationError()) }
+    #if canImport(UIKit)
+      if upload.inBackground { BackgroundUploads.shared.cancel(fileID: fileID) }
+    #endif
+    if discarding, upload.progress.attempted, upload.epoch == generation, let api {
+      Task {
+        // Once the cancelled request has ended, so its last bytes cannot arrive after this.
+        await sending?.value
+        await api.discardUpload(fileID)
+      }
+    }
+    if uploadStates[fileID] != nil { uploadStates[fileID] = nil }
+  }
+  /// Every staged file a draft or a queued message still holds, with whether it is a voice note.
+  private func stagedFilesInUse() -> [(file: StagedFile, voiceNote: Bool)] {
+    state.outbox.flatMap { pending in
+      (pending.stagedFiles ?? []).map { ($0, pending.isVoiceRecording($0)) }
+    } + drafts.values.flatMap { ($0.stagedFiles ?? []).map { ($0, false) } }
+  }
+  /// Uploads with nothing running them: started by an earlier launch, or returned by the
+  /// system while the app was away. Queued messages go first.
+  private func resumeUploads() {
+    guard phase == .ready, preuploadsEnabled else { return }
+    for upload in uploads.values
+    where upload.task == nil && upload.result == nil && !upload.inBackground {
+      upload.handOffs = 0
+      run(upload, limited: false)
+    }
+    for (file, voiceNote) in stagedFilesInUse() where uploads[file.id] == nil {
+      startUpload(file, voiceNote: voiceNote, resumed: true)
+    }
+  }
+
+  // MARK: Uploads while the app is away
+
+  /// The app left the screen. iOS suspends it within seconds, so uploads still running are
+  /// handed to the system, which carries on with them and wakes the app when they finish.
+  func enterBackground() {
+    #if canImport(UIKit)
+      guard phase == .ready, backgroundUploadsEnabled else { return }
+      attachBackgroundUploads()
+      for (file, voiceNote) in stagedFilesInUse() where uploads[file.id] == nil && preuploadsEnabled {
+        let upload = FileUpload(file: file, voiceNote: voiceNote, epoch: generation)
+        upload.progress.attempted = true
+        uploads[file.id] = upload
+      }
+      for upload in uploads.values where upload.result == nil && !upload.inBackground {
+        handOff(upload)
+      }
+    #endif
+  }
+  #if canImport(UIKit)
+    /// Gives the rest of a file to the system as one request. The server keeps what arrives
+    /// even if that request is cut off, so nothing sent this way is lost either.
+    private func handOff(_ upload: FileUpload) {
+      guard let api, let disk, let scope = systemScope, let url = try? disk.fileURL(upload.file)
+      else { return }
+      upload.task?.cancel()
+      upload.task = nil
+      let attempt = UUID().uuidString
+      let rest = BackgroundUploads.remainderURL(attempt: attempt, in: disk.attachmentDirectory)
+      upload.backgroundAttempt = attempt
+      upload.started = true
+      upload.progress.attempted = true
+      let file = upload.file
+      let epoch = generation
+      let source = UploadSource(file: file, url: url, voiceNote: upload.voiceNote)
+      let resumable = state.bootstrap?.resumableUploads == true && !upload.progress.wholeFile
+      let offset = resumable ? Int(upload.progress.acknowledged) : 0
+      let digest = upload.progress.sha256
+      let endBackgroundTime = BackgroundTime.begin("Hand off uploads")
+      startUploadTicker()
+      Task { [weak self] in
+        defer { endBackgroundTime() }
+        // Copying the rest of a large video must not hold the main actor.
+        let prepared = await Task.detached { () -> (URLRequest, URL)? in
+          guard resumable else { return (api.wholeUploadRequest(source), source.url) }
+          guard let body = try? source.remainder(from: offset, at: rest) else { return nil }
+          return (api.uploadRequest(source, offset: offset, sha256: digest), body)
+        }.value
+        guard let self, epoch == self.generation, self.uploads[file.id] === upload,
+          upload.backgroundAttempt == attempt, upload.result == nil
+        else {
+          try? FileManager.default.removeItem(at: rest)
+          return
+        }
+        guard let (request, body) = prepared else {
+          upload.backgroundAttempt = nil
+          if self.foreground { self.run(upload, limited: false) }
+          return
+        }
+        if !resumable { upload.progress.acknowledge(0) }
+        BackgroundUploads.shared.start(
+          request, body: body,
+          ticket: BackgroundUploads.Ticket(
+            fileID: file.id, scope: scope, offset: offset, attempt: attempt))
+      }
+    }
+    /// Takes the system's reports for this account's uploads.
+    private func attachBackgroundUploads() {
+      BackgroundUploads.shared.attach(
+        progress: { [weak self] ticket, sent in
+          guard let self, ticket.scope == self.systemScope,
+            let upload = self.uploads[ticket.fileID], upload.backgroundAttempt == ticket.attempt
+          else { return }
+          upload.progress.inFlight(sent)
+        },
+        restarted: { [weak self] ticket in self?.takeBack(ticket) },
+        finish: { [weak self] outcome in self?.backgroundUploadFinished(outcome) },
+        settled: { [weak self] in await self?.flush() })
+    }
+    /// Adopts uploads the system is still running from before the app was last closed.
+    private func adoptBackgroundUploads() async {
+      guard backgroundUploadsEnabled, let scope = systemScope else { return }
+      let epoch = generation
+      attachBackgroundUploads()
+      let tickets = await BackgroundUploads.shared.running()
+      guard epoch == generation, phase == .ready else { return }
+      // The system no longer runs it and its answer never came: carry on in the app.
+      let live = Set(tickets.map(\.attempt))
+      for upload in uploads.values {
+        if let attempt = upload.backgroundAttempt, !live.contains(attempt) {
+          upload.backgroundAttempt = nil
+        }
+      }
+      if let disk {
+        BackgroundUploads.removeRemainders(in: disk.attachmentDirectory, except: live)
+      }
+      let staged = Dictionary(
+        stagedFilesInUse().map { ($0.file.id, $0) }, uniquingKeysWith: { first, _ in first })
+      for ticket in tickets {
+        guard ticket.scope == scope, let entry = staged[ticket.fileID] else {
+          // Another account's, or for a file since removed.
+          BackgroundUploads.shared.cancel(fileID: ticket.fileID)
+          continue
+        }
+        if let known = uploads[ticket.fileID] {
+          // A task from an earlier trip to the background that the app has since replaced.
+          if known.backgroundAttempt != ticket.attempt {
+            BackgroundUploads.shared.cancel(attempt: ticket.attempt)
+          }
+          continue
+        }
+        let upload = FileUpload(file: entry.file, voiceNote: entry.voiceNote, epoch: epoch)
+        upload.progress.attempted = true
+        upload.progress.acknowledge(Int64(ticket.offset))
+        upload.backgroundAttempt = ticket.attempt
+        upload.started = true
+        uploads[ticket.fileID] = upload
+        startUploadTicker()
+      }
+    }
+    /// The system started the request over, which sends again what the server already has.
+    /// With the app on screen it is quicker to carry on from the server's count here.
+    private func takeBack(_ ticket: BackgroundUploads.Ticket) {
+      guard foreground, ticket.scope == systemScope, let upload = uploads[ticket.fileID],
+        upload.backgroundAttempt == ticket.attempt, upload.result == nil
+      else { return }
+      BackgroundUploads.shared.cancel(attempt: ticket.attempt)
+      upload.backgroundAttempt = nil
+      run(upload, limited: false)
+    }
+    private func backgroundUploadFinished(_ outcome: BackgroundUploads.Outcome) {
+      let ticket = outcome.ticket
+      guard ticket.scope == systemScope, phase == .ready,
+        (outcome.error as? URLError)?.code != .cancelled
+      else { return }
+      if uploads[ticket.fileID] == nil,
+        let entry = stagedFilesInUse().first(where: { $0.file.id == ticket.fileID })
+      {
+        // It finished while the app was closed: there is no record of it in this launch yet.
+        let upload = FileUpload(file: entry.file, voiceNote: entry.voiceNote, epoch: generation)
+        upload.progress.attempted = true
+        upload.progress.acknowledge(Int64(ticket.offset))
+        upload.backgroundAttempt = ticket.attempt
+        upload.started = true
+        uploads[ticket.fileID] = upload
+      }
+      guard let upload = uploads[ticket.fileID], upload.backgroundAttempt == ticket.attempt,
+        upload.result == nil
+      else { return }
+      upload.backgroundAttempt = nil
+      do {
+        if let error = outcome.error { throw error }
+        switch try API.uploadReply(status: outcome.status, data: outcome.data) {
+        case .complete(let asset):
+          upload.progress.acknowledge(Int64(upload.file.byteSize))
+          finish(upload, .success(asset))
+        case .partial(let offset):
+          upload.progress.acknowledge(Int64(min(offset, upload.file.byteSize)))
+          continueUpload(upload)
+        }
+      } catch {
+        let missingRoute = [404, 405].contains((error as? APIError)?.status ?? 0)
+        if missingRoute { upload.progress.wholeFile = true }
+        if UploadRetry.isTransient(error) || missingRoute || error is URLError {
+          continueUpload(upload)
+        } else {
+          finish(upload, .failure(error))
+        }
+      }
+    }
+    /// Carries on with an upload the system gave back unfinished: in the app when it is on
+    /// screen, otherwise with the system again, a few times at most per trip to the background.
+    private func continueUpload(_ upload: FileUpload) {
+      if foreground {
+        run(upload, limited: false)
+      } else if upload.handOffs < 3 {
+        upload.handOffs += 1
+        handOff(upload)
+      }
+    }
+  #endif
+
+  // MARK: Sending again without being asked
+
+  /// Sends again each message that failed for a passing reason and carries files. A message
+  /// still waiting on an upload is left to that upload, which sends it when it finishes
+  /// (`waitingOn`); trying sooner would only hold up the messages queued behind it.
+  private func retryAutomatically(waitingOn finishedFile: String? = nil) {
+    guard phase == .ready else { return }
+    let now = Date()
+    var found = false
+    var changed = false
+    for index in state.outbox.indices where state.outbox[index].retriesAutomatically == true {
+      let pending = state.outbox[index]
+      guard AutomaticSendRetry.applies(to: pending, now: now) else {
+        state.outbox[index].retriesAutomatically = nil
+        changed = true
+        continue
+      }
+      let files = pending.stagedFiles ?? []
+      if let finishedFile, !files.contains(where: { $0.id == finishedFile }) { continue }
+      if files.contains(where: { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }) { continue }
+      state.outbox[index].failure = nil
+      requestedSendIDs.insert(pending.id)
+      found = true
+    }
+    if found || changed { persist() }
+    guard found else { return }
+    // Only a look at every message replaces the timer. One file finishing says nothing about
+    // the messages that were not waiting on it: they still need the timer.
+    if finishedFile == nil {
+      automaticRetry?.cancel()
+      automaticRetry = nil
+    }
+    Task { await flush() }
+  }
+  /// A message left to be sent again by itself always has something set to do it: an upload
+  /// that sends it when it finishes, the connection coming back, or the timer.
+  private func keepAutomaticRetryAlive() {
+    guard phase == .ready, automaticRetry == nil, !connectionUnavailable else { return }
+    let stranded = state.outbox.contains { pending in
+      pending.retriesAutomatically == true && !requestedSendIDs.contains(pending.id)
+        && !(pending.stagedFiles ?? []).contains { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }
+    }
+    if stranded { scheduleAutomaticRetry() }
+  }
+  private func scheduleAutomaticRetry() {
+    automaticRetry?.cancel()
+    automaticRetryFailures += 1
+    let delay = automaticRetryDelay(automaticRetryFailures)
+    let epoch = generation
+    automaticRetry = Task { [weak self] in
+      do { try await Task.sleep(for: delay) } catch { return }
+      guard let self, epoch == self.generation else { return }
+      self.automaticRetry = nil
+      // During a confirmed outage, the connection coming back sends it instead.
+      if self.connectionUnavailable { return }
+      self.retryAutomatically()
+    }
+  }
+  /// The server answered after an outage, or the network changed: everything waiting goes now.
+  private func connectionReturned() {
+    automaticRetryFailures = 0
+    uploadGate.open()
+    resumeUploads()
+    retryAutomatically()
+  }
+  /// The device joined or changed networks (NWPathMonitor).
+  func networkChanged(reachable: Bool) {
+    UploadLinkSpeed.shared.reset()
+    guard reachable, phase == .ready else { return }
+    connectionReturned()
   }
   /// The account or server changed: nothing uploaded for the previous one may be used.
   private func resetUploads() {
-    for early in preuploads.values { early.task.cancel() }
-    preuploads = [:]
-    uploadCounters = [:]
+    for upload in uploads.values {
+      upload.task?.cancel()
+      for waiter in upload.waiters.values { waiter.resume(throwing: CancellationError()) }
+      upload.waiters = [:]
+      #if canImport(UIKit)
+        if upload.inBackground { BackgroundUploads.shared.cancel(fileID: upload.file.id) }
+      #endif
+    }
+    uploads = [:]
+    uploadStates = [:]
+    uploadTicker?.cancel()
+    uploadTicker = nil
+    automaticRetry?.cancel()
+    automaticRetry = nil
+    automaticRetryFailures = 0
+    promptRetries = []
     finishedUploads = []
     startedSends = []
     sendUploadPlan = nil
@@ -1020,7 +1477,7 @@ final class AppStore {
     }
     var sent: [String: Int64] = [:]
     for id in current.plan.sizes.keys {
-      if let counter = uploadCounters[id] { sent[id] = counter.bytes }
+      if let upload = uploads[id] { sent[id] = upload.progress.counter.bytes }
     }
     let fraction = current.plan.fraction(sent: sent, finished: finishedUploads)
       .map { ($0 * 100).rounded() / 100 }
@@ -1039,25 +1496,6 @@ final class AppStore {
       if let store = self, store.progressTicker?.id == token { store.progressTicker = nil }
     }
     progressTicker = (token, task)
-  }
-  nonisolated private static func stagedBytes(_ url: URL, voiceNote: Bool = false) async throws
-    -> Data
-  {
-    do {
-      // Mapped, not copied: up to two uploads begun at attach time can run beside a send, and
-      // three 200 MB videos read into memory would add ~600 MB (mapped: under 40 MB). Staged
-      // files are written once, never changed in place, and stay readable while locked
-      // (complete until first unlock); deleting one leaves an open mapping valid.
-      return try Data(contentsOf: url, options: .mappedIfSafe)
-    } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
-      throw APIError(
-        voiceNote
-          ? "This recording is no longer on this iPhone. Discard it and record it again."
-          : "This attachment is no longer on this iPhone. Discard the message and attach it again.")
-    }
-  }
-  private static func assetFileNameHeader(_ name: String) -> String {
-    name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "File"
   }
   private static func seconds(_ duration: Duration) -> TimeInterval {
     let parts = duration.components
@@ -1239,6 +1677,16 @@ final class AppStore {
     reportTimeZone()
     lifecycle = Task { [weak self] in
       guard let self else { return }
+      // Uploads do not wait for the session to refresh: offline, that can take a while.
+      // Those the system ran while the app was away come first, so a file it finished is
+      // not uploaded again and one it still runs is not started twice.
+      #if canImport(UIKit)
+        await adoptBackgroundUploads()
+        guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
+      #endif
+      resumeUploads()
+      // Messages an earlier launch left to be sent again by themselves.
+      retryAutomatically()
       // Retain incomplete startup work independently of reachability and of
       // other requests changing the loading indicator while startup is running.
       var needsReconciliation = !(await refreshSession(epoch: epoch, sync: sync,
@@ -1506,12 +1954,16 @@ final class AppStore {
   }
   private func confirmDelivery(_ incoming: [Message]) {
     let accepted = Set(incoming.compactMap(\.clientId))
-    let files = state.outbox.filter { accepted.contains($0.id) }.flatMap(\.localFiles)
+    let confirmed = state.outbox.filter { accepted.contains($0.id) }
+    guard !confirmed.isEmpty else { return }
     state.outbox.removeAll { accepted.contains($0.id) }
-    for file in files {
+    for file in confirmed.flatMap(\.localFiles) {
       forgetUpload(file.id)
       try? disk?.removeFile(file)
     }
+    // A message of ours got through, so the link works: the waits start over.
+    promptRetries.subtract(accepted)
+    automaticRetryFailures = 0
   }
   private func install(_ page: History) {
     state.incompleteHistoryChannels?.remove(page.channelId)
@@ -1872,7 +2324,7 @@ final class AppStore {
       throw APIError(
         "Your voice note was not queued because it could not be saved. \(error.localizedDescription)")
     }
-    startPreupload(file, voiceNote: true)
+    startUpload(file, voiceNote: true)
     Task { await flush() }
   }
   /// Forward independently of the recipient's draft, using the durable send queue.
@@ -1897,6 +2349,8 @@ final class AppStore {
       #endif
       state.outbox[i].failure = nil
       requestedSendIDs.insert(id)
+      promptRetries.remove(id)
+      automaticRetryFailures = 0
       persist()
     }
     await flush()
@@ -1908,9 +2362,10 @@ final class AppStore {
     do {
       try commit(next)
       for file in files {
-        forgetUpload(file.id)
+        forgetUpload(file.id, discarding: true)
         try? disk?.removeFile(file)
       }
+      promptRetries.remove(id)
     } catch {
       #if canImport(UIKit)
         NativeHaptics.failure(error, source: "message.discard")
@@ -1983,6 +2438,8 @@ final class AppStore {
         if flushRequested {
           flushRequested = false
           Task { await flush() }
+        } else {
+          keepAutomaticRetryAlive()
         }
       }
     }
@@ -1998,6 +2455,8 @@ final class AppStore {
         if let index = state.outbox.firstIndex(where: { $0.id == pending.id }) {
           state.outbox[index].failure =
             "This conversation is no longer available. Your unsent message remains saved on this iPhone."
+          // Sending it again by itself cannot help.
+          state.outbox[index].retriesAutomatically = nil
           persist()
         }
         continue
@@ -2068,35 +2527,16 @@ final class AppStore {
           }
           for file in current.stagedFiles ?? [] {
             guard let disk else { throw APIError("The saved attachment is unavailable.") }
-            var uploaded = try await preuploadedAsset(
-              file, sendID: pending.id, epoch: epoch, budget: budget)
-            if uploaded == nil {
-              let bytes = try await Self.stagedBytes(
-                disk.fileURL(file), voiceNote: current.isVoiceRecording(file))
-              let counter = uploadCounter(file.id)
-              counter.reset()
-              let (data, _) = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
-                try await api.raw(
-                  "/api/v0/assets", method: "POST", data: bytes, contentType: file.mimeType,
-                  headers: VoiceNoteUpload.headers(
-                    fileName: Self.assetFileNameHeader(file.fileName),
-                    voice: current.isVoiceRecording(file)),
-                  timeout: budget.overallRemaining(),
-                  uploadProgress: {
-                    budget.uploadProgress(file: file.id, bytes: $0)
-                    counter.record($0)
-                  })
-              }
-              guard epoch == generation else { return }
-              uploaded = try JSONDecoder().decode(Asset.self, from: data)
-            }
-            guard epoch == generation, let asset = uploaded,
+            let asset = try await uploadedAsset(
+              file, voiceNote: current.isVoiceRecording(file), sendID: pending.id, epoch: epoch,
+              budget: budget)
+            guard epoch == generation,
               let index = state.outbox.firstIndex(where: { $0.id == pending.id })
             else { return }
             var next = savedSnapshot
             next.outbox[index].commitUpload(asset, of: file)
             try commit(next)
-            preuploads[file.id] = nil
+            forgetUpload(file.id)
             finishedUploads.insert(file.id)
             // A voice note's recording is kept until the message is accepted (localFiles).
             if !current.isVoiceRecording(file) { try? disk.removeFile(file) }
@@ -2206,16 +2646,38 @@ final class AppStore {
             return
           }
           if let i = state.outbox.firstIndex(where: { $0.id == pending.id }) {
+            // A message with files that failed for a passing reason is sent again by itself;
+            // the same nonce is reconciled first, exactly as a tapped Retry does. A reply that
+            // could not be read is such a reason: it says nothing about the message.
+            let again =
+              (Self.canRetrySend(error) || Self.unreadableReply(error))
+              && AutomaticSendRetry.applies(to: state.outbox[i])
             // A potentially accepted message is not a delivery failure. Leave it parked
-            // for explicit Retry (same nonce) or removal by incoming acceptance/history.
+            // for Retry (same nonce) or removal by incoming acceptance/history.
             if state.outbox[i].deliveryUnconfirmed != true {
               #if canImport(UIKit)
-                NativeHaptics.failure(error, source: "message.send")
+                if !again { NativeHaptics.failure(error, source: "message.send") }
               #endif
               state.outbox[i].failure = UserFacingError.message(
                 error is SendPollingError ? URLError(.timedOut) : error)
             }
+            state.outbox[i].retriesAutomatically = again ? true : nil
             persist()
+            if again {
+              let files = state.outbox[i].stagedFiles ?? []
+              let uploading = files.contains { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }
+              if !uploading, !files.isEmpty, files.allSatisfy({ uploads[$0.id]?.asset != nil }),
+                promptRetries.insert(pending.id).inserted
+              {
+                // Its files finished as the attempt gave up on them: send it now.
+                state.outbox[i].failure = nil
+                requestedSendIDs.insert(pending.id)
+                flushRequested = true
+              } else if !uploading {
+                // A message still waiting on an upload is sent when that upload finishes.
+                scheduleAutomaticRetry()
+              }
+            }
           }
           if !(error is SendPollingError) { handle(error, quiet: true) }
         }
@@ -2287,6 +2749,21 @@ final class AppStore {
     switch error.code {
     case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
       .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed:
+      return true
+    default: return false
+    }
+  }
+  /// The reply was not the server's: a hotspot's sign-in page, a proxy's error page, or one
+  /// cut short. Asking again may get a real answer.
+  private static func unreadableReply(_ error: Error) -> Bool {
+    if error is DecodingError { return true }
+    if let error = error as? APIError {
+      return error.status == 0 && error.message == "The server returned an invalid response."
+    }
+    guard let error = error as? URLError else { return false }
+    switch error.code {
+    case .badServerResponse, .cannotParseResponse, .cannotDecodeContentData,
+      .cannotDecodeRawData, .zeroByteResource:
       return true
     default: return false
     }
@@ -2933,8 +3410,10 @@ final class AppStore {
   private func recordReachable(epoch: UUID) {
     guard epoch == generation, phase == .ready, !Task.isCancelled else { return }
     cancelConnectionCheck()
+    let returned = connectionUnavailable || !online
     online = true
     connectionUnavailable = false
+    if returned { connectionReturned() }
   }
 
   func retryConnection() {
@@ -3003,17 +3482,53 @@ final class AppStore {
   }
 }
 
-/// An upload begun when its file was attached to a draft. Never saved.
-@MainActor private final class Preupload {
-  let token: UUID
+/// One staged file's upload, from the moment it is attached (or its message is sent) until
+/// the server has all of it. Never saved: the server keeps what it has received, and the next
+/// launch asks it.
+@MainActor private final class FileUpload {
+  let file: StagedFile
+  let voiceNote: Bool
   let epoch: UUID
-  let task: Task<Asset, Error>
-  /// It holds an upload slot; one still queued is cheaper to replace than to wait for.
-  var started = false
+  let progress = UploadProgress()
+  /// Runs the upload in this app. Nil while the system runs it, and once it has ended.
+  var task: Task<Void, Never>?
+  var result: Result<Asset, Error>?
   var finishedAt: Date?
-  init(token: UUID, epoch: UUID, task: Task<Asset, Error>) {
-    self.token = token
+  /// It has left the queue of uploads begun at attach time.
+  var started = false
+  /// The system is uploading the rest while the app is away.
+  var inBackground: Bool { backgroundAttempt != nil }
+  /// Names the system's task for this file; an answer from an earlier task is ignored.
+  var backgroundAttempt: String?
+  /// Times the system returned it unfinished and got it back, this trip to the background.
+  var handOffs = 0
+  var waiters: [UUID: CheckedContinuation<Asset, Error>] = [:]
+  init(file: StagedFile, voiceNote: Bool, epoch: UUID) {
+    self.file = file
+    self.voiceNote = voiceNote
     self.epoch = epoch
-    self.task = task
+  }
+  var asset: Asset? { try? result?.get() }
+  var failed: Bool {
+    if case .failure = result { return true }
+    return false
+  }
+  /// The uploaded asset, once there is one. Cancelling the wait leaves the upload running.
+  func value() async throws -> Asset {
+    if let result { return try result.get() }
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+        } else if let result {
+          continuation.resume(with: result)
+        } else {
+          waiters[id] = continuation
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in self.waiters.removeValue(forKey: id)?.resume(throwing: CancellationError()) }
+    }
   }
 }

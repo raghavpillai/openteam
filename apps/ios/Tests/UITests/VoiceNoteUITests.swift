@@ -3,19 +3,22 @@ import XCTest
 /// Records voice notes through the real composer, with the app's synthetic simulator microphone,
 /// against parity-server.ts on 19997.
 @MainActor
-final class VoiceNoteUITests: XCTestCase {
+class VoiceNoteUITestCase: XCTestCase {
   let fixture = QAFixture(
     base: ProcessInfo.processInfo.environment["NATIVE_SMOKE_SERVER"] ?? "http://127.0.0.1:19997")
   let transcript = "Native voice QA transcription"
 
-  func launch() async throws -> XCUIApplication {
+  /// `through`: the address the app uses for the server, when that is a proxy in front of it.
+  /// `session`: keeps the app's saved data under this name, so a second launch finds it again.
+  func launch(through server: String? = nil, session: UUID? = nil) async throws -> XCUIApplication {
     continueAfterFailure = false
     try await fixture.post("/__qa/reset")
     let app = XCUIApplication()
     app.launchArguments = [
-      "--ui-testing", "--qa-synthetic-voice", "--server", fixture.base, "--appearance", "light",
+      "--ui-testing", "--qa-synthetic-voice", "--server", server ?? fixture.base, "--appearance", "light",
       "--open-channel", "channel-research",
     ]
+    if let session { app.launchArguments += ["--qa-session", session.uuidString] }
     app.launch()
     XCTAssertTrue(input(app).waitForExistence(timeout: 15))
     return app
@@ -61,7 +64,10 @@ final class VoiceNoteUITests: XCTestCase {
     XCTAssertTrue(send.waitForExistence(timeout: 5))
     send.tap()
   }
+}
 
+@MainActor
+final class VoiceNoteUITests: VoiceNoteUITestCase {
   func testAVoiceNoteSendsAsOneMessage() async throws {
     let app = try await launch()
     try await fixture.post("/__qa/control", ["voiceNoteTranscriptionMs": 4000])
@@ -84,7 +90,8 @@ final class VoiceNoteUITests: XCTestCase {
     XCTAssertLessThan(voice.first?["byteSize"] as? Int ?? .max, 40_000)
   }
 
-  func testAVoiceNoteRecordedOfflineShowsNotDeliveredAndRetrySendsIt() async throws {
+  /// Nobody taps Retry: the note is sent again by itself once the server answers.
+  func testAVoiceNoteRecordedOfflineShowsNotDeliveredAndSendsWhenTheConnectionReturns() async throws {
     let app = try await launch()
     try await fixture.post("/__qa/control", ["offline": true])
     recordAndSend(app)
@@ -93,10 +100,9 @@ final class VoiceNoteUITests: XCTestCase {
     XCTAssertTrue(retry.waitForExistence(timeout: 150))
     capture("voice-note-not-delivered", app)
     let status = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'send-status-'")).firstMatch
-    XCTAssertTrue(status.label.hasPrefix("Not delivered"), status.label)
+    XCTAssertEqual(status.label, "Not delivered · will retry")
     try await fixture.post("/__qa/control", ["offline": false])
-    retry.tap()
-    XCTAssertTrue(app.staticTexts[transcript].waitForExistence(timeout: 20))
+    XCTAssertTrue(app.staticTexts[transcript].waitForExistence(timeout: 90))
     XCTAssertTrue(retry.waitForNonExistence(timeout: 5))
     capture("voice-note-retried", app)
     let sent = try await messages().filter { ($0["content"] as? String) == transcript }

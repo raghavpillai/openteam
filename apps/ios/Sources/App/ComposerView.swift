@@ -250,11 +250,16 @@ struct ComposerView: View {
                     viewing = ComposerGallery(items: draftMedia, start: media.url)
                   } remove: {
                     store.removeStagedFile(file, channel: key)
-                  }.transition(.opacity.combined(with: .scale(scale: 0.9)))
+                  }
+                  .overlay(alignment: .bottomTrailing) {
+                    AttachmentUploadBadge(file: file).padding(5).allowsHitTesting(false)
+                  }
+                  .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 } else {
                 HStack {
                   Image(systemName: file.mimeType.hasPrefix("image/") ? "photo" : "doc")
                   Text(file.fileName).lineLimit(1)
+                  AttachmentUploadBadge(file: file, onMedia: false)
                   Button("Remove " + file.fileName, systemImage: "xmark.circle.fill") {
                     store.removeStagedFile(file, channel: key)
                   }.labelStyle(.iconOnly)

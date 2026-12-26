@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderRevivalBatchPrompt } from "@openteam/messaging";
-import { revivalBatch, WakeWorker } from "../src/worker";
+import { foldedRevivals, revivalBatch, WakeWorker } from "../src/worker";
 
 /** Notify a parent whose run has the given origin, capturing the wake it enqueues. */
 async function revive(origin: "user" | "routine", prompt: string, subagentType: string, result: string) {
@@ -87,4 +87,18 @@ test("results ready for the same request are claimed as one revival, and late on
   expect(revivalBatch(others[0]!, [first, shell], now)).toBeNull();
   // A claim retried after a lost lease keeps the content it was given the first time.
   expect(revivalBatch({ ...first, status: "processing" }, [shell], now)).toBeNull();
+  // A wake put back in the queue after it folded in another result still carries that result:
+  // the folded wake reads as completed by then, so nothing else would deliver it.
+  const requeued = { ...first, payload: { ...first.payload, content: batch!.content, foldedRevivals: foldedRevivals(first, batch!.folded) } };
+  const later = now + 3 * 60_000;
+  const again = revivalBatch(requeued, [requeued], later);
+  expect(again?.folded).toEqual([]);
+  expect(again?.content).toContain("block a");
+  expect(again?.content).toContain("block b");
+  // A third result that arrives meanwhile joins the two.
+  const third = wake("c", 1, { payload: { taskContextRunId: "request-a", revival: { block: "block c", subagentType: "executor" } } });
+  const joined = revivalBatch(requeued, [requeued, third], later);
+  expect(joined?.folded.map((folded) => folded.id)).toEqual(["c"]);
+  for (const block of ["block a", "block b", "block c"]) expect(joined?.content).toContain(block);
+  expect(foldedRevivals(requeued, joined!.folded).map((saved) => saved.block)).toEqual(["block b", "block c"]);
 });

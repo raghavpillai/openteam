@@ -11,7 +11,20 @@ export interface BrowserOriginState extends JsonObject {
   serviceWorkers?: unknown[];
 }
 
-export const BROWSER_STATE_EXPORT_EXPRESSION = String.raw`(async () => {
+/**
+ * What a tab answers a read of its site state with. `fingerprint` identifies the
+ * state without its capture time. A tab asked with the fingerprint it gave last
+ * time answers `unchanged` instead of sending the same state again: most open
+ * tabs change nothing between two reads, and a state can be tens of megabytes.
+ * A state over the size limit is not sent either. A page that cannot fingerprint
+ * its state sends it every time.
+ */
+export type BrowserStateAnswer =
+  | { fingerprint?: string; state: BrowserOriginState }
+  | { fingerprint: string; unchanged: true }
+  | { fingerprint: string; tooLarge: true };
+
+const BROWSER_STATE_EXPORT_FUNCTION = String.raw`async (known, limit) => {
   const bytesToBase64 = (bytes) => {
     let value = "";
     const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
@@ -126,8 +139,33 @@ export const BROWSER_STATE_EXPORT_EXPRESSION = String.raw`(async () => {
       return worker ? [{ scope: registration.scope, scriptURL: worker.scriptURL, updateViaCache: registration.updateViaCache }] : [];
     });
   } catch {}
-  return state;
-})()`;
+  // Not a secret or a signature: it only tells this page's state from its own earlier one.
+  let fingerprint;
+  let size = 0;
+  try {
+    const text = JSON.stringify({ ...state, capturedAt: undefined });
+    // A site may have replaced JSON.stringify with something else entirely.
+    if (typeof text !== "string") throw new TypeError("no text to fingerprint");
+    let high = 0xdeadbeef, low = 0x41c6ce57;
+    for (let index = 0; index < text.length; index += 1) {
+      const code = text.charCodeAt(index);
+      high = Math.imul(high ^ code, 2654435761);
+      low = Math.imul(low ^ code, 1597334677);
+    }
+    high = Math.imul(high ^ (high >>> 16), 2246822507) ^ Math.imul(low ^ (low >>> 13), 3266489909);
+    low = Math.imul(low ^ (low >>> 16), 2246822507) ^ Math.imul(high ^ (high >>> 13), 3266489909);
+    size = text.length;
+    fingerprint = size + ":" + (low >>> 0).toString(16) + ":" + (high >>> 0).toString(16);
+  } catch {}
+  if (typeof fingerprint !== "string") return { state };
+  if (fingerprint === known) return { fingerprint, unchanged: true };
+  if (size > limit) return { fingerprint, tooLarge: true };
+  return { fingerprint, state };
+}`;
+
+/** `known` is the fingerprint this tab gave last time, if its state is still held. */
+export const browserStateExportExpression = (known: string | null, limit: number): string =>
+  `(${BROWSER_STATE_EXPORT_FUNCTION})(${JSON.stringify(known)}, ${limit})`;
 
 export const BROWSER_STATE_IMPORT_FUNCTION = String.raw`async (state) => {
   const base64ToBytes = (value) => {

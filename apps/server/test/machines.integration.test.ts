@@ -94,3 +94,23 @@ test.skipIf(!process.env.OPENTEAM_TEST_DATABASE_URL)("Messages runs on a connect
   expect(await db.hostMachine.count({where:{machineId:mini}})).toBe(0);
  }finally{service.relay.close();await db.hostMachine.deleteMany({where:{machineId:{in:[air,mini,phone]}}});await db.$disconnect();}
 });
+
+test.skipIf(!process.env.OPENTEAM_TEST_DATABASE_URL)("unused browsers stay open unless the setting says otherwise",async()=>{
+ const db=createPrismaClient(process.env.OPENTEAM_TEST_DATABASE_URL!);
+ const service=new MachineService(db,"fixture");
+ const before=await db.computerBrowserSettings.findUnique({where:{id:"global"}});
+ try {
+  await db.computerBrowserSettings.deleteMany();
+  expect(await service.browser()).toEqual({idleCloseMinutes:0});
+  expect(await service.saveBrowser({idleCloseMinutes:60})).toEqual({idleCloseMinutes:60});
+  expect(await service.browser()).toEqual({idleCloseMinutes:60});
+  expect(await service.saveBrowser({idleCloseMinutes:0})).toEqual({idleCloseMinutes:0});
+  for(const bad of [null,{},{idleCloseMinutes:-1},{idleCloseMinutes:1.5},{idleCloseMinutes:"30"},{idleCloseMinutes:20_000}])
+   await expect(service.saveBrowser(bad)).rejects.toThrow("whole number of minutes");
+  expect(await service.browser()).toEqual({idleCloseMinutes:0});
+ }finally{
+  await db.computerBrowserSettings.deleteMany();
+  if(before)await db.computerBrowserSettings.create({data:{id:"global",idleCloseMinutes:before.idleCloseMinutes}});
+  service.relay.close();await db.$disconnect();
+ }
+});

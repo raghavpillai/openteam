@@ -1,18 +1,15 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 
-const DEFAULT_IDLE_MINUTES = 30;
 /** A page that received data this recently is still live (a support chat, a feed, a call). */
 export const LIVE_PAGE_WINDOW_MS = 2 * 60_000;
 
 /**
- * How long a bot's browser and desktop may sit unused before they are closed to free memory
- * (OPENTEAM_DESKTOP_IDLE_MINUTES; 0 keeps them running).
+ * How long a bot's browser and desktop may sit unused before they are closed, from the saved
+ * setting (Settings > Computers) in minutes. 0, the default, and anything invalid: never.
  */
-export function desktopIdleCloseMs(value = process.env.OPENTEAM_DESKTOP_IDLE_MINUTES): number {
-  if (value === undefined || value.trim() === "") return DEFAULT_IDLE_MINUTES * 60_000;
-  const minutes = Number(value);
-  return Number.isFinite(minutes) && minutes > 0 ? Math.round(minutes * 60_000) : 0;
+export function desktopIdleCloseMs(minutes: unknown): number {
+  return typeof minutes === "number" && Number.isFinite(minutes) && minutes > 0 ? Math.round(minutes * 60_000) : 0;
 }
 
 /**

@@ -222,6 +222,11 @@ COPY --from=desktop-assets /openteam-wallpaper.png /usr/share/openteam-desktop/w
 # Read-only; each bot's browser loads its own writable copy (apps/computer/src/screen/browser-extensions.ts).
 # Never under /usr/share/chromium/extensions, which Debian's launcher loads into every Chromium.
 COPY --from=browser-extensions /extensions /usr/lib/openteam/browser-extensions
+COPY --chmod=a+rX,go-w docker/browser-extensions/openteam-tabs /usr/lib/openteam/browser-extensions/openteam-tabs
+# A digest of its files, so a bot's copy is replaced when any of them changes, as for the blocker.
+RUN (cd /usr/lib/openteam/browser-extensions/openteam-tabs && find . -type f ! -name .openteam-stamp | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1) \
+      > /usr/lib/openteam/browser-extensions/openteam-tabs/.openteam-stamp \
+  && chmod a+r /usr/lib/openteam/browser-extensions/openteam-tabs/.openteam-stamp
 RUN chmod 0755 \
     /usr/bin/chromium \
     /usr/lib/openteam/bin/openteam-computer-entrypoint \

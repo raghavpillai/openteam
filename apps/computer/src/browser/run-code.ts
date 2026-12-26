@@ -125,7 +125,9 @@ process.stdin.on('end', async () => {
   .replace(/openteam-ref(?:-frame)?=/g,'aria-ref=');
  const within=(root,path)=>{const part=nodePath.relative(root,path);return part==='' || (part!=='..'&&!part.startsWith('..'+nodePath.sep)&&!nodePath.isAbsolute(part));};
  try {
-  const {modulePath, endpoint, targets, selected, code, maxBytes, maxImages, imageBytes, pdfBytes, refEngine, workspace, downloads, refPages, chooser} = JSON.parse(input);
+  const {modulePath, endpoint, targets, selected, code, maxBytes, maxImages, imageBytes, pdfBytes, refEngine, workspace, downloads, refPages, chooser, unloaded} = JSON.parse(input);
+  // Setting a page up loads an unloaded tab again; the patched Playwright leaves these alone.
+  process.env.OPENTEAM_UNLOADED_TABS = (unloaded || []).join(',');
   const playwright = require(modulePath);
   // A crashed tab blocks the connection; fail fast and clearly instead of using the whole script limit.
   browser = await playwright.chromium.connectOverCDP(endpoint,{timeout:10000}).catch(error=>{throw new Error('Could not attach to the browser within 10 seconds; a tab may have crashed. Take a snapshot to recover it, then retry. ('+String(error&&error.message||error).split('\n')[0]+')');});
@@ -555,6 +557,8 @@ interface RunCodeInput {
   refPages?: Record<string, boolean>;
   /** A file chooser held by the parent connection, offered as the second argument. */
   chooser?: { target: string; multiple: boolean } | null;
+  /** Tabs unloaded to save memory. The script's connection leaves them unloaded, so it does not see them. */
+  unloaded?: string[];
 }
 interface RunCodeResult {
   payload: { result?: unknown; error?: { code: RunCodeErrorCode; message: string }; stdio: Array<{ type: string; text: string }> };
@@ -641,7 +645,7 @@ export async function runBrowserCode(input: RunCodeInput, signal?: AbortSignal, 
     });
     child.stdin!.end(JSON.stringify({
       ...input, workspace: input.workspace ?? "/workspace", downloads: input.downloads ?? "the Downloads folder",
-      refPages: input.refPages ?? {}, chooser: input.chooser ?? null,
+      refPages: input.refPages ?? {}, chooser: input.chooser ?? null, unloaded: input.unloaded ?? [],
       modulePath: require.resolve("playwright-core"), refEngine: REF_ENGINE,
       maxBytes: RUN_CODE_MAX_BYTES, maxImages: RUN_CODE_MAX_IMAGES, imageBytes: RUN_CODE_IMAGE_BYTES, pdfBytes: RUN_CODE_PDF_BYTES,
     }));

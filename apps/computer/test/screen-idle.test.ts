@@ -13,13 +13,13 @@ import { clearOldSessions, ensureRestoredTabs, markCleanExit, readRestoreMarker,
 import type { ScreenSession } from "../src/screen/types";
 
 describe("idle desktop helpers", () => {
-  test("idle minutes default to 30 and 0 turns closing off", () => {
-    expect(desktopIdleCloseMs(undefined)).toBe(30 * 60_000);
-    expect(desktopIdleCloseMs("")).toBe(30 * 60_000);
-    expect(desktopIdleCloseMs("5")).toBe(5 * 60_000);
-    expect(desktopIdleCloseMs("0.5")).toBe(30_000);
-    expect(desktopIdleCloseMs("0")).toBe(0);
-    expect(desktopIdleCloseMs("never")).toBe(0);
+  test("browsers stay open unless the setting gives a number of minutes", () => {
+    expect(desktopIdleCloseMs(undefined)).toBe(0);
+    expect(desktopIdleCloseMs(0)).toBe(0);
+    expect(desktopIdleCloseMs(-5)).toBe(0);
+    expect(desktopIdleCloseMs("30")).toBe(0);
+    expect(desktopIdleCloseMs(Number.NaN)).toBe(0);
+    expect(desktopIdleCloseMs(5)).toBe(5 * 60_000);
   });
 
   test("a download the browser holds open counts, even while stalled", async () => {

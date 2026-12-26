@@ -108,7 +108,8 @@ export class InternalToolService {
         request = { ...request, arguments: { ...sent, presentation: await resolvePlaceReferences(this.prisma, request.botId, sent.presentation, { signal }) } };
       if (request.tool === "ReportRequestProgress") {
         if (childIdentity || run.origin === "routine") throw new ApiError(403, "request_progress_unavailable", "Only the user-facing parent may track a request");
-        const result = await reportRequestProgress(this.prisma, context, Schema.decodeUnknownSync(RequestProgressInput)(request.arguments));
+        const result = await reportRequestProgress(this.prisma, context, Schema.decodeUnknownSync(RequestProgressInput)(request.arguments)) as { ended?: boolean; request_run_id?: string };
+        if (result.ended && result.request_run_id) await this.subagents.stopParked(request.botId, request.callId, result.request_run_id);
         return { ...(result as Record<string, unknown>), requests: await requestProgressSnapshot(this.prisma, request.botId, request.channelId) };
       }
       if (request.tool === "ReportTaskProgress") {
@@ -316,8 +317,7 @@ export class InternalToolService {
       }
       if (request.tool === "MessageSubagent") {
         return this.subagents.message(
-          request.botId,
-          request.callId,
+          context,
           Schema.decodeUnknownSync(MessageSubagentInput)(request.arguments)
         );
       }

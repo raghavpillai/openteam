@@ -215,6 +215,14 @@ export class UserFormHost {
     );
   }
 
+  /** The browser tabs (Chrome target IDs) of forms still waiting for the user. */
+  async waitingTabs(botId: string): Promise<string[]> {
+    return this.state(
+      async (state) => Object.values(state.forms).flatMap((saved) => saved.botId === botId && saved.binding && !saved.receipt ? [saved.binding.pageId] : []),
+      false
+    );
+  }
+
   async beginTurn(botId: string, runId: string) {
     return this.state(async state => {
       for (const saved of Object.values(state.forms)) if (saved.botId === botId && saved.values) {

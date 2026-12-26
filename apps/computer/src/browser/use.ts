@@ -19,6 +19,7 @@ import { CdpConnection } from "./cdp-connection";
 import { normalizeFormDomain, formFieldIsSecret, type UserForm, type UserFormField } from "@openteam/contracts";
 import type { FormPageBinding } from "../user-form-host";
 import type { SavedTabLease } from "../screen/restore-tabs";
+import { forgetTab, markTabLoaded, markTabUsed, unloadedTab, unloadedTabIds } from "./unloaded-tabs";
 import { onSite, webHost, type BoxHelpPage } from "../box-help-page";
 import { redactSecrets } from "@openteam/shell-jobs";
 
@@ -172,6 +173,8 @@ export class BrowserUseSession {
   // Chrome target ID -> when it was last reloaded after a crash.
   private crashReloads = new Map<string, number>();
   private recoveryNotice: string | null = null;
+  /** The call in progress works without the current tab's page: navigating away, or managing tabs. */
+  private loadOptional = false;
   private readonly cdpSessions = new WeakMap<Page, Promise<CDPSession>>();
   private nextViewId = 1;
   private currentViewId: string | null = null;
@@ -292,6 +295,14 @@ export class BrowserUseSession {
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
     session.endpoint = endpoint;
+    // Setting a page up for this connection loaded every unloaded tab again, as showing it would.
+    if (unloadedTabIds().length) for (const page of context.pages()) {
+      const cdp = await context.newCDPSession(page).catch(() => null);
+      if (!cdp) continue;
+      try { markTabLoaded((await cdp.send("Target.getTargetInfo")).targetInfo.targetId); }
+      catch { /* the tab closed */ }
+      finally { await cdp.detach().catch(() => {}); }
+    }
     session.crashReloads = crashReloads;
     session.recoveryNotice = notice;
     session.downloads = await BrowserDownloads.create(browser, context, () => session.leasedPages(), downloadDirectory);
@@ -463,7 +474,7 @@ export class BrowserUseSession {
     for (const page of this.leasedPages()) if (await this.formPageId(page).catch(() => undefined) === binding.pageId) {
       if (normalizeFormDomain(page.url()) !== binding.domain) throw Object.assign(new Error("The form page changed domain"), {kind:"domain_mismatch",liveHost:normalizeFormDomain(page.url())});
       if (binding.url && page.url() !== binding.url) throw Object.assign(new Error("The form page moved"), {kind:"page_moved"});
-      return page;
+      return this.loaded(page);
     }
     throw Object.assign(new Error("The form tab is no longer available"), {kind:"page_moved"});
   }
@@ -669,6 +680,7 @@ export class BrowserUseSession {
   }
   private async executeWithDialogs(toolName: string, raw: unknown, signal?: AbortSignal): Promise<AgentToolResult<Record<string, unknown>>> {
     const args = (raw && typeof raw === "object" ? raw : {}) as JsonObject;
+    this.loadOptional = toolName === "browser_navigate" || toolName === "browser_tabs";
     const page = await this.ensurePage(this.viewId(args));
     await this.refreshPendingDialog(page);
     const dialog = this.dialogs.get(page);
@@ -788,7 +800,13 @@ export class BrowserUseSession {
     if (!this.endpoint) throw new Error("browser_run_code requires a connected browser endpoint");
     const page = await this.ensurePage();
     const pages = this.leasedPages();
-    await Promise.all(pages.map(p => this.observeDialogs(p)));
+    // A script that lists the open tabs would wait forever on an unloaded one. They load side by side.
+    if (/\.pages\s*\(/.test(String(args.code))) {
+      const unloaded = (await Promise.all(pages.map(async p => p !== page && await this.unloadedPage(p) ? p : null))).filter(p => p !== null);
+      await Promise.all(unloaded.map(p => this.loaded(p).catch(() => {})));
+      if (unloaded.length) await page.bringToFront().catch(() => {});
+    }
+    await Promise.all(pages.map(async p => { if (!await this.unloadedPage(p)) await this.observeDialogs(p); }));
     for (const p of pages) this.uploads.watch(p);
     const targets = new Map<Page, string>();
     for (const p of pages) {
@@ -835,6 +853,8 @@ export class BrowserUseSession {
           return owners ? [[target, Object.values(owners).some(owner => typeof owner === "string")]] : [];
         })),
         chooser: chooser && targets.has(chooser.page) ? {target: targets.get(chooser.page)!, multiple: chooser.multiple} : null,
+        // A new connection would load every unloaded tab again just by attaching to it.
+        unloaded: unloadedTabIds(),
       }, signal, undefined, {
         progress: state => enqueue(() => synchronize(state)),
         request: request => enqueue(() => this.scriptRequest(request)),
@@ -863,7 +883,7 @@ export class BrowserUseSession {
       if (page.isClosed()) continue;
       if (await this.targetFor(page).catch(() => undefined) === target) {
         this.trackPage(page);
-        return page;
+        return this.loaded(page);
       }
     }
     throw Object.assign(new Error("The browser tab closed before the script's request reached it"), {code: "job_failed"});
@@ -913,18 +933,48 @@ export class BrowserUseSession {
     }
   }
 
+  /** An unloaded tab has no page to answer a command. Showing it loads it again, as clicking it would. */
+  private async loaded(page: Page): Promise<Page> {
+    const target = await this.targetFor(page).catch(() => undefined);
+    if (!target) return page;
+    markTabUsed(target);
+    if (!unloadedTab(target)) return page;
+    this.refs.delete(this.idFor(page));
+    await page.bringToFront();
+    for (const deadline = Date.now() + 15_000; Date.now() < deadline;) {
+      const state = await Promise.race([
+        page.evaluate(() => document.readyState).catch(() => undefined),
+        new Promise<undefined>(resolve => setTimeout(resolve, 1_000)),
+      ]);
+      if (state === "interactive" || state === "complete") {
+        markTabLoaded(target);
+        const note = `The tab ${redactSecrets(page.url(), [...this.privateValues])} had been unloaded to save memory and was loaded again from its address. Anything typed into it, or a page that came from submitting a form, may be gone. Element refs from before no longer work: take a new snapshot.`;
+        this.recoveryNotice = this.recoveryNotice ? `${this.recoveryNotice}\n${note}` : note;
+        return page;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    // Going somewhere else, or to another tab, does not need this page back first.
+    if (this.loadOptional) return page;
+    throw new Error(`The tab ${page.url()} was unloaded to save memory and has not loaded again yet. Navigate to its address, or use another tab.`);
+  }
+
+  private async unloadedPage(page: Page) { return unloadedTab(await this.targetFor(page).catch(() => undefined)); }
+
   private async ensurePage(requestedViewId?: string): Promise<Page> {
     const pages = this.leasedPages();
     if (requestedViewId) {
       const requested = pages.find((page) => this.idFor(page) === requestedViewId);
       if (!requested) throw new Error(`Browser tab is unavailable: ${requestedViewId}`);
       this.currentViewId = requestedViewId;
+      await this.loaded(requested);
       await this.observeDialogs(requested);
       return requested;
     }
     const selected = pages.find((page) => this.idFor(page) === this.currentViewId) ?? pages[0];
     if (selected) {
       this.currentViewId = this.idFor(selected);
+      await this.loaded(selected);
       await this.observeDialogs(selected);
       return selected;
     }
@@ -1179,7 +1229,8 @@ export class BrowserUseSession {
   private async tabRows(): Promise<string[]> {
     const title = async (page: Page) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      try { return await Promise.race([page.title().catch(() => ""), new Promise<string>(resolve => { timer = setTimeout(() => resolve(""), TAB_TITLE_MS); })]); }
+      const shown = this.unloadedPage(page).then(unloaded => unloaded ? unloaded.title : page.title());
+      try { return await Promise.race([shown.catch(() => ""), new Promise<string>(resolve => { timer = setTimeout(() => resolve(""), TAB_TITLE_MS); })]); }
       finally { clearTimeout(timer); }
     };
     return Promise.all(this.leasedPages().map(async (page, index) =>
@@ -1684,16 +1735,19 @@ export class BrowserUseSession {
       const page = this.leasedPages()[args.index];
       if (!page) throw new Error(`Browser tab index is unavailable: ${args.index}`);
       this.currentViewId = this.idFor(page);
+      await this.loaded(page);
       await page.bringToFront();
     } else if (action === "close") {
       const pages = this.leasedPages();
       const page = typeof args.index === "number" ? pages[args.index] : await this.ensurePage();
       if (!page) throw new Error("Browser tab is unavailable");
+      const closedTarget = this.targetIds.get(this.idFor(page));
       const selectedBefore = this.currentViewId;
       const opener = this.openers.get(page);
       const closedIndex = pages.indexOf(page);
       await this.clearRefs(page);
       await page.close();
+      if (closedTarget) forgetTab(closedTarget);
       this.targetIds.delete(this.idFor(page));
       const remaining = this.leasedPages();
       // Closing a background tab keeps selection; closing a popup returns to
@@ -1833,15 +1887,17 @@ async function reviveCrashedTabs(endpoint: string, known: string[], crashReloads
   const reloaded: string[] = [], closed: string[] = [], heldBack: string[] = [];
   try {
     const { targetInfos } = await cdp.call<{ targetInfos: Array<{ targetId: string; type: string; url: string }> }>("Target.getTargets");
-    const pages = targetInfos.filter(target => target.type === "page");
+    // An unloaded tab gives the same signs as a crashed one, but only needs showing (see loaded()).
+    const tabs = targetInfos.filter(target => target.type === "page");
+    const pages = tabs.filter(target => !unloadedTab(target.targetId));
     // None of the session's tabs is left: the browser itself was reopened (after an idle close).
     // Its restored tabs load on their own, as Chromium restores them: typed text comes back and a
     // POST result is not sent again. One still waiting to load reads as crashed just like a crashed
     // one, and a reload would lose both, so none is reloaded here (see firstAttach).
-    if (leased.length > 0 && !pages.some(target => leased.includes(target.targetId))) return { notice: null, reopened: true };
+    if (leased.length > 0 && !tabs.some(target => leased.includes(target.targetId))) return { notice: null, reopened: true };
     const crashed = (await Promise.all(pages.map(async target =>
       known.includes(target.targetId) || await reportsCrashed(cdp!, target.targetId) ? target : null))).filter(target => target !== null);
-    let open = pages.length;
+    let open = tabs.length;
     for (const { targetId, url } of crashed) {
       const targetInfo = { url };
       const last = crashReloads.get(targetId);

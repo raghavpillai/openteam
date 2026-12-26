@@ -13,6 +13,17 @@ export { requestIsStopped } from "./request-state";
 
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 const openWorkers = ["provisioning", "queued", "running", "waiting"] as const;
+/** Workers that will report back by themselves: a turn in progress, or a recorded next check. */
+const progressingWorkers = {
+  OR: [
+    { status: { in: ["provisioning", "queued", "running"] } },
+    { status: "waiting", nextCheckAt: { not: null } },
+  ],
+} satisfies Prisma.SubagentWhereInput;
+/** Blocked workers. Nothing resumes them but their parent's decision. */
+export const parkedWorkers = { status: "waiting", nextCheckAt: null } satisfies Prisma.SubagentWhereInput;
+/** Work parked longer than this is not raised again unasked; the parent still sees its request. */
+const PARKED_REMINDER_MS = 24 * 60 * 60_000;
 const lock = (tx: Prisma.TransactionClient, botId: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${botId}`}))`;
 
@@ -230,7 +241,7 @@ export async function reportRequestProgress(
     if (
       ["complete", "waiting"].includes(input.state) &&
       (await tx.subagent.count({
-        where: { requestRunId: root.id, status: { in: [...openWorkers] } },
+        where: { requestRunId: root.id, ...progressingWorkers },
       }))
     )
       throw new ApiError(
@@ -281,7 +292,8 @@ async function enqueueCheck(
   tx: Prisma.TransactionClient,
   messaging: AgentMessaging,
   root: { id: string; botId: string; channelId: string | null; requestRevision: number; userMessageId: string; createdAt: Date },
-  progress: TaskProgress
+  progress: TaskProgress,
+  parked: readonly string[] = []
 ) {
   if (!root.channelId) throw new Error("A tracked request lost its delivery channel");
   await messaging.enqueueWake(tx, {
@@ -292,7 +304,7 @@ async function enqueueCheck(
     clientId: `request-check:${root.id}:${progress.revision}`,
     priority: 250,
     taskContextRunId: root.id,
-    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress without request_run_id to update this request.`,
+    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress without request_run_id to update this request.${parked.length ? ` Blocked tasks waiting for your decision: ${parked.map((id) => `sand-subagent-${id}`).join(", ")}. MessageSubagent resumes one with your instruction; completing the request stops them. If the user has not been told about the blocker, tell them.` : ""}`,
   });
 }
 
@@ -342,7 +354,18 @@ export async function settleRequestProgress(
       await cancelQueuedChecks(tx, id);
       continue;
     }
-    if (await tx.subagent.count({ where: { requestRunId: id, status: { in: [...openWorkers] } } }))
+    if (await tx.subagent.count({ where: { requestRunId: id, ...progressingWorkers } })) continue;
+    const parked = await tx.subagent.findMany({
+      where: { requestRunId: id, ...parkedWorkers },
+      orderBy: { updatedAt: "desc" },
+      select: { id: true, updatedAt: true },
+    });
+    if (parked[0] && parked[0].updatedAt.getTime() < Date.now() - PARKED_REMINDER_MS) continue;
+    // A result or blocker for this request is already on its way to the parent.
+    // That turn settles the request again when it ends.
+    if (parked.length && await tx.inboxEvent.count({
+      where: { botId, status: "pending", payload: { path: ["taskContextRunId"], equals: id } },
+    }))
       continue;
     if (
       await tx.inboxEvent.count({
@@ -374,7 +397,7 @@ export async function settleRequestProgress(
         requestReconciliations: attempts,
       },
     });
-    await enqueueCheck(tx, messaging, root, progress);
+    await enqueueCheck(tx, messaging, root, progress, parked.map((worker) => worker.id));
   }
 }
 

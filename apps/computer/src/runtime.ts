@@ -106,6 +106,7 @@ export class ComputerRuntime {
     for (const active of this.activeByRun.values()) if (active.botId === botId || active.screenBotId === botId) return true;
     return this.tools.userForms.waitsOnBrowser(botId).catch(() => true);
   }
+  formTabs(botId: string) { return this.tools.userForms.waitingTabs(botId); }
   stopBackgroundShells(botId: string) { return this.tools.stopBackgroundShells(botId); }
 
   private readonly activeByRun = new Map<string, ActiveTurn>();

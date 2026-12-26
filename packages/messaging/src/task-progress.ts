@@ -96,13 +96,22 @@ async function parentCancelled(
   return true;
 }
 
+/** Waits before each automatic recovery. The first is quick, for a single dropped connection. */
+export const TASK_RECOVERY_DELAYS_MS = [1_000, 120_000, 300_000] as const;
+/** Automatic recoveries one task gets in all, however they are spread: a task that keeps
+ * taking the computer down, or keeps being cut off before it starts, stops here. */
+export const TASK_RECOVERY_LIFETIME_LIMIT = 12;
+
+/** `turnNeverRan`: the computer was down before this turn reached the model, so the
+ * interruption says nothing about the task and does not spend one of its recoveries. */
 export async function recoverTaskInterruption(
   tx: Prisma.TransactionClient,
   messaging: AgentMessaging,
   subagentId: string,
   runId: string,
   attemptId: string,
-  error: Prisma.InputJsonValue
+  error: Prisma.InputJsonValue,
+  { turnNeverRan = false }: { turnNeverRan?: boolean } = {}
 ): Promise<boolean> {
   await tx.$queryRaw`SELECT id FROM "Subagent" WHERE id = ${subagentId}::uuid FOR UPDATE`;
   const sub = await tx.subagent.findUnique({ where: { id: subagentId } });
@@ -115,7 +124,10 @@ export async function recoverTaskInterruption(
   if (await parentCancelled(tx, sub)) return true;
   const progress = taskProgress(sub.progress);
   if (!progress?.remaining.length) return false;
-  if (sub.recoveryAttempts >= 3) {
+  const recovered = await tx.event.count({ where: { topic: "subagent.recovery_scheduled", entityId: sub.id } });
+  const recoveryDelayMs = recovered >= TASK_RECOVERY_LIFETIME_LIMIT ? undefined
+    : turnNeverRan ? 30_000 : TASK_RECOVERY_DELAYS_MS[sub.recoveryAttempts];
+  if (recoveryDelayMs === undefined) {
     const blocked: TaskProgress = {
       ...progress,
       state: "blocked",
@@ -123,7 +135,7 @@ export async function recoverTaskInterruption(
       revision: sub.progressRevision + 1,
       blockSource: "runtime",
       summary:
-        "Three automatic recovery attempts did not finish this task; its remaining obligations need a decision.",
+        "Repeated automatic recovery attempts did not finish this task; its remaining obligations need a decision.",
       nextAction:
         "Explain the repeated interruptions and ask for a decision before another attempt.",
     };
@@ -152,13 +164,14 @@ export async function recoverTaskInterruption(
     summary:
       "A runtime interruption left action outcomes uncertain. Reconcile live state before continuing.",
     reconciliationRequired: true,
-    checkAt: new Date(Date.now() + 1000).toISOString(),
+    checkAt: new Date(Date.now() + recoveryDelayMs).toISOString(),
   };
+  const recoveryAttempts = sub.recoveryAttempts + (turnNeverRan ? 0 : 1);
   await tx.subagent.update({
     where: { id: subagentId },
     data: {
       status: "waiting",
-      recoveryAttempts: { increment: 1 },
+      recoveryAttempts,
       progress: json(pending),
       progressRevision: pending.revision,
       nextCheckAt: new Date(pending.checkAt!),
@@ -172,10 +185,11 @@ export async function recoverTaskInterruption(
     data: {
       topic: "subagent.recovery_scheduled",
       entityId: sub.id,
-      payload: { runId, recoveryAttempts: sub.recoveryAttempts + 1 },
+      payload: { runId, recoveryAttempts },
     },
   });
-  await notifyTaskProgress(tx, messaging, sub, pending, `recovery:${pending.revision}`);
+  // A turn that never started changed nothing the parent could act on.
+  if (!turnNeverRan) await notifyTaskProgress(tx, messaging, sub, pending, `recovery:${pending.revision}`);
   return true;
 }
 
@@ -523,6 +537,8 @@ export async function settleTaskProgress(
         progress: JSON.parse(JSON.stringify(pending)),
         progressRevision: pending.revision,
         nextCheckAt: waiting ? subagent.nextCheckAt : null,
+        // This turn ran to its end, so earlier interruptions no longer count against the task.
+        recoveryAttempts: 0,
         ...(incompleteInitialReport ? { result: finalReport } : {}),
       },
     });

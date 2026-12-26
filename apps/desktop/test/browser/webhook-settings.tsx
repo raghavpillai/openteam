@@ -89,6 +89,7 @@ Object.assign(api, {
   browserNetwork: async () => null,
   browserNetworkEgress: async () => null,
   computerDisplay: async () => ({ width: 1280, height: 800 }),
+  computerBrowser: async () => ({ idleCloseMinutes: 0 }),
   machines: async () => [],
   systemActivity: async () => ({
     sampledAt: new Date().toISOString(),

@@ -1,4 +1,6 @@
 import { Input } from "../../ui/input";
+import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { SettingsSelectContent } from "./select-content";
 import { Button } from "../../ui/button";
 import { useCallback, useEffect, useState } from "react";
 import { useWindowVisible } from "../../../hooks/use-window-active";
@@ -14,6 +16,7 @@ import {
   SkeletonText,
   settingsInput,
   settingsSecondaryButton,
+  settingsSelect,
 } from "./ui";
 
 type Machine = Awaited<ReturnType<typeof api.machines>>[number];
@@ -133,6 +136,55 @@ export function MachineSettings() {
 const fieldClass = settingsInput;
 const buttonClass = settingsSecondaryButton;
 
+const IDLE_CLOSE_CHOICES: ReadonlyArray<readonly [minutes: number, label: string]> = [
+  [0, "Never"], [30, "After 30 minutes"], [60, "After 1 hour"], [180, "After 3 hours"], [720, "After 12 hours"], [1440, "After 1 day"],
+];
+
+/** Whether bots' browsers close when left unused. Saved on change. */
+function IdleCloseSetting() {
+  const [minutes, setMinutes] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setError(null);
+    void api.computerBrowser().then((saved) => setMinutes(saved.idleCloseMinutes))
+      .catch((e) => setError(clientErrorMessage(e, "Could not load the browser setting")));
+  }, []);
+  useEffect(load, [load]);
+  const save = async (next: number) => {
+    const previous = minutes;
+    setMinutes(next); setError(null);
+    try { setMinutes((await api.saveComputerBrowser({ idleCloseMinutes: next })).idleCloseMinutes); }
+    catch (e) { setMinutes(previous); setError(clientErrorMessage(e, "Could not save the browser setting")); }
+  };
+  // A time saved another way (the API) is still shown.
+  const choices = minutes === null || IDLE_CLOSE_CHOICES.some(([value]) => value === minutes)
+    ? IDLE_CLOSE_CHOICES : [...IDLE_CLOSE_CHOICES, [minutes, `After ${minutes} minutes`] as const];
+  return (
+    <div className="border-t border-black/[0.065] py-3 dark:border-white/[0.07]">
+      <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+        <span className="mr-auto">Close unused browsers</span>
+        {minutes === null ? (
+          // Without the saved value there is nothing true to show: not "Never", which it may not be.
+          error ? <Button size="xs" variant="secondary" type="button" className={buttonClass} onClick={load}>Try again</Button> : <SkeletonControl width={132} />
+        ) : (
+          <Select onValueChange={(value) => void save(Number(value))} value={String(minutes)}>
+            <SelectTrigger aria-label="Close unused browsers" className={`${settingsSelect} settings-reveal w-auto`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SettingsSelectContent>
+              {choices.map(([value, label]) => <SelectItem key={value} value={String(value)}>{label}</SelectItem>)}
+            </SettingsSelectContent>
+          </Select>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-1.5 text-[12px] text-red-600 dark:text-red-400">{error}</p>}
+      <p className="mt-1.5 text-[12px] leading-4 text-foreground-secondary">
+        A bot’s browser stays open with its tabs unless you choose a time. A closed browser opens again, with the same tabs, the next time the bot uses it.
+      </p>
+    </div>
+  );
+}
+
 /** Manual bridges and the bot's screen size: rarely needed, kept out of the device list. */
 export function AdvancedComputerSettings() {
   const [display,setDisplay]=useState({width:1280,height:800});
@@ -174,6 +226,7 @@ export function AdvancedComputerSettings() {
         {error && <p role="alert" className="mt-1.5 text-[12px] text-red-600 dark:text-red-400">{error}</p>}
         <p className="mt-1.5 text-[12px] leading-4 text-foreground-secondary">{displaySaved ? "Saved. " : ""}Applies to newly opened box desktops. Restart an existing box desktop to apply it there.</p>
       </form>
+      <IdleCloseSetting />
     </SettingsGroup>
   </>;
 }

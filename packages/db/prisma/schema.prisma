@@ -1300,6 +1300,13 @@ model ComputerDisplaySettings {
   updatedAt DateTime @updatedAt
 }
 
+// Settings > Computers. 0 keeps bots' browsers and desktops open however long they sit unused.
+model ComputerBrowserSettings {
+  id String @id @default("global")
+  idleCloseMinutes Int @default(0)
+  updatedAt DateTime @updatedAt
+}
+
 // Desired egress/order survives disconnects. Server fallback requires an explicit ranked entry.
 model BrowserNetworkSettings {
   id String @id @default("global")

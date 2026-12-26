@@ -10,7 +10,7 @@ export interface ManifestFile {
   mode: number;
 }
 
-interface ManifestTombstone {
+export interface ManifestTombstone {
   path: string;
   deletedAt: string;
 }
@@ -141,13 +141,75 @@ export const atomicWrite = async (path: string, bytes: Uint8Array, mode = 0o600)
   }
 };
 
+const manifestBody = (manifest: Omit<BoxStoreManifest, "etag">): string =>
+  JSON.stringify({
+    version: manifest.version,
+    revision: manifest.revision,
+    generatedAt: manifest.generatedAt,
+    files: manifest.files,
+    ...(manifest.tombstones ? { tombstones: manifest.tombstones } : {}),
+  });
+
 export const manifestEtag = (manifest: Omit<BoxStoreManifest, "etag">): string =>
-  digest(
-    JSON.stringify({
-      version: manifest.version,
-      revision: manifest.revision,
-      generatedAt: manifest.generatedAt,
-      files: manifest.files,
-      ...(manifest.tombstones ? { tombstones: manifest.tombstones } : {}),
-    })
-  );
+  digest(manifestBody(manifest));
+
+/**
+ * The index file and its etag from one serialisation: the etag's own body, with
+ * the etag added as the last key. A large index is expensive to serialise, and
+ * this runs on the main thread after every turn.
+ */
+export const encodeManifest = (
+  manifest: Omit<BoxStoreManifest, "etag">
+): { etag: string; bytes: Buffer } => {
+  const body = Buffer.from(manifestBody(manifest), "utf8");
+  const etag = digest(body);
+  return {
+    etag,
+    bytes: Buffer.concat([body.subarray(0, body.length - 1), Buffer.from(`,"etag":"${etag}"}\n`)]),
+  };
+};
+
+/**
+ * The etag an index file ends with, read without parsing the file. Null when
+ * there is no file or its end is not recognised; the caller then reads it whole.
+ */
+export const manifestFileEtag = async (path: string): Promise<string | null> => {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, "r");
+    const { size } = await handle.stat();
+    const length = Math.min(size, 128);
+    const { buffer } = await handle.read(Buffer.alloc(length), 0, length, size - length);
+    return /"etag":\s*"([a-f0-9]{64})"\s*\}\s*$/.exec(buffer.toString("latin1"))?.[1] ?? null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+};
+
+/**
+ * How long the index remembers that a file was deleted. The records are only
+ * used when a store is copied back in, to remove what the store no longer has.
+ * A copy onto a volume that last matched the store longer ago than this keeps
+ * the files deleted before then.
+ */
+export const TOMBSTONE_RETENTION_MS = 30 * 24 * 60 * 60_000;
+
+/** Whether a path lies inside a directory snapshots skip. */
+const underExcludedDirectory = (logical: string): boolean => {
+  for (let end = logical.indexOf("/"); end !== -1; end = logical.indexOf("/", end + 1)) {
+    if (excludedDirectory(logical.slice(0, end))) return true;
+  }
+  return false;
+};
+
+/**
+ * Whether a deleted-file record is still worth carrying. A path under a
+ * directory snapshots skip is no longer the store's to delete: the record is
+ * left from before the directory was skipped, and following it would remove
+ * files the store cannot put back.
+ */
+export const keepTombstone = (tombstone: ManifestTombstone, now: number): boolean =>
+  Date.parse(tombstone.deletedAt) > now - TOMBSTONE_RETENTION_MS &&
+  !underExcludedDirectory(tombstone.path);

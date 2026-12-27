@@ -1,5 +1,6 @@
 {
   "lockfileVersion": 1,
+  "configVersion": 1,
   "workspaces": {
     "": {
       "name": "openteam",
@@ -247,7 +248,7 @@
     },
     "packages/live": {
       "name": "@openteam/live",
-      "version": "0.0.21",
+      "version": "0.0.22",
       "devDependencies": {
         "openai": "7.77.0",
       },

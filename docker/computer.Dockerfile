@@ -14,6 +14,7 @@ COPY packages/contracts/package.json packages/contracts/package.json
 COPY packages/shell-jobs/package.json packages/shell-jobs/package.json
 COPY packages/db/package.json packages/db/package.json
 COPY packages/design-tokens/package.json packages/design-tokens/package.json
+COPY packages/live/package.json packages/live/package.json
 COPY packages/messaging/package.json packages/messaging/package.json
 COPY packages/product-core/package.json packages/product-core/package.json
 COPY packages/plugin-sdk/package.json packages/plugin-sdk/package.json

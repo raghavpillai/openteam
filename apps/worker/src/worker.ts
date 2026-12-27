@@ -565,6 +565,8 @@ export class WakeWorker {
   private computerBackAt = 0;
   /** Bots whose turn the computer just would not take, and when each is offered a turn again. */
   private readonly unsentHold = new Map<string, number>();
+  /** Bots whose transcript copy failed. The job's own retries end long before an outage does. */
+  private readonly transcriptsBehind = new Set<string>();
   private computerOutage: Promise<void> | null = null;
   /** Cuts the outage watch's wait short, so shutdown does not sit out the rest of it. */
   private endOutageWait: (() => void) | null = null;
@@ -1346,13 +1348,31 @@ export class WakeWorker {
     const transcript = await buildSafeTranscript(this.prisma, bot.id);
     const fingerprint = transcriptEventsFingerprint(transcript.events);
     if (this.transcriptFingerprints.matches(bot.id, fingerprint)) return;
-    const response = await this.computerFetch(`/v1/transcripts/${bot.id}`, {
-      method: "PUT",
-      body: JSON.stringify(transcript),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) throw new Error(`Transcript projection failed: ${await response.text()}`);
+    try {
+      const response = await this.computerFetch(`/v1/transcripts/${bot.id}`, {
+        method: "PUT",
+        body: JSON.stringify(transcript),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`Transcript projection failed: ${await response.text()}`);
+    } catch (error) {
+      // With the computer down, the watch queues this copy again when the outage ends.
+      this.transcriptsBehind.add(bot.id);
+      if (computerUnreachable(error)) this.computerReadyAt = 0;
+      if (!(await this.computerAnswers())) this.waitForComputer();
+      throw error;
+    }
+    this.transcriptsBehind.delete(bot.id);
     this.transcriptFingerprints.remember(bot.id, fingerprint);
+  }
+
+  /** A worker that starts later copies every bot's transcript anyway, so memory is enough here. */
+  private async copyTranscriptsBehind(): Promise<void> {
+    const botIds = [...this.transcriptsBehind];
+    if (!botIds.length) return;
+    await this.prisma.$transaction((tx) => this.messaging.scheduleTranscriptProjection(tx, botIds));
+    // A copy that fails again puts its bot back.
+    for (const botId of botIds) this.transcriptsBehind.delete(botId);
   }
 
   private async handle(job: Job<WakeData>): Promise<void> {
@@ -1442,6 +1462,7 @@ export class WakeWorker {
           }
           this.computerBackAt = Date.now();
           await this.wakePendingBots();
+          await this.copyTranscriptsBehind();
           console.warn(`The computer is back after ${Math.round((Date.now() - since) / 1000)}s`);
           return;
         } catch (error) {

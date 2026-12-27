@@ -7,10 +7,13 @@ import Foundation
 public struct APIError: Error, LocalizedError, Sendable {
   public let status: Int
   public let message: String
+  /// The server's error code, such as "asset_not_found", when it sent one.
+  public let code: String?
   public var errorDescription: String? { message }
-  public init(_ message: String, status: Int = 0) {
+  public init(_ message: String, status: Int = 0, code: String? = nil) {
     self.status = status
     self.message = UserFacingError.redact(message)
+    self.code = code
   }
   public var unauthorized: Bool { status == 401 }
 }
@@ -38,6 +41,8 @@ public struct API: Sendable {
   public let baseURL: URL
   public let token: String?
   private let session: URLSession
+  /// Upload requests share one session, so a file sent in many requests keeps its connection.
+  private let transfers: URLSession
   private let chatViews = ChatViewCache()
   private let onReachable: (@Sendable () async -> Void)?
   public init(
@@ -49,7 +54,15 @@ public struct API: Sendable {
     self.onReachable = onReachable
     if let session {
       self.session = session
+      self.transfers = session
     } else {
+      let transfer = URLSessionConfiguration.ephemeral
+      transfer.httpShouldSetCookies = false
+      transfer.urlCache = nil
+      // Each request sets its own idle limit; an upload may run for as long as it keeps moving.
+      transfer.timeoutIntervalForResource = 24 * 60 * 60
+      self.transfers = URLSession(
+        configuration: transfer, delegate: RedirectPolicy(), delegateQueue: nil)
       let configuration = URLSessionConfiguration.ephemeral
       configuration.httpShouldSetCookies = false
       configuration.urlCache = nil
@@ -272,15 +285,35 @@ public struct API: Sendable {
     if http.statusCode < 500, !Task.isCancelled { await onReachable?() }
     guard (200..<300).contains(http.statusCode) else {
       let json = (try? JSONDecoder().decode(JSON.self, from: result)) ?? .null
+      let code = json["error"]["code"].string
       let message = [json["error"]["message"].string, json["message"].string].first {
         !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       }
       throw APIError(
         message
           ?? UserFacingError.fallback(status: http.statusCode, signingIn: path == "/api/auth/login"),
-        status: http.statusCode)
+        status: http.statusCode, code: code.isEmpty ? nil : code)
     }
     return (result, http)
+  }
+  /// One upload request. Unlike `raw`, any status is returned: the caller reads the offset a
+  /// refused request carries.
+  func transfer(
+    _ request: URLRequest, body: Data?, sent: (@Sendable (Int64) -> Void)?
+  ) async throws -> (Data, HTTPURLResponse) {
+    let delegate = RedirectPolicy(uploadProgress: sent)
+    let data: Data
+    let response: URLResponse
+    if let body {
+      (data, response) = try await transfers.upload(for: request, from: body, delegate: delegate)
+    } else {
+      (data, response) = try await transfers.data(for: request, delegate: delegate)
+    }
+    guard let http = response as? HTTPURLResponse else {
+      throw APIError("The server returned an invalid response.")
+    }
+    if http.statusCode < 500, !Task.isCancelled { await onReachable?() }
+    return (data, http)
   }
   public func signIn(username: String, password: String) async throws -> (token: String, user: JSON)
   {

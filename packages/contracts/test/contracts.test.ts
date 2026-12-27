@@ -12,6 +12,7 @@ import {
   TaskInput,
   UploadAssetInput,
 } from "../src";
+import { attachmentUploadBudgetMs } from "../src/media-input";
 import { normalizeMainToolArguments } from "../src/reference-main-parsers";
 import { ROBOT_AVATAR_LABELS, ROBOT_AVATAR_SHAPES, normalizeRobotAvatarShape } from "../src/robot-avatar";
 import { parentOnlyDispatchNotice } from "../src/subagent-dispatch";
@@ -20,6 +21,15 @@ import { referenceTool, taskToolContract } from "../src/tool-contracts";
 import { parseUserForm, userFormPreparationRefusal } from "../src/user-forms";
 
 describe("API contracts", () => {
+  test("gives an attachment upload two minutes plus a second per 64 KiB", () => {
+    expect(attachmentUploadBudgetMs(0)).toBe(120_000);
+    expect(attachmentUploadBudgetMs(1)).toBe(121_000);
+    expect(attachmentUploadBudgetMs(64 * 1024)).toBe(121_000);
+    expect(attachmentUploadBudgetMs(25 * 1024 * 1024)).toBe(520_000);
+    expect(attachmentUploadBudgetMs(-5)).toBe(120_000);
+    expect(attachmentUploadBudgetMs(Number.NaN)).toBe(120_000);
+  });
+
   test("accepts canonical attachment references and rejects inline message bytes", () => {
     const attachment = { assetId: "a".repeat(64), fileName: "upload.png", mimeType: "image/png", byteSize: 12, kind: "image" as const };
     const send = Schema.decodeUnknownSync(SendMessageInput);

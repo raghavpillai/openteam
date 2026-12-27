@@ -288,7 +288,7 @@ struct ChatView: View {
       hash.combine(unreadBoundary == row.scrollID)
       switch row.content {
       case .confirmed(let entry):
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
         hash.combine(entry.message)
         hash.combine(entry.showsReplyContext)
       case .pending(let pending):
@@ -296,10 +296,13 @@ struct ChatView: View {
         hash.combine(pending.deliveryUnconfirmed)
         hash.combine(store.activeSendID == pending.id)
         hash.combine(store.checkingSendID == pending.id)
-        hash.combine(store.sendRetryCounts[pending.id, default: 0])
+        hash.combine(store.sendIndicatorID == pending.id)
+        hash.combine(pending.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
         hash.combine(pending.input.content)
         hash.combine(pending.input.attachments)
         hash.combine(pending.stagedFiles?.count)
+        hash.combine(pending.voiceNote)
         hash.combine(store.online)
       }
       // Delivery captions grow and collapse with the same native row animation
@@ -783,8 +786,8 @@ struct MessageRow: View {
             MessageReplyQuote(replyID: reply, channelID: channel.id, ownerID: message.id,
               onOpen: onReplyContext.map { action in { action(reply) } })
           }
-          // Draft and approval cards show their own title; their text is only the chat-list preview.
-          if !message.displayContent.isEmpty, !["external-draft", "imessage-send"].contains(message.metadata["type"].string),
+          // Draft, approval and form cards show their own title; their text is only the chat-list preview.
+          if !message.displayContent.isEmpty, !["external-draft", "imessage-send", "user-form"].contains(message.metadata["type"].string),
             !(message.metadata["type"].string == "presentation" && PresentationPayload.parse(message.metadata["presentation"]) != nil) {
             Group {
               if RichMarkdownView.required(message.displayContent) {
@@ -1253,7 +1256,10 @@ struct PendingMessageView: View {
               outgoingColors.background,
               in: RoundedRectangle(cornerRadius: 24))
           }
-          if !(pending.stagedFiles ?? []).isEmpty || !pending.input.attachments.isEmpty {
+          if let note = pending.voiceNote {
+            PendingVoiceNotePill(duration: note.duration, colors: outgoingColors)
+          }
+          if !pending.attachmentFiles.isEmpty || !pending.input.attachments.isEmpty {
             PendingAttachments(pending: pending)
           }
         }.contextMenu { Button("Discard", role: .destructive) { store.discard(pending.id) } }
@@ -1261,6 +1267,25 @@ struct PendingMessageView: View {
       }
     }.id(pending.id)
 
+  }
+}
+
+/// A voice note still being sent. Its transcript replaces it once the server accepts it.
+struct PendingVoiceNotePill: View {
+  let duration: TimeInterval
+  var colors = OutgoingMessageColors(botColor: nil, enabled: false)
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "mic.fill").font(.system(size: 13, weight: .semibold))
+      Text("Voice note").font(.body)
+      Text(VoiceMemoText.duration(duration)).font(.body.monospacedDigit()).opacity(0.75)
+    }
+    .padding(.horizontal, 14).padding(.vertical, 9)
+    .foregroundStyle(colors.foreground)
+    .background(colors.background, in: RoundedRectangle(cornerRadius: 24))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Voice note, " + VoiceMemoText.duration(duration))
+    .accessibilityIdentifier("pending-voice-note")
   }
 }
 
@@ -1278,25 +1303,41 @@ struct MessageDeliveryRow<Content: View>: View {
     else { return nil }
     return pending
   }
+  /// The store reveals the indicator two seconds into a send, so a quick send shows nothing
+  /// and a rebuilt row does not restart the wait.
   private var isSending: Bool {
-    if case .pending(let pending) = row.content {
-      return status == nil && store.sendRetryCounts[pending.id, default: 0] >= 2
-    }
-    return false
+    guard case .pending(let pending) = row.content else { return false }
+    return store.sendIndicatorID == pending.id && store.activeSendID == pending.id
+      && !store.connectionUnavailable
+  }
+  private var offlineCaption: String? {
+    guard case .pending(let pending) = row.content, let composed = pending.composedOfflineAt
+    else { return nil }
+    return OfflineSendCaption.text(composedAt: composed)
   }
   var body: some View {
+    // Each is read once per update: the caption formats a date.
+    let status = self.status
+    let isSending = status == nil && self.isSending
+    let offlineCaption = status == nil ? self.offlineCaption : nil
     VStack(alignment: .trailing, spacing: 0) {
       content
       if let status {
         PendingSendStatus(pending: status, showsSending: false)
           .padding(.top, 2)
           .transition(.opacity)
-      } else if isSending {
-        SendingRetryBar().padding(.top, 2).padding(.trailing, 6).transition(.opacity)
+      } else if isSending || offlineCaption != nil {
+        HStack(spacing: 6) {
+          if let offlineCaption {
+            Text(offlineCaption).font(.caption).foregroundStyle(NativePalette.muted)
+              .accessibilityIdentifier("sent-while-offline")
+          }
+          if isSending { SendingProgressBar(fraction: store.activeSendProgress) }
+        }.padding(.top, 2).padding(.trailing, isSending ? 6 : 0).transition(.opacity)
       }
     }
     .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.24),
-      value: status != nil ? 2 : isSending ? 1 : 0)
+      value: status != nil ? 3 : isSending ? 2 : offlineCaption != nil ? 1 : 0)
   }
 }
 
@@ -1466,13 +1507,16 @@ struct ThreadPage: View {
       switch row.content {
       case .confirmed(let entry):
         hash.combine(entry.message)
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
       case .pending(let send):
         hash.combine(send.input.content); hash.combine(send.failure)
+        hash.combine(send.voiceNote)
         hash.combine(send.deliveryUnconfirmed)
         hash.combine(store.activeSendID == send.id)
         hash.combine(store.checkingSendID == send.id)
-        hash.combine(store.sendRetryCounts[send.id, default: 0])
+        hash.combine(store.sendIndicatorID == send.id)
+        hash.combine(send.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
       }
       animatesResize = animatesResize || row.isUser
       result.append(NativeHistoryItem(id: row.id, scrollID: row.scrollID, version: hash.finalize(),

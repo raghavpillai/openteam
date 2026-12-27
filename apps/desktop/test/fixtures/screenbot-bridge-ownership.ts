@@ -22,7 +22,13 @@ mock.module("../../src/renderer/lib/theme", () => ({
 let bootstrap: () => Promise<any>;
 let transcribe: () => Promise<{ text: string }>;
 mock.module("../../src/renderer/client/openteam-api", () => ({
-  api: { bootstrap: () => bootstrap(), transcribeAudio: () => transcribe() },
+  api: {
+    bootstrap: () => {
+      bootstraps++;
+      return bootstrap();
+    },
+    transcribeAudio: () => transcribe(),
+  },
 }));
 const enqueued: Array<{ scope: string | null; request: any }> = [];
 let enqueue: () => Promise<void>;
@@ -38,6 +44,26 @@ mock.module("../../src/renderer/lib/durable-sends", () => ({
   },
   discardDesktopDeliveryStages: async () => {},
 }));
+// The bridge waits a few seconds after launch before loading its first Bot list. Hold
+// those timers so each test decides when they fire.
+const realSetTimeout = globalThis.setTimeout;
+const realClearTimeout = globalThis.clearTimeout;
+const timers = new Map<number, () => void>();
+let nextTimer = 1;
+globalThis.setTimeout = ((callback: () => void) => {
+  const id = nextTimer++;
+  timers.set(id, callback);
+  return id;
+}) as unknown as typeof setTimeout;
+globalThis.clearTimeout = ((id: number) => {
+  timers.delete(id);
+}) as unknown as typeof clearTimeout;
+const runTimers = () => {
+  const due = [...timers.values()];
+  timers.clear();
+  for (const callback of due) callback();
+};
+let bootstraps = 0;
 const { startScreenBotBridge } = await import("../../src/renderer/lib/screenbot-bridge");
 const deferred = <T>() => {
   let resolve!: (value: T) => void;
@@ -63,6 +89,7 @@ const snapshot = (id = "shared-bot") => ({
 const published: any[] = [];
 let deliver!: (request: any) => Promise<void>;
 let transcribeRequest!: (request: any) => Promise<string>;
+let rosterRequest!: () => void;
 let stop: () => void;
 const changeScope = (next: string | null) => {
   scope = null;
@@ -91,6 +118,8 @@ beforeEach(() => {
   scope = "A";
   published.length = 0;
   enqueued.length = 0;
+  bootstraps = 0;
+  timers.clear();
   bootstrap = async () => snapshot();
   transcribe = async () => ({ text: "Owned words" });
   enqueue = async () => {};
@@ -105,12 +134,17 @@ beforeEach(() => {
         transcribeRequest = handler;
         return () => {};
       },
-      onRosterRequest: () => () => {},
+      onRosterRequest: (handler: typeof rosterRequest) => {
+        rosterRequest = handler;
+        return () => {};
+      },
     },
   };
 });
 afterEach(() => stop?.());
 afterAll(() => {
+  globalThis.setTimeout = realSetTimeout;
+  globalThis.clearTimeout = realClearTimeout;
   if (originalWindow) Object.defineProperty(globalThis, "window", originalWindow);
   else Reflect.deleteProperty(globalThis, "window");
 });
@@ -132,8 +166,10 @@ test("late bootstrap from A cannot publish into replacement B even with identica
   const pending = deferred<any>();
   bootstrap = () => pending.promise;
   stop = startScreenBotBridge();
+  rosterRequest();
   bootstrap = async () => snapshot();
   changeScope("B");
+  rosterRequest();
   await settle();
   const count = published.length;
   pending.resolve(snapshot("private-A"));
@@ -147,6 +183,7 @@ test("late bootstrap from A cannot publish into replacement B even with identica
 
 test("pending enqueue completion is rejected after sign-out/relogin to same account", async () => {
   stop = startScreenBotBridge();
+  runTimers();
   await settle();
   const pending = deferred<void>();
   enqueue = () => pending.promise;
@@ -172,4 +209,32 @@ test("late synthetic transcription cannot restore words in the replacement accou
   changeScope("B");
   pending.resolve({ text: "Private A" });
   await expect(result).rejects.toThrow("account changed");
+});
+
+test("the first Bot list waits until after launch unless ScreenBot asks for it", async () => {
+  stop = startScreenBotBridge();
+  await settle();
+  expect(bootstraps).toBe(0);
+  expect(published.at(-1)).toMatchObject({ accountScope: null, bots: [] });
+  rosterRequest();
+  await settle();
+  expect(bootstraps).toBe(1);
+  expect(published.at(-1)).toMatchObject({ accountScope: "A", bots: [{ id: "shared-bot" }] });
+  // The delayed load is no longer needed once ScreenBot has loaded the list itself.
+  runTimers();
+  await settle();
+  expect(bootstraps).toBe(1);
+});
+
+test("the delayed first Bot list belongs to the account that scheduled it", async () => {
+  stop = startScreenBotBridge();
+  changeScope(null);
+  runTimers();
+  await settle();
+  expect(bootstraps).toBe(0);
+  changeScope("B");
+  runTimers();
+  await settle();
+  expect(bootstraps).toBe(1);
+  expect(published.at(-1).accountScope).toBe("B");
 });

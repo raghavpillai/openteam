@@ -153,7 +153,20 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
 // from 1,416,872 B.
 // v0.0.22 chat send and scroll updates with routine and plugin navigation measure 1,432,534 B.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_434_000);
+// The user-form card redesign (site header, pill actions, focus rings, and the hooks and
+// styles its lazily loaded seal motion needs) measures 1,437,827 B on that base (+5,293).
+// Its buttons reuse the permission-button styles.
+// Loading the Markdown renderers and common plugins with the first snapshot, and the
+// early workspace import, measure 1,438,218 B on that base (+391).
+// Main at 34e1142a measures 1,440,351 B (over its own limit). Upload-on-attach, send progress,
+// the durable voice note and its journal, which restores at startup: 1,453,901 B (+13,550).
+// Resumable uploads that retry by themselves, the upload badge on a composer chip and
+// sending a message with files again when the connection returns: 1,461,994 B (+8,093).
+// Their chaos-test fixes, and a time limit on the message request and on the delivery lookup
+// so that one which never answers cannot hold the outbox: 1,462,895 B.
+// A send with files whose delivery could not be confirmed is checked and sent again by
+// itself, and an upload the server cannot store is given up: 1,464,196 B.
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_464_700);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -166,7 +179,9 @@ const startupCssBytes = result.renderer.startup.files
 // Main at 2090e228: 201,404 B; ScreenBot' settings row adds 450 (201,854).
 // Main at f17447de (#315 file previews): 220,564 B; with this branch, 220,625.
 // v0.0.18 measured startup CSS: 221,640 B.
-atMost("startup CSS bytes", startupCssBytes, 223_000);
+// Main at 34e1142a measures 224,402 B (over its own limit); send progress and the voice note
+// pill add 387 (224,789).
+atMost("startup CSS bytes", startupCssBytes, 225_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -227,7 +242,12 @@ atMost("startup CSS bytes", startupCssBytes, 223_000);
 // Live bot avatars on that base: 17,968,276 B / 4,502,509 gzip.
 // The map credit that folds into a button brings the renderer to 17,973,455 bytes.
 // v0.0.20 independent updates and plugin defaults: 17,990,164 B total renderer.
-atMost("renderer bytes", result.renderer.bytes, 18_000_000);
+// Upload-on-attach, send progress and voice notes sent with their message: 18,012,370 B
+// (+15,731 on 34e1142a, which measures 17,996,639).
+// Resumable uploads, their retries and the upload badge: 18,020,354 B (+7,984).
+// With the time limit on the message request and the delivery lookup: 18,021,255 B.
+// With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
+atMost("renderer bytes", result.renderer.bytes, 18_023_100);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -264,7 +284,12 @@ atMost("renderer bytes", result.renderer.bytes, 18_000_000);
 // v0.0.21 QA: remembered workspace and Marketplace layouts, provider-aware voice note
 // settings and view delta handling bring the production build to 4,518,322 B gzip.
 // v0.0.22 measures 4,535,475 B after isolating routine types, webhook settings and plugin Select.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_537_000);
+// The user-form card redesign and its lazily loaded seal motion: 4,538,097 B.
+// Main at 34e1142a measures 4,539,563 B; upload-on-attach, send progress and voice notes sent
+// with their message, 4,544,961 B (+5,398).
+// Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
+// With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_548_900);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -304,8 +329,13 @@ if (result.renderer.violations.wasm.length > 0) {
 // Measured shell/initial: 19,493 / 54,628 B; microphone stays below its unchanged
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
-  // Live bot avatars measure 834,003 B.
-  workspace: 850_000,
+  // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
+  // redesign and its motion, 854,131 B. Upload-on-attach, send progress and voice notes
+  // sent with their message, 867,138 B (+12,802 on 34e1142a, which measures 854,336).
+  // Resumable uploads, their retries and the upload badge: 875,226 B (+8,088).
+  // With the time limit on the message request and the delivery lookup: 876,127 B.
+  // With unconfirmed sends that carry files sent again by themselves: 877,428 B.
+  workspace: 877_900,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,
@@ -334,6 +364,9 @@ const lazyBudgets: Record<string, number> = {
   questionMotion: 23_000,
   // The draft card's Send/Discard flight loads on the first press: measured 7,655 B.
   draftSendFlight: 8_000,
+  // The user-form card's seal (the typed characters gathered into a drop that lands in the
+  // tile) loads on the first press: measured 9,763 B.
+  userFormSeal: 10_500,
   asyncTasks: 20_000,
   desktopDialogs: 25_000,
   // forms.tsx no longer has a caller or manifest entry in the baseline build.
@@ -345,8 +378,9 @@ const lazyBudgets: Record<string, number> = {
   mapRenderer: 925_000,
   inspector: 150_000,
   // Conversation attachment index; document parsers remain separately lazy.
-  // Main at f17447de (#315): 6,725, unchanged by this branch.
-  channelLibrary: 7_000,
+  // Main at f17447de (#315): 6,725, unchanged by this branch. Voice notes in the shared
+  // delivery payload: 7,013.
+  channelLibrary: 7_100,
   avatarPicker: 20_000,
   // The main window's half of ScreenBots: Bot list and durable delivery for the overlay.
   screenBotBridge: 3_500,

@@ -5,6 +5,13 @@ import UIKit
 /// with a reserved frame need not finish downloading before history is shown.
 @MainActor protocol HistoryLayoutReadiness {
   var historyLayoutReady: Bool { get }
+  /// The content has painted (a WebKit document has rendered), not only taken
+  /// its final height. The list builds rows ahead of the screen only as fast
+  /// as these paint.
+  var historyContentPainted: Bool { get }
+}
+extension HistoryLayoutReadiness {
+  var historyContentPainted: Bool { true }
 }
 
 /// Whether the transcript is on screen yet. Content that finishes afterwards (a
@@ -107,10 +114,35 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// Height of a keyboard this drag dismissed (keyboardDismissMode is onDrag).
   private var keyboardDismissedByDrag: CGFloat?
   private var keyboardTransition: (deadline: CFTimeInterval, options: UIView.AnimationOptions, travel: CGFloat)?
+  /// The part of the table below the viewport, beneath the composer and the
+  /// keyboard, inset from the scrollable range.
+  private var overhangInset: CGFloat = 0
+  /// How far the table reaches past the top of the viewport and the bottom
+  /// of the window, inset from its scrollable range, so rows near the screen
+  /// are built and painted before they scroll into view. GrokBot's transcript
+  /// keeps 6 rows or 1000 points mounted past each edge, whichever comes
+  /// first. Grows after the list is shown, while it is idle; a jump starts it
+  /// again at zero.
+  private var overscan: CGFloat = 0
+  private var overscanGrowth: DispatchWorkItem?
+  private var overscanAllowed = true
+  private enum Overscan {
+    static let rows = 6
+    static let limit: CGFloat = 1000
+    /// About a row at a time, so growing never builds a screen in one frame.
+    static let step: CGFloat = 125
+    static let interval = 0.05
+  }
+  /// A transcript moved in one step under a gesture: where it started.
+  private var gestureShift: CGFloat?
+  private var gestureFollows = 0
   /// A viewport change that moved the transcript in the same step: where it
-  /// started, and whether the change's own animation carries the movement.
-  private var viewportShift: (from: CGFloat, animated: Bool)?
+  /// started, whether the change's own animation carries the movement, and
+  /// how far the viewport's height changed.
+  private var viewportShift: (from: CGFloat, animated: Bool, change: CGFloat)?
   private var lastUnanimatedResize: CFTimeInterval = 0
+  /// Animations moving the transcript with a viewport change, stopped where
+  /// they are displayed when a drag takes over.
   private var resizeFollowKeys: [String] = []
   private var readingAnchor: Anchor?
   private var relocationSnapshot: UIView?
@@ -170,16 +202,11 @@ struct NativeMessageList: UIViewControllerRepresentable {
   var onDismissKeyboard: () -> Void = {}
 
   override func loadView() {
-    view = HistoryViewport()
+    let viewport = HistoryViewport()
+    viewport.didResize = { [weak self] in self?.viewportResized() }
+    view = viewport
     view.backgroundColor = .clear
-    table.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(table)
-    NSLayoutConstraint.activate([
-      table.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-      table.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-      table.topAnchor.constraint(equalTo: view.topAnchor),
-      table.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-    ])
     table.backgroundColor = .clear
     table.clipsToBounds = false
     table.separatorStyle = .none
@@ -205,11 +232,13 @@ struct NativeMessageList: UIViewControllerRepresentable {
     NotificationCenter.default.addObserver(
       self, selector: #selector(keyboardWillChangeFrame(_:)),
       name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(memoryWarning),
+      name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(contentSizeCategoryChanged),
+      name: UIContentSizeCategory.didChangeNotification, object: nil)
     table.register(UITableViewCell.self, forCellReuseIdentifier: "message")
-    table.offsetForHeight = { [weak self] height in self?.offset(atViewportHeight: height) }
-    table.didResizeViewport = { [weak self] start, resize, moves in
-      self?.viewportResized(from: start, resize: resize, movesWithResize: moves)
-    }
     table.willLayout = { [weak self] in self?.captureLayoutStart() }
     table.didLayout = { [weak self] in self?.didLayout() }
     source = UITableViewDiffableDataSource<Int, String>(tableView: table) { [weak self] table, path, id in
@@ -255,8 +284,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
           guard frame.intersects(viewport) else { return nil }
           return ["id": item.scrollID, "y": frame.minY, "height": frame.height]
         }.sorted { ($0["y"] as? CGFloat ?? 0) < ($1["y"] as? CGFloat ?? 0) }
+        // Offsets from the viewport's top edge, unchanged by the overscan.
         var value: [String: Any] = ["rows": rows, "mounted": self.displayedIDs.count,
-          "offset": self.table.contentOffset.y, "following": self.following,
+          "offset": self.table.contentOffset.y + self.overscan, "following": self.following,
           "viewportTop": viewport.minY, "viewportBottom": viewport.maxY,
           "lastHighlightedMessage": self.lastHighlightedMessageID ?? "",
           "moving": self.table.isDragging || self.table.isDecelerating || self.positioning || self.updating || self.scrollingToTarget]
@@ -277,9 +307,11 @@ struct NativeMessageList: UIViewControllerRepresentable {
         guard let self, self.view.window != nil else { return }
         self.presentationFinished = true
         self.showTargetHighlight()
+        self.scheduleOverscanGrowth()
       }) { return }
     presentationFinished = true
     showTargetHighlight()
+    scheduleOverscanGrowth()
   }
   func update(_ values: [NativeHistoryItem], request: HistoryScrollRequest?) {
     loadViewIfNeeded()
@@ -377,54 +409,270 @@ struct NativeMessageList: UIViewControllerRepresentable {
       UIView.AnimationOptions(rawValue: curve << 16).union([.beginFromCurrentState, .allowUserInteraction]),
       begin.isEmpty ? end.height : end.isEmpty ? begin.height : abs(end.minY - begin.minY))
   }
-  /// The transcript moves in the same step as its viewport, so what sits above
-  /// the composer stays above it, following the latest message or reading
-  /// history alike. Laid out at the old offset first, the rows at the bottom
-  /// edge left the shorter viewport and were rebuilt: the activity row started
-  /// over, and following its new height stranded the keyboard's movement.
-  private func offset(atViewportHeight height: CGFloat) -> CGFloat? {
-    guard positioned, !updating, !positioning, !scrollingToTarget, !table.isTracking, !table.isDragging,
-      !table.isDecelerating, glideLink == nil, footerDisplayLink == nil, relocationSnapshot == nil
-    else { return nil }
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    // A new width reflows every row the table has built. Build the screen's.
+    if overscan > 0, table.bounds.width > 0, abs(table.bounds.width - view.bounds.width) > 0.5 { resetOverscan() }
+    layoutTable()
+    if let shift = viewportShift {
+      viewportShift = nil
+      // The follow starts from the old offset; that is not a scroll to read.
+      positioning = true
+      follow(shift)
+      positioning = false
+    }
+    if let start = gestureShift {
+      gestureShift = nil
+      if let resize = viewportAnimation(), !UIAccessibility.isReduceMotionEnabled {
+        followUnderGesture(by: start - table.contentOffset.y, matching: resize)
+      }
+    }
+  }
+  /// The table reaches the window's bottom, beneath the composer and the
+  /// keyboard, and insets that part from its scrollable range. Rows there stay
+  /// laid out and painted while the keyboard covers them. A keyboard leaving,
+  /// even under a drag, uncovers them; resizing the table instead built them in
+  /// the middle of the gesture, which stalled it and showed blank documents.
+  private func layoutTable() {
+    let bounds = view.bounds
+    let windowBottom = view.window.map { view.convert($0.bounds, from: $0).maxY } ?? bounds.maxY
+    let bottom = max(bounds.maxY, windowBottom) + overscan
+    let frame = CGRect(x: bounds.minX, y: bounds.minY - overscan, width: bounds.width,
+      height: bottom - bounds.minY + overscan)
+    if table.frame != frame { UIView.performWithoutAnimation { table.frame = frame } }
+    updateOverhang(bottom - bounds.maxY)
+  }
+  /// The top inset that rests a short transcript on the composer, without the
+  /// overscan above the viewport.
+  private var restingPadding: CGFloat { table.contentInset.top - overscan }
+  private func setRestingPadding(_ value: CGFloat) { table.contentInset.top = value + overscan }
+  /// Changes the overscan without moving anything on screen: the table's top
+  /// edge and its offset move together. Returns how far offsets moved.
+  @discardableResult private func setOverscan(_ value: CGFloat) -> CGFloat {
+    let change = value - overscan
+    guard abs(change) > 0.01 else { return 0 }
+    let wasPositioning = positioning
+    let size = table.bounds.size
+    positioning = true
+    // The new frame first moves the offset by UIKit's own amount, corrected
+    // below. A Core Animation commit from another thread landing in between
+    // would show the rows displaced for a frame (about one in 150 steps in
+    // the simulator); the transaction lock keeps the step whole.
+    CATransaction.lock()
+    UIView.performWithoutAnimation {
+      let offset = table.contentOffset.y
+      let padding = restingPadding
+      overscan = value
+      table.contentInset.top = padding + value
+      table.verticalScrollIndicatorInsets.top = value
+      layoutTable()
+      table.contentOffset = CGPoint(x: table.contentOffset.x, y: offset - change)
+    }
+    CATransaction.unlock()
+    positioning = wasPositioning
+    // Not a viewport resize: nothing on screen moved.
+    if lastBounds == size { lastBounds = table.bounds.size }
+    // Anchors are kept relative to the table's top edge, which moved.
+    if let anchor = readingAnchor {
+      readingAnchor = Anchor(id: anchor.id, offset: anchor.offset + change, bottom: anchor.bottom)
+    }
+    return change
+  }
+  /// Grows the overscan a step at a time while nothing moves the transcript,
+  /// so the rows it adds are built between gestures rather than during one.
+  /// Stops once both sides hold enough rows; the next layout checks again.
+  private func scheduleOverscanGrowth() {
+    guard overscanGrowth == nil, overscanAllowed, overscan < Overscan.limit else { return }
+    let work = DispatchWorkItem { [weak self] in
+      guard let self else { return }
+      self.overscanGrowth = nil
+      guard self.view.window != nil, self.positioned, self.presentationFinished else { return }
+      if self.transcriptIdle {
+        guard !self.overscanFilled else { return }
+        if self.builtRowsPainted && MessageDocuments.renderersIdle {
+          self.setOverscan(min(Overscan.limit, self.overscan + Overscan.step))
+        }
+      }
+      self.scheduleOverscanGrowth()
+    }
+    overscanGrowth = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + Overscan.interval, execute: work)
+  }
+  /// Each side holds `Overscan.rows` rows past the shown region, or reaches
+  /// the end of the table's rows.
+  private var overscanFilled: Bool {
+    let paths = table.indexPathsForVisibleRows ?? []
+    guard let first = paths.lazy.map(\.row).min(), let last = paths.lazy.map(\.row).max() else { return true }
+    let region = shownRegion
+    var above = 0
+    var below = 0
+    for path in paths {
+      let frame = table.rectForRow(at: path)
+      if frame.maxY <= region.minY { above += 1 } else if frame.minY >= region.maxY { below += 1 }
+    }
+    return (above >= Overscan.rows || first == 0)
+      && (below >= Overscan.rows || last >= table.numberOfRows(inSection: 0) - 1)
+  }
+  /// Every built row has painted, the screen's and the margins'. Each WebKit
+  /// document renders in a process of its own; growing past ones still
+  /// rendering (all of a margin's rows right after a jump) built several at
+  /// once, which stalled the main thread for seconds in the simulator and kept
+  /// the screen's own documents blank meanwhile. Growth also waits for an
+  /// idle, loaded renderer (`MessageDocuments.renderersIdle`).
+  private var builtRowsPainted: Bool {
+    func painted(_ view: UIView) -> Bool {
+      if let content = view as? HistoryLayoutReadiness, !content.historyContentPainted { return false }
+      return view.subviews.allSatisfy(painted)
+    }
+    return table.visibleCells.allSatisfy(painted)
+  }
+  /// Nothing is moving the transcript or about to: no gesture, glide, follow,
+  /// keyboard, snapshot or relocation.
+  private var transcriptIdle: Bool {
+    !updating && !positioning && !scrollingToTarget && !table.isTracking && !table.isDragging
+      && !table.isDecelerating && glideLink == nil && footerDisplayLink == nil && relocationSnapshot == nil
+      && pendingRequest == nil && resizeFollowKeys.isEmpty && !followingResize && viewportAnimation() == nil
+      && (keyboardTransition?.deadline ?? 0) < CACurrentMediaTime()
+      && table.layer.animationKeys()?.isEmpty != false
+  }
+  /// Builds only the screen's rows for a jump or a replaced window, which
+  /// UIKit builds in one pass, then grows the overscan again.
+  @discardableResult private func resetOverscan() -> CGFloat {
+    let change = setOverscan(0)
+    scheduleOverscanGrowth()
+    return change
+  }
+  /// A new text size reflows and re-renders every row the table has built, as
+  /// a new width does. Build the screen's first.
+  @objc private func contentSizeCategoryChanged() {
+    // A snapshot being applied restores an anchor taken before the margin moved.
+    if overscan > 0, !updating { resetOverscan() }
+  }
+  @objc private func memoryWarning() {
+    overscanAllowed = false
+    overscanGrowth?.cancel()
+    overscanGrowth = nil
+    setOverscan(0)
+  }
+  /// The table's region without the overscan: the viewport, and beneath the
+  /// composer and the keyboard.
+  private var shownRegion: CGRect { table.bounds.insetBy(dx: 0, dy: overscan) }
+  /// Rows in `shownRegion`, without those built ahead in the overscan.
+  private var shownPaths: [IndexPath] {
+    let paths = table.indexPathsForVisibleRows ?? []
+    guard overscan > 0 else { return paths }
+    let region = shownRegion
+    return paths.filter { table.rectForRow(at: $0).intersects(region) }
+  }
+  private func updateOverhang(_ value: CGFloat) {
+    let value = max(0, value)
+    guard abs(table.contentInset.bottom - value) > 0.01 || abs(overhangInset - value) > 0.01 else { return }
+    overhangInset = value
+    table.contentInset.bottom = value
+    table.verticalScrollIndicatorInsets.bottom = value
+  }
+  /// The viewport changed under a drag or a fling: usually the keyboard,
+  /// leaving as the drag began (keyboardDismissMode is onDrag). The finger
+  /// keeps the transcript where it is, with the rows the keyboard uncovers
+  /// already in place. Only a transcript the taller viewport leaves past its
+  /// end moves, by as much, so the end stays on the composer as it does at
+  /// rest, rather than parting from it until the finger lifts.
+  private func resizeUnderGesture(overhang: CGFloat) {
+    let from = table.contentOffset.y
+    let shrink = overhangInset - max(0, overhang)
+    positioning = true
+    UIView.performWithoutAnimation {
+      updateOverhang(overhang)
+      // Back to the new end; a rubber band already past the old end keeps
+      // its stretch and moves by the whole change.
+      let move = min(shrink, from - bottomOffset.y)
+      let target = move > 0.5 ? from - move : from
+      if abs(table.contentOffset.y - target) > 0.5 { table.contentOffset = CGPoint(x: 0, y: target) }
+    }
+    positioning = false
+    if abs(table.contentOffset.y - from) > 0.5 { gestureShift = gestureShift ?? from }
+  }
+  /// The viewport changed height (the keyboard, a draft growing a line, the
+  /// voice bar), inside whatever animation resized it. The table keeps its
+  /// size. Its bottom inset and, in the same step, its offset change, so what
+  /// sits just above the composer stays just above it, following the latest
+  /// message or reading history alike.
+  private func viewportResized() {
+    let height = view.bounds.height
+    let overhang = table.bounds.height - overscan - height
+    guard positioned, table.bounds.height > 0, !updating, !positioning, !scrollingToTarget,
+      !table.isTracking, !table.isDragging, !table.isDecelerating, glideLink == nil,
+      footerDisplayLink == nil, relocationSnapshot == nil
+    else {
+      if positioned, !updating, table.isTracking || table.isDragging || table.isDecelerating {
+        resizeUnderGesture(overhang: overhang)
+      } else {
+        // A glide or the activity row's follow re-reads the end every frame.
+        updateOverhang(overhang)
+      }
+      return
+    }
     // A list opened at a message has no reading position until it is dragged.
     // Hold the one it is resized at, as a resting reader's is.
     if !following, readingAnchor == nil { readingAnchor = captureAnchor() }
+    let current = table.bounds.height - overscan - overhangInset
+    let from = table.contentOffset.y
     let inset = table.adjustedContentInset
     let safeArea = table.safeAreaInsets.top + table.safeAreaInsets.bottom
-    let offset = ViewportResize(offset: table.contentOffset.y, height: table.bounds.height,
-      contentHeight: table.contentSize.height, topInset: inset.top - table.contentInset.top,
-      bottomInset: inset.bottom, safeArea: safeArea, following: following).offset(atHeight: height)
+    // Measured from the viewport's top edge, above which the overscan lies.
+    let target = ViewportResize(offset: from + overscan, height: current, contentHeight: table.contentSize.height,
+      topInset: inset.top - table.contentInset.top, bottomInset: inset.bottom - overhangInset,
+      safeArea: safeArea, following: following).offset(atHeight: height) - overscan
+    let extraTop = max(0, height - safeArea - table.contentSize.height)
+    positioning = true
     // A short transcript rests on the composer by its top inset. Make room for
     // a taller viewport first: UIKit would return an offset above the old
     // inset inside the resize's animation, cancelling the movement.
-    let extraTop = max(0, height - safeArea - table.contentSize.height)
-    if extraTop > table.contentInset.top + 0.5 {
-      UIView.performWithoutAnimation { table.contentInset.top = extraTop }
+    UIView.performWithoutAnimation {
+      if extraTop > restingPadding + 0.5 { setRestingPadding(extraTop) }
+      if abs(table.contentOffset.y - from) > 0.5 { table.contentOffset = CGPoint(x: 0, y: from) }
     }
-    return offset
-  }
-  private func viewportResized(from start: CGFloat, resize: CAAnimation?, movesWithResize: Bool) {
-    let moved = table.contentOffset.y - start
+    let keys = Set(table.layer.animationKeys() ?? [])
+    // Inside the resize's animation, if it has one, this moves with it.
+    table.contentOffset = CGPoint(x: 0, y: target)
+    let added = (table.layer.animationKeys() ?? []).filter { !keys.contains($0) }
+    // The offset is already within both insets, so neither change moves it.
+    UIView.performWithoutAnimation {
+      updateOverhang(overhang)
+      if extraTop < restingPadding - 0.5 { setRestingPadding(extraTop) }
+    }
+    positioning = false
     // The reading position moved with the viewport. Restoring the old one
     // would put the transcript back under the composer.
     if let anchor = readingAnchor {
-      readingAnchor = Anchor(id: anchor.id, offset: anchor.offset - moved, bottom: anchor.bottom)
+      readingAnchor = Anchor(id: anchor.id, offset: anchor.offset - (target - from), bottom: anchor.bottom)
     }
-    if let resize, !movesWithResize, abs(moved) > 0.5 {
-      followViewport(from: start, to: table.contentOffset.y, matching: resize)
+    let animated = added.contains {
+      (table.layer.animation(forKey: $0) as? CAPropertyAnimation)?.keyPath?.hasPrefix("bounds") == true
     }
-    viewportShift = (start, resize != nil)
+    if animated { resizeFollowKeys = added }
+    viewportShift = (from, animated, height - current)
   }
   /// Animates a transcript that moved in one step with its viewport, when the
   /// viewport's own animation did not carry it.
-  private func follow(_ shift: (from: CGFloat, animated: Bool), change: CGFloat) {
+  private func follow(_ shift: (from: CGFloat, animated: Bool, change: CGFloat)) {
     guard !shift.animated else { return }
-    if let resize = table.layer.animation(forKey: "bounds.size"), !UIAccessibility.isReduceMotionEnabled {
+    if abs(table.contentOffset.y - shift.from) > 0.5, let resize = viewportAnimation(),
+      !UIAccessibility.isReduceMotionEnabled {
       // The resize was animated after its bounds were set (iOS 27).
       followViewport(from: shift.from, to: table.contentOffset.y, matching: resize)
     } else {
-      followResize(from: shift.from, change: change)
+      followResize(from: shift.from, change: shift.change)
     }
+  }
+  /// The animation resizing the viewport, if any.
+  private func viewportAnimation() -> CAAnimation? {
+    for key in view.layer.animationKeys() ?? [] {
+      guard let animation = view.layer.animation(forKey: key) as? CAPropertyAnimation,
+        let path = animation.keyPath, path.hasPrefix("bounds") || path.hasPrefix("position") else { continue }
+      return animation
+    }
+    return nil
   }
   /// A viewport that changed whole, without an animation of its own: the voice
   /// bar, a draft growing a line, a keyboard that announced itself first. One
@@ -467,6 +715,22 @@ struct NativeMessageList: UIViewControllerRepresentable {
     for key in resizeFollowKeys { table.layer.removeAnimation(forKey: key) }
     resizeFollowKeys = []
   }
+  /// Stops the transcript's movement with a viewport change where it is
+  /// displayed, so a drag or a glide continues from what is on screen rather
+  /// than from the destination the animation would reach.
+  private func stopViewportMotion() {
+    let keys = resizeFollowKeys.filter { table.layer.animation(forKey: $0) != nil }
+    resizeFollowKeys = []
+    guard !keys.isEmpty else { return }
+    let presented = table.layer.presentation()?.bounds.origin.y ?? table.contentOffset.y
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    for key in keys { table.layer.removeAnimation(forKey: key) }
+    positioning = true
+    table.contentOffset = CGPoint(x: 0, y: presented)
+    positioning = false
+    CATransaction.commit()
+  }
   private var windowIDs: [String] {
     Array(orderedIDs.dropFirst(windowStart).prefix(windowSize))
   }
@@ -489,7 +753,14 @@ struct NativeMessageList: UIViewControllerRepresentable {
     let oldIDs = Set(displayedIDs)
     let changes = pendingChanges
     pendingChanges.removeAll()
-    let anchor = positioned ? captureAnchor(forContentUpdate: true, excluding: changes) : nil
+    var anchor = positioned ? captureAnchor(forContentUpdate: true, excluding: changes) : nil
+    if positioned, next != displayedIDs, !following, anchor.map({ next.contains($0.id) }) != false {
+      // A replaced window is laid out at its old offset, then restored to the
+      // reading position: two screens of rows built at once. Build them
+      // without the overscan, as main did, and grow it again once idle.
+      let change = resetOverscan()
+      anchor = anchor.map { Anchor(id: $0.id, offset: $0.offset + change, bottom: $0.bottom) }
+    }
     if positioned, next != displayedIDs, let anchor, !next.contains(anchor.id) {
       // Diffable snapshots expose the new page at the old numeric offset until
       // their completion runs. Keep the old pixels over that intermediate
@@ -507,6 +778,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
         // Hide that overflow too while the captured viewport is displayed.
         table.layer.isHidden = true
       }
+      // Build the destination's screen, not its margins too, while it is hidden.
+      resetOverscan()
     }
     // A history-window replacement removes rows before/after the viewport.
     // Preserve its anchor even during a drag or fling; leaving the old offset
@@ -546,8 +819,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
           self.lastFooterHeight = height
         }
         UIView.performWithoutAnimation {
-          let room = self.table.bounds.height - self.table.safeAreaInsets.top - self.table.safeAreaInsets.bottom
-          self.table.contentInset.top = max(0, room - self.table.contentSize.height)
+          self.setRestingPadding(max(0, self.restingRoom - self.table.contentSize.height))
           // A working footer can start while the card is still shrinking.
           // Finish at the card's current visual bottom, then follow the footer
           // instead of snapping immediately to the combined final geometry.
@@ -639,8 +911,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// window and retains the visible message's pixel position.
   private func advanceWindowIfNeeded() {
     guard positioned, !updating, !positioning, !scrollingToTarget, !following,
-      !table.isDragging, !table.isDecelerating,
-      let paths = table.indexPathsForVisibleRows, !paths.isEmpty else { return }
+      !table.isDragging, !table.isDecelerating else { return }
+    let paths = shownPaths
+    guard !paths.isEmpty else { return }
     let previous = windowStart
     // Only advance in the user's direction. A short-message viewport can span
     // both overlap thresholds after a shift; reacting to both would oscillate
@@ -664,11 +937,15 @@ struct NativeMessageList: UIViewControllerRepresentable {
       && bottomOffset.y - table.contentOffset.y <= 2
   }
 
+  /// The height between the safe insets above the composer, in which a short
+  /// transcript rests on the composer.
+  private var restingRoom: CGFloat {
+    table.bounds.height - overscan - overhangInset - table.safeAreaInsets.top - table.safeAreaInsets.bottom
+  }
+
   private func didLayout() {
     let start = layoutStart
     layoutStart = nil
-    let shift = viewportShift
-    viewportShift = nil
     guard !updating, !positioning, table.bounds.height > 0, !orderedIDs.isEmpty else {
       layoutRows = [:]
       return
@@ -681,8 +958,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
     }
     if let start, positioned, !following, !scrollingToTarget { preserveVisibleRows(from: start) }
     absorbMeasurementAbove()
-    let visiblePaths = table.indexPathsForVisibleRows ?? []
-    prefetchNearbyRows(visiblePaths)
+    prefetchNearbyRows(shownPaths)
+    // Rows moved: the margins may hold fewer than they should.
+    scheduleOverscanGrowth()
     let previousBottom = max(-table.adjustedContentInset.top,
       lastContent.height - lastBounds.height + table.adjustedContentInset.bottom)
     let footerHeight = source.indexPath(for: "bottom")
@@ -692,15 +970,15 @@ struct NativeMessageList: UIViewControllerRepresentable {
     } ?? false
     let footerGrowing = (footerHeight ?? 0) > (lastFooterHeight ?? 0)
     lastFooterHeight = footerHeight
+    // The table changes size only with the window or a rotation. The keyboard
+    // and the composer change its bottom inset, in `viewportResized`.
     let viewportResized = table.bounds.size != lastBounds
-    let viewportChange = table.bounds.height - lastBounds.height
     let resized = table.bounds.size != lastBounds || table.contentSize != lastContent
     let previousContentHeight = lastContent.height
     let contentGrew = table.contentSize.height > lastContent.height + 0.5
-    let room = table.bounds.height - table.safeAreaInsets.top - table.safeAreaInsets.bottom
-    let extraTop = max(0, room - table.contentSize.height)
-    if abs(table.contentInset.top - extraTop) > 0.5 {
-      table.contentInset.top = extraTop
+    let extraTop = max(0, restingRoom - table.contentSize.height)
+    if abs(restingPadding - extraTop) > 0.5 {
+      setRestingPadding(extraTop)
     }
     lastBounds = table.bounds.size
     lastContent = table.contentSize
@@ -731,6 +1009,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
         self.highlightTarget = self.initialTarget == "bottom" ? nil : self.initialTarget
         self.showTargetHighlight()
         self.reportScroll()
+        self.scheduleOverscanGrowth()
       }
       settle = work
       if initialLayout == .nextLayout && visibleDocumentsReady {
@@ -753,38 +1032,21 @@ struct NativeMessageList: UIViewControllerRepresentable {
       positioning = false
     } else if resized && following && !table.isDragging && !scrollingToTarget {
       positioning = true
-      if viewportResized, let shift, abs(table.contentOffset.y - bottomOffset.y) <= 0.5 {
-        // Already at its new bottom, moved in the same step as the viewport.
-        follow(shift, change: viewportChange)
-      } else if viewportResized, let resize = table.layer.animation(forKey: "bounds.size"),
-        !UIAccessibility.isReduceMotionEnabled {
-        // UIKit already animates this table's bounds. Follow that animation
-        // instead of jumping to the bottom.
-        followViewport(from: previousBottom, to: bottomOffset.y, matching: resize)
-      } else if viewportResized {
+      if viewportResized {
         table.setContentOffset(bottomOffset, animated: false)
-        followResize(from: previousBottom, change: viewportChange)
-      } else if footerResized && !viewportResized && !UIAccessibility.isReduceMotionEnabled {
+      } else if footerResized && !UIAccessibility.isReduceMotionEnabled {
         // Hosting cells report the footer's final intrinsic height. Follow that
         // change with the same timing as the robot instead of jumping 64 points.
         startFooterFollow(
           duration: footerGrowing ? ChatActivityTiming.expansion : ChatActivityTiming.collapse,
           from: previousBottom)
-      } else if contentGrew && !viewportResized && !UIAccessibility.isReduceMotionEnabled {
+      } else if contentGrew && !UIAccessibility.isReduceMotionEnabled {
         // A row near the end finished sizing (a document or photo). Follow it as
         // an arrival does, instead of moving the whole transcript in one frame.
         glideToBottom()
       } else {
         table.setContentOffset(bottomOffset, animated: false)
       }
-      positioning = false
-    } else if viewportResized, let shift, !following, !table.isDragging, !table.isDecelerating,
-      !scrollingToTarget {
-      // The reading position moved with the viewport. Rows measured in this
-      // pass, or anything else that moved the offset, return to it.
-      if let readingAnchor { restore(readingAnchor) }
-      positioning = true
-      follow(shift, change: viewportChange)
       positioning = false
     } else if !following && !table.isDragging && !table.isDecelerating,
       !scrollingToTarget, let readingAnchor {
@@ -849,17 +1111,31 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// the latest message stays where it is, instead of leaving the screen and
   /// being glided back to through everything measured above it.
   private func absorbMeasurementAbove() {
+    // The first row that reaches the screen: rows built ahead above it, in the
+    // overscan, are above the screen too.
+    let region = shownRegion
     guard positioned, following, !updating, !positioning, footerDisplayLink == nil,
       !table.isDragging, !table.isDecelerating,
-      let top = layoutRows.min(by: { $0.value.minY < $1.value.minY }),
+      let top = layoutRows.filter({ $0.value.maxY > region.minY }).min(by: { $0.value.minY < $1.value.minY }),
       let path = source.indexPath(for: top.key) else { return }
     let shift = table.rectForRow(at: path).minY - top.value.minY
     guard abs(shift) > 0.5 else { return }
-    positioning = true
-    table.contentOffset = CGPoint(x: table.contentOffset.x, y: table.contentOffset.y + shift)
-    positioning = false
+    var y = table.contentOffset.y + shift
+    // UIKit already moves the offset for a row that changes height within the
+    // table's top inset (built ahead in the overscan), along with its content
+    // size; adding the shift again would move everything on screen by as
+    // much. At rest on the latest message, stay on it. Before UIKit's layout
+    // pass applies the new heights, the content size hasn't changed and the
+    // shift alone keeps the latest message in place.
+    if glideLink == nil, abs(table.contentSize.height - lastContent.height) > 0.5 {
+      if abs(bottomOffset.y - table.contentOffset.y) <= abs(shift) + 0.5 { y = bottomOffset.y }
+      y = min(y, bottomOffset.y)
+    }
     // What remains is a change on screen or below it, followed as before.
     lastContent.height += shift
+    positioning = true
+    if abs(table.contentOffset.y - y) > 0.01 { table.contentOffset = CGPoint(x: table.contentOffset.x, y: y) }
+    positioning = false
     for id in Array(layoutRows.keys) {
       if let path = source.indexPath(for: id) { layoutRows[id] = table.rectForRow(at: path) }
     }
@@ -904,7 +1180,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
       if let document = view as? HistoryLayoutReadiness, !document.historyLayoutReady { return false }
       return view.subviews.allSatisfy(ready)
     }
-    return table.visibleCells.allSatisfy(ready)
+    let region = shownRegion
+    return table.visibleCells.filter { $0.frame.intersects(region) }.allSatisfy(ready)
   }
 
   private func applyPendingRequest() {
@@ -971,6 +1248,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
     }
     stopGlide()
     stopFooterFollow()
+    // The destination's rows are built at once; build the screen's, not its margins too.
+    resetOverscan()
     scrollingToTarget = true
     table.scrollToRow(at: path, at: id == "bottom" ? .bottom : .middle, animated: false)
     table.layoutIfNeeded()
@@ -1010,7 +1289,8 @@ struct NativeMessageList: UIViewControllerRepresentable {
   /// a document, the robot appearing) during the motion are followed instead
   /// of stopped short of. Unlike animating the layer, UITableView mounts the
   /// rows passed on the way. A running glide keeps its position and velocity
-  /// and only adopts the new target. A drag cancels it immediately.
+  /// and only adopts a new target nearby; a distant one starts over. A drag
+  /// cancels it immediately.
   private func glide(to target: @escaping () -> CGFloat?, sending: Bool = false) {
     glideTarget = target
     if glideLink != nil {
@@ -1020,10 +1300,19 @@ struct NativeMessageList: UIViewControllerRepresentable {
         glideApplied = table.contentOffset.y
         glideOffset = glideApplied
         sendMotion = SendScrollMotion(from: glideApplied, to: destination)
+        return
       }
-      return
+      // A distant new destination (the latest message, requested during a
+      // glide to the top) starts a screen from it, as from rest, rather than
+      // racing there from this glide's speed through every row in between.
+      guard !sending, let destination = target(),
+        abs(destination - table.contentOffset.y) > visibleHeight * Glide.reach else { return }
+      stopGlide()
+      glideTarget = target
     }
-    // Continue from what is on screen, including a robot follow in flight.
+    // Continue from what is on screen, including a robot follow or a keyboard
+    // movement in flight.
+    stopViewportMotion()
     stopFooterFollow()
     guard var destination = target() else { return }
     var start = table.contentOffset.y
@@ -1037,6 +1326,13 @@ struct NativeMessageList: UIViewControllerRepresentable {
       // through (or rendering) everything in between. Telegram and Messages
       // do the same. The old pixels fade out over the start of the motion.
       crossfadeContent()
+      // Build the screen it starts from, not its margins too, at the jump.
+      if overscan > 0 {
+        let change = overscan
+        resetOverscan()
+        start += change
+        destination = target() ?? destination + change
+      }
       start = destination - (destination > start ? reach : -reach)
       positioning = true
       table.contentOffset = CGPoint(x: table.contentOffset.x, y: start)
@@ -1196,8 +1492,9 @@ struct NativeMessageList: UIViewControllerRepresentable {
     if let id = source.itemIdentifier(for: indexPath) { measuredHeights[id] = cell.bounds.height }
   }
   func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-    onDismissKeyboard()
-    // The finger takes over at once, wherever a glide or follow has reached.
+    // The finger takes over at once, wherever a glide or follow has reached,
+    // including the transcript's movement with a keyboard still settling.
+    stopViewportMotion()
     stopGlide()
     stopFooterFollow()
     resizePinnedOffset = nil
@@ -1215,6 +1512,41 @@ struct NativeMessageList: UIViewControllerRepresentable {
     feedback.begin()
     _ = feedback.observe(remaining: Double(bottomOffset.y - table.contentOffset.y), scrollable: true)
     reportScroll()
+    // Last: the keyboard can resize the viewport before this returns, and the
+    // transcript's movement with it must not be stopped as a follow in flight.
+    onDismissKeyboard()
+  }
+  /// A status-bar tap. UIKit's own scroll to the top sets the offset every
+  /// frame toward a destination fixed at its start, undoing anything else that
+  /// moves the offset meanwhile (the margins growing, an anchor kept for a row
+  /// that changed height), and left the list following the latest message.
+  /// Glide there as to any other row, reading from the top as a drag there
+  /// would be.
+  func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+    let top = -table.adjustedContentInset.top
+    // A short transcript rests on the composer, its top and end together.
+    guard positioned, !updating, bottomOffset.y - top > 1 else { return false }
+    highlightTarget = nil
+    if pendingRequest?.id == "bottom" { pendingRequest = nil }
+    outgoingArrival = false
+    following = false
+    readingAnchor = nil
+    // A new motion, not a retarget: a glide still settling on the latest
+    // message would race from there through every row on the way up, rather
+    // than starting a screen from the top as a distant destination does.
+    stopGlide()
+    if UIAccessibility.isReduceMotionEnabled {
+      stopFooterFollow()
+      resetOverscan()
+      scrollingToTarget = true
+      table.setContentOffset(CGPoint(x: table.contentOffset.x, y: -table.adjustedContentInset.top), animated: false)
+      scrollingToTarget = false
+      readingAnchor = captureAnchor()
+    } else {
+      glide(to: { [weak self] in self.map { -$0.table.adjustedContentInset.top } })
+    }
+    reportScroll()
+    return false
   }
   func scrollViewDidScroll(_ scrollView: UIScrollView) {
     if !positioning, let pinned = resizePinnedOffset,
@@ -1227,7 +1559,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
       positioning = false
       return
     }
-    guard positioned, !updating, !positioning, !table.resizingViewport else { return }
+    guard positioned, !updating, !positioning else { return }
     // Self-sizing can correct only the offset, without changing contentSize.
     // While idle, such a correction must retain the last reading anchor too.
     if !following, !table.isDragging, !table.isDecelerating,
@@ -1240,7 +1572,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
     }
     if feedback.observe(remaining: Double(max(0, bottomOffset.y - table.contentOffset.y)),
       scrollable: windowStart + displayedIDs.count == orderedIDs.count
-        && table.contentSize.height > table.bounds.height) {
+        && table.contentSize.height > table.bounds.height - overscan - overhangInset) {
       NativeHaptics.play(.selection, source: "chat.latest-scroll")
     }
     advanceWindowIfNeeded()
@@ -1271,12 +1603,21 @@ struct NativeMessageList: UIViewControllerRepresentable {
     // Programmatic anchor restoration can end UIKit's deceleration. Its
     // intermediate geometry must not replace the anchor being restored.
     guard !updating, !positioning else { return }
-    if atBottom { following = true }
     // Swiping the transcript to put the keyboard away is not a request to read
     // older messages. Without this, the shorter keyboard inset left the latest
     // messages behind the composer and later replies stopped sliding in.
     let dismissal = keyboardDismissedByDrag
     keyboardDismissedByDrag = nil
+    // A row requested while a fling coasts ends the coast from inside its own
+    // scroll (scrollToRow stops UIKit's deceleration) before the offset moves,
+    // or glides from wherever the coast stops. That motion owns the position:
+    // the coast ending near the latest message is not the reader resting there.
+    if scrollingToTarget {
+      feedback.end()
+      dragDirection = 0
+      return
+    }
+    if atBottom { following = true }
     // A dismissal swipe moves the transcript about a keyboard's height; a
     // longer drag back through history is reading and keeps its position.
     if !following, followingAtDragStart, let dismissal,
@@ -1303,7 +1644,7 @@ struct NativeMessageList: UIViewControllerRepresentable {
   }
   private func loadAdjacentPageIfNeeded() {
     guard positioned, !updating, !positioning, !scrollingToTarget,
-      earlierPage != nil || laterPage != nil, let paths = table.indexPathsForVisibleRows,
+      earlierPage != nil || laterPage != nil, case let paths = shownPaths,
       let first = paths.lazy.map(\.row).min(), let last = paths.lazy.map(\.row).max() else { return }
     let direction = pageTrigger.update(firstVisible: windowStart + first,
       lastVisible: windowStart + last, count: orderedIDs.count,
@@ -1357,6 +1698,29 @@ struct NativeMessageList: UIViewControllerRepresentable {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     table.setContentOffset(CGPoint(x: 0, y: target), animated: false)
+    let movement = Self.movement(matching: resize)
+    movement.fromValue = start
+    movement.toValue = target
+    table.layer.add(movement, forKey: "viewport-follow")
+    if !resizeFollowKeys.contains("viewport-follow") { resizeFollowKeys.append("viewport-follow") }
+    CATransaction.commit()
+  }
+  /// Shows a transcript moved in one step under a gesture travelling with its
+  /// viewport instead. Additive, so the finger's own movement, applied to the
+  /// model offset, shows at once on top of it.
+  private func followUnderGesture(by distance: CGFloat, matching resize: CAAnimation) {
+    guard abs(distance) > 0.5 else { return }
+    let movement = Self.movement(matching: resize)
+    movement.isAdditive = true
+    movement.fromValue = distance
+    movement.toValue = 0
+    gestureFollows += 1
+    let key = "gesture-follow-\(gestureFollows)"
+    table.layer.add(movement, forKey: key)
+    resizeFollowKeys.append(key)
+  }
+  /// A movement of the transcript on a viewport animation's timing.
+  private static func movement(matching resize: CAAnimation) -> CABasicAnimation {
     let movement: CABasicAnimation
     if let spring = resize as? CASpringAnimation {
       let follow = CASpringAnimation(keyPath: "bounds.origin.y")
@@ -1368,16 +1732,13 @@ struct NativeMessageList: UIViewControllerRepresentable {
     } else {
       movement = CABasicAnimation(keyPath: "bounds.origin.y")
     }
-    movement.fromValue = start
-    movement.toValue = target
     movement.duration = resize.duration
     movement.beginTime = resize.beginTime
     movement.speed = resize.speed
     movement.timeOffset = resize.timeOffset
     movement.timingFunction = resize.timingFunction
     movement.fillMode = .backwards
-    table.layer.add(movement, forKey: "viewport-follow")
-    CATransaction.commit()
+    return movement
   }
   private func startFooterFollow(duration: CFTimeInterval, from offset: CGFloat) {
     stopGlide()
@@ -1597,8 +1958,10 @@ extension HistoryListController {
     guard moved || openSignature != lastOpenSignature else { return }
     lastFrameSignature = signature
     lastOpenSignature = openSignature
-    var frame: [String: Any] = ["t": link.timestamp, "off": Double(presented), "model": Double(table.contentOffset.y),
-      "content": Double(table.contentSize.height), "insetTop": Double(table.contentInset.top),
+    // Offsets and insets from the viewport's top edge, unchanged by the overscan.
+    var frame: [String: Any] = ["t": link.timestamp, "off": Double(presented + overscan),
+      "model": Double(table.contentOffset.y + overscan),
+      "content": Double(table.contentSize.height), "insetTop": Double(restingPadding),
       "flags": flags, "rows": rows, "hiddenDocs": hiddenDocuments, "window": windowStart, "mounted": displayedIDs.count,
       "alpha": alpha, "x": Double(origin.x.rounded()), "list": traceID]
     if !effects.isEmpty { frame["fx"] = effects }
@@ -1676,6 +2039,28 @@ extension HistoryListController {
 /// History paints beneath the floating glass bars, but those pixels must never
 /// receive touches belonging to the composer or header outside this viewport.
 @MainActor private final class HistoryViewport: UIView {
+  /// Reports a new height, from inside whatever animation set it (the
+  /// keyboard's, the composer's), so the transcript can move in the same step.
+  var didResize: (() -> Void)?
+  private var reported = CGSize.zero
+  // SwiftUI may set the frame or the bounds; either can carry the change.
+  override var bounds: CGRect {
+    get { super.bounds }
+    set { super.bounds = newValue; reportResize() }
+  }
+  override var frame: CGRect {
+    get { super.frame }
+    set { super.frame = newValue; reportResize() }
+  }
+  private func reportResize() {
+    let size = super.bounds.size
+    let previous = reported
+    reported = size
+    // A new width reflows every row (rotation); that keeps the reading anchor.
+    guard previous.height > 0, abs(size.height - previous.height) > 0.01,
+      abs(size.width - previous.width) <= 0.01 else { return }
+    didResize?()
+  }
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     guard safeAreaLayoutGuide.layoutFrame.contains(point) else { return nil }
     return super.hitTest(point, with: event)
@@ -1697,63 +2082,6 @@ extension HistoryListController {
     set { super.accessibilityValue = newValue }
   }
   #endif
-  /// The content offset for a new viewport height, or nil to leave it alone.
-  var offsetForHeight: ((CGFloat) -> CGFloat?)?
-  /// Reports a viewport that changed together with its offset: the offset it
-  /// started from, the animation resizing it, and whether that animation
-  /// moves the offset as well.
-  var didResizeViewport: ((_ from: CGFloat, _ resize: CAAnimation?, _ movesWithResize: Bool) -> Void)?
-  private(set) var resizingViewport = false
-  // Auto Layout sets the bounds, and a parent may set the frame. Either way
-  // the new height and its offset are one change, inside whatever animation
-  // the keyboard's resize runs in, so the two cannot drift apart.
-  override var bounds: CGRect {
-    get { super.bounds }
-    set {
-      guard let (start, y) = offset(resizingTo: newValue.size) else { super.bounds = newValue; return }
-      let keys = Set(layer.animationKeys() ?? [])
-      resizingViewport = true
-      super.bounds = CGRect(x: newValue.minX, y: y, width: newValue.width, height: newValue.height)
-      resizingViewport = false
-      reportResize(from: start, since: keys)
-    }
-  }
-  override var frame: CGRect {
-    get { super.frame }
-    set {
-      guard let (start, y) = offset(resizingTo: newValue.size) else { super.frame = newValue; return }
-      let keys = Set(layer.animationKeys() ?? [])
-      resizingViewport = true
-      super.frame = newValue
-      super.bounds = CGRect(origin: CGPoint(x: super.bounds.minX, y: y), size: super.bounds.size)
-      resizingViewport = false
-      reportResize(from: start, since: keys)
-    }
-  }
-  /// Where the resize starts and where it ends, or nil to leave the offset alone.
-  private func offset(resizingTo size: CGSize) -> (start: CGFloat, end: CGFloat)? {
-    // A new width reflows every row (rotation); that keeps the reading anchor.
-    guard !resizingViewport, abs(size.height - super.bounds.height) > 0.01,
-      abs(size.width - super.bounds.width) <= 0.01 else { return nil }
-    let start = super.bounds
-    resizingViewport = true
-    defer { resizingViewport = false }
-    guard let end = offsetForHeight?(size.height) else { return nil }
-    // Making room for the new height can move the offset. The resize starts
-    // from where the transcript is displayed.
-    if super.bounds != start { UIView.performWithoutAnimation { super.bounds = start } }
-    return (start.minY, end)
-  }
-  private func reportResize(from start: CGFloat, since keys: Set<String>) {
-    var resize: CAAnimation?
-    var moves = false
-    for key in layer.animationKeys() ?? [] where !keys.contains(key) {
-      guard let animation = layer.animation(forKey: key) as? CAPropertyAnimation else { continue }
-      if animation.keyPath == "bounds.size" || animation.keyPath == "bounds" { resize = animation }
-      if animation.keyPath == "bounds.origin" || animation.keyPath == "bounds" { moves = true }
-    }
-    didResizeViewport?(start, resize, moves)
-  }
   override func layoutSubviews() {
     willLayout?()
     if animatesLayout { super.layoutSubviews() } else { UIView.performWithoutAnimation { super.layoutSubviews() } }

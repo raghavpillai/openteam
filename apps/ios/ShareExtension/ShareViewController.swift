@@ -299,6 +299,9 @@ struct SharedFile: Identifiable {
       error = "You can share up to \(Self.maximumFiles) files at once. The first \(Self.maximumFiles) were kept."
     }
     text = lines.joined(separator: "\n")
+    for index in files.indices where files[index].type.conforms(to: .image) {
+      files[index] = await Self.preparedPhoto(files[index])
+    }
     for index in files.indices where files[index].isVisual || files[index].type.conforms(to: .pdf) {
       files[index].thumbnail = await Self.thumbnail(files[index].url)
     }
@@ -331,6 +334,38 @@ struct SharedFile: Identifiable {
     } catch {
       return nil
     }
+  }
+
+  /// Shrinks a shared photo the way the app's photo picker does: a 12–48 MP original is mostly
+  /// wasted bytes on a slow uplink, and HEIC is re-encoded because models can't read it.
+  nonisolated private static func preparedPhoto(_ file: SharedFile) async -> SharedFile {
+    guard let data = try? Data(contentsOf: file.url, options: .mappedIfSafe) else { return file }
+    let photo = await PhotoUpload.prepared(data, type: file.type)
+    guard photo.data != data else { return file }
+    let name = PhotoUpload.fileName(file.fileName, for: photo)
+    let destination = file.url.deletingLastPathComponent().appendingPathComponent(name)
+    // Written beside the original first, so a full disk leaves the original to send. The new
+    // name can differ from the old one only in case ("IMG.JPG" to "IMG.jpg").
+    let staging = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+    do {
+      try photo.data.write(to: staging)
+    } catch {
+      return file
+    }
+    do {
+      try FileManager.default.removeItem(at: file.url)
+      try FileManager.default.moveItem(at: staging, to: destination)
+    } catch {
+      try? FileManager.default.removeItem(at: staging)
+      return file
+    }
+    var prepared = file
+    prepared.url = destination
+    prepared.fileName = name
+    prepared.type = UTType(filenameExtension: photo.fileExtension) ?? .jpeg
+    prepared.mimeType = photo.mimeType
+    prepared.byteSize = photo.data.count
+    return prepared
   }
 
   private static func thumbnail(_ url: URL) async -> UIImage? {

@@ -89,7 +89,7 @@ const within = (root: string, candidate: string): boolean => {
   );
 };
 
-const safeFileName = (value: string): string => {
+export const safeFileName = (value: string): string => {
   const normalized = value.normalize("NFKC").trim();
   const hasControlCharacter = Array.from(normalized).some((character) => {
     const codePoint = character.codePointAt(0) ?? 0;

@@ -13,7 +13,11 @@ struct OpenTeamApp: App {
     let store = AppStore()
     _store = State(initialValue: store)
     AppDependencyManager.shared.add(dependency: store)
-    if !Self.systemTestHost { TeamAppShortcuts.updateAppShortcutParameters() }
+    if !Self.systemTestHost {
+      TeamAppShortcuts.updateAppShortcutParameters()
+      NetworkWatch.shared.start { [weak store] in store?.networkChanged(reachable: $0) }
+      BackgroundUploads.shared.wake = { [weak store] in store?.restoreForFinishedUploads() }
+    }
   }
   var body: some Scene {
     WindowGroup {
@@ -40,6 +44,9 @@ struct OpenTeamApp: App {
       .preferredColorScheme(selectedAppearance)
       .onChange(of: scenePhase) { _, phase in
         store.setForeground(phase == .active)
+        // Handed over as the app stops being frontmost, not once it is in the background:
+        // iOS runs a transfer started from the background only when it suits it.
+        if phase != .active { store.enterBackground() }
         if phase == .active { LocationSharing.shared.refresh() }
         // iOS caches a launch picture for a new appearance or orientation at launch.
         if phase == .background {

@@ -193,5 +193,61 @@ final class VoiceLifecycleTests: XCTestCase {
     XCTAssertEqual(deliveries, 0)
     XCTAssertFalse(VoiceMemoSessions.controller(for: key) === memo)
   }
+
+  // MARK: Notes the server transcribes
+
+  func testQueuedNoteReturnsToTheComposerAtOnceWithoutTranscribingHere() async throws {
+    let ledger = BackgroundTimeLedger(), memo = memo()
+    defer { ledger.restore(); memo.tearDown() }
+    var queued: [(exists: Bool, duration: TimeInterval)] = []
+    var transcriptions = 0
+    memo.transcribe = { _ in transcriptions += 1; return "unused" }
+    memo.enqueue = { url, duration in
+      queued.append((FileManager.default.fileExists(atPath: url.path), duration))
+      return true
+    }
+    try await start(memo)
+    memo.send()
+    XCTAssertEqual(memo.phase, .idle, "Send hands the note on and frees the composer in the same step")
+    XCTAssertEqual(queued.count, 1)
+    XCTAssertEqual(queued.first?.exists, true, "The recording still exists when it is handed on")
+    XCTAssertGreaterThan(queued.first?.duration ?? 0, 0)
+    XCTAssertNil(memo.recorder.pendingURL, "The handed-on copy is the only one kept")
+    XCTAssertEqual(transcriptions, 0)
+    XCTAssertTrue(ledger.names.isEmpty, "The outbox, not the composer, keeps the app running")
+  }
+
+  func testANoteThatCannotBeQueuedIsKeptForReview() async throws {
+    let memo = memo()
+    defer { memo.tearDown() }
+    var reports = 0
+    memo.report = { _ in reports += 1 }
+    memo.enqueue = { _, _ in throw APIError("The disk is full.") }
+    try await start(memo)
+    memo.send()
+    XCTAssertEqual(memo.phase, .review)
+    XCTAssertEqual(reports, 1)
+    let url = try XCTUnwrap(memo.recorder.pendingURL)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+    // Sending again from review queues the same take.
+    memo.enqueue = { _, _ in true }
+    memo.send()
+    XCTAssertEqual(memo.phase, .idle)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+  }
+
+  func testAnOlderServerStillTranscribesInTheComposer() async throws {
+    let memo = memo()
+    defer { memo.tearDown() }
+    var delivered: [String] = []
+    memo.enqueue = { _, _ in false }
+    memo.transcribe = { _ in "Transcribed here" }
+    memo.deliver = { delivered.append($0) }
+    try await start(memo)
+    memo.send()
+    XCTAssertEqual(memo.phase, .transcribing)
+    try await waitUntil { memo.phase == .idle }
+    XCTAssertEqual(delivered, ["Transcribed here"])
+  }
 }
 #endif

@@ -2,19 +2,20 @@ import { clearUserLocation } from "./services/user-location";
 import { ApnsSettingsStore } from "@openteam/db/apns-settings";
 import { MachineService } from "./services/machine-service";
 import { RoutineWebhooksService } from "./services/routine-webhooks";
-import { ApiError, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
+import { ApiError, type AssetRef, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
 import { createPrismaClient, Prisma, type PrismaClient } from "@openteam/db";
 import {
   AgentDataStore,
   AgentMessaging,
   appendAgentTimelineEvent,
   AssetStore,
+  AssetUploadSessions,
   RoutineService,
   userTimeZoneView,
 } from "@openteam/messaging";
 import { Effect } from "effect";
 import { join, resolve } from "node:path";
-import { TranscriptionService } from "./transcription/service";
+import { readStoredVoiceNote, TranscriptionService } from "./transcription/service";
 import { TranscriptionStore } from "./transcription/store";
 import { LiveStore } from "./live/store";
 import { PgBoss } from "pg-boss";
@@ -78,6 +79,7 @@ export class AppService {
   readonly library: ChannelLibraryService;
   readonly snapshots: SnapshotService;
   readonly assets: AssetStore;
+  readonly assetUploads: AssetUploadSessions;
   readonly notifications: NotificationService;
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
@@ -136,6 +138,7 @@ export class AppService {
       agentDataRoot: this.agentData.root,
       allowedFileRoots: [this.workspaceRoot, this.agentData.root],
     });
+    this.assetUploads = new AssetUploadSessions(this.assets);
     this.notifications = new NotificationService(this.prisma, authMode);
     this.messaging = new AgentMessaging(this.prisma, this.boss, this.agentData, this.assets);
     this.agentData.setTimelineEventSink((tx, input) =>
@@ -173,7 +176,11 @@ export class AppService {
       this.workspaceRoot,
       (path, init) => this.computerFetch(path, init),
       this.agentData,
-      this.assets
+      this.assets,
+      (voiceNote) =>
+        this.transcription.transcribeStored(voiceNote.assetId, () =>
+          readStoredVoiceNote(this.assets.contentPath(voiceNote.assetId))
+        )
     );
     this.plugins = new PluginService(
       this.prisma,
@@ -365,6 +372,7 @@ export class AppService {
       candidates.flatMap(({ assetId }) => (assetId && ASSET_ID.test(assetId) ? [assetId] : []))
     );
     await this.assets.prune(referenced);
+    await this.assetUploads.prune();
   }
 
   createBot = forwardServiceMethod(() => this.bots.create);
@@ -582,6 +590,12 @@ export class AppService {
   clientRuntime = forwardServiceMethod(() => this.snapshots.clientRuntime);
 
   uploadAsset = (input: UploadAssetInput) => serviceEffect(() => this.assets.decodeUpload(input));
+
+  /** A voice note's upload: start transcribing it before the message that carries it arrives. */
+  prefetchVoiceNote = (asset: Pick<AssetRef, "assetId">) =>
+    this.transcription.prefetchStored(asset.assetId, () =>
+      readStoredVoiceNote(this.assets.contentPath(asset.assetId))
+    );
 
   uploadBinaryAsset = (
     stream: ReadableStream<Uint8Array>,

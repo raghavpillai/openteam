@@ -106,6 +106,13 @@ interface SendMessageOptions {
   isFork?: boolean;
   /** Stable idempotency nonce supplied by the durable client send journal. */
   clientId?: string;
+  /**
+   * An uploaded voice note the server transcribes into the message. Only for servers that
+   * advertise `capabilities.voiceNoteMessages`; acceptance waits for the transcript.
+   */
+  voiceNote?: AssetRef;
+  /** Aborts the request. The message may still have been taken. */
+  signal?: AbortSignal;
 }
 
 const fallbackId = (): string =>
@@ -568,9 +575,10 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         `/api/v0/channel-messages/${encodeURIComponent(messageId)}/context${query}`, { signal }
       );
     },
-    messageDeliveryStatus: (channelId: string, clientId: string) =>
+    messageDeliveryStatus: (channelId: string, clientId: string, signal?: AbortSignal) =>
       transport.request<MessageDeliveryStatusView>(
-        `/api/v0/channels/${encodeURIComponent(channelId)}/message-deliveries/${encodeURIComponent(clientId)}`
+        `/api/v0/channels/${encodeURIComponent(channelId)}/message-deliveries/${encodeURIComponent(clientId)}`,
+        { signal }
       ),
     uploadAsset,
     assetUrl,
@@ -671,6 +679,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
         ...(location ? { location } : {}),
@@ -680,6 +689,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         {
           method: "POST",
           body: JSON.stringify(input),
+          signal: messageOptions?.signal,
         }
       );
     },
@@ -699,6 +709,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
         ...(location ? { location } : {}),
@@ -708,6 +719,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         {
           method: "POST",
           body: JSON.stringify(input),
+          signal: messageOptions?.signal,
         }
       );
     },

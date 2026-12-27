@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { forceLogOut, refreshAuthSession } from "../../client/auth";
 import { useAuthSession } from "../../hooks/use-auth-session";
+import { WORKSPACE_OPEN_KEY } from "../../lib/workspace-open";
 import { LoadingOrb } from "../ui/loading-orb";
 import { FirstRunShell, isFirstRun } from "./first-run-shell";
 import { WorkspaceSkeleton } from "./workspace-skeleton";
@@ -42,7 +43,11 @@ export function AuthGate({ children }: { children: ReactNode }) {
   }, []);
 
   useEffect(() => {
-    if (auth.status === "signed-out") setSigningIn(true);
+    if (auth.status !== "signed-out") return;
+    setSigningIn(true);
+    // The workspace didn't open this launch (its unmount clears the mark otherwise), so
+    // the next signed-out launch shouldn't load the workspace code early.
+    localStorage.removeItem(WORKSPACE_OPEN_KEY);
   }, [auth.status]);
 
   if (auth.status === "authenticated") return children;

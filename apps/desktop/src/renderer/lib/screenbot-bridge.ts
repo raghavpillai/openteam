@@ -68,6 +68,8 @@ const rosterFor = (bots: BotView[], dictation: boolean, avatars: Array<string | 
   })),
 });
 
+const INITIAL_ROSTER_DELAY_MS = 3_000;
+
 /**
  * The main window's half of ScreenBots: it keeps the floating composer's Bot list current and
  * delivers what it captures. Delivery uses the chat composer's durable path, so a ScreenBot
@@ -80,6 +82,7 @@ export function startScreenBotBridge(): () => void {
   type Session = { scope: string; bots: BotView[]; refreshedAt: number; refreshing: Promise<void> | null; published: ReturnType<typeof rosterFor> | null };
   let session: Session | null = null;
   let stopped = false;
+  let initialRefresh: ReturnType<typeof setTimeout> | undefined;
   const current = (owner: Session) => !stopped && session === owner && getScreenBotAccountScope() === owner.scope;
   const requireCurrent = (owner: Session | null, scope: string): Session => {
     if (!owner || owner.scope !== scope || !current(owner)) throw new Error("ScreenBot account changed. Take the screenshot again.");
@@ -94,6 +97,7 @@ export function startScreenBotBridge(): () => void {
     if (session?.published) publish(session, { ...session.published, theme: readThemePreference() });
   };
   const reset = () => {
+    clearTimeout(initialRefresh);
     session = null;
     avatarCache.clear();
     bridge.publishRoster({ accountScope: null, bots: [], dictation: false });
@@ -126,8 +130,13 @@ export function startScreenBotBridge(): () => void {
     if (scope === session?.scope) return;
     reset();
     if (scope && !stopped) {
-      session = { scope, bots: [], refreshedAt: 0, refreshing: null, published: null };
-      void refresh(session);
+      const owner: Session = { scope, bots: [], refreshedAt: 0, refreshing: null, published: null };
+      session = owner;
+      // ScreenBot asks for a fresh list whenever it opens, so build the first one after
+      // launch rather than alongside the workspace's own first load of the same data.
+      initialRefresh = setTimeout(() => {
+        if (!owner.refreshedAt && !owner.refreshing) void refresh(owner);
+      }, INITIAL_ROSTER_DELAY_MS);
     }
   };
   window.addEventListener(THEME_CHANGE_EVENT, onTheme);

@@ -267,6 +267,15 @@ export const assessOpenTeamAuthSession = async ({
     if (!isCurrent()) throw new AuthSessionSupersededError();
   };
 
+  // The saved credential is local, so read it while the server reports its mode. A saved
+  // credential means the server required sign-in when it was issued (turning sign-in off
+  // clears it), so check it in the same round trip rather than the next one. With sign-in
+  // off, both answers are simply unused.
+  const tokenRequest = loadToken();
+  const sessionRequest = tokenRequest.then((token) => (token ? client.getSession(token) : null));
+  tokenRequest.catch(() => undefined);
+  sessionRequest.catch(() => undefined);
+
   let mode: OpenTeamAuthMode = "required";
   let connection: Exclude<OpenTeamAuthConnection, "unknown"> = "online";
   let observedMode: OpenTeamAuthMode | null = null;
@@ -293,7 +302,7 @@ export const assessOpenTeamAuthSession = async ({
     };
   }
 
-  const token = await loadToken();
+  const token = await tokenRequest;
   ensureCurrent();
   if (!token) {
     return {
@@ -307,7 +316,7 @@ export const assessOpenTeamAuthSession = async ({
   }
 
   try {
-    const session = await client.getSession(token);
+    const session = await sessionRequest;
     ensureCurrent();
     if (session) {
       return {

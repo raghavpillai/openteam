@@ -400,33 +400,41 @@ private struct ChatFloatingBars<Top: View, Bottom: View>: ViewModifier {
           // during the first keyboard transition.
           .safeAreaInset(edge: .bottom, spacing: 0) {
             bottom.environment(\.composerBottomSafeArea, bottomSafeArea)
-              .background(alignment: .bottom) {
-                // Fade the transcript before it passes under the composer.
-                // Sizing this to the short bar leaves bright scrolling glyphs
-                // behind the glass; the reference fade begins above the bar.
-                GeometryReader { composer in
-                  ChromeFade(edge: .bottom)
-                    .frame(width: composer.size.width, height: max(100, composer.size.height + 56))
-                    .background(alignment: .bottom) {
-                      // Continue the opaque endpoint through the home-indicator
-                      // area so content cannot reappear below the gradient.
-                      NativePalette.background
-                        .frame(height: bottomSafeArea)
-                        .offset(y: bottomSafeArea)
-                    }
-                    .frame(width: composer.size.width, height: composer.size.height, alignment: .bottom)
-                    .offset(y: min(24, bottomSafeArea))
-                }.allowsHitTesting(false)
-              }
+              .background(alignment: .bottom) { ComposerUnderlay(bottomSafeArea: bottomSafeArea) }
           }
           .scrollEdgeEffectHidden()
       } else {
         content.safeAreaInset(edge: .top, spacing: 0) { top }
           .safeAreaInset(edge: .bottom, spacing: 0) {
             bottom.environment(\.composerBottomSafeArea, bottomSafeArea)
+              .background(alignment: .bottom) { ComposerUnderlay(bottomSafeArea: bottomSafeArea) }
           }
       }
     }
+  }
+}
+
+/// The transcript continues beneath the composer and the keyboard, so rows
+/// already laid out there are uncovered rather than built when the keyboard
+/// leaves. Fade it before it passes under the composer, and hide it below.
+private struct ComposerUnderlay: View {
+  var bottomSafeArea: CGFloat
+  var body: some View {
+    // Sizing this to the short bar leaves bright scrolling glyphs behind the
+    // glass; the reference fade begins above the bar.
+    GeometryReader { composer in
+      ChromeFade(edge: .bottom)
+        .frame(width: composer.size.width, height: max(100, composer.size.height + 56))
+        .background(alignment: .bottom) {
+          // Continue the opaque endpoint through the keyboard and the
+          // home-indicator area so content cannot reappear below the gradient.
+          NativePalette.background
+            .frame(height: bottomSafeArea)
+            .offset(y: bottomSafeArea)
+        }
+        .frame(width: composer.size.width, height: composer.size.height, alignment: .bottom)
+        .offset(y: min(24, bottomSafeArea))
+    }.allowsHitTesting(false)
   }
 }
 #endif

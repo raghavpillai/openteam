@@ -3,12 +3,16 @@
  * Unimplemented routes answer 404 `not_implemented_in_fixture`.
  */
 import { CLIENT_CAPABILITIES } from "../../../packages/contracts/src/capabilities";
+import { VOICE_NOTE_UPLOAD_HEADER, appendVoiceTranscript } from "../../../packages/contracts/src/transcription";
+import { ApiError } from "../../../packages/contracts/src/index";
+import { AssetStore } from "../../../packages/messaging/src/asset-store";
+import { AssetUploadSessions, type AssetUploadResult } from "../../../packages/messaging/src/asset-upload-sessions";
 import { chatViewJson } from "../../server/src/chat-view-delta";
 import { assetImagePreview } from "../../server/src/asset-image-preview";
 import { mobileFixture } from "./fixtures/snapshot";
 import type { ChannelMessageView, ClientBootstrapView, ClientSnapshot } from "../../../packages/contracts/src/index";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateFixtureRequest } from "./validate-fixture-request";
@@ -26,6 +30,26 @@ let dropNextSend = false;
 let deliveryDelayMs = 0;
 let authRequired = false;
 let pagedHistory = false;
+// Answers like a server from before voice notes were sent with their message.
+let legacyVoiceNotes = false;
+// Like the server while it transcribes: the delivery lookup answers "pending" until the
+// message exists. `dropVoiceNoteSubmission` answers the next submission with a 503 at once,
+// as if its connection dropped, while transcription carries on.
+let voiceNoteTranscriptionMs = 0;
+let dropVoiceNoteSubmission = false;
+// Answers like a server from before resumable uploads: no capability, and no such route.
+let legacyUploads = false;
+// The real upload sessions over a throwaway folder, so the app meets the server's own rules.
+let uploadStore = new AssetStore({ root: mkdtempSync(join(tmpdir(), "openteam-parity-uploads-")) });
+let uploadSessions = new AssetUploadSessions(uploadStore);
+const receivedUploads = new Set<string>();
+const forgetUploadSessions = () => {
+  uploadStore = new AssetStore({ root: mkdtempSync(join(tmpdir(), "openteam-parity-uploads-")) });
+  uploadSessions = new AssetUploadSessions(uploadStore);
+  receivedUploads.clear();
+};
+const transcribing = new Map<string, Promise<void>>();
+const voiceTranscript = "Native voice QA transcription";
 let failures: Record<string, {status?: number; message?: string; count?: number; delayMs?: number; body?: unknown}> = {};
 let serverSetup = new ServerSetupFixture();
 let contentReceipts: any[] = [];
@@ -41,7 +65,8 @@ function reset() {
   snapshot = structuredClone(mobileFixture);
   snapshot.runtime.transcription = "configured";
   sequence = 14; events = []; deliveries.clear(); offline = false; dropNextSend = false; authRequired = false;
-  deliveryDelayMs = 0; pagedHistory = false; requestLog.length = 0; failures = {}; contentReceipts = [];
+  legacyUploads = false; forgetUploadSessions();
+  deliveryDelayMs = 0; pagedHistory = false; legacyVoiceNotes = false; voiceNoteTranscriptionMs = 0; dropVoiceNoteSubmission = false; transcribing.clear(); requestLog.length = 0; failures = {}; contentReceipts = [];
   serverSetup = new ServerSetupFixture();
   settings = emptySidebar();
 }
@@ -80,7 +105,8 @@ function emit(topic = "channel.message.created", entityId: string | null = null,
 function bootstrap(): ClientBootstrapView {
   return { cursor: String(sequence), workspace: snapshot.workspace, bots: snapshot.bots, channels: snapshot.channels,
     latestMessages: pagedHistory ? snapshot.channelMessages.slice(-60) : snapshot.channelMessages, activeRuns: snapshot.runs,
-    channelRounds: [], subagents: snapshot.subagents, runtime: snapshot.runtime, capabilities: CLIENT_CAPABILITIES };
+    channelRounds: [], subagents: snapshot.subagents, runtime: snapshot.runtime, capabilities: legacyVoiceNotes ? { uploads: CLIENT_CAPABILITIES.uploads }
+      : legacyUploads ? { ...CLIENT_CAPABILITIES, resumableUploads: false } : CLIENT_CAPABILITIES };
 }
 const response = (data: unknown, status = 200) => Response.json(data, { status });
 // A camera-sized photo, so clients ask for the server's preview of it.
@@ -99,7 +125,9 @@ const server = Bun.serve({
     const url = new URL(request.url), path = decodeURIComponent(url.pathname), method = request.method;
     let input: any = {};
     const upload = path === "/api/v0/assets" && method === "POST" ? new Uint8Array(await request.arrayBuffer()) : null;
-    if (!upload && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) { try { input = await request.json(); } catch {} }
+    // A resumable upload's body is read as it arrives, by the upload sessions.
+    const resumable = path.startsWith("/api/v0/asset-uploads/");
+    if (!upload && !resumable && ["POST", "PUT", "PATCH", "DELETE"].includes(method)) { try { input = await request.json(); } catch {} }
     if (path === "/__qa/reset" && method === "POST") { reset(); emit("snapshot.reset"); return response({ ok: true }); }
     if (path === "/__qa/scene" && method === "POST") { reset(); scene(input.scene); emit("snapshot.reset"); return response({ ok: true }); }
     if (path === "/__qa/update-message" && method === "POST") {
@@ -133,6 +161,12 @@ const server = Bun.serve({
       }
       offline = input.offline ?? offline; dropNextSend = input.dropNextSend ?? dropNextSend; authRequired = input.authRequired ?? authRequired;
       deliveryDelayMs = input.deliveryDelayMs ?? deliveryDelayMs;
+      legacyVoiceNotes = input.legacyVoiceNotes ?? legacyVoiceNotes;
+      legacyUploads = input.legacyUploads ?? legacyUploads;
+      voiceNoteTranscriptionMs = input.voiceNoteTranscriptionMs ?? voiceNoteTranscriptionMs;
+      dropVoiceNoteSubmission = input.dropVoiceNoteSubmission ?? dropVoiceNoteSubmission;
+      // Like the server pruning uploads no message references, which it does after a day.
+      if (input.forgetUploads) { uploadedAssets.clear(); forgetUploadSessions(); }
       if (input.failures) failures = input.failures;
       emit("snapshot.reset"); return response({ ok: true });
     }
@@ -150,9 +184,10 @@ const server = Bun.serve({
     if (path.startsWith("/api/v0/")) requestLog.push({ method, path, query: url.search,
       ...(view ? { cachedView: view !== "1" } : {}),
       ...(input.clientId ? { clientId: input.clientId } : {}) });
+    // "POST /api/v0/assets" fails an upload however it is sent: whole, or in resumable pieces.
     const failure = failures[`${method} ${path}`] ?? Object.entries(failures).find(
       ([key]) => key.endsWith("/*") && `${method} ${path}`.startsWith(key.slice(0, -1))
-    )?.[1];
+    )?.[1] ?? (resumable && method === "POST" ? failures["POST /api/v0/assets"] : undefined);
     if (failure && (failure.count ?? 1) > 0) {
       failure.count = (failure.count ?? 1) - 1;
       if (failure.delayMs) await Bun.sleep(failure.delayMs);
@@ -172,13 +207,52 @@ const server = Bun.serve({
       const fileName = decodeURIComponent(request.headers.get("x-file-name") ?? "File");
       const mimeType = request.headers.get("content-type") ?? "application/octet-stream";
       uploadedAssets.set(assetId, { data: upload, mimeType });
-      contentReceipts.push({ path, fileName, mimeType, byteSize: upload.byteLength, authenticated: request.headers.has("authorization") });
+      contentReceipts.push({ path, fileName, mimeType, byteSize: upload.byteLength, authenticated: request.headers.has("authorization"),
+        voiceNote: request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1" });
       return response({ assetId, fileName, mimeType, byteSize: upload.byteLength,
-        kind: mimeType.startsWith("image/") ? "image" : "file" });
+        kind: mimeType.startsWith("image/") ? "image" : mimeType.startsWith("audio/") ? "audio" : "file" });
+    }
+    if (resumable) {
+      if (legacyUploads) return response({ error: { code: "not_found", message: "Not found" } }, 404);
+      const id = path.slice("/api/v0/asset-uploads/".length);
+      const reply = (result: AssetUploadResult) => result.status === "mismatch"
+        ? response({ error: { code: "upload_offset_mismatch", message: "Continue this upload from its offset" }, offset: result.offset }, 409)
+        : result.status === "partial" ? response({ offset: result.offset })
+        : response({ offset: result.offset, asset: result.asset }, 201);
+      try {
+        // A file can also become whole on a status request, when the reply to its last bytes was lost.
+        const stored = (result: AssetUploadResult) => {
+          if (result.status !== "complete" || receivedUploads.has(id)) return result;
+          receivedUploads.add(id);
+          const data = new Uint8Array(readFileSync(uploadStore.contentPath(result.asset.assetId)));
+          uploadedAssets.set(result.asset.assetId, { data, mimeType: result.asset.mimeType });
+          // One receipt per stored file, under the same path as an upload sent whole.
+          contentReceipts.push({ path: "/api/v0/assets", fileName: result.asset.fileName, mimeType: result.asset.mimeType,
+            byteSize: result.asset.byteSize, authenticated: request.headers.has("authorization"),
+            voiceNote: request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1", resumable: true, uploadId: id });
+          return result;
+        };
+        if (method === "GET") return reply(stored(await uploadSessions.status(id)));
+        if (method === "DELETE") { await uploadSessions.discard(id); return new Response(null, { status: 204 }); }
+        const whole = (name: string) => {
+          const value = url.searchParams.get(name);
+          return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : Number.NaN;
+        };
+        const result = await uploadSessions.append({
+          id, offset: whole("offset"), length: whole("length"),
+          fileName: decodeURIComponent(request.headers.get("x-file-name") ?? "File"),
+          mimeType: request.headers.get("content-type") ?? "application/octet-stream",
+          sha256: url.searchParams.get("sha256") ?? undefined, body: request.body, signal: request.signal,
+        });
+        return reply(stored(result));
+      } catch (error) {
+        if (error instanceof ApiError) return response({ error: { code: error.code, message: error.message } }, error.status);
+        throw error;
+      }
     }
     const setupResponse = serverSetup.handle(path, method, input, url);
     if (setupResponse) return setupResponse;
-    if (path === "/api/v0/transcriptions" && method === "POST") return response({ text: "Native voice QA transcription" });
+    if (path === "/api/v0/transcriptions" && method === "POST") return response({ text: voiceTranscript });
     if (path.endsWith("/screen")) return response(screen);
     if (path.endsWith("/avatar")) return fixturePNG();
     if (path.endsWith("/screen/frame")) return new Response(Bun.file(new URL("./fixtures/computer.png", import.meta.url)), { headers: { "Content-Type": "image/png" } });
@@ -219,18 +293,39 @@ const server = Bun.serve({
     if (path.includes("/message-deliveries/")) {
       if (deliveryDelayMs) await Bun.sleep(deliveryDelayMs);
       const message = deliveries.get(path.split("/").at(-1)!);
-      return response({ clientId: path.split("/").at(-1), status: message ? "accepted" : "not_found", message: message ?? null, acceptedAtMs: message ? Date.now() : null });
+      const status = message ? "accepted" : transcribing.has(path.split("/").at(-1)!) ? "pending" : "not_found";
+      return response({ clientId: path.split("/").at(-1), status, message: message ?? null, acceptedAtMs: message ? Date.now() : null });
     }
     if (path.endsWith("/messages") && method === "POST") {
-      let message = deliveries.get(input.clientId);
-      if (!message) {
+      const accept = (): Response | ChannelMessageView => {
+        let message = deliveries.get(input.clientId);
+        if (message) return message;
         const owner = path.split("/")[4];
         const channelId = path.includes("/conversations/") ? snapshot.bots.find(b => b.conversationId === owner)?.dmChannelId : owner;
         if (!channelId) return response({ error: { message: "Unknown conversation" } }, 404);
-        message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content: input.content,
-          metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() };
+        // Like the server: the voice note is transcribed into the text and is not attached.
+        if (input.voiceNote && !legacyVoiceNotes && !uploadedAssets.has(input.voiceNote.assetId))
+          return response({ error: { code: "asset_not_found", message: "Attachment is missing" } }, 404);
+        const content = input.voiceNote && !legacyVoiceNotes ? appendVoiceTranscript(input.content, voiceTranscript) : input.content;
+        message = { id: randomUUID(), clientId: input.clientId, sequence: String(++sequence), channelId, sender: "user", senderBotId: null, sourceRunId: null, content,
+          metadata: { attachments: input.attachments ?? [], ...(input.replyToMessageId ? { replyTo: input.replyToMessageId } : {}), ...(input.isFork ? { branched: true } : {}) }, createdAt: new Date().toISOString() } as ChannelMessageView;
         deliveries.set(input.clientId, message); snapshot.channelMessages.push(message); emit("channel.message.created", channelId);
+        return message;
+      };
+      if (input.voiceNote && !legacyVoiceNotes && voiceNoteTranscriptionMs && !deliveries.has(input.clientId)) {
+        let transcription = transcribing.get(input.clientId);
+        if (!transcription) {
+          transcription = Bun.sleep(voiceNoteTranscriptionMs).then(() => { accept(); transcribing.delete(input.clientId); });
+          transcribing.set(input.clientId, transcription);
+        }
+        if (dropVoiceNoteSubmission) {
+          dropVoiceNoteSubmission = false;
+          return response({ error: { message: "Simulated connection loss while transcribing" } }, 503);
+        }
+        await transcription;
       }
+      const message = accept();
+      if (message instanceof Response) return message;
       if (dropNextSend) { dropNextSend = false; return response({ error: { message: "Simulated lost acknowledgment after durable acceptance" } }, 503); }
       return response({ message });
     }

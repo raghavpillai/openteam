@@ -1,7 +1,11 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { type CSSProperties, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type CSSProperties, memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore,
+} from "react";
 import type { DurableSendRecord } from "@openteam/product-core/durable-delivery";
-import { sendRetryProgressVisible } from "../../lib/send-progress";
+import { sendProgressRevealDelay } from "../../lib/send-progress";
+import { useSendUploadFraction } from "../../lib/attachment-uploads";
+import { formatOfflineDeliveryLabel } from "@openteam/product-core/timestamps";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -15,12 +19,50 @@ type DeliveryFooterProps = {
   onResend: (nonce: string) => Promise<unknown>;
 };
 
+const subscribeOnline = (listener: () => void) => {
+  window.addEventListener("online", listener);
+  window.addEventListener("offline", listener);
+  return () => {
+    window.removeEventListener("online", listener);
+    window.removeEventListener("offline", listener);
+  };
+};
+const readOnline = () => navigator.onLine !== false;
+
+/** True once the send has run for the reveal delay; absolute, so a remount keeps its place. */
+function useSendProgressRevealed(sinceMs: number | null): boolean {
+  const [revealedFor, setRevealedFor] = useState<number | null>(null);
+  useEffect(() => {
+    if (sinceMs === null) return;
+    const delay = sendProgressRevealDelay(sinceMs, Date.now());
+    if (delay === 0) {
+      setRevealedFor(sinceMs);
+      return;
+    }
+    const timer = setTimeout(() => setRevealedFor(sinceMs), delay);
+    return () => clearTimeout(timer);
+  }, [sinceMs]);
+  return (
+    sinceMs !== null &&
+    (revealedFor === sinceMs || sendProgressRevealDelay(sinceMs, Date.now()) === 0)
+  );
+}
+
 // Keep the last caption mounted through its collapse, but allocate space only
 // while it is visible. The virtualizer measures each frame of the transition.
 export const DeliveryFooter = memo(function DeliveryFooter(props: DeliveryFooterProps) {
-  const pending = props.delivery != null && props.delivery.phase !== "accepted-awaiting-echo";
-  const expanded = props.delivery?.phase === "failed" || sendRetryProgressVisible(props.delivery);
-  const queued = props.delivery?.phase === "queued";
+  const online = useSyncExternalStore(subscribeOnline, readOnline, readOnline);
+  const revealed = useSendProgressRevealed(props.sendingSinceMs);
+  const phase = props.delivery?.phase;
+  const sending =
+    revealed && online && phase !== undefined && phase !== "failed" &&
+    phase !== "accepted-awaiting-echo";
+  // A message written offline says so until the transcript has it.
+  const offlineCaption = props.delivery?.queuedAtMs != null && phase !== "failed";
+  const pending =
+    props.delivery != null && (phase !== "accepted-awaiting-echo" || offlineCaption);
+  const expanded = phase === "failed" || sending || offlineCaption;
+  const queued = phase === "queued";
   const [retained, setRetained] = useState(props.delivery);
   const clipRef = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(0);
@@ -55,18 +97,61 @@ export const DeliveryFooter = memo(function DeliveryFooter(props: DeliveryFooter
       }}
     >
       <div ref={clipRef} className="delivery-footer-clip">
-        <DeliveryStatus {...props} delivery={pending ? props.delivery : retained} />
+        <DeliveryStatus
+          {...props}
+          delivery={pending ? props.delivery : retained}
+          sending={pending && sending}
+        />
       </div>
     </div>
   );
 });
 
+/**
+ * Indeterminate while a send has nothing to upload; otherwise the share of bytes sent. A
+ * voice note's upload is followed by the server transcribing it, which sweeps again.
+ */
+function SendingBar({ delivery }: { delivery: DurableSendRecord }) {
+  const fraction = useSendUploadFraction(delivery);
+  const transcribing =
+    delivery.payload.voiceNote !== undefined && (fraction === undefined || fraction >= 1);
+  if (fraction === undefined || transcribing) {
+    return (
+      <span
+        className="delivery-sending-bar"
+        data-send-progress=""
+        data-transcribing={transcribing || undefined}
+        role="status"
+        aria-label={transcribing ? "Transcribing…" : "Sending…"}
+      >
+        <span />
+      </span>
+    );
+  }
+  return (
+    <span
+      className="delivery-sending-bar"
+      data-send-progress=""
+      data-determinate=""
+      role="progressbar"
+      aria-label="Sending…"
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(fraction * 100)}
+      style={{ "--send-progress": fraction } as CSSProperties}
+    >
+      <span />
+    </span>
+  );
+}
+
 function DeliveryStatus({
   delivery,
+  sending,
   onCancel,
   onDelete,
   onResend,
-}: DeliveryFooterProps) {
+}: DeliveryFooterProps & { sending: boolean }) {
   const [busy, setBusy] = useState(false);
   const actionInFlight = useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -126,9 +211,16 @@ function DeliveryStatus({
       </div>
     );
   }
-  if (delivery && delivery.phase !== "accepted-awaiting-echo") {
+  const offlineLabel =
+    delivery?.queuedAtMs != null ? formatOfflineDeliveryLabel(delivery.queuedAtMs) : null;
+  if (delivery && (delivery.phase !== "accepted-awaiting-echo" || offlineLabel)) {
     return (
-      <div className={`delivery-caption delivery-caption-sending text-[11px] leading-4 text-muted-foreground${actionError ? " delivery-caption-sending-error" : ""}`}>
+      <div className={`delivery-caption ${offlineLabel ? "" : "delivery-caption-sending "}text-[11px] leading-4 text-muted-foreground${actionError ? " delivery-caption-sending-error" : ""}`}>
+        {offlineLabel ? (
+          <span className="delivery-offline-caption" data-sent-while-offline="" role="status">
+            {offlineLabel}
+          </span>
+        ) : null}
         {delivery.phase === "queued" ? (
           <ButtonPrimitive
             className={`delivery-queued-cancel ${actionClass}`}
@@ -139,11 +231,7 @@ function DeliveryStatus({
             Cancel
           </ButtonPrimitive>
         ) : null}
-        {sendRetryProgressVisible(delivery) ? (
-          <span className="delivery-sending-bar" data-send-progress="" role="status" aria-label="Retrying message">
-            <span />
-          </span>
-        ) : null}
+        {sending ? <SendingBar delivery={delivery} /> : null}
         {actionError ? details : null}
       </div>
     );

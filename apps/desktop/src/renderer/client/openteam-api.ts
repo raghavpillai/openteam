@@ -2,6 +2,7 @@ import { createOpenTeamClient } from "@openteam/client-core";
 import { authHeaders, getDesktopMachineId } from "./auth";
 import { API_BASE, desktopTransportOptions } from "./http";
 import { locationForSend } from "../lib/location";
+import { discardAttachmentUpload, uploadAttachment } from "../lib/asset-upload";
 
 const localTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
@@ -32,6 +33,9 @@ export const api = {
     return openTeamClient.cancelPluginAuthentication(connectionId, state, local ? redirect! : undefined);
   },
   sendMessage: openTeamClient.sendDirectMessage,
+  /** Asset upload with byte progress and retries, for attachments the delivery queue owns. */
+  uploadAttachment,
+  discardAttachmentUpload,
   screenTakeover: openTeamClient.setScreenTakeover,
   /** Best-effort unload path; keepalive is a browser lifecycle concern. */
   releaseScreenTakeover: (botId: string) => {

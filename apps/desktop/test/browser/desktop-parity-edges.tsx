@@ -12,6 +12,7 @@ import { ExternalDraftCard } from "../../src/renderer/components/openteam/extern
 import { IMessageSendCard } from "../../src/renderer/components/openteam/imessage-send-card";
 import { ThreadTray } from "../../src/renderer/components/openteam/thread-tray";
 import { desktopDurableSendController } from "../../src/renderer/lib/durable-sends";
+import { SEND_PROGRESS_DELAY_MS } from "../../src/renderer/lib/send-progress";
 import { parseExternalDraft } from "@openteam/contracts/external-draft";
 import "../../src/renderer/styles.css";
 
@@ -622,15 +623,18 @@ async function sendScenario(id: Mode) {
   const node = userRows()[0]!;
   check(node && dispatches === 1, `${id}: optimistic send missing or duplicated`);
   check(document.activeElement === composer && !composer.textContent?.trim(), `${id}: composer lost focus or kept the text`);
-  check(!node.querySelector("[data-send-progress]"), `${id}: retry bar appeared before two failed attempts`);
+  check(!node.querySelector("[data-send-progress]"), `${id}: sending bar appeared before two seconds`);
   const record = () => controller.getSnapshot().find((r) => r.target.channelId === id);
+  const sendStartedAt = record()?.sendStartedAtMs ?? Date.now();
   const retry = () => node.querySelector<HTMLButtonElement>("[data-failed-send-actions] button")!.click();
   if (id === "retry-failure") {
     for (let failure = 1; failure <= 2; failure++) {
       rejectDispatch(Object.assign(Error("Temporarily unavailable"), { status: 503 }));
       await pause(350);
-      check(Boolean(node.querySelector("[data-send-progress]")) === (failure === 2),
-        `${id}: retry bar must appear only after the second failed attempt`);
+      const elapsed = Date.now() - sendStartedAt;
+      const bar = Boolean(node.querySelector("[data-send-progress]"));
+      if (elapsed < SEND_PROGRESS_DELAY_MS - 100) check(!bar, `${id}: sending bar appeared before two seconds`);
+      if (elapsed > SEND_PROGRESS_DELAY_MS + 300) check(bar, `${id}: sending bar missing during automatic retries`);
       const deadline = performance.now() + 6500;
       while (dispatches < failure + 1 && performance.now() < deadline) await pause(100);
       check(dispatches === failure + 1, `${id}: transient failure did not retry automatically`);
@@ -645,7 +649,7 @@ async function sendScenario(id: Mode) {
     retry();
     await pause(500);
     check(dispatches === 4, `${id}: manual retry did not send exactly once`);
-    check(!node.querySelector("[data-send-progress]"), `${id}: manual retry reused the previous failure count`);
+    check(!node.querySelector("[data-send-progress]"), `${id}: manual retry kept the previous send's progress`);
   } else {
     if (id === "failed") {
       rejectDispatch(Object.assign(Error("The server rejected this test message."), { status: 422, code: "test_rejected" }));

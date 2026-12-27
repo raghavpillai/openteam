@@ -38,7 +38,10 @@ class SystemIntentFixture: XCTestCase {
     XCTAssertEqual(store.phase, .ready)
     return store
   }
-  /// `offline`, `dropNextSend`, `deliveryDelayMs` or `failures` ("METHOD /path" or "/prefix/*").
+  /// `offline`, `dropNextSend`, `deliveryDelayMs`, `failures` ("METHOD /path" or "/prefix/*"),
+  /// `voiceNoteTranscriptionMs` (deliveries answer "pending" meanwhile) or
+  /// `dropVoiceNoteSubmission` (the next voice note's submission fails at once while it transcribes)
+  /// or `forgetUploads` (the server prunes every upload, as it does unused ones after a day).
   func control(_ body: JSON) async throws {
     _ = try await API(server: server).request("/__qa/control", method: "POST", body: body)
   }

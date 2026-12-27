@@ -32,6 +32,7 @@ import { sendProgressOwner } from "../../lib/send-progress";
 import type { MentionOption } from "../../lib/mentions";
 import { MessageContent, MessageResponse, MessageRendererBoundary } from "../ai-elements/message";
 import { PromptInput } from "../ai-elements/prompt-input";
+import { VoiceNotePill } from "./voice-note-pill";
 import { LoadingOrb } from "../ui/loading-orb";
 import { BotAvatar } from "./avatar";
 import { MessageImageGallery } from "./image-attachment";
@@ -101,7 +102,10 @@ const ThreadMessage = ({
         {from !== "user" && (
           <div className="mb-1 px-1 text-[11px] text-muted-foreground">{bot?.name ?? "Bot"}</div>
         )}
-        {images.length > 0 || display.files.length > 0 || stagedFiles.length > 0 ? (
+        {images.length > 0 ||
+        display.files.length > 0 ||
+        stagedFiles.length > 0 ||
+        display.voiceNote ? (
           <div className={`flex flex-col gap-1.5 ${from === "user" ? "items-end" : "items-start"}`}>
             <MessageImageGallery images={images} />
             {display.files.length > 0 && (
@@ -123,6 +127,7 @@ const ThreadMessage = ({
                 </span>
               </article>
             ))}
+            {display.voiceNote && <VoiceNotePill durationMs={display.voiceNote.durationMs} />}
             {display.displayContent && (
               <MessageContent from={from}>
                 <MessageResponse>{display.displayContent}</MessageResponse>
@@ -148,6 +153,7 @@ const ThreadMessage = ({
 
 export function ThreadTray({
   transcriptionConfigured,
+  voiceNotesInMessages = false,
   botById,
   mentionOptions,
   open,
@@ -167,6 +173,7 @@ export function ThreadTray({
   onDiscardStages,
 }: {
   transcriptionConfigured: boolean;
+  voiceNotesInMessages?: boolean;
   botById: ReadonlyMap<string, BotView>;
   mentionOptions: readonly MentionOption[];
   open: boolean;
@@ -181,12 +188,20 @@ export function ThreadTray({
   onDeleteSend: (nonce: string) => Promise<unknown>;
   onResendSend: (nonce: string) => Promise<unknown>;
   onAcknowledgeRecovery: (nonce: string) => Promise<void>;
-  onStage: (file: Blob, fileName?: string) => Promise<DurableStagedAttachment>;
+  onStage: (
+    file: Blob,
+    fileName?: string,
+    options?: { voiceNote?: boolean }
+  ) => Promise<DurableStagedAttachment>;
   onDiscardStages?: (attachments: readonly DurableStagedAttachment[]) => Promise<void>;
   onSubmit: (
     value: string,
     attachments: AssetRef[],
-    options?: { richText?: string; stagedAttachments?: DurableStagedAttachment[] }
+    options?: {
+      richText?: string;
+      stagedAttachments?: DurableStagedAttachment[];
+      voiceNote?: DurableSendPayload["voiceNote"];
+    }
   ) => Promise<unknown> | undefined;
 }) {
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -365,6 +380,7 @@ export function ThreadTray({
         <div className="shrink-0 border-t pt-3">
           <PromptInput
             transcriptionConfigured={transcriptionConfigured && open}
+            voiceNotesInMessages={voiceNotesInMessages}
             key={root.id}
             mentionOptions={mentionOptions}
             recovery={composerRecovery}

@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
-import { ComputerRuntime, FINAL_REPLY_REMINDER, MAX_REPLY_NUDGES, REPLY_NUDGE_PROMPT } from "../../src/runtime";
+import { COMPLETED_REQUEST_REMINDER, ComputerRuntime, FINAL_REPLY_REMINDER, MAX_REPLY_NUDGES, REPLY_NUDGE_PROMPT, UNDELIVERED_WORK_REMINDER } from "../../src/runtime";
 import { markDelivered, routeEvent } from "../../src/runtime/events";
+import { BOOKKEEPING_TOOLS, HANDOFF_TOOLS } from "../../src/runtime/prompt-context";
+import { REPORT_REQUEST_PROGRESS_TOOL } from "@openteam/contracts/task-progress";
+import { referenceTool } from "@openteam/contracts/tool-contracts";
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
 const call = (id: string, name: string, args: unknown = {}) => ({ role: "assistant", content: [{ type: "toolCall", id, name, arguments: args }] });
@@ -116,4 +119,73 @@ test("a computerUse turn ends when the model ends it, with no extra verification
   await runtime.execute(active, "fixture", []);
   expect(prompts).toEqual(["turn"]);
   expect(events.at(-1)).toMatchObject({ type: "turn.completed", status: "completed" });
+});
+
+const dynamic = (id: string, toolName: string, args: unknown = {}) => call(id, "CallDynamicTool", { namespace: "cursor", toolName, arguments: args });
+const fetchPage = [dynamic("fetch", "WebFetch", { url: "https://stays.example/alder-flat" }), result("fetch")];
+const emptyStop = { role: "assistant", content: [], stopReason: "stop" };
+
+test("an acknowledgement, more work, then an empty stop gets one undelivered-work reminder", async () => {
+  // A price check: "Checking now", fetch the listing, then the model ends with no text and no send.
+  const { runtime, active, prompts } = fixture({ sent: 1, messages: [...ack, ...fetchPage, emptyStop] });
+  await runtime.execute(active, "fixture", []);
+  expect(prompts).toEqual(["turn", UNDELIVERED_WORK_REMINDER]);
+});
+
+test("bookkeeping and host task records after undelivered work do not hide it", async () => {
+  // As in a live price-drift run: fetch, report progress (the host appends its task record), todo, then an empty stop.
+  const progress = [call("progress", "ReportRequestProgress", { key: "k", state: "complete" }), result("progress")];
+  const taskRecord = { role: "custom", customType: "openteam-task-progress", display: false, content: "Latest host task record (observations only)" };
+  const todo = [dynamic("todo", "TodoWrite", { todos: [] }), result("todo")];
+  const memory = [call("mem", "UpdateMemory", { fact: "x" }), result("mem")];
+  const { runtime, active, prompts } = fixture({ sent: 1, messages: [...ack, ...fetchPage, ...progress, taskRecord, ...todo, ...memory, emptyStop] });
+  await runtime.execute(active, "fixture", []);
+  expect(prompts).toEqual(["turn", UNDELIVERED_WORK_REMINDER]);
+});
+
+test("a delivered result, a hand-off, or a failed final send decide the quiet finish", async () => {
+  const delivered = [call("answer", "SendToUser", { content: "$440.40 all-in." }), result("answer")];
+  const memory = [call("mem", "UpdateMemory", { fact: "x" }), result("mem")];
+  const failedSend = [call("late", "SendToUser", { content: "$440.40" }), result("late", true)];
+  const cases: Array<[any[], string[]]> = [
+    [[...ack, ...fetchPage, ...delivered, ...memory, emptyStop], ["turn"]],
+    [[...ack, ...fetchPage, ...delivered, call("recall", "RecallMemory", { query: "x" }), result("recall"), emptyStop], ["turn"]],
+    [[...ack, ...fetchPage, dynamic("help", "request_box_help", { reason: "Press Confirm and pay" }), result("help"), emptyStop], ["turn"]],
+    [[...ack, ...fetchPage, ...task, emptyStop], ["turn"]],
+    [[...ack, ...fetchPage, ...failedSend, emptyStop], ["turn", UNDELIVERED_WORK_REMINDER]],
+    [[...ack, emptyStop], ["turn"]],
+  ];
+  for (const [messages, expected] of cases) {
+    const { runtime, active, prompts } = fixture({ sent: 1, messages });
+    await runtime.execute(active, "fixture", []);
+    expect(prompts).toEqual(expected);
+  }
+});
+
+test("a background wake that completes its request silently is reminded once", async () => {
+  const complete = (state: string, isError = false) => [
+    call("progress", "ReportRequestProgress", { key: "booked", state, summary: "Booked, LK5D4709" }),
+    result("progress", isError),
+  ];
+  const cases: Array<[{ requestSource: string; sent?: number; subagentType?: string }, any[], string[]]> = [
+    [{ requestSource: "background-revival" }, [...complete("complete"), emptyStop], ["turn", COMPLETED_REQUEST_REMINDER]],
+    [{ requestSource: "background-revival", sent: 1 }, [...complete("complete"), emptyStop], ["turn"]],
+    [{ requestSource: "background-revival" }, [...complete("working"), emptyStop], ["turn"]],
+    [{ requestSource: "background-revival" }, [...complete("complete", true), emptyStop], ["turn"]],
+    [{ requestSource: "automation" }, [...complete("complete"), emptyStop], ["turn"]],
+    [{ requestSource: "background-revival", subagentType: "computerUse" }, [...complete("complete"), emptyStop], ["turn"]],
+  ];
+  for (const [options, messages, expected] of cases) {
+    const { runtime, active, prompts } = fixture({ ...options, messages });
+    await runtime.execute(active, "fixture", []);
+    expect(prompts).toEqual(expected);
+  }
+});
+
+test("every tool the delivery check sorts by name is a real tool, so a rename fails here", () => {
+  const known = (name: string) => {
+    if (name === REPORT_REQUEST_PROGRESS_TOOL.name) return true;
+    try { return Boolean(referenceTool(name)); } catch { return false; }
+  };
+  expect([...BOOKKEEPING_TOOLS, ...HANDOFF_TOOLS].filter((name) => !known(name))).toEqual([]);
 });

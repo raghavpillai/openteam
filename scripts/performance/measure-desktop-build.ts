@@ -448,6 +448,7 @@ const readLazyClosures = async () => {
       a2aExchange: ["src/renderer/components/openteam/a2a-exchange-sheet.tsx"],
       questionMotion: ["src/renderer/components/openteam/question-card-motion.ts"],
       draftSendFlight: ["src/renderer/components/openteam/external-draft-send-flight.ts"],
+      userFormSeal: ["src/renderer/components/openteam/user-form-seal.ts"],
       asyncTasks: ["src/renderer/components/openteam/async-tasks-panel.tsx"],
       desktopDialogs: ["src/renderer/components/openteam/desktop-dialogs.tsx"],
       richPresentation: ["src/renderer/components/openteam/presentation/presentation-message.tsx"],

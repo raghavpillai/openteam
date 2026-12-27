@@ -618,6 +618,14 @@ textarea,
   animation: delivery-sending-sweep 1.2s cubic-bezier(.42, 0, .58, 1) infinite;
 }
 .delivery-footer[aria-hidden="true"] .delivery-sending-bar > span { animation: none; }
+/* Upload progress fills the same track instead of sweeping across it. */
+.delivery-sending-bar[data-determinate] > span {
+  width: calc(var(--send-progress, 0) * 100%);
+  animation: none;
+  transform: none;
+  transition: width 200ms ease-out;
+}
+.delivery-offline-caption { overflow: hidden; text-overflow: ellipsis; }
 @keyframes delivery-sending-sweep {
   from { transform: translateX(-8px); }
   to { transform: translateX(24px); }
@@ -682,6 +690,7 @@ textarea,
 
 @media (prefers-reduced-motion: reduce) {
   .delivery-sending-bar > span { animation: none; transform: translateX(8px); }
+  .delivery-sending-bar[data-determinate] > span { transform: none; transition: none; }
   .delivery-caption-sending { transition: none; }
   .delivery-footer,
   .message-row-content > .delivery-footer {

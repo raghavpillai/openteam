@@ -72,14 +72,21 @@ private struct DocumentFrame<Content: View>: View {
   }
 }
 
-/// Measurements survive cell recycling. Keep a bounded cache of hashes and
+/// Measurements survive cell recycling, and relaunches: a chat revisited after
+/// the app restarts opens at its documents' final heights instead of waiting
+/// for WebKit to render each one again. Keep a bounded cache of hashes and
 /// dimensions; no message text or entered form values are retained here.
 @MainActor @Observable private final class DocumentHeightCache {
   static let shared = DocumentHeightCache()
-  private struct Key: Hashable { let source: Int; let width: Int; let dark: Bool; let font: Int }
+  private struct Key: Hashable, Codable, Sendable { let source: UInt64; let width: Int; let dark: Bool; let font: Int }
+  private struct Saved: Codable, Sendable { let renderer: String; let keys: [Key]; let heights: [Double] }
+  private static let limit = 1024
   private(set) var revision = 0
   @ObservationIgnored private var values: [Key: CGFloat] = [:]
   @ObservationIgnored private var order: [Key] = []
+  @ObservationIgnored private var saveScheduled = false
+  /// Advances when the cache is cleared, so a restore begun earlier is dropped.
+  @ObservationIgnored private var generation = 0
   /// Observed, so a row that fell back to native text renders again once its
   /// failure clears.
   private var failures: [Int: Date] = [:]
@@ -89,6 +96,10 @@ private struct DocumentFrame<Content: View>: View {
     NotificationCenter.default.addObserver(
       forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
     ) { _ in MainActor.assumeIsolated { DocumentHeightCache.shared.retryFailed() } }
+    NotificationCenter.default.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+    ) { _ in MainActor.assumeIsolated { DocumentHeightCache.shared.persist() } }
+    restore()
   }
   func retryFailed() { if !failures.isEmpty { failures = [:] } }
   func recentlyFailed(_ source: String) -> Bool {
@@ -105,9 +116,20 @@ private struct DocumentFrame<Content: View>: View {
     values[key(source: source, width: width, dark: dark, font: font)]
   }
   private func key(source: String, width: CGFloat, dark: Bool, font: CGFloat) -> Key {
-    Key(source: source.hashValue, width: Int((width * 2).rounded()), dark: dark, font: Int((font * 2).rounded()))
+    Key(source: Self.digest(source), width: Int((width * 2).rounded()), dark: dark, font: Int((font * 2).rounded()))
   }
-  func clear() { values = [:]; order = []; failures = [:] }
+  /// FNV-1a: unlike `hashValue`, the same text hashes the same in every launch.
+  private static func digest(_ source: String) -> UInt64 {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for byte in source.utf8 { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+    return hash
+  }
+  func clear() {
+    values = [:]; order = []; failures = [:]
+    generation += 1
+    // After any write already queued, so an earlier account's heights are not written back.
+    if let url = Self.file { Self.disk.async { try? FileManager.default.removeItem(at: url) } }
+  }
   func save(_ value: CGFloat, source: String, width: CGFloat, dark: Bool, font: CGFloat) {
     let key = key(source: source, width: width, dark: dark, font: font)
     guard values[key] != value else { return }
@@ -115,7 +137,57 @@ private struct DocumentFrame<Content: View>: View {
     values[key] = value
     order.removeAll { $0 == key }
     order.append(key)
-    if order.count > 256 { values.removeValue(forKey: order.removeFirst()) }
+    if order.count > Self.limit { values.removeValue(forKey: order.removeFirst()) }
+    schedulePersist()
+  }
+
+  // Stored with the app build and system version: either can change how a
+  // document lays out, and a stale height would move its row when it renders.
+  private static let disk = DispatchQueue(label: "DocumentHeightCache", qos: .utility)
+  private static let file = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+    .appendingPathComponent("DocumentHeights.plist")
+  private static var renderer: String {
+    let info = Bundle.main.infoDictionary
+    let build = [info?["CFBundleShortVersionString"], info?["CFBundleVersion"]].compactMap { $0 as? String }
+    return (build + [UIDevice.current.systemVersion]).joined(separator: "-")
+  }
+  /// Reads the saved heights off the main thread. Measurements made before
+  /// they arrive are newer, so they are kept.
+  private func restore() {
+    guard let url = Self.file else { return }
+    let renderer = Self.renderer, generation = generation
+    Self.disk.async {
+      guard let data = try? Data(contentsOf: url),
+        let saved = try? PropertyListDecoder().decode(Saved.self, from: data),
+        saved.renderer == renderer, saved.keys.count == saved.heights.count else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated { DocumentHeightCache.shared.merge(saved, generation: generation) }
+      }
+    }
+  }
+  private func merge(_ saved: Saved, generation: Int) {
+    guard generation == self.generation else { return }
+    let restored = zip(saved.keys, saved.heights).suffix(Self.limit).filter { values[$0.0] == nil }
+    guard !restored.isEmpty else { return }
+    for (key, height) in restored { values[key] = CGFloat(height) }
+    order = restored.map(\.0) + order
+    while order.count > Self.limit { values.removeValue(forKey: order.removeFirst()) }
+    revision += 1
+  }
+  /// Coalesces a chat's worth of measurements into one write.
+  private func schedulePersist() {
+    guard !saveScheduled else { return }
+    saveScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.persist() }
+  }
+  func persist() {
+    saveScheduled = false
+    guard let url = Self.file else { return }
+    let saved = Saved(renderer: Self.renderer, keys: order, heights: order.map { Double(values[$0] ?? 0) })
+    Self.disk.async {
+      guard let data = try? PropertyListEncoder().encode(saved) else { return }
+      try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
   }
 }
 
@@ -387,9 +459,14 @@ private struct MarkdownDocument: UIViewRepresentable {
   /// Load idle renderers before the first document scrolls into view. A cold
   /// renderer page takes long enough that its row is mid-screen when it sizes.
   static func prewarm() {
+    _ = DocumentHeightCache.shared  // Starts reading the heights saved last launch.
     DocumentPool.shared.prewarm()
     DocumentMeasurer.shared.prewarm()
   }
+  /// A document built now gets a loaded renderer, and WebKit isn't loading
+  /// another. The history builds rows ahead of the screen only then, so those
+  /// don't take the renderers the screen's own documents need next.
+  static var renderersIdle: Bool { DocumentPool.shared.idle }
   static func clear() {
     MessageTextCache.clear()
     AttachmentPreviewCache.clear()
@@ -422,6 +499,7 @@ private struct MarkdownDocument: UIViewRepresentable {
     guard bounds.width > 0, let height = knownHeight?(bounds.width) else { return false }
     return abs(bounds.height - height) <= 1
   }
+  var historyContentPainted: Bool { !participatesInHistoryLayout || rendered }
   let diagrams: Bool
   let poolEpoch: UUID
   init(diagrams: Bool, epoch: UUID, dataStore: WKWebsiteDataStore) {
@@ -557,6 +635,8 @@ private struct MarkdownDocument: UIViewRepresentable {
     view.navigationDelegate = warmer
     views.append(view)
   }
+  /// No renderer page is loading, and a text renderer is loaded and idle.
+  var idle: Bool { warming == nil && views.contains { !$0.diagrams && $0.rendererReady } }
   func clear() {
     epoch = UUID()
     views = []

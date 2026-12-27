@@ -41,9 +41,10 @@ final class VoiceMemoController: ObservableObject {
     case locked
     /// The trash animation, before the composer returns.
     case cancelling
-    /// Uploading the recording; the transcript is sent when it arrives.
+    /// Uploading the recording; the transcript is sent when it arrives. Only for servers
+    /// that can't transcribe a note sent with its message (see `enqueue`).
     case transcribing
-    /// Transcription failed: the recording is kept for retry or discard.
+    /// Stopped or interrupted, or transcription failed: the recording is kept to send or discard.
     case review
   }
 
@@ -65,6 +66,11 @@ final class VoiceMemoController: ObservableObject {
   var transcribe: (@MainActor (URL) async throws -> String?)?
   /// Sends the draft with the transcript appended.
   var deliver: (@MainActor (String) async -> Void)?
+  /// Queues the draft with the recording (its file and length) as one message that the server
+  /// transcribes. Returns false when the server can't, and the note is transcribed here first.
+  /// Throws when the note couldn't be queued; the take is then kept for review. The recording
+  /// is copied, so the controller deletes its own file afterwards.
+  var enqueue: (@MainActor (URL, TimeInterval) throws -> Bool)?
   var report: (@MainActor (Error) -> Void)?
 
   private var touchStart: CGPoint?
@@ -319,22 +325,37 @@ final class VoiceMemoController: ObservableObject {
 
   func send() {
     guard phase == .holding || phase == .locked || phase == .review else { return }
-    var stopped: URL?
     let failure = "The microphone didn't start. Try again."
-    transition {
-      stopped = recorder.stop()
-      if stopped == nil {
+    // The phase changes once, in one transition, after the recording has been handed on.
+    guard let url = recorder.stop() else {
+      transition {
         // The microphone never opened, for example while it waited for permission.
         recorder.cancel()
         hint = failure
+        phase = .idle
       }
-      phase = stopped == nil ? .idle : .transcribing
-    }
-    guard let url = stopped else {
       announce(failure)
       return
     }
     NativeHaptics.voiceSend(source: "composer.voice-send")
+    var queued = false
+    do {
+      queued = try enqueue?(url, recorder.elapsed) ?? false
+    } catch {
+      transition { phase = .review }
+      NativeHaptics.failure(error, source: "composer.error")
+      report?(error)
+      return
+    }
+    if queued {
+      // Sent like a typed message: the outbox uploads it and the server transcribes it.
+      transition {
+        recorder.cancel()
+        phase = .idle
+      }
+      return
+    }
+    transition { phase = .transcribing }
     processingStart = Date()
     transcription?.cancel()
     endBackgroundTime?()

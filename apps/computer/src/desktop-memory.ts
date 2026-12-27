@@ -71,7 +71,9 @@ function desktopLimit(root = COMPUTER): number {
   const env = process.env.OPENTEAM_DESKTOP_MEMORY_LIMIT;
   let share = Infinity;
   try {
-    const most = computerCeiling(root) - Number(readFileSync(join(root, "supervisor/memory.min"), "utf8"));
+    // From the ceiling alone, not the reserve on disk: that one is a write behind while a new
+    // ceiling is applied, and a desktop opened in between would get the difference as its limit.
+    const ceiling = computerCeiling(root), most = ceiling - serviceReserve(ceiling);
     // NaN where the computer has no ceiling: nothing then bounds its desktops.
     if (most > 0) share = most;
   } catch { /* no ceiling to read */ }
@@ -208,7 +210,7 @@ export async function applyMemorySettings(next: MemorySettings, root = COMPUTER,
       if (!(Math.abs(Number(readFileSync(file, "utf8")) - limit) < PAGE)) await writeFile(file, String(limit));
     } catch (error) {
       // A desktop closed meanwhile.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (!["ENOENT", "ENODEV"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
     }
   }
 }
@@ -217,11 +219,13 @@ let memoryLimitTimer: ReturnType<typeof setInterval> | undefined;
 
 /**
  * Keep the memory limits fitted, and follow Settings within half a minute. A server that cannot
- * be asked changes nothing. Stops for good where a limit cannot be written.
+ * be asked changes nothing. A pass that fails is tried again: a full disk or a refused write can
+ * pass, and without this loop the desktops' shared limit no longer follows the service.
  */
 export function startMemoryLimits(load: () => Promise<unknown>, everyMs = 5_000): void {
   if (memoryLimitTimer || !desktopMemoryEnabled()) return;
   let fitting = false, loadAt = 0;
+  let warned: string | undefined;
   const fit = () => {
     if (fitting) return;
     fitting = true;
@@ -231,10 +235,13 @@ export function startMemoryLimits(load: () => Promise<unknown>, everyMs = 5_000)
         catch { /* keep the last answer, and ask again on the next pass */ }
       }
       await applyMemorySettings(settings);
+      warned = undefined;
     })()
       .catch((error) => {
-        console.warn(`Could not adjust the computer's memory limits (${error instanceof Error ? error.message : String(error)}); leaving them as they are`);
-        clearInterval(memoryLimitTimer);
+        const message = error instanceof Error ? error.message : String(error);
+        // Said once per cause, not every five seconds.
+        if (message !== warned) console.warn(`Could not adjust the computer's memory limits (${message}); leaving them as they are and trying again`);
+        warned = message;
       })
       .finally(() => { fitting = false; });
   };

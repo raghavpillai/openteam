@@ -42,6 +42,19 @@ static unsigned long long requested_ceiling(unsigned long long most) {
   return value < most ? value : most;
 }
 
+/** The budget this helper published earlier in this same boot of the computer, or 0. */
+static unsigned long long published_budget(unsigned long long namespace, unsigned long long starttime) {
+  unsigned long long budget = 0, marked_namespace = 0, marked_starttime = 0;
+  struct stat info;
+  int fd = open("/tmp/openteam-memory-ready", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return 0;
+  FILE *f = fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != 0 ? NULL : fdopen(fd, "r");
+  if (!f) { close(fd); return 0; }
+  int fields = fscanf(f, "%llu %llu %llu", &budget, &marked_namespace, &marked_starttime);
+  fclose(f);
+  return fields == 3 && marked_namespace == namespace && marked_starttime == starttime ? budget : 0;
+}
+
 static int contains_init(const char *path) {
   FILE *f = fopen(path, "r");
   if (!f) return 0;
@@ -96,11 +109,15 @@ int main(void) {
   char limit[64];
   if (!f || !fgets(limit, sizeof limit, f)) die("memory.max");
   fclose(f);
-  unsigned long long configured = strncmp(limit, "max", 3) == 0 ? budget : strtoull(limit, NULL, 10);
+  // A helper restarted under a running computer finds in memory.max the ceiling it set itself,
+  // perhaps one lowered in Settings, not Docker's limit. Taken for the budget, that ceiling could
+  // never be raised again. The budget it published this boot still stands, and so does the request.
+  unsigned long long published = published_budget((unsigned long long)namespace.st_ino, starttime);
+  unsigned long long configured = published ? published : strncmp(limit, "max", 3) == 0 ? budget : strtoull(limit, NULL, 10);
   if (!configured || budget < 64 * 1024 * 1024) { fputs("Invalid memory budget\n", stderr); return 1; }
   if (configured < budget) budget = configured;
   // A request left by the computer's last run is not this one's.
-  if (unlink(REQUEST) && errno != ENOENT) die(REQUEST);
+  if (!published && unlink(REQUEST) && errno != ENOENT) die(REQUEST);
   write_limit("/sys/fs/cgroup/memory.max", budget);
   write_limit("/sys/fs/cgroup/memory.swap.max", 0);
   fprintf(stdout, "Computer memory ceiling: %llu bytes; swap disabled\n", budget);

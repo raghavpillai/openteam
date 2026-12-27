@@ -208,16 +208,14 @@ export async function reportRequestProgress(
         )
       )
       .digest("hex");
-    const receipt = await tx.idempotencyRecord.findUnique({
-      where: { scope_key: { scope, key: input.key } },
-    });
+    // As for a task: a key reused for the next milestone is new progress, not a conflict.
+    let key = input.key;
+    let receipt = await tx.idempotencyRecord.findUnique({ where: { scope_key: { scope, key } } });
+    if (receipt && receipt.requestHash !== requestHash) {
+      key = `${input.key}~${requestHash.slice(0, 16)}`;
+      receipt = await tx.idempotencyRecord.findUnique({ where: { scope_key: { scope, key } } });
+    }
     if (receipt) {
-      if (receipt.requestHash !== requestHash)
-        throw new ApiError(
-          409,
-          "request_progress_key_conflict",
-          "A milestone key cannot be reused for different progress"
-        );
       if (
         (receipt.response as { progress?: { revision?: number } } | null)?.progress?.revision !==
         root.requestRevision
@@ -273,7 +271,7 @@ export async function reportRequestProgress(
     await tx.idempotencyRecord.create({
       data: {
         scope,
-        key: input.key,
+        key,
         requestHash,
         status: "completed",
         response,

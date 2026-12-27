@@ -250,10 +250,15 @@ dbIt("concurrent duplicate milestones save and wake once without finishing or re
   for (const report of reports) expect(report).toEqual(reports[0]!);
   expect(await h.db.inboxEvent.count({ where: { botId: f.parent.id, type: "subagent.progress" } })).toBe(1);
   expect(await h.db.subagent.findUnique({ where: { id: f.sub.id } })).toMatchObject({ status: "running", currentRunId: f.childRun.id, progressRevision: 1 });
-  await expect(reportTaskProgress(h.db, h.messaging, f.context, { ...f.progress, summary: "A different result" })).rejects.toThrow("milestone key");
+  // The same key with new content is new progress, saved once however often it is retried.
+  const reused = { ...f.progress, summary: "A different result" };
+  expect(await reportTaskProgress(h.db, h.messaging, f.context, reused)).toMatchObject({ saved: true, revision: 2, progress: { summary: "A different result" } });
+  expect(await reportTaskProgress(h.db, h.messaging, { ...f.context, callId: crypto.randomUUID() }, reused)).toMatchObject({ revision: 2 });
+  expect(await h.db.subagent.findUnique({ where: { id: f.sub.id } })).toMatchObject({ status: "running", progressRevision: 2 });
+  expect(await h.db.inboxEvent.count({ where: { botId: f.parent.id, type: "subagent.progress" } })).toBe(2);
   await expect(reportTaskProgress(h.db, h.messaging, { ...f.context, botId: f.parent.id }, f.progress)).rejects.toThrow("current, active");
   await reportTaskProgress(h.db, h.messaging, f.context, { ...f.progress, key: "later-stage", summary: "A later stage is verified" });
-  expect(await reportTaskProgress(h.db, h.messaging, f.context, f.progress)).toMatchObject({ revision: 2, deferred: false, progress: { summary: "A later stage is verified" } });
+  expect(await reportTaskProgress(h.db, h.messaging, f.context, f.progress)).toMatchObject({ revision: 3, deferred: false, progress: { summary: "A later stage is verified" } });
 });
 
 dbIt("an initial partial report keeps ownership without copying private report text into progress", async h => {
@@ -375,7 +380,7 @@ dbIt("verified completion clears its wait, rejects changed-key replay and stays 
   expect(await requestProgressSnapshot(h.db, bot.id, bot.channelId!)).toEqual([]);
   expect(await dispatchRequestChecks(h.db, h.messaging, new Date(Date.now() + 86400_000))).toBe(0);
   await h.db.$transaction(tx => settleRequestProgress(tx, h.messaging, bot.id, context.runId));
-  await expect(reportRequestProgress(h.db, context, { ...complete, summary: "different" })).rejects.toThrow("different progress");
+  await expect(reportRequestProgress(h.db, context, { ...complete, summary: "different" })).rejects.toThrow("already complete");
   await expect(h.db.$transaction(tx => ensureRequestForTask(tx, bot.id, context.runId))).rejects.toThrow("completed request");
 });
 

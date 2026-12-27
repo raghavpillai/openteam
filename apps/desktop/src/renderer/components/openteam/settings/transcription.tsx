@@ -11,7 +11,8 @@ import {
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { LiveSettingsView } from "@openteam/contracts/transcription";
-import { LIVE_LANGUAGES, LIVE_SPEEDS, liveLanguageName, liveVoices, type LiveProvider } from "@openteam/live";
+import { LIVE_LANGUAGES, LIVE_SPEEDS, liveLanguageName, liveVoices } from "@openteam/live/config";
+import type { LiveProvider } from "@openteam/live/protocol";
 import { api } from "../../../client/openteam-api";
 import {
   liveLanguage,

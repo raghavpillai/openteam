@@ -1,5 +1,5 @@
 import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-core/questions";
-import { liveCallNotesLength, parseLiveCallNotes, withoutCallerWords } from "@openteam/live";
+import { liveCallNotesLength, parseLiveCallNotes, withoutCallerWords } from "@openteam/live/messages";
 import { LiveCallButton, LiveCaptions, LiveExpander, liveCallRecordTitle } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";

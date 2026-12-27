@@ -1,12 +1,7 @@
 import type { BotView } from "@openteam/contracts";
-import {
-  LIVE_LANGUAGES,
-  LIVE_SPEEDS,
-  type LiveProvider,
-  liveCallTitle,
-  liveLanguageName,
-  liveVoices,
-} from "@openteam/live";
+import { LIVE_LANGUAGES, LIVE_SPEEDS, liveLanguageName, liveVoices } from "@openteam/live/config";
+import { liveCallTitle } from "@openteam/live/messages";
+import type { LiveProvider } from "@openteam/live/protocol";
 import { Captions, ChevronsUpDown, Ellipsis, X } from "lucide-react";
 import {
   type CSSProperties,
@@ -26,6 +21,7 @@ import {
   type LiveCallState,
   type LiveCallWork,
   liveCallLevels,
+  loadLiveCalls,
   liveCallState,
   liveLanguage,
   liveSpeed,
@@ -48,6 +44,7 @@ export const useLiveCall = () => useSyncExternalStore(subscribeLiveCall, liveCal
 const onCall = (status: string) => status === "connecting" || status === "live" || status === "reconnecting";
 
 const FALLBACK_COLOR = "#fd6a3a";
+const warmLiveCalls = () => void loadLiveCalls().catch(() => {});
 const elapsed = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
@@ -182,6 +179,9 @@ export function LiveCallButton({ bot }: { bot: BotView }) {
             data-live-call-button=""
             disabled={!!bar}
             onClick={() => void startLiveCall(bot)}
+            // The engine is fetched when a call is first wanted: reaching for the button is the cue to have it ready.
+            onFocus={warmLiveCalls}
+            onPointerEnter={warmLiveCalls}
             style={{ backgroundColor: bot.color || FALLBACK_COLOR }}
             type="button"
           >

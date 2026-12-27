@@ -12,7 +12,7 @@
  * driver; PCM16 24 kHz in events), with the protocol passed in.
  */
 import { LIVE_SPEEDS, livePace, nextLiveSpeed } from "./config";
-import type { LiveTranscriptLine } from "./messages";
+import { CALL_NOTE_PREFIX, type LiveTranscriptLine } from "./messages";
 import { GEMINI_TOOLS, type LiveEvent, type LiveProtocol } from "./protocol";
 import type { LiveSearchResult } from "./search";
 
@@ -124,24 +124,10 @@ const REQUEST_MAX = 900;
 const EXCHANGE_LINES = 8;
 const EXCHANGE_MAX = 1600;
 
-/** Starts the call note appended to a handoff (for the agent; the chat hides it, see withoutCallerWords). */
-export const CALL_NOTE_PREFIX = "(From the live call";
-/** Starts the note the half-duplex Live appended to handoffs; still hidden in older chats. */
-export const CALLER_WORDS_PREFIX = "(The caller's own words, from speech-to-text";
-
-/** A handoff as the caller should see it in the chat: without the note meant for the agent. */
-export const withoutCallerWords = (text: string) => {
-  const at = [CALL_NOTE_PREFIX, CALLER_WORDS_PREFIX]
-    .map((prefix) => text.indexOf(`\n\n${prefix}`))
-    .filter((i) => i >= 0)
-    .sort((a, b) => a - b)[0];
-  return at === undefined ? text : text.slice(0, at);
-};
-
 const words = (text: string) => text.trim().split(/\s+/).filter(Boolean).length;
 /**
  * One line of plain text: spaces collapsed, curly apostrophes straightened (transcripts use both), and punctuation
- * spaced as written (speech-to-text gives "people ,and" and "thanks .Bye.").
+ * spaced as written (speech-to-text gives "people ,and", "thanks .Bye." and "forty -two").
  */
 const tidy = (text: string) =>
   text
@@ -149,6 +135,7 @@ const tidy = (text: string) =>
     .replace(/\s+/g, " ")
     .replace(/ ([,.!?;:])/g, "$1")
     .replace(/ ([—–])(?=[\p{L}\p{N}])/gu, "$1")
+    .replace(/(\p{L}) -(?=\p{L})/gu, "$1-")
     .replace(/([,;:])(?=\p{L})/gu, "$1 ")
     .replace(/(\p{Ll})([.!?])(?=\p{Lu}\p{Ll})/gu, "$1$2 ")
     .trim();
@@ -523,7 +510,10 @@ export class LiveSession {
           (gap < CUT_GAP_MS && !/[.!?…]["”')\]]*$/.test(prior.text)) ||
           (gap < LINE_GAP_MS && (/^[a-z—–,;:)]/.test(text) || between.every((l) => BACKCHANNEL.test(tidy(l.text))))));
       if (joins) {
-        prior.text += /^[—–,;:.!?…)]/.test(text) || /[—–(]$/.test(prior.text) ? text : ` ${text}`;
+        // No space before punctuation, after an opening one, or inside a word the voice hyphenates ("Forty" "-two").
+        const tight =
+          /^(?:[—–,;:.!?…)]|-[\p{L}\p{N}])/u.test(text) || /[—–(]$/.test(prior.text) || (/\p{L}-$/u.test(prior.text) && /^\p{Ll}/u.test(text));
+        prior.text += tight ? text : ` ${text}`;
         prior.lastAt = line.lastAt;
         prior.endMs = line.endMs;
       } else merged.push({ who: line.who, text, lastAt: line.lastAt, endMs: line.endMs });

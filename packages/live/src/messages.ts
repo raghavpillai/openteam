@@ -9,6 +9,23 @@ export const LIVE_NOTES_PREFIX = "Notes from a live call";
 
 export type LiveTranscriptLine = { who: "caller" | "assistant"; text: string };
 
+/** Starts the call note appended to a handoff (for the agent; the chat hides it, see withoutCallerWords). */
+export const CALL_NOTE_PREFIX = "(From the live call";
+/** Starts the note the half-duplex Live appended to handoffs; still hidden in older chats. */
+export const CALLER_WORDS_PREFIX = "(The caller's own words, from speech-to-text";
+
+/**
+ * A handoff as the caller should see it in the chat: without the note meant for the agent. Here, not with the session
+ * that writes the note, because every chat draws handoffs and only a call needs the session.
+ */
+export const withoutCallerWords = (text: string) => {
+  const at = [CALL_NOTE_PREFIX, CALLER_WORDS_PREFIX]
+    .map((prefix) => text.indexOf(`\n\n${prefix}`))
+    .filter((i) => i >= 0)
+    .sort((a, b) => a - b)[0];
+  return at === undefined ? text : text.slice(0, at);
+};
+
 export type LiveChatMessage = {
   id?: string;
   sender: string;

@@ -271,6 +271,20 @@ describe("LiveSession", () => {
     void t.session.close();
   });
 
+  test("a word the voice hyphenates stays one word however its halves arrive", () => {
+    for (const halves of [["Forty", "-two."], ["Forty", " -two."], ["Forty ", "-two."], ["Forty-", "two."]]) {
+      const t = setup();
+      for (const half of halves) t.socket.emit(voice(half));
+      expect(t.session.transcript()[0]!.text).toBe("Forty-two.");
+      void t.session.close();
+    }
+    // A dash between words is left as said.
+    const t = setup();
+    t.socket.emit(voice("Two options - fast or cheap."));
+    expect(t.session.transcript()[0]!.text).toBe("Two options - fast or cheap.");
+    void t.session.close();
+  });
+
   test("words a bad line held up aren't split, and a pause that arrived all at once is still one", () => {
     const at = (delta: string, start_ms: number) => ({ ...voice(delta), start_ms, end_ms: start_ms + 200 });
     const t = setup();

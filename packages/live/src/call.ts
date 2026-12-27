@@ -8,58 +8,14 @@
  * interaction; otherwise a new session starts with the transcript so far), a voice picked mid-call takes over at once,
  * the caller can be put through to another of their bots, and what was said goes into the chat as notes afterwards.
  */
+import { IDLE_LIVE_CALL, type LiveCallState } from "./call-state";
 import { LIVE_GREETING, LIVE_RESUMED, LIVE_VOICE_CHANGED, liveHandoffGreeting } from "./config";
 import { LiveChatFeed, liveCallNotes, liveWorkTitle, type LiveChatMessage, type LiveTranscriptLine, postWhenIdle } from "./messages";
 import { LIVE_EVENT_CHANNELS, type LiveProvider, liveProtocol } from "./protocol";
 import { type LiveSearchHit, searchChat } from "./search";
 import { LiveSession, type LiveSocket } from "./session";
 
-export type LiveCallStatus = "idle" | "connecting" | "live" | "reconnecting" | "error";
-
-export type LiveCallState = {
-  status: LiveCallStatus;
-  botId: string | null;
-  botName: string | null;
-  startedAt: number | null;
-  muted: boolean;
-  /** The assistant is talking (the call bar's voice indicator). */
-  speaking: boolean;
-  /** The caller's mic picks up speech. */
-  listening: boolean;
-  /** What's been said so far, for the call's transcript. */
-  transcript: LiveTranscriptLine[];
-  /** What's happening when it isn't the usual ("Switching voice…", "Putting you through to Atlas…"). */
-  note: string | null;
-  provider: LiveProvider | null;
-  error: string | null;
-  /** What the call has handed to the agent so far, oldest first: a call UI shows it leaving and coming back. */
-  work: LiveCallWork[];
-};
-
-export type LiveCallWork = {
-  id: string;
-  /** The caller's ask, shortened to a name. */
-  title: string;
-  startedAt: number;
-  /** When its result landed in the chat (null while the agent has it), and the message it landed as. */
-  landedAt: number | null;
-  messageId: string | null;
-};
-
-export const IDLE_LIVE_CALL: LiveCallState = {
-  status: "idle",
-  botId: null,
-  botName: null,
-  startedAt: null,
-  muted: false,
-  speaking: false,
-  listening: false,
-  transcript: [],
-  note: null,
-  provider: null,
-  error: null,
-  work: [],
-};
+export { IDLE_LIVE_CALL, type LiveCallState, type LiveCallStatus, type LiveCallWork } from "./call-state";
 
 export type LiveCallLevels = { voice: number; mic: number };
 

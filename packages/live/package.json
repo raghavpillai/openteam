@@ -6,7 +6,11 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./call": "./src/call.ts"
+    "./call": "./src/call.ts",
+    "./call-state": "./src/call-state.ts",
+    "./config": "./src/config.ts",
+    "./messages": "./src/messages.ts",
+    "./protocol": "./src/protocol.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",

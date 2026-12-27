@@ -1,4 +1,4 @@
-import { isLiveNotes } from "@openteam/live";
+import { isLiveNotes } from "@openteam/live/messages";
 import { LiveCallBadge } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { isShortcut } from "../../hooks/use-shortcut-bindings";

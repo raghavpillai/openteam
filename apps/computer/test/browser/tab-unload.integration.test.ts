@@ -86,9 +86,15 @@ test.skipIf(!enabled)("an old background tab is unloaded under pressure and load
     expect(selected).toContain("had been unloaded to save memory and was loaded again");
     expect(text(await session.execute("browser_snapshot", {}))).toContain("Content /one");
     // A script that looks through the tabs finds them all loaded.
+    const beforeScript = Date.now();
     const script = text(await session.execute("browser_run_code", { code: "async (page) => Promise.all(page.context().pages().map(p => p.title()))" }));
     for (const path of ["/one", "/two", "/three"]) expect(script).toContain(`Page ${path}`);
     expect(unloadedTabIds().length).toBeLessThanOrEqual(1);
+    // Being shown to a script is not use. The tabs it loaded are as old as they were before, so
+    // they go again; the tab the agent went to itself is recent and stays.
+    expect(await unloadTabs([target], () => 0.8, beforeScript + 10 * 60_000 - 1_000)).toBeGreaterThanOrEqual(1);
+    const one = (await (await fetch(`${endpoint}/json/list`)).json() as Array<{ id: string; url: string }>).find((tab) => tab.url === url("/one"))!.id;
+    expect(unloadedTabIds()).not.toContain(one);
   } finally {
     await broker.detach("bot");
     session.retire();
@@ -97,6 +103,7 @@ test.skipIf(!enabled)("an old background tab is unloaded under pressure and load
 
 test.skipIf(!enabled)("tabs holding typed text, a live connection or a waiting form stay loaded until memory is critical", () => withBrowser(async ({ port, endpoint, root, url, hits, target }) => {
   const session = await BrowserUseSession.open(endpoint, root);
+  const sessions = [session];
   try {
     const id = async (path: string) => (await (await fetch(`${endpoint}/json/list`)).json() as Array<{ id: string; url: string }>).find((tab) => tab.url === url(path))!.id;
     // A page that has just loaded reads as live for two minutes. Forgetting its requests leaves
@@ -159,16 +166,32 @@ test.skipIf(!enabled)("tabs holding typed text, a live connection or a waiting f
     // The unloaded tabs are still the agent's tabs afterwards.
     expect(await titles(session)).toContain("Page /typed");
 
-    // A new connection for the agent itself does load them, and the record says so at once: none
-    // is treated as unloaded (or as crashed) when it no longer is.
+    // A new connection for the agent itself would load them all, at once. They are unloaded again
+    // straight away, and the agent is told when it goes back to one.
     const next = await session.reconnect(endpoint);
-    expect(unloadedTabIds()).toHaveLength(0);
+    sessions.push(next);
+    expect(unloadedTabIds().sort()).toEqual([...before].sort());
     await refreshUnloadedTabs([target.debugPort]);
-    expect(unloadedTabIds()).toHaveLength(0);
-    expect(await titles(next)).toContain("Page /typed");
-    next.retire();
+    expect(unloadedTabIds().sort()).toEqual([...before].sort());
+    const list = await titles(next);
+    expect(list).toContain("Page /typed");
+    const index = list.split("\n").find((line) => line.includes("/typed"))!.match(/- (\d+):/)![1]!;
+    expect(text(await next.execute("browser_tabs", { action: "select", index: Number(index) }))).toContain("had been unloaded to save memory and was loaded again");
+    expect(text(await next.execute("browser_snapshot", {}))).toContain("Content /typed");
+
+    // The tab the agent is on stays loaded through a new connection, and the agent is told it loaded again.
+    await fetch(`${endpoint}/json/activate/${plain}`);
+    await Bun.sleep(500);
+    await unloadTabs([target], () => 0.95, Date.now() + HOUR);
+    expect(unloadedTabIds()).toContain(await id("/typed"));
+    const last = await next.reconnect(endpoint);
+    sessions.push(last);
+    expect(unloadedTabIds()).not.toContain(await id("/typed"));
+    const snapshot = text(await last.execute("browser_snapshot", {}));
+    expect(snapshot).toContain("had been unloaded to save memory and was loaded again");
+    expect(snapshot).toContain("Content /typed");
   } finally {
-    session.retire();
+    for (const open of sessions) open.retire();
   }
 }), 180_000);
 

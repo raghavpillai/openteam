@@ -566,6 +566,8 @@ export class WakeWorker {
   /** Bots whose turn the computer just would not take, and when each is offered a turn again. */
   private readonly unsentHold = new Map<string, number>();
   private computerOutage: Promise<void> | null = null;
+  /** Cuts the outage watch's wait short, so shutdown does not sit out the rest of it. */
+  private endOutageWait: (() => void) | null = null;
 
   constructor() {
     const databaseUrl = process.env.DATABASE_URL ?? "";
@@ -699,6 +701,8 @@ export class WakeWorker {
     if (this.stalledWakeTimer) clearInterval(this.stalledWakeTimer);
     this.stalledWakeTimer = null;
     await this.boss.stop({ graceful: true });
+    this.endOutageWait?.();
+    await this.computerOutage?.catch(() => {});
     await Promise.allSettled([...this.concurrentAutomations]);
     await Promise.allSettled([...this.memoryReviews.values()]);
     await this.prisma.$disconnect();
@@ -1356,7 +1360,10 @@ export class WakeWorker {
     while (!this.stopping) {
       // A turn claimed while the computer is down can only fail, spending its retries on
       // the outage. Its wake stays pending instead, and runs once the computer answers.
-      if (!(await this.computerAnswers())) return this.waitForComputer();
+      if (!(await this.computerAnswers())) {
+        await this.flushWaitingDraftStatuses(botId).catch((error) => console.warn("Draft status during an outage failed", { botId, error: error instanceof Error ? error.message : String(error) }));
+        return this.waitForComputer();
+      }
       // A turn the computer just would not take is offered again by its own delayed wake,
       // not at once: its wake keeps its place in the queue, so nothing else is claimed either.
       if ((this.unsentHold.get(botId) ?? 0) > Date.now()) return;
@@ -1376,6 +1383,19 @@ export class WakeWorker {
         this.concurrentAutomations.add(task);
       } else await this.execute(claimed);
     }
+  }
+
+  /**
+   * A draft's status row needs no model, so it is posted even while its turn waits for the
+   * computer. The turn finds the row already there when it runs.
+   */
+  private async flushWaitingDraftStatuses(botId: string): Promise<void> {
+    const waiting = await this.prisma.inboxEvent.findMany({
+      where: { botId, type: "draft.response", status: "pending", availableAt: { lte: new Date() }, run: { status: "queued", channelId: { not: null } } },
+      select: { runId: true, run: { select: { channelId: true } } },
+      take: 20,
+    });
+    for (const { runId, run } of waiting) await this.messaging.flushDraftNotification({ botId, channelId: run.channelId!, runId });
   }
 
   /**
@@ -1407,10 +1427,16 @@ export class WakeWorker {
     console.warn("The computer is not responding; bot turns wait until it is back");
     this.computerOutage = (async () => {
       while (!this.stopping) {
-        await new Promise((resolve) => setTimeout(resolve, COMPUTER_RETRY_PROBE_MS));
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, COMPUTER_RETRY_PROBE_MS);
+          this.endOutageWait = () => { clearTimeout(timer); resolve(); };
+        });
         if (this.stopping) return;
         try {
-          if (!(await this.computerAnswers())) {
+          const answers = await this.computerAnswers();
+          // Shutdown closes the database next; nothing more is written from here.
+          if (this.stopping) return;
+          if (!answers) {
             if (Date.now() - since >= COMPUTER_OUTAGE_NOTICE_MS) await this.announceComputerOutage(since);
             continue;
           }
@@ -2334,6 +2360,9 @@ export class WakeWorker {
       taskContextRunId: context,
       interruptedRunId: claimed.runId,
       attachments: assetRefs(payload.attachments),
+      // The request below already names its files. Copying them again here would hold the
+      // failing turn's row locks for as long as the copy takes.
+      includeAttachmentPaths: false,
       content: `Your computer stopped responding during this user's request and cut off your previous turn. Continue from the current transcript and authoritative state. Check existing delegated tasks before launching work; do not duplicate sends, submissions or completed actions, and respect newer cancellations and scope. If the user already has the complete result, do not repeat it.${request ? `\n${ORIGINAL_REQUEST_MARK}${request}` : ""}`,
     });
     return true;

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CdpConnection } from "../browser/cdp-connection";
-import { forgetTab, knownTabIds, markTabLoaded, markTabUnloaded, markTabUsed, tabUsedAt, unloadedTab, unloadedTabIds } from "../browser/unloaded-tabs";
+import { forgetTab, knownTabIds, markTabLoaded, markTabReloaded, markTabUnloaded, markTabUsed, tabShownAt, tabUsedAt, unloadedTab, unloadedTabIds } from "../browser/unloaded-tabs";
 
 /** docker/browser-extensions/openteam-tabs; its manifest key fixes this ID. DevTools cannot unload a tab, extensions can. */
 const EXTENSION_PAGE = "chrome-extension://pfgmilabcchpgcnnlmbgolcjkgkmaldb/tabs.html";
@@ -157,7 +157,7 @@ export class TabUnloader {
     return rows.map(({ lastAccessed, ...tab }) => {
       if (!tab.discarded) markTabLoaded(tab.targetId);
       else if (!unloadedTab(tab.targetId)) markTabUnloaded(tab.targetId, tab.title);
-      return { ...tab, usedAt: Math.max(lastAccessed, tabUsedAt(tab.targetId)) };
+      return { ...tab, usedAt: Math.max(tabShownAt(tab.targetId, lastAccessed), tabUsedAt(tab.targetId)) };
     });
   }
 
@@ -297,6 +297,29 @@ export async function unloadTabs(targets: readonly UnloadTarget[], computerShare
     return unloaded;
   } finally {
     for (const { unloader } of opened) unloader.close();
+  }
+}
+
+/**
+ * A new connection for the agent loads every unloaded tab again, all at once. Unload them again
+ * before they take their memory back. One that stays loaded (`keep`, the tab in front, or one that
+ * would not unload) is recorded as loaded again, so the agent is told when it next goes to it.
+ */
+export async function unloadAgain(debugPort: number, targetIds: ReadonlySet<string>, keep?: string): Promise<void> {
+  let unloader: TabUnloader | undefined;
+  const left = new Set(targetIds);
+  try {
+    unloader = await TabUnloader.open(debugPort);
+    // tabs() takes each loaded tab off the record; unload() puts it back.
+    for (const tab of await unloader.tabs()) {
+      if (!left.delete(tab.targetId) || tab.discarded) continue;
+      if (tab.targetId === keep || tab.active || !(await unloader.unload(tab))) markTabReloaded(tab.targetId);
+    }
+  } catch (error) {
+    console.warn("could not unload tabs a new connection loaded", error instanceof Error ? error.message : String(error));
+    for (const targetId of left) markTabReloaded(targetId);
+  } finally {
+    unloader?.close();
   }
 }
 

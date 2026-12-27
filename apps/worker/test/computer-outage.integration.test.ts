@@ -44,6 +44,8 @@ test.skipIf(!databaseUrl)("an outage costs a worker one recovery, and work and m
     expect(await task()).toMatchObject({ recoveryAttempts: 1 });
     stack.computerDown = false;
     await stack.until(async () => (await task()).status === "completed", "the resumed task");
+    // The whole outage was one recovery, however long it lasted.
+    expect(await task()).toMatchObject({ recoveriesScheduled: 1 });
     await stack.until(async () => (await replies()).includes("FLIGHT_FOUND") && (await replies()).includes("Are you there"), "both answers");
     expect((await replies()).filter((text) => text === "Are you there")).toHaveLength(1);
     expect(workerTurns).toBe(2);
@@ -52,6 +54,41 @@ test.skipIf(!databaseUrl)("an outage costs a worker one recovery, and work and m
     await stack.close();
   }
 }, 120_000);
+
+test.skipIf(!databaseUrl)("a task that has used all its recoveries is handed to its parent, not recovered again", async () => {
+  let workerTurns = 0;
+  let started = false;
+  const stack = await startStack({
+    streaming: true,
+    async turn(input, call) {
+      if (input.runtimeProfile === "subagent") {
+        workerTurns++;
+        // Twelve recoveries in all, spread out so that no three ran in a row.
+        await stack.app.prisma.subagent.updateMany({ data: { recoveriesScheduled: 12, recoveryAttempts: 0 } });
+        return { complete: false };
+      }
+      if (input.content.includes("Find a flight") && !started) {
+        started = true;
+        return void (await call("Task", { description: "Flight search", subagent_type: "executor", prompt: "Search flights." }));
+      }
+      await call("SendToUser", { type: "text", content: input.content.includes("need a decision") ? "The search keeps being interrupted." : "Ready.", end_turn: true });
+    },
+  });
+  try {
+    const { db, bot, send, replies } = await setup(stack);
+    await send("Find a flight");
+    const task = () => db.subagent.findFirstOrThrow({ where: { parentBotId: bot.id } });
+    await stack.until(async () => ((await db.subagent.findFirst({ where: { parentBotId: bot.id } }))?.progress as { state?: string } | null)?.state === "blocked", "the blocked task");
+    expect(await task()).toMatchObject({ status: "waiting", nextCheckAt: null, recoveriesScheduled: 12, progress: { state: "blocked", blockSource: "runtime" } });
+    // Its parent hears of it and can tell the user.
+    await stack.until(async () => (await replies()).includes("The search keeps being interrupted."), "the parent's answer");
+    await Bun.sleep(3_000);
+    expect(workerTurns).toBe(1);
+    expect(await db.event.count({ where: { topic: "subagent.recovery_scheduled", entityId: (await task()).id } })).toBe(0);
+  } finally {
+    await stack.close();
+  }
+}, 60_000);
 
 test.skipIf(!databaseUrl)("a turn cut off after it already answered the user is continued, not dropped or repeated", async () => {
   let cut = false;

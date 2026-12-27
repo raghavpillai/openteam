@@ -124,8 +124,8 @@ export async function recoverTaskInterruption(
   if (await parentCancelled(tx, sub)) return true;
   const progress = taskProgress(sub.progress);
   if (!progress?.remaining.length) return false;
-  const recovered = await tx.event.count({ where: { topic: "subagent.recovery_scheduled", entityId: sub.id } });
-  const recoveryDelayMs = recovered >= TASK_RECOVERY_LIFETIME_LIMIT ? undefined
+  // Counted on the task itself: the event log is pruned, so a count taken from it would forget.
+  const recoveryDelayMs = sub.recoveriesScheduled >= TASK_RECOVERY_LIFETIME_LIMIT ? undefined
     : turnNeverRan ? 30_000 : TASK_RECOVERY_DELAYS_MS[sub.recoveryAttempts];
   if (recoveryDelayMs === undefined) {
     const blocked: TaskProgress = {
@@ -172,6 +172,7 @@ export async function recoverTaskInterruption(
     data: {
       status: "waiting",
       recoveryAttempts,
+      recoveriesScheduled: { increment: 1 },
       progress: json(pending),
       progressRevision: pending.revision,
       nextCheckAt: new Date(pending.checkAt!),

@@ -325,6 +325,8 @@ model Subagent {
   progressRevision Int            @default(0)
   scopeUpdates     Json           @default("[]")
   recoveryAttempts Int            @default(0)
+  /// Automatic recoveries this task has had in all. Unlike recoveryAttempts it is never reset.
+  recoveriesScheduled Int         @default(0)
   nextCheckAt      DateTime?
   deadlineAt       DateTime?
   result           String?

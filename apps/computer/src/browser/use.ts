@@ -19,7 +19,8 @@ import { CdpConnection } from "./cdp-connection";
 import { normalizeFormDomain, formFieldIsSecret, type UserForm, type UserFormField } from "@openteam/contracts";
 import type { FormPageBinding } from "../user-form-host";
 import type { SavedTabLease } from "../screen/restore-tabs";
-import { forgetTab, markTabLoaded, markTabUsed, unloadedTab, unloadedTabIds } from "./unloaded-tabs";
+import { forgetTab, markTabLoaded, markTabUsed, restoreTabUse, tabUsedAt, takeTabReloaded, unloadedTab, unloadedTabIds } from "./unloaded-tabs";
+import { unloadAgain } from "../screen/tab-unload";
 import { onSite, webHost, type BoxHelpPage } from "../box-help-page";
 import { redactSecrets } from "@openteam/shell-jobs";
 
@@ -290,19 +291,12 @@ export class BrowserUseSession {
       driver.playwright.chromium.connectOverCDP(endpoint, connectTimeoutMs ? { timeout: connectTimeoutMs } : undefined), endpoint);
     // `revived`: reconnect() has already reloaded crashed tabs.
     const crashReloads = new Map<string, number>();
+    const unloaded = new Set(unloadedTabIds());
     const { browser, notice } = revived ? { browser: await attach(), notice: null } : await firstAttach(attach, endpoint, crashReloads);
     const context = browser.contexts()[0];
     if (!context) throw new Error("Chromium did not provide a default browser context");
     const session = new BrowserUseSession(browser, context, artifactDirectory, downloadDirectory, adoptExisting);
     session.endpoint = endpoint;
-    // Setting a page up for this connection loaded every unloaded tab again, as showing it would.
-    if (unloadedTabIds().length) for (const page of context.pages()) {
-      const cdp = await context.newCDPSession(page).catch(() => null);
-      if (!cdp) continue;
-      try { markTabLoaded((await cdp.send("Target.getTargetInfo")).targetInfo.targetId); }
-      catch { /* the tab closed */ }
-      finally { await cdp.detach().catch(() => {}); }
-    }
     session.crashReloads = crashReloads;
     session.recoveryNotice = notice;
     session.downloads = await BrowserDownloads.create(browser, context, () => session.leasedPages(), downloadDirectory);
@@ -345,6 +339,12 @@ export class BrowserUseSession {
         if (latest) session.currentViewId = session.idFor(latest);
       }
     } else if (!lease) session.trackPage(await context.newPage());
+    // Setting a page up for this connection loaded every unloaded tab again, as showing it would.
+    // Last, since the set-up above attaches to each tab once more.
+    if (unloaded.size) {
+      const current = session.leasedPages().find(page => session.idFor(page) === session.currentViewId);
+      await unloadAgain(Number(new URL(endpoint).port), unloaded, current && await session.targetFor(current).catch(() => undefined));
+    }
     await session.ensurePage();
     return session;
   }
@@ -801,8 +801,15 @@ export class BrowserUseSession {
     const page = await this.ensurePage();
     const pages = this.leasedPages();
     // A script that lists the open tabs would wait forever on an unloaded one. They load side by side.
+    // Loading one shows it, which reads as use. Once the script is done each goes back to when
+    // it was last really used, so the ones the agent does not go on to use can be unloaded again.
+    const shown = new Map<string, number>();
     if (/\.pages\s*\(/.test(String(args.code))) {
       const unloaded = (await Promise.all(pages.map(async p => p !== page && await this.unloadedPage(p) ? p : null))).filter(p => p !== null);
+      for (const p of unloaded) {
+        const target = await this.targetFor(p).catch(() => undefined);
+        if (target) shown.set(target, tabUsedAt(target));
+      }
       await Promise.all(unloaded.map(p => this.loaded(p).catch(() => {})));
       if (unloaded.length) await page.bringToFront().catch(() => {});
     }
@@ -859,8 +866,14 @@ export class BrowserUseSession {
         progress: state => enqueue(() => synchronize(state)),
         request: request => enqueue(() => this.scriptRequest(request)),
       });
-    } finally { await updates; }
+    } finally {
+      await updates;
+      for (const [target, lastUsedAt] of shown) restoreTabUse(target, lastUsedAt);
+    }
     await synchronize(response);
+    // The tab the script left selected is in use.
+    const left = response.selected;
+    if (left && shown.has(left)) markTabUsed(left);
     // Keep logs and a structured error together so the agent can diagnose a
     // failed script without repeating side effects. Images follow the JSON.
     const result = textResult(JSON.stringify(response.payload), {...response.payload,
@@ -938,6 +951,16 @@ export class BrowserUseSession {
     const target = await this.targetFor(page).catch(() => undefined);
     if (!target) return page;
     markTabUsed(target);
+    const unloadNote = () => {
+      const note = `The tab ${redactSecrets(page.url(), [...this.privateValues])} had been unloaded to save memory and was loaded again from its address. Anything typed into it, or a page that came from submitting a form, may be gone. Element refs from before no longer work: take a new snapshot.`;
+      this.recoveryNotice = this.recoveryNotice ? `${this.recoveryNotice}\n${note}` : note;
+    };
+    // A new connection had already loaded it again.
+    if (takeTabReloaded(target)) {
+      this.refs.delete(this.idFor(page));
+      unloadNote();
+      return page;
+    }
     if (!unloadedTab(target)) return page;
     this.refs.delete(this.idFor(page));
     await page.bringToFront();
@@ -948,8 +971,7 @@ export class BrowserUseSession {
       ]);
       if (state === "interactive" || state === "complete") {
         markTabLoaded(target);
-        const note = `The tab ${redactSecrets(page.url(), [...this.privateValues])} had been unloaded to save memory and was loaded again from its address. Anything typed into it, or a page that came from submitting a form, may be gone. Element refs from before no longer work: take a new snapshot.`;
-        this.recoveryNotice = this.recoveryNotice ? `${this.recoveryNotice}\n${note}` : note;
+        unloadNote();
         return page;
       }
       await new Promise(resolve => setTimeout(resolve, 100));

@@ -179,7 +179,8 @@ export function liveWorkTitle(request: string, max = 44): string {
 
 /** A call's length as a call record shows it: "4:58", "1:02:07". */
 export function liveCallLength(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
+  // Whole seconds gone by, as the call's running clock shows them: the record reads what the caller last saw.
+  const s = Math.max(0, Math.floor(ms / 1000));
   const two = (n: number) => String(n).padStart(2, "0");
   return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
 }

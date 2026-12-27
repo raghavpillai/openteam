@@ -1185,6 +1185,35 @@ export class BrowserUseSession {
     }
   }
 
+  /**
+   * Hosts of embedded frames from another origin that lie wholly outside the visible area.
+   * Chromium paints these blank in a full-page capture (seen with a checkout's card frame
+   * below the fold), so the result says so instead of leaving the agent to judge a blank box.
+   */
+  private async framesOutsideView(page: Page): Promise<string[]> {
+    const origin = (url: string) => { try { return new URL(url).origin; } catch { return ""; } };
+    const main = page.mainFrame();
+    const frames = page.frames().filter(frame => frame.parentFrame() === main && !frame.isDetached() &&
+      /^https?:/.test(frame.url()) && origin(frame.url()) !== origin(main.url())).slice(0, 20);
+    if (!frames.length) return [];
+    const opened = this.context.newCDPSession(page);
+    const find = async () => {
+      const view = (await (await opened).send("Page.getLayoutMetrics")).cssVisualViewport;
+      const hosts = new Set<string>();
+      for (const frame of frames) {
+        const element = await frame.frameElement();
+        const box = await element.boundingBox().finally(() => element.dispose().catch(() => {}));
+        if (!box || box.width < 2 || box.height < 2) continue;
+        if (box.y >= view.clientHeight || box.y + box.height <= 0 || box.x >= view.clientWidth || box.x + box.width <= 0) hosts.add(new URL(frame.url()).host);
+      }
+      return [...hosts];
+    };
+    try {
+      return await Promise.race([find(), new Promise<string[]>(resolve => setTimeout(() => resolve([]), 1_500))]);
+    } catch { return []; }
+    finally { void opened.then(session => session.detach()).catch(() => {}); }
+  }
+
   private async pageState(
     page: Page,
     summary: string,
@@ -1217,6 +1246,10 @@ export class BrowserUseSession {
     await writeFile(path, image, { mode: 0o644 });
     const pageViewId = this.idFor(page);
     const title = await page.title().catch(() => "");
+    const blankFrames = fullPage && !screenshotTarget ? await this.framesOutsideView(page) : [];
+    const frameNote = blankFrames.length
+      ? [`Embedded content from ${blankFrames.join(", ")} lies outside the visible area, and a full-page capture leaves such frames blank. It is not missing: the snapshot lists what is in it, and a viewport screenshot after scrolling to it shows it.`]
+      : [];
     const downloads = await this.downloads?.forPage(page) ?? [];
     const downloadText = downloads.map(download => download.state === "completed"
       ? download.path ? `- Downloaded ${download.filename} to ${download.path}` : `- Download completed: ${download.filename}. Check ${download.directory} for the saved filename; the browser did not provide a verified file path.`
@@ -1225,7 +1258,7 @@ export class BrowserUseSession {
       content: [
         {
           type: "text",
-          text: await this.resultSections(page, [summary === "Took a screenshot" ? `Saved a screenshot to ${path}` : summary, `Capture area: ${screenshotTarget ? "element" : fullPage ? "full page" : "browser viewport"}`, ...(data ? [data] : [])], undefined, downloadText),
+          text: await this.resultSections(page, [summary === "Took a screenshot" ? `Saved a screenshot to ${path}` : summary, `Capture area: ${screenshotTarget ? "element" : fullPage ? "full page" : "browser viewport"}`, ...frameNote, ...(data ? [data] : [])], undefined, downloadText),
         },
         { type: "image", data: image.toString("base64"), mimeType: "image/png" },
       ],

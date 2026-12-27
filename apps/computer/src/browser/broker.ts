@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CdpConnection, type JsonObject } from "./cdp-connection";
+import { unloadedTab } from "./unloaded-tabs";
 import { asCookie, type BrowserCookie, cookieKey, cookieMap, cookieParameter } from "./cookies";
 import { browserJsonChunks, browserJsonExceeds } from "./json-chunks";
 import { readBrowserAuthority } from "./authority-reader";
@@ -296,6 +297,9 @@ export class BrowserBroker {
             if (target.origin !== origin) continue;
             const group = storageGroup(target);
             if (applied.has(group)) continue;
+            // An unloaded tab takes the change once it loads: without a baseline, the next
+            // target refresh writes the shared state first.
+            if (unloadedTab(target.targetId)) { peer.originBaselines.delete(origin); continue; }
             // The originating browser already has this state. Reimporting it
             // clears/rebuilds its IndexedDB and cache data unnecessarily.
             if (observedStates.get(peer)?.get(group) === changedDigests.get(origin)) {
@@ -482,9 +486,9 @@ export class BrowserBroker {
     }
   }
 
-  /** Runs a script in a tab; null if the tab has crashed or crashes before answering. */
+  /** Runs a script in a tab; null if the tab is unloaded, or has crashed or crashes before answering. */
   private evaluate<T>(peer: Peer, target: BrowserTarget, params: JsonObject): Promise<T | null> {
-    if (target.crashed) return Promise.resolve(null);
+    if (target.crashed || unloadedTab(target.targetId)) return Promise.resolve(null);
     return new Promise<T | null>((resolve, reject) => {
       const off = peer.cdp.on("Inspector.targetCrashed", (_params, sessionId) => {
         if (sessionId !== target.sessionId) return;

@@ -234,6 +234,18 @@ export class MachineService {
     this.relay.disconnect(machineId);
     return { removed: true };
   }
+  /** How long an unused bot browser stays open, in minutes. 0, the default, never closes it. */
+  async browser() {
+    const saved = await this.db.computerBrowserSettings.findUnique({ where: { id: "global" } });
+    return { idleCloseMinutes: saved?.idleCloseMinutes ?? 0 };
+  }
+  async saveBrowser(raw: unknown) {
+    const idleCloseMinutes = (raw as { idleCloseMinutes?: unknown } | null)?.idleCloseMinutes;
+    if (typeof idleCloseMinutes !== "number" || !Number.isInteger(idleCloseMinutes) || idleCloseMinutes < 0 || idleCloseMinutes > 10_080)
+      throw new ApiError(400, "invalid_browser_settings", "Choose a whole number of minutes up to one week, or 0 to keep browsers open");
+    await this.db.computerBrowserSettings.upsert({ where: { id: "global" }, create: { id: "global", idleCloseMinutes }, update: { idleCloseMinutes } });
+    return { idleCloseMinutes };
+  }
   async display() { return await this.db.computerDisplaySettings.findUnique({ where: { id: "global" } }) ?? { width: 1280, height: 800 }; }
   async saveDisplay(raw: unknown) {
     const value = raw as { width: number; height: number };

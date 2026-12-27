@@ -1,6 +1,7 @@
 import { FormPreparationError } from "./user-form-host";
 import { startBrowserNetwork } from "./browser-network";
 import { ComputerDisplaySettings } from "./display-settings";
+import { desktopIdleCloseMs } from "./screen/idle";
 import { FORM_PREPARATION_FAILURE_MESSAGES } from "@openteam/contracts";
 import { timingSafeEqual } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
@@ -68,8 +69,21 @@ const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId 
     ...(profile ? { chromeProfiles: [profile] } : {}),
   });
 });
-// Close browsers and desktops nobody has used for a while (OPENTEAM_DESKTOP_IDLE_MINUTES).
-screens.startIdleClose((botId) => runtime.screenBusy(botId));
+screens.startTabUnload((botId) => runtime.screenBusy(botId), (botId) => runtime.formTabs(botId));
+// Settings > Computers can ask for browsers and desktops nobody has used for a while to be closed.
+// It is off unless set there, and a server that cannot be asked changes nothing.
+let idleCloseMs = 0;
+screens.startIdleClose((botId) => runtime.screenBusy(botId), async () => {
+  try {
+    const response = await fetch(
+      `${process.env.OPENTEAM_SERVER_URL ?? "http://127.0.0.1:8787"}/api/v0/internal/computer-browser`,
+      { headers: { authorization: `Bearer ${controlToken}` }, signal: AbortSignal.timeout(5_000) }
+    );
+    if (response.ok) idleCloseMs = desktopIdleCloseMs(((await response.json()) as { idleCloseMinutes?: unknown }).idleCloseMinutes);
+    else await response.body?.cancel();
+  } catch { /* keep the last answer */ }
+  return idleCloseMs;
+});
 const stdioMcp = new McpRuntimeRouter(new StdioMcpManager());
 
 const json = (value: unknown, status = 200, headers: Record<string, string> = {}) =>

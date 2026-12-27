@@ -394,7 +394,7 @@ dbIt("a continuation that names an older request is told which request it belong
   await h.db.subagent.create({ data: {
     parentBotId: bot.id, childBotId: worker.id, parentRunId: older.id, requestRunId: older.id,
     parentChannelId: bot.channelId!, launchCallId: crypto.randomUUID(), description: "Older check",
-    prompt: "Read the older case.", subagentType: "executor", status: "waiting", outputPath: h.dir,
+    prompt: "Read the older case.", subagentType: "executor", status: "waiting", nextCheckAt: new Date(Date.now() + 3600_000), outputPath: h.dir,
   } });
   const { root, run } = await runningCompletion(h, bot);
   const context = h.context(bot, { runId: run.id, origin: "background_revival" });
@@ -506,4 +506,73 @@ dbIt("a restart posts one chat notice per cut-off user turn and wakes no bot", a
   expect(jobs.filter(job => job[0] === "bot-wake")).toHaveLength(0);
   const statuses = await h.db.run.findMany({ where: { botId: bot.id }, select: { id: true, status: true } });
   expect(Object.fromEntries(statuses.map(row => [row.id, row.status]))).toEqual({ [cutOff.id]: "interrupted", [routine.id]: "interrupted", [finished.id]: "completed" });
+});
+
+// ---- Blocked workers ----
+
+const blockChild = async (h: Harness, id: string, context: ToolContext) => {
+  await reportTaskProgress(h.db, h.messaging, context, {
+    key: `blocked:${context.runId}`, state: "blocked", summary: "The site wants a login.", evidence: ["page:login"],
+    remaining: ["Read the case"], nextAction: "Ask for a login.", blockSource: "capability",
+  } as never);
+  await h.db.run.update({ where: { id: context.runId }, data: { status: "completed" } });
+  const attempt = await h.db.subagentAttempt.findUniqueOrThrow({ where: { childRunId: context.runId } });
+  await settleTask(h, id, attempt.id, context.runId);
+};
+const blocked = async (h: Harness) => {
+  const bot = await owner(h);
+  const service = subagents(h);
+  const parent = await h.turn(bot, "Inspect the case.");
+  const child = await launch(h, service, parent);
+  await blockChild(h, child.id, await activate(h, child.id));
+  const read = () => h.db.subagent.findUniqueOrThrow({ where: { id: child.id } });
+  expect(await read()).toMatchObject({ status: "waiting", nextCheckAt: null });
+  const checks = () => h.db.inboxEvent.findMany({ where: { botId: bot.id, type: "request.check" } });
+  const deliverPending = () => h.db.inboxEvent.updateMany({ where: { botId: bot.id, status: "pending" }, data: { status: "completed" } });
+  return { bot, service, parent, child, read, checks, deliverPending };
+};
+
+dbIt("MessageSubagent resumes a blocked worker, once per call", async h => {
+  const f = await blocked(h);
+  const message = { subagent_id: `sand-subagent-${f.child.id}`, message: "Use the guest page instead." };
+  const context = { ...f.parent, callId: crypto.randomUUID() };
+  expect(await f.service.message(context, message)).toContain("running in the background");
+  const resumed = await f.read();
+  expect(resumed).toMatchObject({ status: "queued", recoveryAttempts: 0, requestRunId: f.parent.runId });
+  await f.service.message(context, message);
+  expect((await f.read()).currentRunId).toBe(resumed.currentRunId);
+  expect(await h.db.inboxEvent.count({ where: { botId: f.child.childBotId } })).toBe(2);
+});
+
+dbIt("the not-running answer keeps waiting workers apart from running ones", async h => {
+  const f = await blocked(h);
+  const answer = await f.service.message(f.parent, { subagent_id: crypto.randomUUID(), message: "Hello" });
+  expect(answer).toContain("No subagents are running right now. Waiting, not running: sand-subagent-" + f.child.id);
+});
+
+dbIt("a request can finish with a blocked worker, which stops with it", async h => {
+  const f = await blocked(h);
+  const tools = new InternalToolService(h.db, h.messaging, {} as never, async () => {}, {} as never, f.service, {} as never, {} as never);
+  await Effect.runPromise(tools.execute({ ...f.parent, tool: "ReportRequestProgress", callId: crypto.randomUUID(),
+    arguments: { key: "done", state: "complete", summary: "Found it another way.", evidence: ["message:sent"], remaining: [] } } as never));
+  expect((await f.read()).status).toBe("stopped");
+  expect((await h.db.run.findUniqueOrThrow({ where: { id: f.parent.runId } })).requestProgress).toMatchObject({ state: "complete" });
+});
+
+dbIt("a blocked worker's request is raised with the parent after its own report, unless it is old", async h => {
+  const f = await blocked(h);
+  const settle = () => h.db.$transaction(tx => settleRequestProgress(tx, h.messaging, f.bot.id, f.parent.runId));
+  await h.db.run.update({ where: { id: f.parent.runId }, data: { status: "completed" } });
+  // The worker's own blocker report is still on its way.
+  await settle();
+  expect(await f.checks()).toHaveLength(0);
+  await f.deliverPending();
+  await h.db.$executeRaw`UPDATE "Subagent" SET "updatedAt" = now() - interval '2 days' WHERE id = ${f.child.id}::uuid`;
+  await settle();
+  expect(await f.checks()).toHaveLength(0);
+  await h.db.$executeRaw`UPDATE "Subagent" SET "updatedAt" = now() WHERE id = ${f.child.id}::uuid`;
+  await settle();
+  const checks = await f.checks();
+  expect(checks).toHaveLength(1);
+  expect((checks[0]!.payload as { content: string }).content).toContain(`sand-subagent-${f.child.id}`);
 });

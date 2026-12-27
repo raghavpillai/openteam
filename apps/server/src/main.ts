@@ -198,6 +198,10 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         if(!authorizedInternal(request))return json({error:"Unauthorized"},401);
         return json(await app.machines.display());
       }
+      if (request.method === "GET" && path === "/api/internal/computer-browser") {
+        if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
+        return json(await app.machines.browser());
+      }
       if (request.method === "POST" && path === "/api/internal/tools/call") {
         if (!authorizedInternal(request)) {
           return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);

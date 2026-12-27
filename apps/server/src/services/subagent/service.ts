@@ -1,4 +1,4 @@
-import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle } from "@openteam/messaging";
+import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle, parkedWorkers } from "@openteam/messaging";
 import {
   ApiError,
   formatPiModelRef,
@@ -218,10 +218,20 @@ export class SubagentService {
    * then runs a new turn with the message. A message that arrives while that turn is still
    * waiting replaces it, as the reference keeps only the latest pending one. Input the cut-off
    * turn never delivered to the model (the task itself, early on) goes ahead of the message.
+   * A waiting worker (blocked, or parked until its next check) has no turn to interrupt, so
+   * the message resumes it, as Task with `resume` does.
    */
-  async message(parentBotId: string, callId: string, input: MessageSubagentInput) {
+  async message(context: Pick<ToolContext, "botId" | "callId"> & Partial<ToolContext>, input: MessageSubagentInput) {
+    const { botId: parentBotId, callId } = context;
+    // A retried call may find the worker it already resumed running, or finished: its receipt says so.
+    if (await this.prisma.idempotencyRecord.findUnique({ where: { scope_key: { scope: `subagent-task:${parentBotId}`, key: callId } } })) {
+      const resumed = await this.prisma.subagent.findFirst({ where: { id: openteamSubagentId(input.subagent_id), parentBotId } });
+      if (resumed) return this.task(context as ToolContext, { resume: resumed.id, description: resumed.description, prompt: input.message });
+    }
     const subagent = await this.runningOwned(parentBotId, input.subagent_id);
     if (typeof subagent === "string") return subagent;
+    if (subagent.status === "waiting")
+      return this.task(context as ToolContext, { resume: subagent.id, description: subagent.description, prompt: input.message });
     const currentRunId = subagent.currentRunId;
     if (subagent.status !== "running" || !currentRunId) return this.noRunningSubagentMessage(parentBotId, input.subagent_id);
     const steer = subagentSteerPrompt(input.message);
@@ -447,6 +457,13 @@ export class SubagentService {
     const [outcomes, delegated] = await Promise.all([this.stopRunningSubagents(parentBotId, callId), this.stopDelegatedWork(parentBotId, callId)]);
     const of = (outcome: string) => outcomes.filter((entry) => entry.outcome === outcome).map(({ outcome: _, ...entry }) => entry);
     return { stopped_all: true, stopped: of("stopped"), already_finished: of("finished"), failed: of("failed"), delegated };
+  }
+
+  /** A finished request leaves no blocked workers behind for the parent to be asked about again. */
+  async stopParked(parentBotId: string, callId: string, requestRunId: string): Promise<void> {
+    const parked = await this.prisma.subagent.findMany({ where: { parentBotId, requestRunId, ...parkedWorkers } });
+    await Promise.all(parked.map((subagent) => this.stopOne(parentBotId, callId, subagent).catch((error) =>
+      console.warn(`could not stop blocked subagent ${subagent.id}: ${String(error)}`))));
   }
 
   private async stopRunningSubagents(parentBotId: string, callId: string, scope: Prisma.SubagentWhereInput = {}) {
@@ -858,14 +875,16 @@ export class SubagentService {
   }
 
   private async noRunningSubagentMessage(parentBotId: string, id: string): Promise<string> {
-    const running = await this.prisma.subagent.findMany({
+    const open = await this.prisma.subagent.findMany({
       where: { parentBotId, status: { in: [...OPEN_STATUSES] } },
-      select: { id: true },
+      select: { id: true, status: true },
       orderBy: { createdAt: "asc" },
     });
-    const suffix = running.length
-      ? ` Currently running: ${running.map(({ id: candidate }) => botSubagentId(candidate)).join(", ")}.`
-      : " No subagents are running right now.";
+    const ids = (rows: typeof open) => rows.map(({ id: candidate }) => botSubagentId(candidate)).join(", ");
+    const running = open.filter(({ status }) => status !== "waiting");
+    const waiting = open.filter(({ status }) => status === "waiting");
+    const suffix = (running.length ? ` Currently running: ${ids(running)}.` : " No subagents are running right now.") +
+      (waiting.length ? ` Waiting, not running: ${ids(waiting)}. MessageSubagent resumes one with your instruction.` : "");
     return `No subagent "${botSubagentId(openteamSubagentId(id))}" is currently running. It may have already finished (you're revived automatically with a finished subagent's result), or the id is wrong.${suffix}`;
   }
 

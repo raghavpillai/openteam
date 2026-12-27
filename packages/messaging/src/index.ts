@@ -3,7 +3,7 @@ import { lockQuestions, dismissQuestions, questionScopeForReply } from "./questi
 export { lockAgentLifecycle } from "./agent-lifecycle";
 import { canonicalAgentId, lockAgentLifecycle } from "./agent-lifecycle";
 export { cleanupRetiredAgent, RETIRED_AGENT_CLEANUP_RETRY_MS } from "./retired-agent-cleanup";
-export { ensureRequestForTask, reportRequestProgress, settleRequestProgress, recoverRequestProgress, dispatchRequestChecks, stopRequestProgress, requestProgressSnapshot, requestWakeAllowed, requestIsStopped } from "./request-progress";
+export { parkedWorkers, ensureRequestForTask, reportRequestProgress, settleRequestProgress, recoverRequestProgress, dispatchRequestChecks, stopRequestProgress, requestProgressSnapshot, requestWakeAllowed, requestIsStopped } from "./request-progress";
 import { requestProgressSnapshot } from "./request-progress";
 import { assertBackgroundRequestDeliveryAllowed } from "./background-request-delivery";
 import { DRAFT_NOTIFICATION_COLLECTION_MS, publishDraftNotification, lockDraftNotifications, isExactDraftNotificationEcho, draftReplySnapshot, guardDraftReply } from "./draft-notifications";

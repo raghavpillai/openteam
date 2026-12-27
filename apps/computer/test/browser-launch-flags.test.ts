@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { BROWSER_DISABLED_FEATURES } from "../src/screen-broker";
 import { RESTORE_TABS_MARKER } from "../src/browser/profile-authority";
 import { managedBrowserNetworkArguments } from "../src/browser-network";
+import { TAB_UNLOAD_FEATURE } from "../src/screen/tab-unload";
 
 const launcher = readFileSync(join(import.meta.dir, "../../../docker/openteam-screen-launch"), "utf8");
 
@@ -14,6 +15,8 @@ test("the desktop's browser launcher turns off the same Chromium features as bot
   const features = launcher.match(/--disable-features=([\w,]+)/)?.[1]?.split(",");
   expect(features).toEqual(BROWSER_DISABLED_FEATURES);
   expect(BROWSER_DISABLED_FEATURES).toContain("BackForwardCache");
+  // A tab unloaded for memory keeps its identity only with this on, however the browser was opened.
+  expect(launcher.match(/--enable-features=([\w,]+)/)?.[1]).toBe(TAB_UNLOAD_FEATURE);
 });
 
 test("the desktop's browser launcher loads the same extensions and reopens tabs after an idle close", () => {

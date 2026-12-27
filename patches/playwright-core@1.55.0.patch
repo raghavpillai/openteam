@@ -1,3 +1,20 @@
+diff --git a/lib/server/chromium/crBrowser.js b/lib/server/chromium/crBrowser.js
+--- a/lib/server/chromium/crBrowser.js
++++ b/lib/server/chromium/crBrowser.js
+@@ -152,6 +152,13 @@ class CRBrowser extends import_browser.Browser {
+       });
+       return;
+     }
++    // OpenTeam: a tab unloaded to save memory has no page process, and setting
++    // one up here would load it again. The connection leaves those tabs alone.
++    if (targetInfo.type === "page" && (process.env.OPENTEAM_UNLOADED_TABS || "").split(",").includes(targetInfo.targetId)) {
++      session.detach().catch(() => {
++      });
++      return;
++    }
+     (0, import_assert.assert)(!this._crPages.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
+     (0, import_assert.assert)(!this._backgroundPages.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
+     (0, import_assert.assert)(!this._serviceWorkers.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
 diff --git a/lib/server/chromium/crPage.js b/lib/server/chromium/crPage.js
 --- a/lib/server/chromium/crPage.js
 +++ b/lib/server/chromium/crPage.js

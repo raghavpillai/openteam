@@ -228,6 +228,8 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     retryBrowserNetwork: () => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network/retry", {method: "POST", body: "{}"}),
     computerDisplay: () => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display"),
     saveComputerDisplay: (value:{width:number;height:number}) => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display",{method:"PATCH",body:JSON.stringify(value)}),
+    computerBrowser: () => transport.request<{ idleCloseMinutes: number }>("/api/v0/server-settings/computer-browser"),
+    saveComputerBrowser: (value: { idleCloseMinutes: number }) => transport.request<{ idleCloseMinutes: number }>("/api/v0/server-settings/computer-browser", { method: "PATCH", body: JSON.stringify(value) }),
     registerMachine: (bridgeUrl:string) => transport.request("/api/v0/server-settings/machines",{method:"POST",body:JSON.stringify({bridgeUrl})}),
     setMachineEnabled: (machineId:string, enabled:boolean) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({enabled})}),
     removeMachine: (machineId:string) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"DELETE"}),

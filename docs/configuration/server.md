@@ -66,12 +66,16 @@ To change the limits, set these in the install directory's `.env`:
 
 Sizes use binary units: `10g` is 10 × 1024³ bytes. Apply a change with `openteam stop` and then `openteam start`; this recreates the computer and interrupts running work.
 
-### Idle desktops
+### Old browser tabs
 
-A bot's browser closes after **30 minutes** without use, which frees most of its memory. The bot's next browser or computer action opens it again with the same profile (sign-ins, cookies, history and saved passwords) and the tabs it had open. The tabs reload with their recent history and any text typed into forms. If nothing else is running on that desktop (no app or command a bot or you started), the desktop stops too and starts again on next use.
+Bots' browsers stay open. When the computer or a desktop passes about **75%** of its memory limit, OpenTeam unloads the background tabs that have gone unused longest, until memory is back under about 65%. An unloaded tab stays in its window with its title and address, and its page loads again when the bot or you open it.
 
-Nothing closes while the bot or one of its helpers is working, a page is still receiving data (a support chat, a call or a playing video, for example), a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
+A tab is kept loaded while it is in front, playing sound, was used in the last 10 minutes, has text typed into it, or is still exchanging data with its site (a support chat, for example). Close to the limit, tabs unused for 2 minutes can also be unloaded, and after 30 minutes unused so can tabs with typed text or a live connection. Text typed into such a tab may be lost.
 
-To change the time, set `OPENTEAM_DESKTOP_IDLE_MINUTES` in `.env` (for example `60`), or `0` to keep browsers and desktops open. Apply it with `openteam stop` and then `openteam start`.
+### Closing unused browsers
+
+Bots' browsers and desktops stay open by default. To close ones left unused, open **Settings → Computers → Advanced** in the desktop app and choose a time under **Close unused browsers**. The change applies within a minute, without a restart. The bot's next browser or computer action opens the browser again with the same profile and tabs.
+
+Nothing closes while the bot or one of its helpers is working, a page is still receiving data, a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
 
 The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.

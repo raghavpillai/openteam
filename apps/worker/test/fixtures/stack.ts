@@ -56,6 +56,10 @@ export async function startStack(options: {
   const errors: unknown[] = [];
   const stack = {
     root, turns, contextReads, errors,
+    /** A frozen computer: it accepts connections and never answers. */
+    computerDown: false,
+    /** A computer too slow to take a turn that still answers its checks. */
+    computerFrozen: false,
     app: undefined as unknown as AppService,
     worker: undefined as WakeWorker | undefined,
     call: (input: Turn, tool: string, args: unknown, callId: string = crypto.randomUUID()) =>
@@ -134,8 +138,10 @@ export async function startStack(options: {
     idleTimeout: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
+      if (stack.computerDown) return new Promise<Response>(() => {});
       if (path === "/health") return Response.json({ status: "ready", inference: { ready: true, authenticated: true } });
       if (path === "/v1/task-capabilities") return Response.json({ desktopAvailable: true, boxAvailable: true });
+      if (stack.computerFrozen) return new Promise<Response>(() => {});
       if (path === "/v1/agent-stores" && request.method === "GET") return Response.json({ agents: [] });
       if (path === "/v1/infer") return Response.json({ text: options.infer?.(await request.json() as never) ?? "NONE" });
       if (path === "/v1/directories") {

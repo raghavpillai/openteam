@@ -49,6 +49,9 @@ function configure(group: string, bytes: number): string {
   return group;
 }
 
+/** A desktop's memory group, or null when per-desktop groups are off. */
+export const desktopMemoryGroup = (botId: string): string | null => desktopMemoryEnabled() ? desktopGroup(botId) : null;
+
 /** Every process in a desktop's memory group, or null when per-desktop groups are off. */
 export function desktopProcessIds(botId: string): number[] | null {
   if (!desktopMemoryEnabled()) return null;

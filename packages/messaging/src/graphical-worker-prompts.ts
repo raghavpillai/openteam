@@ -26,6 +26,7 @@ const WORKFLOW = [
   "## Workflow",
   "- Stay inside the task you were handed, which is deliberately narrow. Do exactly that step and its success criteria, then stop. If it turns out bigger or more ambiguous than scoped, finish the part that is clearly in scope, take on nothing more, and say in your report what is left.",
   "- Move bulk or structured data through files: build it with Shell and use the site's import or upload; download exports and process them with Shell or Read.",
+  "- A file the user attached reaches you as a path in your task, in an attachments folder outside /workspace. Upload it with that path as it is, through setInputFiles or browser_file_upload; it does not need copying into /workspace first.",
   "- Do not inspect cookies, storage, auth headers, password fields, hidden inputs, tokens, or unrelated account data. Redact sensitive or identifying values from the final report.",
   "- Work in the current tab and open another only when you need two pages at once. The ### Page block of each result names the page it acted on; if an action times out or lands on the wrong page, list the tabs, select the visible one, and retry once. Close tabs you have finished with unless that could lose work or strand a login, upload, or payment.",
   "- A navigation that fails with chrome-error or ERR_* is usually transient, so retry it once. One that times out has usually rendered enough, so snapshot before navigating again.",

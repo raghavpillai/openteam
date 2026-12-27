@@ -74,7 +74,7 @@ import { parseHostAwaitShellRequest, type ShellAwaitResponse } from "@openteam/c
 import { mkdir, writeFile, realpath } from "node:fs/promises";
 import { join, basename, resolve, dirname, sep } from "node:path";
 import { Type } from "typebox";
-import { BROWSER_USE_TOOLS, BrowserUseSession } from "../browser/use";
+import { BROWSER_CONNECT_UNANSWERED, BROWSER_USE_TOOLS, BrowserUseSession } from "../browser/use";
 import {
   discoverDynamicTools,
   DynamicLookupMiss,
@@ -88,7 +88,7 @@ import { assertGraphicalShellBoundary } from "../graphical-shell-policy";
 import {
   NativeToolExecutor,
 } from "../native-tool-executor";
-import type { ScreenBroker } from "../screen-broker";
+import { BROWSER_ENDPOINT_UNANSWERED, type ScreenBroker } from "../screen-broker";
 import { dynamicCatalog } from "./dynamic-catalog";
 import { PRELOADED_TOOL_NAMES } from "./prompt-context";
 import { firstPartyNamespaceDescription, taskToolContract } from "@openteam/contracts/tool-contracts";
@@ -100,6 +100,7 @@ import { serverSearchConfiguration, serverFetchConfiguration } from "../search-s
 import { UserFormHost, type FormBrowser, type FormPageBinding } from "../user-form-host";
 import { boxHelpPage } from "../box-help-page";
 import type { ActiveTurn, RuntimeDynamicTool } from "./types";
+import { uploadedAttachmentRoots } from "./attachments";
 import { renderShellAwaitResult } from "@openteam/shell-jobs";
 
 const GRAPHICAL_WORKER_SHELL_DESCRIPTION = [
@@ -117,6 +118,10 @@ const TOOL_CALL_TIMEOUT_MS = 840_000;
 const BROWSER_CALL_TIMEOUT_MS = 180_000;
 const BROWSER_CALL_STALLED =
   "The browser did not answer within 3 minutes, so this call was stopped. It may or may not have taken effect. The next browser call reconnects; take a new snapshot before acting, because earlier element refs no longer work.";
+/** A browser that cannot start must not be restarted in a loop. Per desktop. */
+const BROWSER_RESTART_EVERY_MS = 5 * 60_000;
+const BROWSER_RESTARTED =
+  "The browser had stopped answering, so it was restarted and its tabs were reopened. Every page loaded again from its address, so anything typed into a page and not yet submitted is gone. Element refs from before no longer work: take a new snapshot.";
 /** Tools that wait on the user or a whole subagent run rather than on a service. */
 const USER_PACED_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "Task",
@@ -521,6 +526,11 @@ export class RuntimeTools {
   /** When each session last served a browser call; the latest one reconnects after an idle close. */
   private readonly browserSessionUsedAt = new WeakMap<BrowserUseSession, number>();
   private readonly browserConnects = new Map<string, Promise<BrowserUseSession>>();
+  /** Desktops whose last browser call stalled or could not attach, with none answered since. */
+  private readonly browserUnanswered = new Set<string>();
+  private readonly browserRestartedAt = new Map<string, number>();
+  /** Desktops whose browser was restarted and whose agent has not been told yet. */
+  private readonly browserRestartsUntold = new Set<string>();
 
   customTools(active: ActiveTurn) {
     this.prewarmBrowser(active);
@@ -994,44 +1004,93 @@ export class RuntimeTools {
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     try {
       return await this.screens.withAgentBrowserInput(active.screenBotId, active.cwd, async controlSignal => {
-        const stalled = new AbortController();
-        const combined = AbortSignal.any([signal, controlSignal, stalled.signal].filter((part): part is AbortSignal => part !== undefined));
-        let session: BrowserUseSession | undefined;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const call = (async () => {
-          combined.throwIfAborted();
-          const browser = session = await this.browserSession(active);
-          combined.throwIfAborted();
-          this.browserUseSessions.set(active.botId, browser);
-          this.browserSessionScreens.set(active.botId, active.screenBotId);
-          browser.configureUploads(this.workspaceRoot, [this.agentDir]);
-          browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
-          const result = await browser.execute(toolName, args, combined);
-          // Some browser commands cannot cancel midway. Drain them before granting human input,
-          // and report the interruption even if the underlying command completed successfully.
-          combined.throwIfAborted();
-          active.lastGraphicalSurface = "browser";
-          return result;
-        })();
-        // Every browser command has its own, much shorter limit. One that is still
-        // pending here will not return, and it holds this desktop's input queue and
-        // the worker's turn until it does. Stop waiting, and give up on its connection:
-        // the session runs one command at a time, so the next would wait behind it.
-        const stall = new Promise<never>((_, reject) => {
-          timer = setTimeout(() => {
-            const error = new Error(BROWSER_CALL_STALLED);
-            session?.retire();
-            stalled.abort(error);
-            reject(error);
-          }, this.browserCallTimeoutMs);
-        });
-        try { return await Promise.race([call, stall]); }
-        finally { clearTimeout(timer); }
+        // Whether the failed call had reached the page: one that had is never run again.
+        let reached = false;
+        const attempt = async () => {
+          const stalled = new AbortController();
+          const combined = AbortSignal.any([signal, controlSignal, stalled.signal].filter((part): part is AbortSignal => part !== undefined));
+          let session: BrowserUseSession | undefined;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const call = (async () => {
+            combined.throwIfAborted();
+            const browser = session = await this.browserSession(active);
+            combined.throwIfAborted();
+            this.browserUseSessions.set(active.botId, browser);
+            this.browserSessionScreens.set(active.botId, active.screenBotId);
+            if (this.browserRestartsUntold.delete(active.screenBotId)) browser.replaceRecoveryNotice(BROWSER_RESTARTED);
+            // A worker uploads the files its parent was sent: the task prompt carries their paths.
+            browser.configureUploads(this.workspaceRoot, [this.agentDir], uploadedAttachmentRoots(active.attachmentOwnerBotId ?? active.botId));
+            browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
+            reached = true;
+            const result = await browser.execute(toolName, args, combined);
+            // Some browser commands cannot cancel midway. Drain them before granting human input,
+            // and report the interruption even if the underlying command completed successfully.
+            combined.throwIfAborted();
+            active.lastGraphicalSurface = "browser";
+            return result;
+          })();
+          // Every browser command has its own, much shorter limit. One that is still
+          // pending here will not return, and it holds this desktop's input queue and
+          // the worker's turn until it does. Stop waiting, and give up on its connection:
+          // the session runs one command at a time, so the next would wait behind it.
+          const stall = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const error = new Error(BROWSER_CALL_STALLED);
+              session?.retire();
+              stalled.abort(error);
+              reject(error);
+            }, this.browserCallTimeoutMs);
+          });
+          try {
+            const result = await Promise.race([call, stall]);
+            this.browserUnanswered.delete(active.screenBotId);
+            return result;
+          }
+          finally { clearTimeout(timer); }
+        };
+        try { return await attempt(); }
+        catch (error) {
+          if (signal?.aborted || controlSignal?.aborted) throw error;
+          const recovery = await this.recoverUnansweringBrowser(active.screenBotId, error, reached);
+          if (recovery === "retry") return attempt();
+          throw recovery ?? error;
+        }
       });
     } catch (error) {
       active.lastGraphicalSurface = undefined;
       throw error;
     }
+  }
+
+  /**
+   * Gets a bot out of a browser that no longer answers, without the user: stops it, so the next
+   * connection starts it again with its tabs. Only on the signs of a browser that is not merely
+   * slow: its DevTools port went unanswered, or two calls in a row stalled or could not attach
+   * (one may be a stuck page or a busy moment, which a reconnect gets past). Returns "retry" when
+   * the failed call never reached the page, an error to report in its place, or nothing when
+   * this is not that.
+   */
+  private async recoverUnansweringBrowser(screenBotId: string, error: unknown, reached: boolean): Promise<"retry" | Error | undefined> {
+    const message = error instanceof Error ? error.message : String(error);
+    const stalled = message === BROWSER_CALL_STALLED;
+    if (stalled || (!reached && message.includes(BROWSER_CONNECT_UNANSWERED))) {
+      const again = this.browserUnanswered.has(screenBotId);
+      this.browserUnanswered.add(screenBotId);
+      if (!again) return undefined;
+    } else if (reached || !message.includes(BROWSER_ENDPOINT_UNANSWERED)) return undefined;
+    const sinceRestart = Date.now() - (this.browserRestartedAt.get(screenBotId) ?? -Infinity);
+    if (sinceRestart < BROWSER_RESTART_EVERY_MS)
+      return new Error(`${message}\nThe browser was restarted ${Math.max(1, Math.round(sinceRestart / 60_000))} minute(s) ago because it had stopped answering, and it is not answering again, so it was not restarted a second time. Do this step another way if you can, or try the browser again in a few minutes.`);
+    this.browserRestartedAt.set(screenBotId, Date.now());
+    this.browserUnanswered.delete(screenBotId);
+    // Their connections are to the browser being stopped; the next call reconnects through one of them.
+    for (const [id, session] of this.browserUseSessions)
+      if (id === screenBotId || this.browserSessionScreens.get(id) === screenBotId) session.retire();
+    await this.screens.stopUnresponsiveBrowser(screenBotId);
+    this.browserRestartsUntold.add(screenBotId);
+    return stalled
+      ? new Error("The browser did not answer two calls in a row, so it was closed. Your next browser call starts it again with its tabs reopened. The call that was running may or may not have taken effect; take a new snapshot before acting.")
+      : "retry";
   }
 
   private async formBrowser(botId: string, existingEndpoint?: string): Promise<FormBrowser> {

@@ -142,6 +142,27 @@ export function hasSavedSession(profileDirectory: string): boolean {
   });
 }
 
+export const processAlive = (pid: number): boolean => {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+};
+
+/**
+ * The live Chromium on this computer that holds the profile, when its SingletonLock names one
+ * started on that profile; null otherwise. The lock sits in a folder bots can write, so the
+ * process's own command line has to agree.
+ */
+export function profileBrowserPid(profileDirectory: string): number | null {
+  let lock: string;
+  try { lock = readlinkSync(join(profileDirectory, "SingletonLock")); } catch { return null; }
+  const pid = Number(lock.slice(lock.lastIndexOf("-") + 1));
+  if (!Number.isInteger(pid) || pid <= 1 || lock.slice(0, lock.lastIndexOf("-")) !== hostname() || !processAlive(pid)) return null;
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(`--user-data-dir=${profileDirectory}`) ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether a live Chromium holds the profile: its SingletonLock ("<host>-<pid>") names a running process. */
 function profileInUse(profileDirectory: string): boolean {
   let lock: string;
@@ -149,7 +170,7 @@ function profileInUse(profileDirectory: string): boolean {
   const pid = Number(lock.slice(lock.lastIndexOf("-") + 1));
   // Chromium leaves the lock behind when it exits on SIGTERM; only a live owner counts.
   if (!Number.isInteger(pid) || pid <= 0 || lock.slice(0, lock.lastIndexOf("-")) !== hostname()) return true;
-  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
+  return processAlive(pid);
 }
 
 /**

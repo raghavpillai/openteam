@@ -33,6 +33,56 @@ const textResult = (
   details,
 });
 
+/**
+ * Protected values as a page or script commonly carries them: as they are, URL-encoded and in
+ * base64. Short values are left as they are; their encodings are too short to tell from other text.
+ */
+export const secretForms = (values: Iterable<string>): string[] => {
+  const forms = new Set<string>();
+  for (const value of values) {
+    if (!value) continue;
+    forms.add(value);
+    if (value.length < 4) continue;
+    const base64 = Buffer.from(value).toString("base64");
+    for (const form of [encodeURIComponent(value), encodeURIComponent(value).replace(/%20/g, "+"), base64, base64.replace(/=+$/, ""),
+      Buffer.from(value).toString("base64url")]) forms.add(form);
+  }
+  return [...forms];
+};
+
+/**
+ * Redacts protected values from text, and from data string by string. Data keeps its shape, so
+ * a value made of digits cannot break a number beside it; a number equal to one is replaced.
+ */
+export const secretRedaction = (values: readonly string[]) => {
+  // Found by their first two characters: a cookie import protects hundreds of values at once,
+  // and every result is searched for all of them. The longest match at a position wins.
+  const single = new Set<string>(), byStart = new Map<number, string[]>();
+  const start = (text: string, at: number) => text.charCodeAt(at) * 65536 + text.charCodeAt(at + 1);
+  for (const secret of [...new Set(values.flatMap(value => value ? [value, JSON.stringify(value).slice(1, -1)] : []))].sort((a, b) => b.length - a.length)) {
+    if (secret.length === 1) single.add(secret);
+    else byStart.set(start(secret, 0), [...byStart.get(start(secret, 0)) ?? [], secret]);
+  }
+  const text = (value: string) => {
+    if (!single.size && !byStart.size) return value;
+    let result = "", copied = 0;
+    for (let at = 0; at < value.length;) {
+      const match = byStart.get(start(value, at))?.find(secret => value.startsWith(secret, at)) ?? (single.has(value[at]!) ? value[at]! : undefined);
+      if (match === undefined) { at++; continue; }
+      result += `${value.slice(copied, at)}[REDACTED]`;
+      copied = at += match.length;
+    }
+    return copied ? result + value.slice(copied) : value;
+  };
+  const data = (value: unknown): unknown =>
+    typeof value === "string" ? text(value)
+    : typeof value === "number" ? values.includes(String(value)) ? "[REDACTED]" : value
+    : Array.isArray(value) ? value.map(data)
+    : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).map(([key, item]) => [text(key), data(item)]))
+    : value;
+  return { text, data };
+};
+
 /** The model names elements by target; the driver addresses them by ref. */
 const driverArguments = (toolName: string, args: JsonObject): JsonObject => {
   if (["browser_click", "browser_type", "browser_select_option"].includes(toolName)) {
@@ -135,8 +185,8 @@ export function adoptRestoredTabs<T extends { url: string }>(views: ReadonlyMap<
 export class BrowserUseSession {
   private endpoint?: string;
   private readonly uploads = new BrowserUploads();
-  configureUploads(workspace: string, excludedRoots: string[] = []) {
-    this.uploads.workspace = workspace; this.uploads.excludedRoots = excludedRoots;
+  configureUploads(workspace: string, excludedRoots: string[] = [], attachmentRoots: string[] = []) {
+    this.uploads.workspace = workspace; this.uploads.excludedRoots = excludedRoots; this.uploads.attachmentRoots = attachmentRoots;
   }
   private readonly uploadReviews = new WeakMap<object, {page: Page; state: unknown}>();
   async uploadReviewTarget(args: JsonObject) {
@@ -407,6 +457,9 @@ export class BrowserUseSession {
     return { views, selected: this.currentViewId, nextId: this.nextViewId };
   }
 
+  /** The next result opens with this instead of the reconnect's own note: the caller knows why the browser reopened. */
+  replaceRecoveryNotice(notice: string): void { this.recoveryNotice = notice; }
+
   private retired = false;
   /** Gives up on this connection after a command that never returned. `reconnect()` replaces it. */
   retire(): void {
@@ -416,6 +469,15 @@ export class BrowserUseSession {
 
   private readonly privateValues = new Set<string>();
   registerPrivateValues(values: string[]) { for (const value of values) if (value) this.privateValues.add(value); }
+  private redaction?: { size: number; redact: ReturnType<typeof secretRedaction> };
+  /** Redaction for what a call returns to the model. Values are only ever added, so the count dates it. */
+  private outputRedaction() {
+    if (this.redaction?.size !== this.privateValues.size)
+      this.redaction = { size: this.privateValues.size, redact: secretRedaction(secretForms(this.privateValues)) };
+    return this.redaction.redact;
+  }
+  // A script's result is JSON whose strings are already redacted; redacting it again as text could break a number.
+  private readonly redactedParts = new WeakSet<object>();
 
   async importPrivateCookies(cookies: Array<Record<string, unknown>>): Promise<{injected:number;failed:number}> {
     this.registerPrivateValues(cookies.flatMap(cookie => typeof cookie.value === "string" ? [cookie.value] : []));
@@ -640,9 +702,10 @@ export class BrowserUseSession {
       const notice = this.recoveryNotice;
       this.recoveryNotice = null;
       const result = notice ? { ...executed, content: [{ type: "text" as const, text: notice }, ...executed.content] } : executed;
+      const redact = this.outputRedaction();
       const redacted = !this.privateValues.size ? result : { ...result,
-        content: result.content.map(part => part.type === "text" ? {...part, text: redactSecrets(part.text, [...this.privateValues])} : part),
-        details: JSON.parse(redactSecrets(JSON.stringify(result.details ?? {}), [...this.privateValues])),
+        content: result.content.map(part => part.type === "text" && !this.redactedParts.has(part) ? {...part, text: redact.text(part.text)} : part),
+        details: redact.data(JSON.parse(JSON.stringify(result.details ?? {}))) as Record<string, unknown>,
       };
       // run_code has its own 256 KB JSON contract; do not replace it with a text-file preview.
       return toolName === "browser_run_code" ? redacted : await saveLargeBrowserOutput(redacted, this.artifactDirectory);
@@ -656,7 +719,7 @@ export class BrowserUseSession {
         if (page) this.markCrashed(page);
         throw new Error("The browser tab crashed (its page process exited). Your next browser call reloads it; take a new snapshot then, because element refs from before the crash no longer work.");
       }
-      throw new Error(redactSecrets(message, [...this.privateValues]));
+      throw new Error(this.outputRedaction().text(message));
     }
   }
 
@@ -796,7 +859,6 @@ export class BrowserUseSession {
   }
 
   private async runCode(args: JsonObject, signal?: AbortSignal) {
-    if (this.privateValues.size) throw new Error("browser_run_code is unavailable while protected login values are present");
     if (!this.endpoint) throw new Error("browser_run_code requires a connected browser endpoint");
     const page = await this.ensurePage();
     const pages = this.leasedPages();
@@ -854,7 +916,7 @@ export class BrowserUseSession {
     let response;
     try {
       response = await runBrowserCode({endpoint: this.endpoint, targets: [...targets.values()], selected, code: args.code as string,
-        workspace: this.uploads.workspace, downloads: this.downloadDirectory,
+        workspace: this.uploads.workspace, attachments: await this.uploads.attachmentFolders(), downloads: this.downloadDirectory,
         refPages: Object.fromEntries([...targets].flatMap(([p, target]) => {
           const owners = frameRefsByPage.get(p);
           return owners ? [[target, Object.values(owners).some(owner => typeof owner === "string")]] : [];
@@ -876,8 +938,12 @@ export class BrowserUseSession {
     if (left && shown.has(left)) markTabUsed(left);
     // Keep logs and a structured error together so the agent can diagnose a
     // failed script without repeating side effects. Images follow the JSON.
-    const result = textResult(JSON.stringify(response.payload), {...response.payload,
+    // Scripts run with protected values on the page (a sign-in the user typed, imported cookies):
+    // what they return, log or fail with is redacted here, as other tools' results are.
+    const payload = this.outputRedaction().data(response.payload) as typeof response.payload;
+    const result = textResult(JSON.stringify(payload), {...payload,
       ...(response.images.length ? {images: response.images.map(image => ({key: image.key, mimeType: image.mimeType, bytes: Buffer.byteLength(image.data, "base64")}))} : {})});
+    this.redactedParts.add(result.content[0]!);
     for (const image of response.images)
       result.content.push({type: "text", text: `Image "${image.key}":`}, {type: "image", data: image.data, mimeType: image.mimeType});
     return result;
@@ -919,13 +985,13 @@ export class BrowserUseSession {
         };
       }
       case "files": {
-        const files = await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots).catch(policy);
+        const files = await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots, this.uploads.attachmentRoots).catch(policy);
         return files.map(file => ({name: file.name, mimeType: file.mimeType, buffer: file.buffer.toString("base64")}));
       }
       case "chooser": {
         const page = await this.scriptPage(request.target);
         const files = request.paths
-          ? await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots).catch(policy)
+          ? await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots, this.uploads.attachmentRoots).catch(policy)
           : (request.payloads ?? []).map(file => ({name: file.name, mimeType: file.mimeType, buffer: Buffer.from(file.buffer, "base64")}));
         return this.uploads.respondWith(page, files).catch(error => {
           throw Object.assign(error instanceof Error ? error : new Error(String(error)), {code: "job_failed"});
@@ -1813,6 +1879,8 @@ export { BROWSER_USE_TOOLS } from "./tool-definitions";
 const CRASH_LOOP_MS = 5 * 60_000;
 
 const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
+/** Every attempt to attach ran out of time: the browser answers on its port and nothing more. */
+export const BROWSER_CONNECT_UNANSWERED = "The browser did not accept a connection within a minute";
 
 /**
  * Right after a crash, Chrome can leave a new DevTools socket unanswered for a minute while a fresh
@@ -1824,7 +1892,9 @@ async function connectWithRetry(connect: (timeoutMs: number) => Promise<BrowserU
     try {
       return await connect(timeout);
     } catch (error) {
-      if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
+      if (attempt < RECONNECT_ATTEMPT_MS.length - 1) continue;
+      const message = error instanceof Error ? error.message : String(error);
+      throw /Timeout \d+ms exceeded/.test(message) ? new Error(`${BROWSER_CONNECT_UNANSWERED} (${message.split("\n")[0]})`) : error;
     }
   }
   throw new Error("Could not connect to the browser");

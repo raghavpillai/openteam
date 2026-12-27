@@ -25,6 +25,8 @@ export interface ActiveTurn {
   botId: string;
   contextSessionId: string;
   screenBotId: string;
+  /** Whose conversations this turn's attachments came from: the bot itself, or a subagent's parent. */
+  attachmentOwnerBotId?: string;
   conversationId: string;
   channelId: string;
   deliveryId: string | null;

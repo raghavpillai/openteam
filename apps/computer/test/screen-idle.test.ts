@@ -434,6 +434,57 @@ describe("idle browser close", () => {
       await cleanup();
     }
   });
+
+  test("a browser that stopped answering is stopped, and its next launch reopens the agent's tabs", async () => {
+    const { broker, session, browser, detached, cleanup } = await setup();
+    try {
+      await mkdir(session.profileDirectory, { recursive: true });
+      // Used a moment ago: this is not the idle close.
+      session.lastUsedAt = Date.now();
+      const lease = { views: [["view-2", "https://a.test/"], ["view-3", "about:blank"], ["view-4", "https://b.test/x"]] as Array<[string, string]>, selected: "view-4", nextId: 5 };
+      broker.setAgentTabsSource((botId) => botId === "bot" ? { lease, committed: new Map() } : undefined);
+      await broker.stopUnresponsiveBrowser("bot");
+      expect(detached).toEqual(["bot"]);
+      expect(browser.signalCode ?? browser.exitCode).not.toBeNull();
+      // It listed no tabs, so the marker carries the pages the agent had open.
+      expect(readRestoreMarker(session.profileDirectory)).toEqual({ botId: "bot", tabs: ["https://a.test/", "https://b.test/x"], lease });
+      expect(session.closing).toBeUndefined();
+      // Nothing to stop the second time, and an unknown bot is ignored.
+      session.browserProcess = null;
+      await broker.stopUnresponsiveBrowser("bot");
+      await broker.stopUnresponsiveBrowser("nobody");
+      expect(detached).toEqual(["bot"]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test.skipIf(process.platform !== "linux")("a browser started from the desktop panel is stopped through its profile lock", async () => {
+    const { broker, session, detached, cleanup } = await setup();
+    const { symlink } = await import("node:fs/promises");
+    const { hostname } = await import("node:os");
+    await mkdir(session.profileDirectory, { recursive: true });
+    const started = (profile: string) => spawn("python3", ["-c", "import time; time.sleep(60)", `--user-data-dir=${profile}`], { stdio: "ignore" });
+    const panel = started(session.profileDirectory), unrelated = started(join(session.profileDirectory, "other"));
+    try {
+      session.browserProcess = null;
+      // A lock naming a process that is not this profile's browser stops nothing.
+      await symlink(`${hostname()}-${unrelated.pid}`, join(session.profileDirectory, "SingletonLock"));
+      await broker.stopUnresponsiveBrowser("bot");
+      expect(detached).toEqual([]);
+      expect(unrelated.exitCode ?? unrelated.signalCode).toBeNull();
+      await rm(join(session.profileDirectory, "SingletonLock"));
+      await symlink(`${hostname()}-${panel.pid}`, join(session.profileDirectory, "SingletonLock"));
+      const exited = once(panel, "exit");
+      await broker.stopUnresponsiveBrowser("bot");
+      await exited;
+      expect(detached).toEqual(["bot"]);
+      expect(readRestoreMarker(session.profileDirectory)).toEqual({ botId: "bot", tabs: [] });
+      expect(unrelated.exitCode ?? unrelated.signalCode).toBeNull();
+    } finally {
+      await cleanup([panel, unrelated]);
+    }
+  });
 });
 
 describe("browser extensions", () => {

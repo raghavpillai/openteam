@@ -216,6 +216,23 @@ test('browser workers retain their parent desktop session', async () => {
   expect(used).toEqual(['first','other']);
 });
 
+test('browser uploads take files from the conversations of the bot a turn works for', async () => {
+  const tools = runtimeTools() as any;
+  tools.screens.browserEndpointForAgent = async () => 'http://unused-test-endpoint';
+  tools.screens.readySession = async (id: string) => ({botId:id,profileDirectory:'/tmp/browser-fixture',humanTakeoverUntil:0,humanActiveAt:0,agentInputPaused:false});
+  const parent = '11111111-1111-4111-8111-111111111111', worker = '22222222-2222-4222-8222-222222222222';
+  const configured: unknown[][] = [];
+  const browser = {connected:true, configureUploads(...roots: unknown[]){ configured.push(roots); }, registerPrivateValues(){}, async execute(){ return {content:[],details:{}}; }};
+  tools.browserUseSessions.set(worker, browser); tools.browserSessionScreens.set(worker, parent);
+  tools.browserUseSessions.set(parent, browser); tools.browserSessionScreens.set(parent, parent);
+  const data = process.env.OPENTEAM_AGENT_DATA_ROOT ?? '/home/box/agent-data';
+  // A worker is its own bot; the paths in its task are its parent's attachments.
+  await tools.callBrowserUse({botId:worker,screenBotId:parent,attachmentOwnerBotId:parent,cwd:'/workspace',runId:'run',requestSource:'turn'},'browser_file_upload',{});
+  await tools.callBrowserUse({botId:parent,screenBotId:parent,cwd:'/workspace',runId:'run',requestSource:'turn'},'browser_file_upload',{});
+  for (const roots of configured) expect(roots[2]).toEqual([`${data}/agents/${parent}/attachments`]);
+  expect(configured).toHaveLength(2);
+});
+
 test('browser calls and forms on an already connected browser mark that desktop for the turn-end snapshot', async () => {
   const tools = runtimeTools() as any;
   let connects = 0;

@@ -46,6 +46,8 @@ function streamed(response: Promise<Response>): Response {
 export async function startStack(options: {
   turn?: (input: Turn, call: Call) => Promise<TurnScript>;
   infer?: (body: { kind: string; prompt: string }) => string;
+  /** An answer the computer gives instead of taking the turn, such as a 400 with its reason. */
+  refuse?: (input: Turn) => Response | undefined;
   streaming?: boolean;
   truncate?: boolean;
 } = {}) {
@@ -173,6 +175,8 @@ export async function startStack(options: {
       if (path !== "/v1/turns") return Response.json({ ok: true, quarantined: [] });
       const input = (await request.json()) as Turn;
       turns.push(input);
+      const refusal = options.refuse?.(input);
+      if (refusal) return refusal;
       return options.streaming ? streamed(runTurn(input)) : runTurn(input);
     },
   });

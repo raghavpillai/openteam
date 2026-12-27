@@ -98,6 +98,9 @@ const isDeliveryOwed = (
   requestSource: NonNullable<ComputerTurnRequest["requestSource"]>
 ): boolean => ["turn", "handoff-resume", "broadcast", "connector"].includes(requestSource);
 
+/** The turn cannot start while an earlier one is still ending; the same request can be taken later. */
+export class TurnConflictError extends Error {}
+
 export class ComputerRuntime {
   private readonly tools: RuntimeTools;
   get userForms() { return this.tools.userForms; }
@@ -285,10 +288,10 @@ export class ComputerRuntime {
     signal?.throwIfAborted();
     const modelRef = parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
-      throw new Error(`Run ${request.runId} is already active`);
+      throw new TurnConflictError(`Run ${request.runId} is already active`);
     }
     if (this.activeByContext.has(request.contextSessionId)) {
-      throw new Error(`Context ${request.contextSessionId} already has an active Pi turn`);
+      throw new TurnConflictError(`Context ${request.contextSessionId} already has an active Pi turn`);
     }
 
     const queue = new ComputerEventQueue();

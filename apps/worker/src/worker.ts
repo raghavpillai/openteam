@@ -98,6 +98,9 @@ export const COMPUTER_OUTAGE_NOTICE =
 /** Shown when a turn someone is waiting on has failed and nothing will retry or continue it. */
 export const TURN_FAILED_NOTICE =
   "The bot ran into a problem and stopped before it finished. Send a message to have it pick this up again.";
+/** Shown when the computer turned a turn down, with the reason it gave. */
+export const turnRejectedNotice = (reason: string): string =>
+  `The bot could not start on this. Its computer said: ${reason}`;
 /** Wakes whose final failure a person would otherwise never see: their answer, or a task's result. */
 const NOTICED_FAILED_WAKES = new Set(["subagent.completed", "subagent.failed", "shell.completed", "request.check", "automation.wake_parent"]);
 /** How soon a turn that could not be sent to the computer is offered again, and for how long. */
@@ -468,6 +471,34 @@ const assetRefs = (value: unknown): AssetRef[] => {
 
 /** The computer settled the turn as stopped (the cancel-run API), even before the server records the cancel. */
 export class TurnStoppedError extends Error {}
+
+/**
+ * The computer answered and turned the turn down, for example because the configured model
+ * cannot do what the turn needs. That is a decision with a reason: sending the same turn again
+ * gets the same answer, so it fails with that reason instead of being recovered like an outage.
+ */
+export class TurnRejectedError extends Error {
+  constructor(readonly status: number, readonly reason: string) {
+    super(`The computer rejected this turn (HTTP ${status}): ${reason}`);
+  }
+}
+/** "Not now" rather than "no": too slow, busy with an earlier turn, or rate limited. */
+const RETRYABLE_TURN_STATUSES = new Set([408, 409, 429]);
+const REJECTION_REASON_LIMIT = 400;
+/** The reason in a refusal's body, as one line short enough for a chat notice. */
+const rejectionReason = (body: string): string => {
+  let reason = body;
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; message?: unknown } | null;
+    const nested = (parsed?.error as { message?: unknown } | null)?.message;
+    const stated = [parsed?.error, nested, parsed?.message].find((value) => typeof value === "string" && value.trim());
+    if (typeof stated === "string") reason = stated;
+  } catch {
+    // Not JSON: the body is the reason.
+  }
+  reason = reason.replace(/\s+/g, " ").trim();
+  return reason.length > REJECTION_REASON_LIMIT ? `${reason.slice(0, REJECTION_REASON_LIMIT - 1)}…` : reason;
+};
 
 export const turnCompletionFailure = (
   event: Extract<ComputerEvent, { type: "turn.completed" }>
@@ -1956,7 +1987,11 @@ export class WakeWorker {
         signal: AbortSignal.any([streamAbort.signal, dispatchSignal, AbortSignal.timeout(24 * 60 * 60_000)]),
       }));
       if (!response.ok || !response.body) {
-        throw new Error(`Computer rejected turn: ${response.status} ${await response.text()}`);
+        const body = await response.text();
+        const reason = rejectionReason(body);
+        if (response.status >= 400 && response.status < 500 && !RETRYABLE_TURN_STATUSES.has(response.status) && reason)
+          throw new TurnRejectedError(response.status, reason);
+        throw new Error(`Computer rejected turn: ${response.status} ${body}`);
       }
       await consumeComputerEvents(response.body, async (event) => {
         if (event.type === "prompt.delivered") {
@@ -1982,8 +2017,9 @@ export class WakeWorker {
       await this.settleCompletedWake(claimed);
     } catch (error) {
       // Without a completion the computer never settled the turn: it was
-      // unreachable or went away mid-stream. A reported failure is final.
-      await this.fail(claimed, error, !completion, !completion && (!sent || neverConnected(error)));
+      // unreachable or went away mid-stream. A reported failure is final, and so is a refusal.
+      const interrupted = !completion && !(error instanceof TurnRejectedError);
+      await this.fail(claimed, error, interrupted, interrupted && (!sent || neverConnected(error)));
     } finally {
       clearInterval(heartbeat);
     }
@@ -2134,7 +2170,7 @@ export class WakeWorker {
    * so a retry cannot repeat a command, tool call or message.
    */
   private async requeueFailedAutomationWake(claimed: Claimed, error: unknown): Promise<boolean> {
-    if (!RETRIED_AUTOMATION_WAKES.has(claimed.inboxType) || error instanceof TurnStoppedError) return false;
+    if (!RETRIED_AUTOMATION_WAKES.has(claimed.inboxType) || error instanceof TurnStoppedError || error instanceof TurnRejectedError) return false;
     const delayMs = await this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, claimed.botId);
       await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
@@ -2477,8 +2513,9 @@ export class WakeWorker {
     if (unsent && await this.requeueUnsentTurn(claimed, error)) return;
     if (await this.requeueFailedAutomationWake(claimed, error)) return;
     const computerDown = interrupted && claimed.runtimeProfile === "subagent" && !(await this.computerAnswers());
+    const rejected = error instanceof TurnRejectedError;
     const details = {
-      code: "runtime_interrupted",
+      code: rejected ? "turn_rejected" : "runtime_interrupted",
       message: error instanceof Error ? error.message : String(error),
     } satisfies Prisma.InputJsonObject;
     let priorityInterrupted = false;
@@ -2524,7 +2561,7 @@ export class WakeWorker {
       const finalStatus =
         current?.status === "cancelled" || (error instanceof TurnStoppedError && current?.status !== "failed")
           ? "cancelled"
-          : current?.status === "failed"
+          : current?.status === "failed" || rejected
             ? "failed"
             : "interrupted";
       await tx.run.update({
@@ -2597,6 +2634,8 @@ export class WakeWorker {
           channel &&
           !lastMessage &&
           finalStatus !== "cancelled" &&
+          // A nudge to reply would be turned down the same way.
+          !rejected &&
           runOwesUserDelivery(claimed.origin) &&
           !["ack.redrive", "runtime.reconcile"].includes(claimed.inboxType)
         ) {
@@ -2625,8 +2664,8 @@ export class WakeWorker {
               channelId: channel.id,
               clientId: `turn-failed:${claimed.runId}`,
               sender: "system",
-              content: TURN_FAILED_NOTICE,
-              metadata: { type: "event", event: { type: "turn-interrupted", reason: "failed", runId: claimed.runId } },
+              content: rejected ? turnRejectedNotice(error.reason) : TURN_FAILED_NOTICE,
+              metadata: { type: "event", event: { type: "turn-interrupted", reason: rejected ? "rejected" : "failed", runId: claimed.runId } },
             }],
             skipDuplicates: true,
           });

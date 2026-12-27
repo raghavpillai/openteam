@@ -52,7 +52,9 @@ import {
   compactionObservation,
   inferCompaction,
   publishCompaction,
+  releaseAdoptedImages,
 } from "./runtime/compaction";
+import { dropSummarizedImagesFromFile, releaseSummarizedImages } from "./runtime/session-images";
 import { textFromContent } from "./runtime/content";
 import { graphicalFinalReport } from "./runtime/graphical-completion";
 import { attachSession, routeEvent, startAgentMessage } from "./runtime/events";
@@ -396,6 +398,7 @@ export class ComputerRuntime {
       const sessionPath = request.sessionPath
         ? assertSessionPath(this.sessionsDir, request.sessionPath)
         : await existingContextSessionPath(this.sessionsDir, active.contextSessionId);
+      await this.releaseStoredImages(active.contextSessionId, sessionPath);
       const contextState = await this.contextState(active.contextSessionId);
       await this.compactionArchive.enforceSizeLimit(active.contextSessionId, sessionPath);
       const uploaded = await prepareUserImages(decodeInlineImages(request.images ?? []));
@@ -504,6 +507,32 @@ export class ComputerRuntime {
         completedAt: archive.completedAt,
       })),
     };
+  }
+
+  /**
+   * Before the conversation is opened whole: shrink what an earlier version stored, or
+   * what a crash left between adopting a summary and rewriting the file.
+   */
+  private async releaseStoredImages(contextSessionId: string, sessionPath: string | null): Promise<void> {
+    try {
+      const archiveBytes = await this.compactionArchive.redactStoredImages(contextSessionId);
+      const leafId = sessionPath
+        ? (await this.compactionArchive.latest(contextSessionId))?.piBoundary?.leafId
+        : undefined;
+      const session = sessionPath && leafId ? await dropSummarizedImagesFromFile(sessionPath, leafId) : null;
+      if (archiveBytes > 0 || session) {
+        console.info(JSON.stringify({
+          event: "conversation.images_released",
+          contextSessionId,
+          archiveBytes,
+          sessionBytesBefore: session?.before ?? null,
+          sessionBytesAfter: session?.after ?? null,
+        }));
+      }
+    } catch (error) {
+      // Housekeeping only. A damaged archive is reported by the turn's own checks.
+      console.warn("Could not drop summarized images from a stored conversation", error);
+    }
   }
 
   private async recoverStagedCompaction(contextSessionId: string): Promise<void> {
@@ -759,6 +788,7 @@ export class ComputerRuntime {
     active.compactionReadPiMessages = compactionHistory.read;
     active.compactionReadPiBoundary = compactionHistory.boundary;
     active.compactionUsageInvalidated = compactionHistory.hasUnmeasuredRecovery;
+    await releaseSummarizedImages(sessionManager, compactionHistory.archiveLeafId);
     let model = this.resolveModel(modelRef);
     if (active.subagentType === "computerUse" && !model.input.includes("image")) {
       // Refresh stale saved capabilities before rejecting a graphical task.
@@ -925,7 +955,10 @@ export class ComputerRuntime {
           ...compactionObservation(active),
           infer: (request, signal) => this.inferCompaction(active, request, signal),
         });
-        if (adopted) publishCompaction(active, adopted);
+        if (adopted) {
+          publishCompaction(active, adopted);
+          await releaseAdoptedImages(this.compaction, session.sessionManager, active.contextSessionId);
+        }
       }
       if (active.pluginAbortController?.signal.aborted || active.lastStopReason === "aborted") status = "interrupted";
       else if (active.lastStopReason === "error") {

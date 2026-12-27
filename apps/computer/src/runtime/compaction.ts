@@ -32,6 +32,7 @@ import { compactRepeatedDiscovery } from "./discovery-context";
 import { DISK_PRESSURE_REMINDER } from "./disk-pressure";
 import { INSTALL_NOTICE_TYPE } from "./install-notice";
 import { PROCESS_NOTICE_TYPE } from "./process-notice";
+import { releaseSummarizedImages } from "./session-images";
 
 const TOO_MANY_MEDIA_MARKERS = [
   "request contained too many images or documents",
@@ -216,6 +217,7 @@ export function compactionExtension(
         if (adopted) {
           active.compactionEarlyThreshold = undefined;
           publishCompaction(active, adopted);
+          await releaseAdoptedImages(compaction, sessionManager, active.contextSessionId);
         }
         active.compactionRequestMessages = structuredClone(readPiMessages());
         messages = compactRepeatedDiscovery(messages);
@@ -395,6 +397,7 @@ export function compactionExtension(
         history?.acceptCompaction(checkpoint.id);
         active.compactionEarlyThreshold = undefined;
         publishCompaction(active, adopted);
+        await releaseAdoptedImages(compaction, sessionManager, active.contextSessionId);
       });
       pi.on("session_compact_failed", async () => {
         if (deferredAutomatic) {
@@ -514,6 +517,18 @@ function withPendingSummaryResults(messages: readonly BotMessage[]): BotMessage[
       })),
     ];
   });
+}
+
+/** The screenshots an adopted summary covers are never sent again: stop holding and storing them. */
+export async function releaseAdoptedImages(
+  compaction: BotCompactionCoordinator,
+  sessionManager: SessionManager,
+  contextSessionId: string
+): Promise<void> {
+  await releaseSummarizedImages(
+    sessionManager,
+    await compaction.summarizedLeafId(contextSessionId).catch(() => null)
+  );
 }
 
 export function publishCompaction(active: ActiveTurn, adopted: BotCompactionEvent): void {

@@ -120,13 +120,14 @@ test.skipIf(!databaseUrl)("a wake nobody is waiting to resend is not sent again 
   }
 }, 60_000);
 
-test.skipIf(!databaseUrl)("a turn the computer cannot take right now is still recovered", async () => {
+// 429: busy. 500: the computer's own trouble starting the turn, such as a file it could not read.
+test.skipIf(!databaseUrl).each([429, 500])("a turn the computer cannot take right now (%i) is still recovered", async (status) => {
   let attempts = 0;
   const stack = await startStack({
     streaming: true,
     refuse(input) {
-      // Busy, not unwilling: the first attempt is answered 429 and the next one is taken.
-      if (input.runtimeProfile === "subagent" && ++attempts === 1) return refusal(429);
+      // Not unwilling: the first attempt is turned away and the next one is taken.
+      if (input.runtimeProfile === "subagent" && ++attempts === 1) return refusal(status);
     },
     async turn(input, call) {
       if (input.runtimeProfile === "subagent") {

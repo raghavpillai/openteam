@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { AUTOMATION_PARENT_ONLY_TOOLS, AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED } from "@openteam/contracts";
 import { BROWSER_USE_TOOLS } from "../../src/browser/use";
-import { ComputerRuntime, TurnConflictError } from "../../src/runtime";
+import { ComputerRuntime } from "../../src/runtime";
+import { TurnConflictError } from "../../src/turn-start-errors";
 import { compactionObservation } from "../../src/runtime/compaction";
 import { withFetch } from "./tool-fixtures";
 

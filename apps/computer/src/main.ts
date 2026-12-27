@@ -30,7 +30,8 @@ import { BotAgentStore } from "./bot-agent-store";
 import { StdioMcpManager } from "./mcp-manager";
 import { McpRuntimeRouter } from "./mcp-runtime-router";
 import { resolveWorkspacePath } from "./paths";
-import { ComputerRuntime, TurnConflictError } from "./runtime";
+import { ComputerRuntime } from "./runtime";
+import { turnStartStatus } from "./turn-start-errors";
 import { checkWebProvider, parseWebProviderCheck } from "./web-provider-check";
 import { inferenceFailure } from "./inference-error";
 import { boundToolImage } from "./runtime/image-input";
@@ -657,7 +658,12 @@ const server = Bun.serve({
         const input = Schema.decodeUnknownSync(ComputerTurnRequest)(await request.json());
         safePath(input.cwd);
         await setBoxClock(input.timeZone);
-        const events = await runtime.run(input, request.signal);
+        let events;
+        try {
+          events = await runtime.run(input, request.signal);
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : String(error) }, turnStartStatus(error));
+        }
         const body = computerEventStream(events, undefined, {
           onCancel: async () => {
             // A disconnected worker must not leave tools or child tasks
@@ -727,8 +733,6 @@ const server = Bun.serve({
 
       return json({ error: "not_found" }, 404);
     } catch (error) {
-      // The worker fails a turn answered 400 for good, and offers one answered 409 again.
-      if (error instanceof TurnConflictError) return json({ error: error.message }, 409);
       return json({ error: error instanceof Error ? error.message : String(error) }, 400);
     }
   },

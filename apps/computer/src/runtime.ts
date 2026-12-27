@@ -45,6 +45,7 @@ import {
 import { ComputerEventQueue } from "./computer-event-queue";
 import { InferenceProviderService } from "./inference-providers";
 import { assertGraphicalModel, requireInferenceModel } from "./inference-models";
+import { TurnConflictError, TurnRefusedError } from "./turn-start-errors";
 import { decodeInlineImages, loadAttachmentImages } from "./runtime/attachments";
 import {
   compactionExtension,
@@ -97,9 +98,6 @@ export const MAX_REPLY_NUDGES = 3;
 const isDeliveryOwed = (
   requestSource: NonNullable<ComputerTurnRequest["requestSource"]>
 ): boolean => ["turn", "handoff-resume", "broadcast", "connector"].includes(requestSource);
-
-/** The turn cannot start while an earlier one is still ending; the same request can be taken later. */
-export class TurnConflictError extends Error {}
 
 export class ComputerRuntime {
   private readonly tools: RuntimeTools;
@@ -357,7 +355,7 @@ export class ComputerRuntime {
       const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
       signal?.throwIfAborted();
       if (!authentication) {
-        throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+        throw new TurnRefusedError(`Pi inference provider ${modelRef.providerId} is not configured`);
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {

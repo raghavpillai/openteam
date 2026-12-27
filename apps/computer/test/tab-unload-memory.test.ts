@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { applyMemorySettings } from "../src/desktop-memory";
 import { computerMemoryShare, CRITICAL_AT, EMERGENCY_AT, memoryShare, memoryStall } from "../src/screen/tab-unload";
 
 const MB = 1024 * 1024;
@@ -59,4 +60,21 @@ test("the computer is as full as the fuller of itself and the desktops' shared g
   cpSync(group({ max: "max", current: 1140 }), join(computer, "desktops"), { recursive: true });
   expect(computerMemoryShare(computer)).toBeCloseTo(0.75, 5);
   expect(computerMemoryShare("/nonexistent/openteam-memory")).toBeNull();
+});
+
+test("a desktop is fuller under a limit lowered in Settings, with nothing more in use", async () => {
+  const computer = group({ max: 24 * 1024, current: 4000 });
+  mkdirSync(join(computer, "supervisor"));
+  writeFileSync(join(computer, "supervisor/memory.min"), `${4096 * MB}\n`);
+  cpSync(group({ max: 20 * 1024, current: 3072 }), join(computer, "desktops"), { recursive: true });
+  const desktop = join(computer, "desktops/a");
+  cpSync(group({ max: 10 * 1024, current: 3072 }), desktop, { recursive: true });
+  expect(memoryShare(desktop)).toBeCloseTo(0.3, 5);
+  try {
+    await applyMemorySettings({ computerMemoryGb: null, desktopMemoryGb: 4 }, computer, join(computer, "ceiling-request"));
+    expect(memoryShare(desktop)).toBeCloseTo(0.75, 5);
+  } finally {
+    await applyMemorySettings({ computerMemoryGb: null, desktopMemoryGb: null }, computer, join(computer, "ceiling-request"));
+  }
+  expect(memoryShare(desktop)).toBeCloseTo(0.3, 5);
 });

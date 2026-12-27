@@ -90,6 +90,7 @@ Object.assign(api, {
   browserNetworkEgress: async () => null,
   computerDisplay: async () => ({ width: 1280, height: 800 }),
   computerBrowser: async () => ({ idleCloseMinutes: 0 }),
+  computerMemory: async () => ({ computerMemoryGb: 16, desktopMemoryGb: null }),
   machines: async () => [],
   systemActivity: async () => ({
     sampledAt: new Date().toISOString(),
@@ -303,6 +304,9 @@ try {
   await click("Advanced");
   await seePage("Advanced");
   await see("Connect a bridge manually");
+  // The saved memory limits, each in its own menu.
+  for (const [label, value] of [["Computer memory", "16 GB"], ["Memory per desktop", "Automatic"]] as const)
+    await until(() => button(label)?.textContent?.trim() === value, `Missing memory setting: ${label} = ${value}`);
   await click("Server");
   await seePage("Server");
 

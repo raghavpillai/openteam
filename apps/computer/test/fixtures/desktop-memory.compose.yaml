@@ -6,8 +6,8 @@ services:
       OPENTEAM_BOX_STORE_ROOT: /tmp/box-store
     network_mode: none
     cgroup: private
-    # Tests read back 10 GiB desktop limits and exercise OOM at scaled limits.
-    # The entire disposable fixture stays within a smaller host budget.
+    # Tests read back desktop limits and exercise OOM at scaled limits. An install's own
+    # limits still bound the computer: the entire disposable fixture stays within 3 GiB.
     mem_limit: 3g
     memswap_limit: 3g
     cap_add: [ALL]

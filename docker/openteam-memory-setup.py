@@ -44,6 +44,7 @@ def reserve_service_memory(root):
     try:
         ceiling = int((root / 'memory.max').read_text())
         # A fifth of the computer, at most 4 GiB. The service idles well under 1 GiB.
+        # serviceReserve in desktop-memory.ts keeps the same sizes when Settings change the ceiling.
         reserve = min(ceiling // 5, 4 * 1024 ** 3)
         (root / 'supervisor/memory.min').write_text(str(reserve))
         (root / 'desktops/memory.max').write_text(str(ceiling - reserve))

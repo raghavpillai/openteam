@@ -246,6 +246,22 @@ export class MachineService {
     await this.db.computerBrowserSettings.upsert({ where: { id: "global" }, create: { id: "global", idleCloseMinutes }, update: { idleCloseMinutes } });
     return { idleCloseMinutes };
   }
+  /** Memory the bots' computer and each desktop may use, in whole GiB. null, the default, is Automatic. */
+  async memory() {
+    const saved = await this.db.computerMemorySettings.findUnique({ where: { id: "global" } });
+    return { computerMemoryGb: saved?.computerMemoryGb ?? null, desktopMemoryGb: saved?.desktopMemoryGb ?? null };
+  }
+  async saveMemory(raw: unknown) {
+    const { computerMemoryGb, desktopMemoryGb } = (raw ?? {}) as { computerMemoryGb?: unknown; desktopMemoryGb?: unknown };
+    // Under 2 GiB the computer's own process and one browser no longer fit.
+    const valid = (size: unknown, least: number): size is number | null =>
+      size === null || (typeof size === "number" && Number.isInteger(size) && size >= least && size <= 1024);
+    if (!valid(computerMemoryGb, 2) || !valid(desktopMemoryGb, 1))
+      throw new ApiError(400, "invalid_memory_settings", "Choose a whole number of GB (at least 2 for the computer and 1 for a desktop), or null for automatic");
+    const data = { computerMemoryGb, desktopMemoryGb };
+    await this.db.computerMemorySettings.upsert({ where: { id: "global" }, create: { id: "global", ...data }, update: data });
+    return data;
+  }
   async display() { return await this.db.computerDisplaySettings.findUnique({ where: { id: "global" } }) ?? { width: 1280, height: 800 }; }
   async saveDisplay(raw: unknown) {
     const value = raw as { width: number; height: number };

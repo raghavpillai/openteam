@@ -62,7 +62,12 @@ try {
   // Export only the pinned binary. Exporting the entire Go build image makes
   // repeated local runs spend their deadline unpacking the compiler toolchain.
   const toolsDockerfile = join(directory, "network-tools.Dockerfile");
-  await writeFile(toolsDockerfile, (await readFile(resolve("docker/computer.Dockerfile"), "utf8")) + `
+  const computerDockerfile = await readFile(resolve("docker/computer.Dockerfile"), "utf8");
+  // The fixture runs on the computer image's own base, so it gets the same Node and DNS library.
+  // An older Debian's Node asked DNS again on every lookup and hid a ten-minute stale address.
+  const runtimeBase = /^FROM (\S+) AS runtime$/m.exec(computerDockerfile)?.[1];
+  if (!runtimeBase) throw new Error("docker/computer.Dockerfile has no runtime stage");
+  await writeFile(toolsDockerfile, computerDockerfile + `
 FROM scratch AS network-test-tools
 COPY --from=network-tools /tun2socks /tun2socks
 CMD ["/tun2socks"]
@@ -85,11 +90,11 @@ CMD ["/tun2socks"]
   await writeFile(
     join(directory, "Dockerfile"),
     `
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+FROM ${runtimeBase}
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs python3 iproute2 nftables curl gcc libc6-dev sudo ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY . /fixture/
 RUN mkdir -p /usr/lib/openteam/bin && cp /fixture/openteam-computer-network.py /usr/lib/openteam/bin/
-RUN gcc -shared -fPIC -Wall -Wextra -Werror /fixture/openteam-network-mark.c -o /fixture/network-mark.so && useradd -m -u 1000 box && echo 'box ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/box
+RUN gcc -shared -fPIC -Wall -Wextra -Werror /fixture/openteam-network-mark.c -o /fixture/network-mark.so && groupmod --new-name box bun && usermod --login box --home /home/box --move-home bun && echo 'box ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/box
 CMD ["sleep", "600"]
 `
   );

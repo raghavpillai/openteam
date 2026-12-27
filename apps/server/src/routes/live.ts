@@ -59,6 +59,14 @@ const openaiKey = async (app: RouteContext["app"]): Promise<string | null> => {
   return settings?.provider === "openai" && settings.apiKey ? settings.apiKey : null;
 };
 
+/**
+ * The request never got an answer (no route, a name that wouldn't resolve, no reply in time): said as that, since the
+ * network's own words ("getaddrinfo ETIMEOUT …") tell the caller nothing and it is usually gone on the next try.
+ */
+const unreached = (service: "OpenAI" | "Gemini") => () => {
+  throw new ApiError(502, "live_session_failed", `Couldn't reach ${service} to start the call. Try again in a moment.`);
+};
+
 /** POSTs JSON to Gemini with the key; the parsed body, or the error mapped for the caller. */
 async function gemini<T>(url: string, key: string, body: unknown): Promise<T> {
   const response = await fetch(url, {
@@ -66,7 +74,7 @@ async function gemini<T>(url: string, key: string, body: unknown): Promise<T> {
     headers: { "x-goog-api-key": key, "content-type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(20_000),
-  });
+  }).catch(unreached("Gemini"));
   const parsed = (await response.json().catch(() => null)) as (T & { error?: { status?: string; message?: string } }) | null;
   if (!response.ok || !parsed) throw geminiLiveError(response.status, parsed?.error);
   return parsed;
@@ -208,7 +216,7 @@ export async function liveRoutes({ app, request, path }: RouteContext): Promise<
     headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
     body: JSON.stringify({ session: liveSession(config, ctx, "webrtc"), transport: { type: "webrtc", sdp } }),
     signal: AbortSignal.timeout(20_000),
-  });
+  }).catch(unreached("OpenAI"));
   const started = (await response.json().catch(() => null)) as {
     session?: { id?: string };
     transport?: { sdp?: string };

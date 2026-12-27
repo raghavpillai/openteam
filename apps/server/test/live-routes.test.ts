@@ -193,6 +193,18 @@ test("an OpenAI failure is a 502, not a leaked error body", async () => {
   expect((error as ApiError).message).not.toContain("sk-test");
 });
 
+test("a voice service that can't be reached says so, not the network's own error", async () => {
+  globalThis.fetch = (async () => {
+    throw new Error("getaddrinfo ETIMEOUT api.openai.com");
+  }) as unknown as typeof fetch;
+  const openai = (await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`)).catch((e) => e)) as ApiError;
+  expect(openai).toMatchObject({ status: 502, code: "live_session_failed" });
+  expect(openai.message).toBe("Couldn't reach OpenAI to start the call. Try again in a moment.");
+  const gemini = (await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, onGemini)).catch((e) => e)) as ApiError;
+  expect(gemini).toMatchObject({ status: 502, code: "live_session_failed" });
+  expect(gemini.message).toBe("Couldn't reach Gemini to start the call. Try again in a moment.");
+});
+
 test("OpenAI's refusals say what to fix: a bad key, no credits, or busy", async () => {
   const cases: [number, unknown, number, string][] = [
     [401, { error: { message: "Incorrect API key provided: sk-test", type: "invalid_request_error" } }, 502, "rejected the Voice notes key"],

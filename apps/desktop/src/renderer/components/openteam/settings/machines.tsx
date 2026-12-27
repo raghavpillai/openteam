@@ -1,14 +1,13 @@
 import { Input } from "../../ui/input";
-import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
-import { SettingsSelectContent } from "./select-content";
 import { Button } from "../../ui/button";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { useWindowVisible } from "../../../hooks/use-window-active";
 import { Monitor, MoreHorizontal } from "lucide-react";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { api } from "../../../client/openteam-api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../ui/dropdown-menu";
 import { lastOpened } from "./last-opened";
+import { preloadable } from "./preloadable";
 import {
   SettingsGroup,
   SkeletonBar,
@@ -16,8 +15,9 @@ import {
   SkeletonText,
   settingsInput,
   settingsSecondaryButton,
-  settingsSelect,
 } from "./ui";
+
+const IdleCloseSelect = preloadable(() => import("./idle-close-select")).Component;
 
 type Machine = Awaited<ReturnType<typeof api.machines>>[number];
 
@@ -167,14 +167,9 @@ function IdleCloseSetting() {
           // Without the saved value there is nothing true to show: not "Never", which it may not be.
           error ? <Button size="xs" variant="secondary" type="button" className={buttonClass} onClick={load}>Try again</Button> : <SkeletonControl width={132} />
         ) : (
-          <Select onValueChange={(value) => void save(Number(value))} value={String(minutes)}>
-            <SelectTrigger aria-label="Close unused browsers" className={`${settingsSelect} settings-reveal w-auto`}>
-              <SelectValue />
-            </SelectTrigger>
-            <SettingsSelectContent>
-              {choices.map(([value, label]) => <SelectItem key={value} value={String(value)}>{label}</SelectItem>)}
-            </SettingsSelectContent>
-          </Select>
+          <Suspense fallback={<SkeletonControl width={132} />}>
+            <IdleCloseSelect minutes={minutes} choices={choices} onChange={(next) => void save(next)} />
+          </Suspense>
         )}
       </div>
       {error && <p role="alert" className="mt-1.5 text-[12px] text-red-600 dark:text-red-400">{error}</p>}

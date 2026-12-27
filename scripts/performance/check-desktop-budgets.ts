@@ -247,7 +247,8 @@ atMost("startup CSS bytes", startupCssBytes, 225_000);
 // Resumable uploads, their retries and the upload badge: 18,020,354 B (+7,984).
 // With the time limit on the message request and the delivery lookup: 18,021,255 B.
 // With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
-atMost("renderer bytes", result.renderer.bytes, 18_023_100);
+// With the "Close unused browsers" setting under Settings → Computers → Advanced: 18,025,125 B.
+atMost("renderer bytes", result.renderer.bytes, 18_025_700);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -289,7 +290,8 @@ atMost("renderer bytes", result.renderer.bytes, 18_023_100);
 // with their message, 4,544,961 B (+5,398).
 // Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
 // With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_548_900);
+// With the "Close unused browsers" setting: 4,549,105 B.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_549_700);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -480,8 +482,12 @@ const lazyBudgets: Record<string, number> = {
   // Same shared client change: 19,319 bytes.
   // Server subpage navigation and connection status measure 34,010 B. The webhook form
   // and its Select load separately when opened, with a measured 47,187 B closure.
-  settingsServer: 35_000,
+  // The "Close unused browsers" row under Advanced: 35,539 B. Its Select loads
+  // separately when Advanced opens (settingsIdleClose).
+  settingsServer: 36_000,
   settingsWebhooks: 48_000,
+  // The Select for that row: 29,379 B.
+  settingsIdleClose: 30_000,
   // Dedicated Voice notes page: load retry, provider marks, busy indicators and
   // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
   // Settings cleanup.

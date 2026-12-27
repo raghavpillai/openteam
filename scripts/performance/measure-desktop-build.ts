@@ -492,6 +492,7 @@ const readLazyClosures = async () => {
       settingsModel: ["src/renderer/components/openteam/settings/model.tsx"],
       settingsServer: ["src/renderer/components/openteam/settings/server.tsx"],
       settingsWebhooks: ["src/renderer/components/openteam/settings/webhook-tunnels.tsx"],
+      settingsIdleClose: ["src/renderer/components/openteam/settings/idle-close-select.tsx"],
       attachmentComposerFlight: ["src/renderer/components/openteam/attachment-composer-flight.tsx"],
       settingsTranscription: ["src/renderer/components/openteam/settings/transcription.tsx"],
       settingsProviders: ["src/renderer/components/openteam/settings/providers.tsx"],

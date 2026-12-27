@@ -13,7 +13,7 @@ import { spawnAgentProcess as spawn, agentProcessIdentity, AGENT_SEARCH_PATHS, a
 import { clearStoppedBrowserCaches } from "./browser/cache-maintenance";
 import { BrowserBroker } from "./browser/broker";
 import { BrowserProfileAuthority, RESTORE_TABS_MARKER } from "./browser/profile-authority";
-import { EMERGENCY_AT, memoryShare, noteFrontTabs, refreshUnloadedTabs, TAB_UNLOAD_FEATURE, UNLOAD_AT, unloadTabs } from "./screen/tab-unload";
+import { computerMemoryShare, EMERGENCY_AT, memoryShare, noteFrontTabs, refreshUnloadedTabs, TAB_UNLOAD_FEATURE, UNLOAD_AT, unloadTabs } from "./screen/tab-unload";
 import { unloadedTabIds } from "./browser/unloaded-tabs";
 import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, processAlive, profileBrowserPid, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
 import { prepareDownloadPreferences } from "./browser/download-preferences";
@@ -275,7 +275,7 @@ export class ScreenBroker {
       const group = desktopMemoryGroup(session.botId);
       return group ? memoryShare(group) : null;
     };
-    const computer = memoryShare() ?? 0;
+    const computer = computerMemoryShare() ?? 0;
     const pressed = open.filter((session) => Math.max(computer, ownShare(session) ?? 0) >= UNLOAD_AT);
     if (!pressed.length) return void (this.tabUnloadQuietUntil = 0);
     // A sweep asks every background tab what it holds. One that found nothing to unload is not
@@ -297,9 +297,9 @@ export class ScreenBroker {
         return [];
       }
     }))).flat();
-    const unloaded = await unloadTabs(targets, () => memoryShare());
+    const unloaded = await unloadTabs(targets, () => computerMemoryShare());
     this.tabUnloadQuietUntil = unloaded ? 0 : Date.now() + 45_000;
-    if (unloaded) console.info(`Unloaded ${unloaded} old background tab(s) to free memory; computer memory is now at ${Math.round((memoryShare() ?? 0) * 100)}%`);
+    if (unloaded) console.info(`Unloaded ${unloaded} old background tab(s) to free memory; computer memory is now at ${Math.round((computerMemoryShare() ?? 0) * 100)}%`);
   }
 
   /** Whether a process of the bot's own, on its desktop, drives the browser through its DevTools port. */

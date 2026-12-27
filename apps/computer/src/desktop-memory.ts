@@ -3,7 +3,10 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const ROOT = "/sys/fs/cgroup/desktops";
+const COMPUTER = "/sys/fs/cgroup";
+const ROOT = join(COMPUTER, "desktops");
+/** Room left for OpenTeam's own processes above what they hold, once they outgrow their reserve. */
+const SERVICE_HEADROOM = 1.25;
 export function parseMemoryLimit(value: string): number {
   const match = /^(\d+)([kmgt]?)b?$/i.exec(value);
   const units = { "": 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3, t: 1024 ** 4 };
@@ -79,4 +82,74 @@ export async function removeDesktopMemory(botId: string): Promise<void> {
     }
   }
   throw new Error("Desktop memory group is still populated after shutdown");
+}
+
+/**
+ * Memory a cgroup cannot give back by dropping clean caches; null when it cannot be read.
+ * Page cache is left out: it grows to fill any limit and says nothing about pressure.
+ * Program code and libraries are file pages too (file_mapped) but stay in: dropped, they are read
+ * straight back from disk, which is the stall itself. Counting them as free made a group pinned at
+ * its limit read as 93% and never reach the tab unloader's last threshold.
+ */
+export function memoryInUse(group: string): number | null {
+  try {
+    const read = (name: string) => readFileSync(join(group, name), "utf8");
+    const stat = new Map(read("memory.stat").split("\n").map((line) => line.split(" ") as [string, string]));
+    const value = (key: string) => Number(stat.get(key) ?? 0);
+    const cache = Math.max(0, value("active_file") + value("inactive_file") - value("file_mapped")) + value("slab_reclaimable");
+    const used = Math.max(0, Number(read("memory.current")) - cache);
+    return Number.isFinite(used) ? used : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * What all desktops together may use. The computer starts with a reserve for OpenTeam's own
+ * processes (docker/openteam-memory-setup.py). When they outgrow it the desktops' limit follows
+ * them down, so the desktops still run out first: a full computer stalls the service itself, and
+ * with it every bot. Never under half the computer; a service that large is the fault.
+ */
+export const sharedDesktopLimit = (computer: number, reserve: number, serviceUse: number): number =>
+  Math.max(Math.floor(computer / 2), computer - Math.max(reserve, Math.ceil(serviceUse * SERVICE_HEADROOM)));
+
+/**
+ * Bring the desktops' shared limit in step with what OpenTeam's own processes hold. Returns the
+ * limit now set, or null where the computer started without one and there is nothing to keep.
+ */
+export async function fitSharedDesktopLimit(root = COMPUTER): Promise<number | null> {
+  // "max" reads as NaN.
+  const size = (path: string) => Number(readFileSync(join(root, path), "utf8"));
+  const computer = size("memory.max"), reserve = size("supervisor/memory.min"), current = size("desktops/memory.max");
+  const serviceUse = memoryInUse(join(root, "supervisor"));
+  if (![computer, reserve, current].every(Number.isFinite) || reserve <= 0 || serviceUse === null) return null;
+  const next = sharedDesktopLimit(computer, reserve, serviceUse);
+  if (Math.abs(next - current) < computer / 100) return current;
+  // Under what the desktops hold, the kernel reclaims and kills there before the write returns.
+  // The asynchronous write keeps that wait off the event loop.
+  await writeFile(join(root, "desktops/memory.max"), String(next));
+  const mib = (bytes: number) => Math.round(bytes / 1024 ** 2);
+  console.info(`OpenTeam's own processes hold ${mib(serviceUse)} MiB; desktops now share ${mib(next)} MiB (was ${mib(current)})`);
+  return next;
+}
+
+let sharedLimitTimer: ReturnType<typeof setInterval> | undefined;
+
+/** Keep the desktops' shared limit fitted. Stops for good where there is none or it cannot be written. */
+export function startSharedDesktopLimit(everyMs = 5_000): void {
+  if (sharedLimitTimer || !desktopMemoryEnabled()) return;
+  let fitting = false;
+  const stop = () => { clearInterval(sharedLimitTimer); sharedLimitTimer = undefined; };
+  sharedLimitTimer = setInterval(() => {
+    if (fitting) return;
+    fitting = true;
+    fitSharedDesktopLimit()
+      .then((limit) => { if (limit === null) stop(); })
+      .catch((error) => {
+        console.warn(`Could not adjust the desktops' shared memory limit (${error instanceof Error ? error.message : String(error)}); leaving it as it is`);
+        stop();
+      })
+      .finally(() => { fitting = false; });
+  }, everyMs);
+  sharedLimitTimer.unref?.();
 }

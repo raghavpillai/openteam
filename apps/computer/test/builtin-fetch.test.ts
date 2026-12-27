@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { errors } from "undici/index.js";
+import { Client, errors } from "undici/index.js";
 import { builtinFetch, kindOf, MAX_MARKDOWN_ELEMENTS, MAX_WEB_DOWNLOAD, webMarkdown, WebHttpError, publicWebGet } from "../src/builtin-fetch";
 import { isPublicAddress, publicWebUrl } from "../src/public-web-url";
 
@@ -47,11 +47,51 @@ test("DNS cancellation retains pre-abort and private-address guards", async () =
   })).rejects.toThrow("Already stopped");
   expect(calls).toBe(0);
   await expect(publicWebGet("https://example.com/", undefined, undefined, async () => [
-    { address: "93.184.216.34", family: 4 }, { address: "127.0.0.1", family: 4 },
+    { address: "fe80::1", family: 6 }, { address: "127.0.0.1", family: 4 },
   ])).rejects.toThrow("Private and local network destinations are not allowed");
+  await expect(publicWebGet("https://example.com/", undefined, undefined, async () => []))
+    .rejects.toThrow("Private and local network destinations are not allowed");
   await expect(publicWebGet("https://example.com/", undefined, undefined, async () => {
     throw new Error("Resolver unavailable");
   })).rejects.toThrow("Resolver unavailable");
+});
+
+test("a host with public and private addresses is fetched from a public one, on every redirect", async () => {
+  const requests: string[] = [];
+  const site = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const { pathname } = new URL(request.url);
+      requests.push(pathname);
+      if (pathname === "/moved") return Response.redirect("http://second.example/landing", 302);
+      if (pathname === "/inward") return Response.redirect("http://inside.example/admin", 302);
+      return new Response("public page", { headers: { "content-type": "text/plain" } });
+    },
+  });
+  const answers: Record<string, Array<{ address: string; family: number }>> = {
+    "first.example": [{ address: "127.0.0.1", family: 4 }, { address: "fe80::1", family: 6 }, { address: "93.184.216.34", family: 4 }],
+    "second.example": [{ address: "10.0.0.7", family: 4 }, { address: "2606:2800:220:1::1", family: 6 }],
+    "inside.example": [{ address: "10.0.0.7", family: 4 }, { address: "fe80::1", family: 6 }],
+  };
+  const pinned: string[] = [];
+  // Stands in for the network: records the one address a hop may use, then serves it locally.
+  const openClient = (_url: URL, hostname: string, address: { address: string }) => {
+    pinned.push(`${hostname} -> ${address.address}`);
+    return new Client(`http://127.0.0.1:${site.port}`);
+  };
+  const get = (target: string) => publicWebGet(target, undefined, undefined, async (hostname) => answers[hostname]!, openClient);
+  try {
+    expect((await get("http://first.example/moved")).bytes.toString()).toBe("public page");
+    expect(pinned).toEqual(["first.example -> 93.184.216.34", "second.example -> 2606:2800:220:1::1"]);
+    expect(requests).toEqual(["/moved", "/landing"]);
+    await expect(get("http://first.example/inward")).rejects.toThrow("Private and local network destinations are not allowed");
+    expect(pinned.at(-1)).toBe("first.example -> 93.184.216.34");
+    expect(requests.at(-1)).toBe("/inward");
+    expect(pinned).toHaveLength(3);
+  } finally {
+    await site.stop(true);
+  }
 });
 
 test("content kinds are sniffed when servers omit or misstate the type", () => {

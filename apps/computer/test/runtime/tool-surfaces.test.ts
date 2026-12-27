@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AUTOMATION_PARENT_ONLY_TOOLS, AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED } from "@openteam/contracts";
 import { BROWSER_USE_TOOLS } from "../../src/browser/use";
 import { ComputerRuntime } from "../../src/runtime";
+import { TurnConflictError } from "../../src/turn-start-errors";
 import { compactionObservation } from "../../src/runtime/compaction";
 import { withFetch } from "./tool-fixtures";
 
@@ -187,7 +188,10 @@ describe("local turn plumbing", () => {
     const contextSessionId = crypto.randomUUID();
     const first = runtime.run(turnRequest({ contextSessionId }));
     await entered;
-    await expect(runtime.run(turnRequest({ contextSessionId, runId: crypto.randomUUID() }))).rejects.toThrow("already has an active Pi turn");
+    const conflict = await runtime.run(turnRequest({ contextSessionId, runId: crypto.randomUUID() })).catch((error: Error) => error);
+    // A conflict is answered 409, which the worker offers again instead of failing the turn.
+    expect(conflict).toBeInstanceOf(TurnConflictError);
+    expect(conflict.message).toContain("already has an active Pi turn");
     rejectSetup(new Error("setup failed"));
     await expect(first).rejects.toThrow("setup failed");
     expect(runtime.diagnostics.activeTurns).toBe(0);

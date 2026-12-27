@@ -45,6 +45,7 @@ import {
 import { ComputerEventQueue } from "./computer-event-queue";
 import { InferenceProviderService } from "./inference-providers";
 import { assertGraphicalModel, requireInferenceModel } from "./inference-models";
+import { TurnConflictError, TurnRefusedError } from "./turn-start-errors";
 import { decodeInlineImages, loadAttachmentImages } from "./runtime/attachments";
 import {
   compactionExtension,
@@ -285,10 +286,10 @@ export class ComputerRuntime {
     signal?.throwIfAborted();
     const modelRef = parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
-      throw new Error(`Run ${request.runId} is already active`);
+      throw new TurnConflictError(`Run ${request.runId} is already active`);
     }
     if (this.activeByContext.has(request.contextSessionId)) {
-      throw new Error(`Context ${request.contextSessionId} already has an active Pi turn`);
+      throw new TurnConflictError(`Context ${request.contextSessionId} already has an active Pi turn`);
     }
 
     const queue = new ComputerEventQueue();
@@ -355,7 +356,7 @@ export class ComputerRuntime {
       const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
       signal?.throwIfAborted();
       if (!authentication) {
-        throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+        throw new TurnRefusedError(`Pi inference provider ${modelRef.providerId} is not configured`);
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {

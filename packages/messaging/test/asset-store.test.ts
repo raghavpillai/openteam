@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -27,6 +28,53 @@ afterEach(async () => {
 });
 
 describe("content-addressed attachment store", () => {
+  test("a client that drops an upload leaves no rejection without a handler", async () => {
+    const store = new AssetStore({ root: join(await temporaryRoot(), "assets") });
+    const unhandled: unknown[] = [];
+    const record = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", record);
+    let failed = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        try {
+          await store.ingestStream({ fileName: "dropped.bin", stream: request.body!, signal: request.signal });
+          return new Response(null, { status: 201 });
+        } catch {
+          failed += 1;
+          return new Response(null, { status: 400 });
+        }
+      },
+    });
+    try {
+      const chunk = Buffer.alloc(64 * 1024, 1);
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        await new Promise<void>((done) => {
+          const socket = connect(server.port!, "127.0.0.1", () => {
+            socket.write("POST / HTTP/1.1\r\nHost: upload\r\nContent-Length: 50000000\r\n\r\n");
+            let sent = 0;
+            const timer = setInterval(() => {
+              socket.write(chunk);
+              if (++sent < 4 + attempt) return;
+              clearInterval(timer);
+              socket.destroy();
+              done();
+            }, 1);
+          });
+          socket.on("error", () => undefined);
+        });
+      }
+      for (let waited = 0; failed < 6 && waited < 5_000; waited += 20) await Bun.sleep(20);
+      await Bun.sleep(100);
+      expect(failed).toBe(6);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", record);
+      await server.stop(true);
+    }
+  });
+
   test("cancels oversized and aborted streams and removes owned temporary files", async () => {
     const root = await temporaryRoot();
     const assetRoot = join(root, "assets");

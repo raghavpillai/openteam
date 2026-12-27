@@ -1,10 +1,11 @@
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { formatPiModelRef, type PiModelRef, type SubagentType } from "@openteam/contracts";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import { TurnRefusedError } from "./turn-start-errors";
 
 export const assertGraphicalModel = (model: Model<Api>, subagentType: SubagentType | null): void => {
   if (subagentType === "computerUse" && !model.input.includes("image")) {
-    throw new Error(`${model.provider}/${model.id} is configured without image input and cannot inspect screenshots for ${subagentType}. Choose an image-capable model in model settings, then retry.`);
+    throw new TurnRefusedError(`${model.provider}/${model.id} is configured without image input and cannot inspect screenshots for ${subagentType}. Choose an image-capable model in model settings, then retry.`);
   }
 };
 
@@ -24,11 +25,11 @@ export const availableInferenceModels = (runtime: ModelRuntime, providerId?: str
 export const requireInferenceModel = (runtime: ModelRuntime, ref: PiModelRef) => {
   const replacement = replacementFor(ref.providerId, ref.modelId);
   if (replacement) {
-    throw new Error(
+    throw new TurnRefusedError(
       `${formatPiModelRef(ref)} was retired for ChatGPT sign-in. Select openai-codex/${replacement} instead.`
     );
   }
   const model = runtime.getModel(ref.providerId, ref.modelId);
-  if (!model) throw new Error(`Pi does not provide ${formatPiModelRef(ref)}`);
+  if (!model) throw new TurnRefusedError(`Pi does not provide ${formatPiModelRef(ref)}`);
   return model;
 };

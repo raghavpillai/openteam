@@ -191,3 +191,55 @@ test.skipIf(!databaseUrl)("a turn that fails for good after it spoke says so in 
     await stack.close();
   }
 }, 60_000);
+
+test.skipIf(!databaseUrl)("a transcript copy that failed during an outage is made once the computer is back", async () => {
+  const stack = await startStack({
+    async turn(input, call) {
+      // The computer goes down as the bot's last words are stored, so only their copy is left to do.
+      if (input.content.includes("Wrap up")) stack.computerRestarting = true;
+      await call("SendToUser", { type: "text", content: input.content.includes("Wrap up") ? "All wrapped up." : "Ready.", end_turn: true });
+    },
+  });
+  try {
+    const { db, bot, send, replies } = await setup(stack);
+    const copied = (text: string) => JSON.stringify(stack.transcripts.get(bot.id) ?? null).includes(text);
+    const copies = () => db.$queryRaw<Array<{ state: string }>>`SELECT state::text AS state FROM pgboss.job WHERE name = 'transcript-project' AND data->>'botId' = ${bot.id}`;
+    await send("Wrap up");
+    await stack.until(async () => (await replies()).includes("All wrapped up."), "the last words");
+    // Stands in for an outage that outlasts the copy's retries, which take a few minutes.
+    await stack.until(async () => {
+      await db.$executeRaw`UPDATE pgboss.job SET retry_limit = 0 WHERE name = 'transcript-project' AND data->>'botId' = ${bot.id} AND state IN ('created', 'retry', 'active')`;
+      const states = (await copies()).map((copy) => copy.state);
+      return states.includes("failed") && states.every((state) => state === "failed" || state === "completed");
+    }, "the copy to run out of retries");
+    expect(copied("All wrapped up.")).toBeFalse();
+    stack.computerRestarting = false;
+    await stack.until(() => copied("All wrapped up."), "the copy after the outage", 30_000);
+    expect(stack.errors).toEqual([]);
+  } finally {
+    await stack.close();
+  }
+}, 180_000);
+
+test.skipIf(!databaseUrl)("a worker that restarts during an outage copies transcripts when it is back", async () => {
+  const stack = await startStack({
+    async turn(input, call) {
+      if (input.content.includes("Wrap up")) stack.computerRestarting = true;
+      await call("SendToUser", { type: "text", content: input.content.includes("Wrap up") ? "All wrapped up." : "Ready.", end_turn: true });
+    },
+  });
+  try {
+    const { bot, send, replies } = await setup(stack);
+    const copied = (text: string) => JSON.stringify(stack.transcripts.get(bot.id) ?? null).includes(text);
+    await send("Wrap up");
+    await stack.until(async () => (await replies()).includes("All wrapped up."), "the last words");
+    await stack.stopWorker();
+    expect(copied("All wrapped up.")).toBeFalse();
+    // A worker cannot finish starting while the computer is down, so the next one starts after.
+    stack.computerRestarting = false;
+    await stack.startWorker();
+    await stack.until(() => copied("All wrapped up."), "the copy after the restart", 30_000);
+  } finally {
+    await stack.close();
+  }
+}, 180_000);

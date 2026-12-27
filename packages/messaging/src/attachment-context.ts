@@ -71,7 +71,7 @@ export function attachedFilesContext(paths: readonly string[], attachments: read
   const noun = ordered.length === 1 ? "a file" : "these files";
   const videos = ordered.filter((entry) => entry.kind === "video").map((entry) => `- ${entry.path}`);
   return {
-    note: `The user attached ${noun}. They're stored off your box at the paths below, where Shell and the browser can't see them; open them with Read.${list}`,
+    note: `The user attached ${noun}. They're stored off your box at the paths below, where Shell can't see them; open them with Read. To put one on a website, give its path to the browser subagent: a browser upload takes these paths as they are.${list}`,
     videos: videos.length
       ? `<attached_videos>\nThe following videos have been attached by the user and saved to your filesystem. You can watch them using your WatchVideo subagent.\n${videos.join("\n")}\n</attached_videos>`
       : "",

@@ -185,8 +185,8 @@ export function adoptRestoredTabs<T extends { url: string }>(views: ReadonlyMap<
 export class BrowserUseSession {
   private endpoint?: string;
   private readonly uploads = new BrowserUploads();
-  configureUploads(workspace: string, excludedRoots: string[] = []) {
-    this.uploads.workspace = workspace; this.uploads.excludedRoots = excludedRoots;
+  configureUploads(workspace: string, excludedRoots: string[] = [], attachmentRoots: string[] = []) {
+    this.uploads.workspace = workspace; this.uploads.excludedRoots = excludedRoots; this.uploads.attachmentRoots = attachmentRoots;
   }
   private readonly uploadReviews = new WeakMap<object, {page: Page; state: unknown}>();
   async uploadReviewTarget(args: JsonObject) {
@@ -913,7 +913,7 @@ export class BrowserUseSession {
     let response;
     try {
       response = await runBrowserCode({endpoint: this.endpoint, targets: [...targets.values()], selected, code: args.code as string,
-        workspace: this.uploads.workspace, downloads: this.downloadDirectory,
+        workspace: this.uploads.workspace, attachments: await this.uploads.attachmentFolders(), downloads: this.downloadDirectory,
         refPages: Object.fromEntries([...targets].flatMap(([p, target]) => {
           const owners = frameRefsByPage.get(p);
           return owners ? [[target, Object.values(owners).some(owner => typeof owner === "string")]] : [];
@@ -982,13 +982,13 @@ export class BrowserUseSession {
         };
       }
       case "files": {
-        const files = await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots).catch(policy);
+        const files = await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots, this.uploads.attachmentRoots).catch(policy);
         return files.map(file => ({name: file.name, mimeType: file.mimeType, buffer: file.buffer.toString("base64")}));
       }
       case "chooser": {
         const page = await this.scriptPage(request.target);
         const files = request.paths
-          ? await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots).catch(policy)
+          ? await uploadPayloads(request.paths, this.uploads.workspace, this.uploads.excludedRoots, this.uploads.attachmentRoots).catch(policy)
           : (request.payloads ?? []).map(file => ({name: file.name, mimeType: file.mimeType, buffer: Buffer.from(file.buffer, "base64")}));
         return this.uploads.respondWith(page, files).catch(error => {
           throw Object.assign(error instanceof Error ? error : new Error(String(error)), {code: "job_failed"});

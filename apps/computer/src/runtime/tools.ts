@@ -100,6 +100,7 @@ import { serverSearchConfiguration, serverFetchConfiguration } from "../search-s
 import { UserFormHost, type FormBrowser, type FormPageBinding } from "../user-form-host";
 import { boxHelpPage } from "../box-help-page";
 import type { ActiveTurn, RuntimeDynamicTool } from "./types";
+import { uploadedAttachmentRoots } from "./attachments";
 import { renderShellAwaitResult } from "@openteam/shell-jobs";
 
 const GRAPHICAL_WORKER_SHELL_DESCRIPTION = [
@@ -1004,7 +1005,8 @@ export class RuntimeTools {
           combined.throwIfAborted();
           this.browserUseSessions.set(active.botId, browser);
           this.browserSessionScreens.set(active.botId, active.screenBotId);
-          browser.configureUploads(this.workspaceRoot, [this.agentDir]);
+          // A worker uploads the files its parent was sent: the task prompt carries their paths.
+          browser.configureUploads(this.workspaceRoot, [this.agentDir], uploadedAttachmentRoots(active.attachmentOwnerBotId ?? active.botId));
           browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
           const result = await browser.execute(toolName, args, combined);
           // Some browser commands cannot cancel midway. Drain them before granting human input,

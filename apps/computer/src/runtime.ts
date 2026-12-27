@@ -302,6 +302,7 @@ export class ComputerRuntime {
       botId: request.botId,
       contextSessionId: request.contextSessionId,
       screenBotId: request.screenBotId ?? request.botId,
+      attachmentOwnerBotId: request.attachmentOwnerBotId ?? request.botId,
       conversationId: request.conversationId,
       channelId: request.channelId,
       deliveryId: request.deliveryId,

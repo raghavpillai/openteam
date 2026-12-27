@@ -213,6 +213,27 @@ describe("the Live call engine outside a browser", () => {
     return { ...made, peer, fire, status, answer, session };
   }
 
+  test("a call hung up while it is still being set up never asks the server for a voice", async () => {
+    const { live, posted, settle, take, timers, context } = engine();
+    live.preferences({ voice: {}, speed: 1, language: null });
+    live.start(bot, {});
+    await settle();
+    for (const request of posted.filter((m) => m.type === "request")) {
+      const body = request.path.endsWith("/live") ? { provider: "openai" } : request.path.endsWith("/bots") ? [] : { messages: [] };
+      live.respond(request.id, { ok: true, status: 200, body: JSON.stringify(body) });
+    }
+    await settle();
+    take((m) => m.op === "open");
+    live.media({ reply: take((m) => m.op === "offer")!.request, ok: true, value: "v=0 offer" });
+    await settle();
+    // Hung up while the phone is still finding its routes; the wait for them then runs out.
+    live.end();
+    await settle();
+    for (const timer of timers.splice(0)) vm.runInContext(`__openteamFire(${timer.id})`, context);
+    await settle();
+    expect(posted.some((m) => m.type === "request" && m.path.endsWith("/live-session"))).toBe(false);
+  });
+
   test("a line gone quiet says so at once, and is the same call if it comes back by itself", async () => {
     const { live, posted, settle, peer, status, answer } = await up();
     await answer();
@@ -254,7 +275,9 @@ describe("the Live call engine outside a browser", () => {
 
   test("a line that connects is given as long again for the voice to come up; one that never connects is not", async () => {
     for (const connects of [true, false]) {
-      const { live, settle, peer, status, fire, take, session, timers } = await up();
+      const { live, posted, settle, peer, status, fire, take, session, timers } = await up();
+      const hungUp = () => posted.some((m) => m.type === "media" && m.op === "chime" && m.direction === "down");
+      const lastCall = () => posted.some((m) => m.type === "store" && String(m.key).startsWith("openteam.live.ended."));
       // The session's answer, without the voice's start.
       live.respond(session.id, {
         ok: true,
@@ -273,6 +296,9 @@ describe("the Live call engine outside a browser", () => {
       if (!connects) {
         // The server answered and the call's sound never got through: it's the network, and the call says so.
         expect(status()).toMatchObject({ status: "error", error: "This network can't carry a call." });
+        // It never was a call: no hang-up sound, and the next call's greeting doesn't count from it.
+        expect(hungUp()).toBe(false);
+        expect(lastCall()).toBe(false);
         continue;
       }
       // Losing packets, the events channel opens well after the sound does.
@@ -283,6 +309,8 @@ describe("the Live call engine outside a browser", () => {
       expect(status().status).toBe("live");
       live.end();
       await settle();
+      expect(hungUp()).toBe(true);
+      expect(lastCall()).toBe(true);
     }
     // A line that is refused outright says the same, without the wait.
     {

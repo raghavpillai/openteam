@@ -75,6 +75,8 @@ export type LiveFeedItem = { speak: boolean; text: string };
  */
 export class LiveChatFeed {
   private typedTurn = false;
+  /** Handoffs from the call whose result hasn't been spoken yet. */
+  private open = 0;
   /** Teammates' replies this call, normalized. */
   private replies: string[] = [];
   /** The agent's posts that passed one on, normalized, so a post that only repeats the reply isn't announced again. */
@@ -87,7 +89,10 @@ export class LiveChatFeed {
     if (m.sender === "user" && !relay(m).fromAgent) {
       if (!text.trim() || isLiveNotes(text)) return null;
       this.typedTurn = !this.fromCall(m);
-      if (!this.typedTurn) return null;
+      if (!this.typedTurn) {
+        this.open++;
+        return null;
+      }
       return {
         speak: false,
         text: `The caller typed in the chat: ${text}\n(Your agent sees the chat and handles typed requests itself, so don't delegate it. They can see it, so don't bring it up on your own. If they ask about it, answer normally with the exact values, unless the message says not to say it aloud.)`,
@@ -95,11 +100,22 @@ export class LiveChatFeed {
     }
     const update = liveUpdate(m, text);
     if (!update) return null;
-    if (this.typedTurn)
+    if (this.typedTurn) {
+      // Typing takes over the agent's turn, so with work from the call still out this post is that work's result too.
+      // The caller is waiting to hear of it, but may have typed so as not to have something said: it's announced,
+      // not read out.
+      if (this.open > 0 && !relay(m).fromAgent) {
+        this.open--;
+        return {
+          speak: true,
+          text: `${update}\n(The caller typed in the chat while this was being worked on, and can read it there. Tell them it's in the chat; don't read it out unless they ask.)`,
+        };
+      }
       return {
         speak: false,
         text: `${update}\n(This answers what the caller typed, and they can read it in the chat. Mention it only if they ask.)`,
       };
+    }
     // A teammate's reply reaches the agent first; the agent's own post about it is what the caller hears, so the
     // voice never reports something the chat doesn't show yet.
     if (relay(m).fromAgent) {
@@ -115,6 +131,7 @@ export class LiveChatFeed {
     if (key.length >= 6 && this.relayed.some((earlier) => earlier.includes(key)))
       return { speak: false, text: `${update}\n(The caller has already heard this.)` };
     if (this.replies.some((reply) => key.includes(reply))) this.relayed.push(key);
+    if (this.open > 0) this.open--;
     return { speak: true, text: update };
   }
 }
@@ -212,10 +229,14 @@ export function liveCallNotes(
 /** How many times a post that fails is tried before it's given up on. */
 const POST_TRIES = 3;
 
+/** A gap this long between two looks at the bot means the device slept (a phone locked after the call), not waited. */
+const AWAY_MS = 30_000;
+
 /**
  * Post once the bot has been idle for `quietMs`, so the post can't supersede work still running (a new caller message
  * interrupts the active run). Gives up after `timeoutMs` rather than cut off work. Resolves whether it posted. A post
- * that fails is tried again the same way (the server may only have been out of reach), a few times over.
+ * that fails is tried again the same way (the server may only have been out of reach), a few times over. Time the
+ * device slept through doesn't count as waiting: the wait carries on from where it was when the device is back.
  */
 export async function postWhenIdle(options: {
   busy: () => Promise<boolean>;
@@ -230,10 +251,11 @@ export async function postWhenIdle(options: {
   const now = options.now ?? (() => Date.now());
   const sleep =
     options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const deadline = now() + timeoutMs;
+  let left = timeoutMs;
+  let last = now();
   let idleSince: number | null = null;
   let failed = 0;
-  while (now() < deadline) {
+  while (left > 0) {
     const busy = await options.busy().catch(() => true);
     if (busy) idleSince = null;
     else {
@@ -249,6 +271,11 @@ export async function postWhenIdle(options: {
       }
     }
     await sleep(pollMs);
+    const passed = now() - last;
+    last += passed;
+    // Back from sleep: the bot may have started on something meanwhile, so its quiet is counted afresh.
+    if (passed > AWAY_MS) idleSince = null;
+    else left -= passed;
   }
   return false;
 }

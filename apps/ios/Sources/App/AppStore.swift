@@ -3246,6 +3246,8 @@ final class AppStore {
         }
       }
       if !testing { try SecureSession.clear() }
+      // A call is this account's: it ends here, not left running with nothing on screen to hang it up.
+      LiveCallEngine.shared.signedOut()
       clearSystemContent()
       #if canImport(UIKit)
         NativeNotifications.shared.reset()
@@ -3292,6 +3294,7 @@ final class AppStore {
   func beginReauthentication() {
     let defaults = UserDefaults.standard
     defaults.set(true, forKey: LocalDataReset.pendingKey)
+    LiveCallEngine.shared.signedOut()
     clearSystemContent()
     lifecycle?.cancel()
     lifecycle = nil

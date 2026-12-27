@@ -108,6 +108,8 @@ import UIKit
   @ObservationIgnored private var given = 0
   @ObservationIgnored private var muteFirst = false
   @ObservationIgnored private var api: API?
+  /// Time asked of the phone after a call, for its notes (see `lingerForNotes`).
+  @ObservationIgnored private var notesTime = UIBackgroundTaskIdentifier.invalid
   /// The call outside the app: the Dynamic Island and the Lock Screen.
   @ObservationIgnored private let activity = LiveCallActivity()
 
@@ -230,6 +232,14 @@ import UIKit
     call("end")
   }
 
+  /// The account the call was made on is gone (signed out, or its session ended): the call ends with it, and the
+  /// engine no longer reaches the server as that account.
+  func signedOut() {
+    if state.active { end() } else if state.status == "error" { dismissError() }
+    api = nil
+    bot = nil
+  }
+
   func dismissError() {
     // Only a call that failed is put away like this: one that is up is hung up, never just taken out of sight.
     guard state.status == "error" else { return }
@@ -340,6 +350,7 @@ import UIKit
       let previous = state
       state = next
       tellPhone(next, was: previous)
+      if previous.active, !next.active { lingerForNotes() }
       if previous.active && next.status == "idle" {
         levels = Levels()
         sound.reset()
@@ -375,6 +386,28 @@ import UIKit
     default:
       break
     }
+  }
+
+  /// A call's notes go to the chat once the Bot is idle. The phone is often locked as the call ends, which stops the
+  /// app within seconds: this keeps it going a little longer. (Notes that still don't make it post when the app is
+  /// next open.)
+  private func lingerForNotes() {
+    releaseNotesTime()
+    notesTime = UIApplication.shared.beginBackgroundTask(withName: "live-call-notes") { [weak self] in
+      MainActor.assumeIsolated { self?.releaseNotesTime() }
+    }
+    let mine = notesTime
+    guard mine != .invalid else { return }
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(25))
+      if self?.notesTime == mine { self?.releaseNotesTime() }
+    }
+  }
+
+  private func releaseNotesTime() {
+    guard notesTime != .invalid else { return }
+    UIApplication.shared.endBackgroundTask(notesTime)
+    notesTime = .invalid
   }
 
   /// Keeps the phone's idea of the call in step with the call.
@@ -426,8 +459,9 @@ import UIKit
       var query: [String: String] = [:]
       for item in components.queryItems ?? [] { query[item.name] = item.value ?? "" }
       do {
-        let (data, response) = try await api.raw(
-          components.path, method: method, data: body, query: query, timeout: 30)
+        // On the app's own connection: a time limit here would open a new one for every request, and the engine
+        // looks at the chat a few times a second for the whole call. (The engine gives up on a slow reply itself.)
+        let (data, response) = try await api.raw(components.path, method: method, data: body, query: query)
         reply = ["ok": true, "status": response.statusCode, "body": String(decoding: data, as: UTF8.self)]
       } catch {
         // A server that can't be reached says so in the phone's own words ("Could not connect to the server.").

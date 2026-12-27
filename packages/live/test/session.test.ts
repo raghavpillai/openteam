@@ -1297,6 +1297,18 @@ describe("messages", () => {
     expect(feed.next({ sender: "bot", content: "Noted." })).toBeNull();
   });
 
+  test("a result that lands after the caller typed still settles the work the call handed off", () => {
+    const feed = new LiveChatFeed((m) => m.clientId === "call-1");
+    expect(feed.next({ sender: "user", content: "Make a packing list", clientId: "call-1" })).toBeNull();
+    expect(feed.next({ sender: "user", content: "make it for 5 days" })?.speak).toBe(false);
+    const result = feed.next({ sender: "bot", content: "Packing list for 5 days: socks" });
+    expect(result?.speak).toBe(true);
+    expect(result?.text).toContain("Agent update: posted in the chat: Packing list for 5 days: socks");
+    expect(result?.text).toContain("Tell them it's in the chat; don't read it out unless they ask.");
+    // Nothing from the call is out any more: what follows answers what was typed, and stays silent.
+    expect(feed.next({ sender: "bot", content: "Anything else for the trip?" })?.speak).toBe(false);
+  });
+
   test("a teammate's reply is heard through the agent's post, once", () => {
     const feed = new LiveChatFeed(() => true);
     const reply = feed.next({ sender: "user", content: "WORKER-ACK ROSE-29", metadata: { fromAgent: { name: "Worker" } } });
@@ -1408,6 +1420,26 @@ describe("call notes", () => {
       },
     });
     expect(gaveUp).toBe(false);
+    expect(posted).toEqual(["notes"]);
+  });
+
+  test("notes still post when the device slept past the wait, once the bot is quiet again", async () => {
+    let clock = 0;
+    let polls = 0;
+    const posted: string[] = [];
+    const ok = await postWhenIdle({
+      // Busy while the phone is awake; it is locked after the second look and opened ten minutes later.
+      busy: async () => ++polls <= 2,
+      post: async () => posted.push("notes"),
+      quietMs: 1000,
+      timeoutMs: 5000,
+      pollMs: 500,
+      now: () => clock,
+      sleep: async (ms) => {
+        clock += polls === 2 ? 10 * 60_000 : ms;
+      },
+    });
+    expect(ok).toBe(true);
     expect(posted).toEqual(["notes"]);
   });
 

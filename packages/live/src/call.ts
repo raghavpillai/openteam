@@ -405,9 +405,13 @@ export function createLiveCalls(api: LiveCallApi, platform: LiveCallPlatform, pr
       void current.micMeter?.close().catch(() => {});
     };
     if (current.session) {
-      if (chimes) playChime("down");
+      // A call that never connected wasn't a call: no hang-up sound, and it isn't the "last call" that the next
+      // one's greeting counts landed work from.
+      const connected = current.startedAt !== null && current.startedAt !== undefined;
+      if (chimes && connected) playChime("down");
       // The call ends once what it handed off has been posted: anything the bot posts after that is news next call.
       void current.session.close().finally(() => {
+        if (!connected) return;
         try {
           storage?.setItem(ENDED_KEY(current.bot.id), String(Date.now()));
         } catch {}

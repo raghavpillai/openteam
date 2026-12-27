@@ -27,6 +27,8 @@ let nextRequest = 0;
 
 /** A JSON request to the OpenTeam server, made by native with the owner's token. */
 async function request<T>(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  // Given up on before it was made (the call ended meanwhile): an abort listener added now would never fire.
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   const id = ++nextRequest;
   const reply = await new Promise<Reply>((resolve, reject) => {
     pending.set(id, { resolve, reject });

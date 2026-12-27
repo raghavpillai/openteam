@@ -67,3 +67,44 @@ test("restart recovers an in-flight terminal and retries completion delivery onc
     await expect(recovered.await({ shell_id: "700", block_until_ms: 0 }, "another-bot")).rejects.toThrow("No shell found for id 700");
   } finally { recovered.dispose(); }
 });
+
+test("a background job is pending until its completion notice has gone out", async () => {
+  const { registry, job } = await fixture();
+  // A foreground command wakes nobody.
+  expect(registry.hasPendingCompletion("bot-1")).toBe(false);
+  registry.markBackground("job");
+  expect(registry.hasPendingCompletion("bot-1")).toBe(true);
+  expect(registry.hasPendingCompletion("bot-2")).toBe(false);
+  // No command outlives a day, so a much older receipt is one that can no longer be delivered.
+  expect(registry.hasPendingCompletion("bot-1", Date.now() + 26 * 60 * 60 * 1_000)).toBe(false);
+
+  const root = await mkdtemp(join(tmpdir(), "await-shell-"));
+  roots.push(root);
+  const outputPath = join(root, "notified.log");
+  await writeFile(outputPath, "");
+  const delivered: string[] = [];
+  let allow = false;
+  let refused = 0;
+  const notifying = new ShellJobRegistry({ onComplete: async (completion) => {
+    if (!allow) { refused++; throw new Error("the agent's turn is still open"); }
+    delivered.push(completion.id);
+  } });
+  try {
+    notifying.start({ id: "notified", scope: "bot-1", outputPath, outputOffset: 0, startedAt: Date.now() }).finish(0);
+    notifying.markBackground("notified");
+    const attempts = () => refused;
+    const deliver = async () => { for (let i = 0; i < 100 && !delivered.length && attempts() === 0; i++) { await notifying.flushCompletions(); await Bun.sleep(5); } };
+    await deliver();
+    // Finished, but its notice is held back until the turn ends: it still wakes the agent.
+    expect(refused).toBe(1);
+    expect(notifying.hasPendingCompletion("bot-1")).toBe(true);
+    allow = true;
+    refused = 0;
+    await deliver();
+    expect(delivered).toEqual(["notified"]);
+    expect(notifying.hasPendingCompletion("bot-1")).toBe(false);
+  } finally {
+    notifying.dispose();
+  }
+  job.finish(0);
+});

@@ -39,19 +39,25 @@ export class LiveCallPill {
   private hideTimer: ReturnType<typeof setTimeout> | null = null;
   private dragTimer: ReturnType<typeof setInterval> | null = null;
   private spot: PillSpot | null | undefined;
+  private watchingDisplays = false;
 
+  /** Made before the app is ready, so nothing here may touch `screen`: Electron throws on any use of it until then. */
   constructor(private readonly options: Options) {
     ipcMain.on("openteam:live-pill:state", this.onState);
     ipcMain.on("openteam:live-pill:levels", this.onLevels);
     ipcMain.on("live-pill:ready", this.onReady);
     ipcMain.on("live-pill:action", this.onAction);
     ipcMain.on("live-pill:drag", this.onDrag);
-    screen.on("display-metrics-changed", this.onDisplays);
-    screen.on("display-removed", this.onDisplays);
   }
 
   /** Follows the main window's focus. Returns the way to stop. */
   bind(mainWindow: BrowserWindow) {
+    if (!this.watchingDisplays) {
+      // A window exists, so the app is ready.
+      this.watchingDisplays = true;
+      screen.on("display-metrics-changed", this.onDisplays);
+      screen.on("display-removed", this.onDisplays);
+    }
     const webContents = mainWindow.webContents;
     const reconcile = () => this.reconcile();
     // The page that held the call is gone, and the call with it.
@@ -77,8 +83,11 @@ export class LiveCallPill {
     ipcMain.off("live-pill:ready", this.onReady);
     ipcMain.off("live-pill:action", this.onAction);
     ipcMain.off("live-pill:drag", this.onDrag);
-    screen.off("display-metrics-changed", this.onDisplays);
-    screen.off("display-removed", this.onDisplays);
+    if (this.watchingDisplays) {
+      this.watchingDisplays = false;
+      screen.off("display-metrics-changed", this.onDisplays);
+      screen.off("display-removed", this.onDisplays);
+    }
     this.setCall(null);
   }
 

@@ -2,6 +2,7 @@ import type { BotView } from "@openteam/contracts";
 import { useEffect, useState } from "react";
 import { isLiveLanguage, isLiveSpeed, isLiveVoice, liveConfig, type LiveProvider } from "@openteam/live";
 import { createLiveCalls, type LiveCallBot } from "@openteam/live/call";
+import { getAuthSnapshot, subscribeAuthSnapshot } from "../../client/auth";
 import { ClientError, request } from "../../client/http";
 import { api } from "../../client/openteam-api";
 import { microphoneErrorMessage, openMicrophone } from "../microphone";
@@ -104,6 +105,15 @@ const calls = createLiveCalls(
     saveSpeed: (speed) => write(SPEED_KEY, String(speed)),
   }
 );
+
+// A call is the signed-in account's. Signing out (or the server ending the session) takes the app off screen, and
+// with it every way to hang up: so the call ends here, not left with the microphone open.
+subscribeAuthSnapshot(() => {
+  if (getAuthSnapshot().status !== "signed-out") return;
+  const status = calls.state().status;
+  if (status === "error") calls.dismiss();
+  else if (status !== "idle") calls.end();
+});
 
 export const liveCallState = calls.state;
 /** How loud the bot's voice and the caller's mic are right now, for the call's waveform. */

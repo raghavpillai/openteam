@@ -11,7 +11,7 @@ const LEVELS_MS = 50;
  * This window's half of the call's floating pill (src/main/live-call-pill.ts), which is shown while OpenTeam isn't
  * the window in use. The call lives here: this reports it, and does what the pill's buttons ask.
  */
-export function useLiveCallPill(bots: readonly BotView[], onOpenChat: (bot: BotView) => void) {
+function useLiveCallPill(bots: readonly BotView[], onOpenChat: (bot: BotView) => void) {
   const bridge = window.openteam?.livePill;
   const call = useSyncExternalStore(subscribeLiveCall, liveCallState, liveCallState);
   const on = call.status === "connecting" || call.status === "live" || call.status === "reconnecting";
@@ -90,4 +90,13 @@ export function useLiveCallPill(bots: readonly BotView[], onOpenChat: (bot: BotV
       if (levels) clearInterval(levels);
     };
   }, [bridge]);
+}
+
+/**
+ * The pill's link to the call, as a component of its own that draws nothing: the call's state changes with every
+ * word said, and held by the app's root that would re-render the whole app several times a second.
+ */
+export function LiveCallPillLink({ bots, onOpenChat }: { bots: readonly BotView[]; onOpenChat: (bot: BotView) => void }) {
+  useLiveCallPill(bots, onOpenChat);
+  return null;
 }

@@ -201,12 +201,14 @@ const loudness = (rms: number) => Math.min(1, Math.sqrt(Math.max(0, rms) * 7));
  * The call's sound, drawn outside React every frame: the robot swells a little with the bot's voice, and three small
  * bars rise with the caller's mic, so they can see they're heard.
  */
-function useLevels(live: boolean, muted: boolean) {
+function useLevels(shown: boolean, live: boolean, muted: boolean) {
   const face = useRef<HTMLSpanElement>(null);
   const meter = useRef<HTMLSpanElement>(null);
   const input = useRef({ live, muted });
   input.current = { live, muted };
   useEffect(() => {
+    // Only while there's a bar to draw on: the app holds this hook the whole time it's open.
+    if (!shown) return;
     // The bars at rest (a small waveform, so silence doesn't read as an ellipsis) and at full voice. Muted, they flatten as they leave.
     const REST = [4, 7, 5];
     const PEAK = [8, 14, 10];
@@ -238,7 +240,7 @@ function useLevels(live: boolean, muted: boolean) {
       }
     });
     return () => cancelAnimationFrame(frame);
-  }, []);
+  }, [shown]);
   return { face, meter };
 }
 
@@ -685,7 +687,7 @@ export function LiveCallBar({
   const here = !!call && call.botId === selectedBotId;
   const muted = !!call?.muted;
   const provider = call?.provider ?? "openai";
-  const { face, meter } = useLevels(live, muted);
+  const { face, meter } = useLevels(!!bar, live, muted);
 
   // The bar keeps to the composer: just above it, centered on it, no wider than it.
   useLayoutEffect(() => {

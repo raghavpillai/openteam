@@ -11,12 +11,14 @@ export function startManagementDiscovery(
   options: {
     intervalMs?: number;
     helper?: string;
+    /** DNS servers to ask instead of the system's (tests). */
+    servers?: string[];
     resolve?: (hostname: string) => Promise<string[]>;
     apply?: (addresses: string[]) => Promise<void>;
   } = {}
 ) {
   const hostname = new URL(serverUrl).hostname.replace(/^\[|\]$/g, "");
-  const resolver = new Resolver({ timeout: 1000, tries: 1 });
+  let resolver: Resolver | undefined;
   const controller = new AbortController();
   let stopped = false,
     pending = false,
@@ -26,8 +28,19 @@ export function startManagementDiscovery(
     options.resolve ??
     (async (host: string) => {
       if (isIP(host)) return [host];
-      const results = await Promise.allSettled([resolver.resolve4(host), resolver.resolve6(host)]);
-      return results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
+      // A resolver remembers each answer for as long as the DNS server says it is valid,
+      // and Docker's DNS says 600 seconds for a container name. One shared resolver kept a
+      // recreated server's old address for up to ten minutes, with the whole computer
+      // offline. A new resolver has nothing remembered, so every lookup asks the server.
+      const lookup = new Resolver({ timeout: 1000, tries: 1 });
+      if (options.servers) lookup.setServers(options.servers);
+      resolver = lookup;
+      try {
+        const results = await Promise.allSettled([lookup.resolve4(host), lookup.resolve6(host)]);
+        return results.flatMap((result) => (result.status === "fulfilled" ? result.value : []));
+      } finally {
+        if (resolver === lookup) resolver = undefined;
+      }
     });
   const apply =
     options.apply ??
@@ -80,7 +93,7 @@ export function startManagementDiscovery(
       stopped = true;
       clearInterval(timer);
       controller.abort();
-      resolver.cancel();
+      resolver?.cancel();
     },
   };
 }

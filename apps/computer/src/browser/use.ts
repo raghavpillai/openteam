@@ -457,6 +457,9 @@ export class BrowserUseSession {
     return { views, selected: this.currentViewId, nextId: this.nextViewId };
   }
 
+  /** The next result opens with this instead of the reconnect's own note: the caller knows why the browser reopened. */
+  replaceRecoveryNotice(notice: string): void { this.recoveryNotice = notice; }
+
   private retired = false;
   /** Gives up on this connection after a command that never returned. `reconnect()` replaces it. */
   retire(): void {
@@ -1876,6 +1879,8 @@ export { BROWSER_USE_TOOLS } from "./tool-definitions";
 const CRASH_LOOP_MS = 5 * 60_000;
 
 const RECONNECT_ATTEMPT_MS = [30_000, 30_000];
+/** Every attempt to attach ran out of time: the browser answers on its port and nothing more. */
+export const BROWSER_CONNECT_UNANSWERED = "The browser did not accept a connection within a minute";
 
 /**
  * Right after a crash, Chrome can leave a new DevTools socket unanswered for a minute while a fresh
@@ -1887,7 +1892,9 @@ async function connectWithRetry(connect: (timeoutMs: number) => Promise<BrowserU
     try {
       return await connect(timeout);
     } catch (error) {
-      if (attempt === RECONNECT_ATTEMPT_MS.length - 1) throw error;
+      if (attempt < RECONNECT_ATTEMPT_MS.length - 1) continue;
+      const message = error instanceof Error ? error.message : String(error);
+      throw /Timeout \d+ms exceeded/.test(message) ? new Error(`${BROWSER_CONNECT_UNANSWERED} (${message.split("\n")[0]})`) : error;
     }
   }
   throw new Error("Could not connect to the browser");

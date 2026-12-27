@@ -15,7 +15,7 @@ import { BrowserBroker } from "./browser/broker";
 import { BrowserProfileAuthority, RESTORE_TABS_MARKER } from "./browser/profile-authority";
 import { EMERGENCY_AT, memoryShare, noteFrontTabs, refreshUnloadedTabs, TAB_UNLOAD_FEATURE, UNLOAD_AT, unloadTabs } from "./screen/tab-unload";
 import { unloadedTabIds } from "./browser/unloaded-tabs";
-import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
+import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, processAlive, profileBrowserPid, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
 import { prepareDownloadPreferences } from "./browser/download-preferences";
 import { prepareOfficeProfile } from "./screen/office-profile";
 import { prepareBrowserExtensions } from "./screen/browser-extensions";
@@ -76,6 +76,8 @@ const DESKTOP_RENDER_TIMEOUT_MS = 30_000;
 const RESTORE_SETTLE_MS = 10_000;
 
 const DESKTOP_CONFIG_ROOT = "/usr/share/openteam-desktop/config";
+/** The browser is running, or was just started, and its DevTools port answers nothing. */
+export const BROWSER_ENDPOINT_UNANSWERED = "Chromium did not expose its page-control endpoint";
 
 /**
  * Chromium features bots' browsers run without; docker/openteam-screen-launch passes the same list.
@@ -371,7 +373,24 @@ export class ScreenBroker {
     return Boolean(browser && !processHasExited(browser)) || this.onlyDesktopRunning(session);
   }
 
-  private async closeBrowser(session: ScreenSession, browser: ChildProcess): Promise<void> {
+  /**
+   * Stops a bot's browser that has stopped answering. Its next use starts it again with the tabs
+   * it had, as after an idle close. For a browser call, which already holds the bot's input queue.
+   */
+  async stopUnresponsiveBrowser(botId: string): Promise<void> {
+    const session = this.sessions.get(botId);
+    if (!session || session.destroyed || session.closing) return;
+    // One started from the desktop panel or a shell is not this process's child; its profile lock names it.
+    const browser = session.browserProcess && !processHasExited(session.browserProcess)
+      ? session.browserProcess : profileBrowserPid(session.profileDirectory);
+    if (browser === null) return;
+    const closing = this.closeBrowser(session, browser, true);
+    session.closing = closing.then(() => undefined, () => undefined);
+    try { await closing; }
+    finally { session.closing = undefined; }
+  }
+
+  private async closeBrowser(session: ScreenSession, browser: ChildProcess | number, unanswered = false): Promise<void> {
     // Share the latest sign-in state first, as at shutdown; the exit listener saves the profile.
     // A stuck attach must not hold the close (and so the bot's next use): stopping the browser ends it.
     await Promise.race([this.browserBroker.detach(session.botId), new Promise((resolve) => setTimeout(resolve, 10_000).unref?.())]);
@@ -379,8 +398,23 @@ export class ScreenBroker {
     // exits; the marker names the bot and its pages, so a stale session can be told apart.
     let agentTabs: AgentTabs | undefined;
     try { agentTabs = this.agentTabsSource?.(session.botId); } catch { /* the tabs still reopen */ }
-    const tabs = await openTabs(session.browserDebugPort, agentTabs?.committed);
+    let tabs = await openTabs(session.browserDebugPort, agentTabs?.committed);
+    // A browser that no longer answers lists nothing, and may not have saved its session: the
+    // agent's own record of its tabs reopens them.
+    if (unanswered && !tabs.length) tabs = (agentTabs?.lease.views ?? []).map(([, url]) => url).filter((url) => /^(https?|file):/.test(url));
     await writeRestoreMarker(session.profileDirectory, { botId: session.botId, tabs, ...(agentTabs ? { lease: agentTabs.lease } : {}) }).catch(() => undefined);
+    if (typeof browser === "number") {
+      const exited = async (timeoutMs: number) => {
+        for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 100)))
+          if (!processAlive(browser)) return true;
+        return !processAlive(browser);
+      };
+      try {
+        process.kill(browser, "SIGTERM");
+        if (!(await exited(5_000))) { process.kill(browser, "SIGKILL"); await exited(1_000); }
+      } catch { /* already gone */ }
+      return;
+    }
     browser.kill("SIGTERM");
     await waitForProcessExit([browser], 5_000);
     if (!processHasExited(browser)) {
@@ -705,7 +739,7 @@ export class ScreenBroker {
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error("Chromium did not expose its page-control endpoint");
+    throw new Error(BROWSER_ENDPOINT_UNANSWERED);
   }
 
   /** Records that a bot's browser or desktop was used, for the next turn-end snapshot. */

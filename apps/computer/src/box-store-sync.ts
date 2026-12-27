@@ -19,10 +19,13 @@ import {
   collapseLogicalPrefixes,
   COPY_IN_CRITICAL_BASENAMES,
   digest,
+  encodeManifest,
   EXCLUDED_DIRECTORY_NAMES,
   excludedDirectory,
+  keepTombstone,
   logicalContains,
   manifestEtag,
+  manifestFileEtag,
   sqliteName,
   sqliteRecoveryArtifact,
   sqliteSidecar,
@@ -61,6 +64,11 @@ export class BoxStoreSync {
   private readonly pendingChromeProfiles = new Set<string>();
   private readonly chromeProfileIntervalMs: number;
   private readonly chromeProfileCapturedAt = new Map<string, number>();
+  // The index and signature cache as this process last read or wrote them. Both
+  // are large, and parsing them for every snapshot kept the main thread and the
+  // allocator busy on an idle computer. Never mutated: a snapshot builds new ones.
+  private manifestCache: BoxStoreManifest | null = null;
+  private signatureCacheMemo: SnapshotSignatureCache | null = null;
   private readonly metrics: BoxStoreSyncMetrics = {
     scheduledRequests: 0,
     coalescedRequests: 0,
@@ -360,15 +368,58 @@ export class BoxStoreSync {
       );
     }
     const files = [...filesByPath.values()];
-    files.sort((left, right) => left.path.localeCompare(right.path));
     const livePaths = new Set(files.map(({ path }) => path));
     const priorTombstones = startingManifest?.tombstones ?? [];
+    const keptTombstones = priorTombstones.filter(
+      (tombstone) => !livePaths.has(tombstone.path) && keepTombstone(tombstone, startedAt)
+    );
+    const sameFiles =
+      startingManifest !== null &&
+      files.length === startingManifest.files.length &&
+      files.every((file) => {
+        const previous = previousFiles.get(file.path);
+        return (
+          previous === file ||
+          (previous !== undefined &&
+            previous.sha256 === file.sha256 &&
+            previous.size === file.size &&
+            previous.mode === file.mode)
+        );
+      });
+    const signaturesOf = (): SnapshotSignatureCache["signatures"] =>
+      Object.fromEntries(
+        files.flatMap((file) => {
+          const signature = nextSignatures.get(file.path);
+          return signature ? [[file.path, signature]] : [];
+        })
+      );
+    if (startingManifest && sameFiles && keptTombstones.length === priorTombstones.length) {
+      // Nothing to publish: the index on disk already says exactly this.
+      if ((await this.currentEtag()) !== startingEtag) {
+        throw new Error("box-store manifest changed during snapshot");
+      }
+      for (const logical of capturedProfiles) this.chromeProfileCapturedAt.set(logical, startedAt);
+      // A file rewritten with the same content has a new signature. Unsaved,
+      // every later snapshot would read and hash that file again.
+      const previousSignatures = signatureCache?.signatures;
+      if (
+        !previousSignatures ||
+        files.some((file) => nextSignatures.get(file.path) !== previousSignatures[file.path])
+      ) {
+        await this.writeSignatureCache(startingManifest.etag, signaturesOf());
+      }
+      return startingManifest;
+    }
+    files.sort((left, right) => left.path.localeCompare(right.path));
     const priorTombstonePaths = new Set(priorTombstones.map(({ path }) => path));
+    const deletedAt = new Date().toISOString();
     const tombstones = [
-      ...priorTombstones.filter(({ path }) => !livePaths.has(path)),
+      ...keptTombstones,
+      // A file that left because its directory is now skipped was not deleted.
       ...(startingManifest?.files ?? [])
         .filter(({ path }) => !livePaths.has(path) && !priorTombstonePaths.has(path))
-        .map(({ path }) => ({ path, deletedAt: new Date().toISOString() })),
+        .map(({ path }) => ({ path, deletedAt }))
+        .filter((tombstone) => keepTombstone(tombstone, startedAt)),
     ].sort((left, right) => left.path.localeCompare(right.path));
     const base = {
       version: 1 as const,
@@ -377,33 +428,39 @@ export class BoxStoreSync {
       files,
       tombstones,
     };
-    const manifest: BoxStoreManifest = { ...base, etag: manifestEtag(base) };
-    const current = await this.readManifest();
-    if ((current?.etag ?? null) !== startingEtag) {
+    const encoded = encodeManifest(base);
+    const manifest: BoxStoreManifest = { ...base, etag: encoded.etag };
+    if ((await this.currentEtag()) !== startingEtag) {
       const conflict = join(this.storeRoot, `conflict.manifest-${Date.now()}.json`);
-      await atomicWrite(conflict, Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`));
+      await atomicWrite(conflict, encoded.bytes);
       throw new Error("box-store manifest changed during snapshot; wrote a conflict manifest");
     }
-    await atomicWrite(
-      this.manifestPath,
-      Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8")
-    );
+    await atomicWrite(this.manifestPath, encoded.bytes);
+    this.manifestCache = manifest;
     for (const logical of capturedProfiles) this.chromeProfileCapturedAt.set(logical, startedAt);
-    const nextCache: SnapshotSignatureCache = {
-      version: 1,
-      manifestEtag: manifest.etag,
-      signatures: Object.fromEntries(
-        files.flatMap((file) => {
-          const signature = nextSignatures.get(file.path);
-          return signature ? [[file.path, signature]] : [];
-        })
-      ),
-    };
-    await atomicWrite(
-      this.signatureCachePath,
-      Buffer.from(`${JSON.stringify(nextCache)}\n`, "utf8")
-    ).catch((error) => console.warn("box-store signature cache", error));
+    await this.writeSignatureCache(manifest.etag, signaturesOf());
     return manifest;
+  }
+
+  /** The etag of the index on disk now, or null without one. */
+  private async currentEtag(): Promise<string | null> {
+    return (
+      (await manifestFileEtag(this.manifestPath)) ?? (await this.readManifest())?.etag ?? null
+    );
+  }
+
+  private async writeSignatureCache(
+    manifestEtag: string,
+    signatures: SnapshotSignatureCache["signatures"]
+  ): Promise<void> {
+    const cache: SnapshotSignatureCache = { version: 1, manifestEtag, signatures };
+    this.signatureCacheMemo = null;
+    try {
+      await atomicWrite(this.signatureCachePath, Buffer.from(`${JSON.stringify(cache)}\n`, "utf8"));
+      this.signatureCacheMemo = cache;
+    } catch (error) {
+      console.warn("box-store signature cache", error);
+    }
   }
 
   async copyIn(): Promise<{ copied: number; skipped: number }> {
@@ -772,6 +829,10 @@ export class BoxStoreSync {
   }
 
   private async readManifest(): Promise<BoxStoreManifest | null> {
+    // Still the index this process last read or wrote while the file ends with its etag.
+    const cached = this.manifestCache;
+    if (cached && (await manifestFileEtag(this.manifestPath)) === cached.etag) return cached;
+    this.manifestCache = null;
     const bytes = await readFile(this.manifestPath).catch(() => null);
     if (!bytes) return null;
     const manifest = JSON.parse(bytes.toString("utf8")) as BoxStoreManifest;
@@ -791,6 +852,7 @@ export class BoxStoreSync {
     ) {
       throw new Error("box-store manifest is malformed or failed its etag check");
     }
+    this.manifestCache = manifest;
     return manifest;
   }
 
@@ -798,6 +860,10 @@ export class BoxStoreSync {
     manifestEtag: string | null
   ): Promise<SnapshotSignatureCache | null> {
     if (!manifestEtag) return null;
+    // Signatures only save work: a copy another writer has since replaced costs
+    // reading those files again, never a wrong snapshot.
+    if (this.signatureCacheMemo?.manifestEtag === manifestEtag) return this.signatureCacheMemo;
+    this.signatureCacheMemo = null;
     const bytes = await readFile(this.signatureCachePath).catch(() => null);
     if (!bytes) return null;
     try {
@@ -814,6 +880,7 @@ export class BoxStoreSync {
       ) {
         return null;
       }
+      this.signatureCacheMemo = value;
       return value;
     } catch {
       return null;

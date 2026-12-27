@@ -50,6 +50,19 @@ test.skipIf(!enabled)("10 GiB is per desktop and inherited by ordinary and sudo 
   }
 }, 15_000);
 
+test.skipIf(!enabled)("the desktops share the computer's memory less the reserve kept for the service", async () => {
+  const size = async (path: string) => Number(await readFile(`/sys/fs/cgroup/${path}`, "utf8"));
+  const computer = await size("memory.max");
+  const reserve = await size("supervisor/memory.min");
+  // The kernel rounds both down to whole pages.
+  expect(Math.abs(reserve - computer / 5)).toBeLessThan(65_536);
+  // The service lowers the shared limit when it outgrows the reserve, never under half the computer.
+  const shared = await size("desktops/memory.max");
+  expect(shared).toBeLessThanOrEqual(computer - reserve);
+  expect(shared).toBeGreaterThanOrEqual(computer / 2 - 65_536);
+  expect((await readFile("/sys/fs/cgroup/desktops/memory.oom.group", "utf8")).trim()).toBe("0");
+});
+
 test.skipIf(!enabled)("an over-budget desktop OOM leaves its peer and supervisor alive", async () => {
   const before = process.env.OPENTEAM_DESKTOP_MEMORY_LIMIT;
   process.env.OPENTEAM_DESKTOP_MEMORY_LIMIT = "128m";

@@ -1,6 +1,7 @@
 import { FormPreparationError } from "./user-form-host";
 import { startBrowserNetwork } from "./browser-network";
 import { ComputerDisplaySettings } from "./display-settings";
+import { startSharedDesktopLimit } from "./desktop-memory";
 import { desktopIdleCloseMs } from "./screen/idle";
 import { FORM_PREPARATION_FAILURE_MESSAGES } from "@openteam/contracts";
 import { timingSafeEqual } from "node:crypto";
@@ -70,6 +71,7 @@ const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId 
   });
 });
 screens.startTabUnload((botId) => runtime.screenBusy(botId), (botId) => runtime.formTabs(botId));
+startSharedDesktopLimit();
 // Settings > Computers can ask for browsers and desktops nobody has used for a while to be closed.
 // It is off unless set there, and a server that cannot be asked changes nothing.
 let idleCloseMs = 0;

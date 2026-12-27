@@ -55,9 +55,11 @@ If you have an **iMessage (SSH)** connection, it keeps working across updates. I
 
 ## Desktop memory limits
 
-Each bot desktop can use up to **10 GiB** of memory by default, including its browser, apps, and the commands it runs. The whole computer has a combined ceiling: the smaller of **12 GiB** and **75% of the host's RAM** (the Docker VM's RAM on macOS). A desktop also can't use more than what's left of the combined ceiling. These are ceilings, not reservations, and the computer doesn't use swap.
+Each bot desktop can use up to **10 GiB** of memory by default, including its browser, apps, and the commands it runs. The whole computer has a combined ceiling: the smaller of **12 GiB** and **75% of the host's RAM** (the Docker VM's RAM on macOS). These are ceilings, not reservations, and the computer doesn't use swap.
 
-When a desktop hits its limit, Linux may kill one of its processes, and unsaved work in that process is lost. Hitting the combined ceiling may restart the computer.
+A fifth of the combined ceiling, at most 4 GiB, is kept for OpenTeam's own process on the computer, which runs every bot. All desktops together share the rest: about **9.6 GiB** with the default ceiling. If that process comes to need more than its fifth, the desktops' share shrinks to make room, to no less than half the ceiling.
+
+When a desktop hits its limit, or the desktops together use up their share, Linux kills one of their processes, usually the browser tab using the most memory. Unsaved work in it is lost, and the tab shows an error page until it is reloaded; a bot reloads it the next time it uses the browser. Other desktops and OpenTeam's own process keep running. The combined ceiling itself is reached only if OpenTeam's own process grows faster than the desktops' share can shrink; that can stall the computer or restart it.
 
 To change the limits, set these in the install directory's `.env`:
 
@@ -68,7 +70,7 @@ Sizes use binary units: `10g` is 10 × 1024³ bytes. Apply a change with `opente
 
 ### Old browser tabs
 
-Bots' browsers stay open. When the computer or a desktop passes about **75%** of its memory limit, OpenTeam unloads the background tabs that have gone unused longest, until memory is back under about 65%. An unloaded tab stays in its window with its title and address, and its page loads again when the bot or you open it.
+Bots' browsers stay open. When the computer, the desktops together, or one desktop passes about **75%** of its memory limit, OpenTeam unloads the background tabs that have gone unused longest, until memory is back under about 65%. An unloaded tab stays in its window with its title and address, and its page loads again when the bot or you open it.
 
 A tab is kept loaded while it is in front, playing sound, was used in the last 10 minutes, has text typed into it, or is still exchanging data with its site (a support chat, for example). Close to the limit, tabs unused for 2 minutes can also be unloaded, and after 30 minutes unused so can tabs with typed text or a live connection. Text typed into such a tab may be lost.
 
@@ -78,4 +80,4 @@ Bots' browsers and desktops stay open by default. To close ones left unused, ope
 
 Nothing closes while the bot or one of its helpers is working, a page is still receiving data, a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
 
-The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.
+The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. The desktops' shared limit is the exception: where the host refuses it, the computer's log says so once at start and the computer runs with the other two limits only. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.

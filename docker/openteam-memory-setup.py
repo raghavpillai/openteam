@@ -31,6 +31,29 @@ def helper_ready(root, ready):
         return False
 
 
+def reserve_service_memory(root):
+    """Make the desktops run out of memory before the whole computer does.
+
+    A full computer stalls every process in it, the computer service first, and the kernel can
+    take hours to kill anything. With their shared limit below the computer's, the desktops hit
+    it while the service still has room, and the kill lands in a desktop. The service lowers
+    that limit further if it outgrows the reserve (apps/computer/src/desktop-memory.ts).
+
+    Extra protection only: where a write is refused the computer starts as it did without it.
+    """
+    try:
+        ceiling = int((root / 'memory.max').read_text())
+        # A fifth of the computer, at most 4 GiB. The service idles well under 1 GiB.
+        reserve = min(ceiling // 5, 4 * 1024 ** 3)
+        (root / 'supervisor/memory.min').write_text(str(reserve))
+        (root / 'desktops/memory.max').write_text(str(ceiling - reserve))
+    except (OSError, ValueError) as error:
+        print(f'Could not reserve memory for the computer service ({error}); '
+              'continuing with only the per-desktop and whole-computer limits', flush=True)
+        return
+    print(f'Desktops share {ceiling - reserve} bytes; {reserve} bytes reserved for the computer service', flush=True)
+
+
 def main():
     if not os.environ.get('OPENTEAM_DESKTOP_MEMORY_LIMIT'):
         return
@@ -70,6 +93,7 @@ def main():
     (root / 'desktops').mkdir(exist_ok=True)
     (root / 'desktops/cgroup.subtree_control').write_text('+memory')
     os.chmod(root / 'desktops', 0o755)
+    reserve_service_memory(root)
     print('Per-desktop memory controller ready', flush=True)
 
 

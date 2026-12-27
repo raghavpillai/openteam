@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CdpConnection } from "../browser/cdp-connection";
+import { memoryInUse } from "../desktop-memory";
 import { forgetTab, knownTabIds, markTabLoaded, markTabReloaded, markTabUnloaded, markTabUsed, tabShownAt, tabUsedAt, unloadedTab, unloadedTabIds } from "../browser/unloaded-tabs";
 
 /** docker/browser-extensions/openteam-tabs; its manifest key fixes this ID. DevTools cannot unload a tab, extensions can. */
@@ -30,27 +31,27 @@ const HOLDS_WORK_TIMEOUT_MS = 8_000;
 /** Share of the last ten seconds its processes spent stalled waiting for memory, from which a group counts as at its limit. */
 const STALLED_AT = 0.1;
 
-/**
- * Memory a cgroup cannot give back by dropping clean caches, as a share of its limit; null without
- * a limit. Page cache is left out: it grows to fill any limit and says nothing about pressure.
- * Program code and libraries are file pages too (file_mapped) but stay in: dropped, they are read
- * straight back from disk, which is the stall itself. Counting them as free made a group pinned at
- * its limit read as 93% and never reach EMERGENCY_AT.
- */
+/** A cgroup's memory in use (memoryInUse) as a share of its limit; null without a limit. */
 export function memoryShare(group = "/sys/fs/cgroup"): number | null {
   try {
-    const read = (name: string) => readFileSync(join(group, name), "utf8");
-    const limit = Number(read("memory.max"));
-    if (!Number.isFinite(limit) || limit <= 0) return null;
-    const stat = new Map(read("memory.stat").split("\n").map((line) => line.split(" ") as [string, string]));
-    const value = (key: string) => Number(stat.get(key) ?? 0);
-    const cache = Math.max(0, value("active_file") + value("inactive_file") - value("file_mapped")) + value("slab_reclaimable");
-    const share = Math.max(0, Number(read("memory.current")) - cache) / limit;
+    const limit = Number(readFileSync(join(group, "memory.max"), "utf8"));
+    const used = memoryInUse(group);
+    if (!Number.isFinite(limit) || limit <= 0 || used === null) return null;
+    const share = used / limit;
     // Already stalling with little left to give back is as good as at the limit.
     return share >= CRITICAL_AT && memoryStall(group) >= STALLED_AT ? Math.max(share, EMERGENCY_AT) : share;
   } catch {
     return null;
   }
+}
+
+/**
+ * How full the computer is: the whole of it or the group all desktops share, whichever is
+ * fuller. The desktops' limit sits below the computer's so that they run out first.
+ */
+export function computerMemoryShare(computer = "/sys/fs/cgroup"): number | null {
+  const shares = [memoryShare(computer), memoryShare(join(computer, "desktops"))].filter((share) => share !== null);
+  return shares.length ? Math.max(...shares) : null;
 }
 
 /** Share of the last ten seconds in which every process of the group waited for memory; 0 where the kernel does not say. */

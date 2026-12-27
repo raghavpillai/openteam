@@ -1,8 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CRITICAL_AT, EMERGENCY_AT, memoryShare, memoryStall } from "../src/screen/tab-unload";
+import { computerMemoryShare, CRITICAL_AT, EMERGENCY_AT, memoryShare, memoryStall } from "../src/screen/tab-unload";
 
 const MB = 1024 * 1024;
 const roots: string[] = [];
@@ -48,4 +48,15 @@ test("processes already stalling for memory count as at the limit, but only with
   expect(memoryShare(roomy)!).toBeLessThan(CRITICAL_AT);
   expect(memoryStall(roomy)).toBeCloseTo(0.4, 5);
   expect(memoryStall("/nonexistent/openteam-memory")).toBe(0);
+});
+
+test("the computer is as full as the fuller of itself and the desktops' shared group", () => {
+  // The desktops' limit is below the computer's, so they can be at theirs while the computer has room.
+  const computer = group({ max: 2000, current: 1500 });
+  expect(computerMemoryShare(computer)).toBeCloseTo(0.75, 5);
+  cpSync(group({ max: 1200, current: 1140 }), join(computer, "desktops"), { recursive: true });
+  expect(computerMemoryShare(computer)).toBeCloseTo(0.95, 5);
+  cpSync(group({ max: "max", current: 1140 }), join(computer, "desktops"), { recursive: true });
+  expect(computerMemoryShare(computer)).toBeCloseTo(0.75, 5);
+  expect(computerMemoryShare("/nonexistent/openteam-memory")).toBeNull();
 });

@@ -66,7 +66,8 @@ import { untrustedResultsExtension } from "./runtime/untrusted-results";
 import { extendModelRetries, streamDeadlines } from "./runtime/stream-deadlines";
 import { directDynamicToolsExtension } from "./runtime/direct-dynamic-tools";
 import { endsOnUndeliveredWork, enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder, reportedRequestComplete } from "./runtime/prompt-context";
-import { endTurnHoldExtension } from "./runtime/end-turn-hold";
+import { endTurnHoldExtension, keepHeldTurnOpen } from "./runtime/end-turn-hold";
+import { isPromiseVerdictYes, PROMISE_JUDGE_TIMEOUT_MS, promiseJudgeRequest, type PromiseQuestion, typedUserRequest } from "./runtime/promise-hold";
 import { prepareDynamicToolCatalog } from "./runtime/catalog-snapshot";
 import { pinUserInfo } from "./runtime/user-info-snapshot";
 import { DiskPressureMonitor, reminderStepPersisted } from "./runtime/disk-pressure";
@@ -341,6 +342,7 @@ export class ComputerRuntime {
       userAcknowledged: false,
       initialUserStarted: false,
       initialUserClientId: request.clientMessageId,
+      userRequestText: (request.requestSource ?? "turn") === "turn" ? typedUserRequest(request.content) : undefined,
       pluginNamespaces: request.dynamicNamespaces ?? [],
       pluginRuntimePackages: request.pluginRuntimePackages as import("@openteam/plugin-sdk").PluginRuntimePackage[] | undefined,
       pluginAbortController: new AbortController(),
@@ -606,7 +608,7 @@ export class ComputerRuntime {
   }
 
   async infer(request: {
-    kind?: ComputerInferenceRequest["kind"];
+    kind?: ComputerInferenceRequest["kind"] | "promise-check";
     images?: RuntimeImage[];
     instructions: string;
     prompt: string;
@@ -825,7 +827,10 @@ export class ComputerRuntime {
         inferenceMetricsExtension(active.runId),
         pluginComponentsExtension(active),
         untrustedResultsExtension(),
-        endTurnHoldExtension(active),
+        endTurnHoldExtension(active, {
+          pendingReturn: () => this.tools.pendingReturn(active),
+          judge: (question, signal) => this.judgePromise(active, question, signal),
+        }),
         directDynamicToolsExtension({
           registered: () => active.session?.getActiveToolNames() ?? this.tools.directToolNames(active),
           cursor: () => this.tools.cursorToolNames(active),
@@ -858,6 +863,7 @@ export class ComputerRuntime {
       } : options));
     session.subscribe((event) => deadlines.observe(event));
     extendModelRetries(session);
+    keepHeldTurnOpen(active, session.agent);
     return session;
   }
 
@@ -889,6 +895,19 @@ export class ComputerRuntime {
       request,
       signal
     );
+  }
+
+  /** One short side call on the turn's own model at its lowest reasoning setting; see promise-hold.ts. */
+  private async judgePromise(active: ActiveTurn, question: PromiseQuestion, signal: AbortSignal): Promise<boolean> {
+    return isPromiseVerdictYes(await this.infer({
+      kind: "promise-check",
+      ...promiseJudgeRequest(question),
+      cwd: active.cwd,
+      timeoutMs: PROMISE_JUDGE_TIMEOUT_MS,
+      model: formatPiModelRef(active.modelRef),
+      reasoning: "off",
+      signal,
+    }));
   }
 
   private customTools(active: ActiveTurn) {

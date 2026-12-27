@@ -20,6 +20,7 @@ import {
 import { parseReferenceArguments } from "@openteam/contracts/reference-parsers";
 import { parseDraftExternalMessage } from "@openteam/contracts/external-draft-body";
 import { HostShellCompletions } from "../host-shell-completions";
+import { expectedReturn, noteExpectedReturn, trackedRequestPending } from "./promise-hold";
 import { expandPluginAgent } from "./plugin-components";
 import { isReadonlyConnectorRead } from "./readonly-connectors";
 import { computerArgumentsWithAliases } from "@openteam/contracts/computer-action-aliases";
@@ -297,6 +298,18 @@ export class RuntimeTools {
   private readonly stepFileWriters = new Map<string, Set<Promise<unknown>>>();
   /** Box shells a stopped subagent left running in the background end with it. */
   stopBackgroundShells(botId: string) { return this.nativeToolExecutor.stopBackgroundShells(botId); }
+
+  /**
+   * What will wake this agent again without the user, as far as this process knows: something the
+   * turn started or scheduled, a background command, or a tracked request the server resumes.
+   * Helpers from earlier turns and wakes already queued on the server are not visible here.
+   */
+  pendingReturn(active: ActiveTurn): string | undefined {
+    const [started] = active.expectedReturns ?? [];
+    if (started) return started;
+    if (this.nativeToolExecutor.hasPendingBackgroundShell(active.botId)) return "background_shell";
+    return trackedRequestPending(active.instructions) ? "tracked_request" : undefined;
+  }
 
   private async awaitShellForTurn(
     turn: ActiveTurn,
@@ -779,6 +792,8 @@ export class RuntimeTools {
               outputPath: result.details.output_path,
               title: (shellInput.description?.trim() || shellInput.command).slice(0, 4000),
             });
+            // Its completion notice wakes this agent.
+            noteExpectedReturn(active, "background_shell");
           }
           return result;
         })();
@@ -1608,6 +1623,7 @@ export class RuntimeTools {
       throw error;
     }
     if (!response.ok) throw controlPlaneError(response.status, body);
+    noteExpectedReturn(active, expectedReturn(tool, args, body));
     if (tool === SEND_TO_USER_TOOL.name && body && typeof body === "object" &&
         (body as Record<string, unknown>).reason === "draft_state_changed" &&
         typeof (body as Record<string, unknown>).draft_state_revision === "string") {
@@ -1697,7 +1713,11 @@ export class RuntimeTools {
       if (question || closes || [REQUEST_BOX_HELP_TOOL.name, "RequestUserForm"].includes(tool)) {
         // A question or closing send still runs the rest of its response; a form or box handoff stops it.
         if (question || closes) active.finishResponseCalls = true;
-        if (closes) active.endTurnCallId = callId;
+        if (closes) {
+          active.endTurnCallId = callId;
+          const send = args as { type?: string; content?: unknown };
+          active.endTurnText = (send.type ?? "text") === "text" && typeof send.content === "string" ? send.content : undefined;
+        }
         active.endTurnRequested = true;
       }
     }

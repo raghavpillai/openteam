@@ -10,12 +10,14 @@ import { offlineComputerRuntime, offlineModel, piTurn, requestBody, sseStep, too
 const tempDir = tempDirs();
 const model = offlineModel("parity-fixture", { contextWindow: 128_000 });
 
-/** A real Pi session over a tool host at `server`, with compaction stubbed out. */
+/** A real Pi session over a tool host at `server`, with compaction stubbed out and a promise judge that says no. */
 async function loop(root: string, server: { url: URL }, fetch: (url: unknown, init: any) => Promise<Response>, turn: Record<string, unknown>,
   subscriber: (internals: any, active: any, manager: SessionManager) => (event: any) => void = (internals, active) => (event) => internals.routeEvent(active, event)) {
   const internals = await offlineComputerRuntime(model, root, fetch);
   internals.tools = new RuntimeTools({} as never, server.url.origin, "synthetic-control-token", root, root);
   internals.compactionExtension = () => ({ name: "fixture-compaction", hidden: true, factory() {} });
+  const judged: string[] = [];
+  internals.judgePromise = async (_active: unknown, question: { closing: string }) => { judged.push(question.closing); return false; };
   const active: any = piTurn(model, root, { conversationId: crypto.randomUUID(), channelId: crypto.randomUUID(), deliveryId: null, requestSource: "turn", endTurnRequested: false, ...turn });
   const sessions = join(root, "sessions");
   await mkdir(sessions);
@@ -24,7 +26,7 @@ async function loop(root: string, server: { url: URL }, fetch: (url: unknown, in
   active.session = session;
   session.subscribe(subscriber(internals, active, manager));
   internals.bindTurnStop(active, session);
-  return { internals, active: active as ActiveTurn & Record<string, any>, manager, session };
+  return { internals, active: active as ActiveTurn & Record<string, any>, manager, session, judged };
 }
 
 // Typed messages supersede a main turn instead of steering it.
@@ -73,6 +75,8 @@ for (const handoff of [false, true])
       expect(requests).toHaveLength(1);
       expect(sent).toHaveLength(1);
       expect(active.endTurnRequested).toBe(true);
+      // A person's turn has its closing message judged once; a routine's hand-off never is.
+      expect(fixture.judged).toEqual(handoff ? [] : ["Fixture result"]);
       if (handoff) {
         expect(active.sentMessageCount).toBe(0);
         expect(sent[0]).toMatchObject({ tool: "WakeParent", arguments: { message: "Fixture result: notify the user." } });
@@ -192,6 +196,9 @@ describe("sibling closing calls", () => {
         const holds = (failures || failedSend !== undefined || failedClosing !== undefined || connectorFailure) && !asked ? 1 : 0;
         expect(requests).toHaveLength(1 + holds);
         expect(active.endTurnHolds ?? 0).toBe(holds);
+        // A failed sibling, a question, a stop and the routine each settle the turn without the promise judge.
+        expect(fixture.judged).toEqual([]);
+        expect(active.promiseHoldUsed).toBeUndefined();
         const reminder = "Your turn did not end. This end_turn call succeeded, but a call alongside it failed";
         const saved = manager.getEntries().filter((entry: any) => entry.type === "message" && entry.message.role === "toolResult" &&
           JSON.stringify(entry.message.details?.systemReminders ?? []).includes(reminder));

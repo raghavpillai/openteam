@@ -83,6 +83,8 @@ function waitForChange(job: Job | undefined, milliseconds: number, signal?: Abor
   });
 }
 
+const PENDING_COMPLETION_MAX_AGE_MS = 25 * 60 * 60 * 1_000;
+
 /** Durable terminal receipts; restart recovery observes files without killing processes. */
 export class ShellJobRegistry {
   private readonly jobs = new Map<string, Job>();
@@ -154,6 +156,16 @@ export class ShellJobRegistry {
       job.automationRunId !== undefined && automationRunIds.has(job.automationRunId)
         ? [{ id: job.id, pid: job.pid }] : []
     );
+  }
+
+  /**
+   * A background job of this scope has yet to send its completion notice, which wakes its agent.
+   * No command outlives a day, so an older unsent receipt is one that can no longer be read.
+   */
+  hasPendingCompletion(scope: string, now = Date.now()): boolean {
+    for (const job of this.jobs.values())
+      if (job.background && !job.notified && job.scope === scope && job.startedAt > now - PENDING_COMPLETION_MAX_AGE_MS) return true;
+    return false;
   }
 
   markBackground(id: string) {

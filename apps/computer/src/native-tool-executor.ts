@@ -158,6 +158,11 @@ export class NativeToolExecutor {
     return running.length;
   }
 
+  /** A background command of this agent is running, or ended without its notice having gone out yet. */
+  hasPendingBackgroundShell(scope: string): boolean {
+    return this.shellJobs.hasPendingCompletion(scope);
+  }
+
   /** A routine run that handed off to its parent stops the background commands it started. */
   stopAutomationShells(automationRunIds: readonly string[]): number {
     const running = this.shellJobs.runningForAutomation(new Set(automationRunIds));

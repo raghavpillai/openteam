@@ -18,6 +18,7 @@ import {
 } from "./ui";
 
 const IdleCloseSelect = preloadable(() => import("./idle-close-select")).Component;
+const MemorySettings = preloadable(() => import("./memory-settings")).Component;
 
 type Machine = Awaited<ReturnType<typeof api.machines>>[number];
 
@@ -222,6 +223,7 @@ export function AdvancedComputerSettings() {
         <p className="mt-1.5 text-[12px] leading-4 text-foreground-secondary">{displaySaved ? "Saved. " : ""}Applies to newly opened box desktops. Restart an existing box desktop to apply it there.</p>
       </form>
       <IdleCloseSetting />
+      <Suspense fallback={null}><MemorySettings /></Suspense>
     </SettingsGroup>
   </>;
 }

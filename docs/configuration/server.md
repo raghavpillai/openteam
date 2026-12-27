@@ -43,7 +43,7 @@ The [install directory](../getting-started/installation.md#where-openteam-is-ins
 - `compose.yaml`: the Docker services for your version
 - `installation.json`: a record of how the server was installed
 
-Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates), [update backup retention](../manage/backups.md#update-backups), and [desktop memory limits](#desktop-memory-limits). Setup and updates keep the lines you add.
+Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates) and [update backup retention](../manage/backups.md#update-backups). Setup and updates keep the lines you add.
 
 Backup retention is read at the next update. For the other settings, run `openteam stop` and then `openteam start`, which recreates the containers whose settings changed and interrupts running tasks. `openteam start` alone does nothing while the server is running. The next update also applies them.
 
@@ -55,18 +55,22 @@ If you have an **iMessage (SSH)** connection, it keeps working across updates. I
 
 ## Desktop memory limits
 
-Each bot desktop can use up to **10 GiB** of memory by default, including its browser, apps, and the commands it runs. The whole computer has a combined ceiling: the smaller of **12 GiB** and **75% of the host's RAM** (the Docker VM's RAM on macOS). These are ceilings, not reservations, and the computer doesn't use swap.
+The whole computer has a combined memory ceiling of **75% of the host's RAM** (the Docker VM's RAM on macOS) by default. Each bot desktop can use up to **10 GiB** of it, including its browser, apps, and the commands it runs. These are ceilings, not reservations, and the computer doesn't use swap.
 
-A fifth of the combined ceiling, at most 4 GiB, is kept for OpenTeam's own process on the computer, which runs every bot. All desktops together share the rest: about **9.6 GiB** with the default ceiling. If that process comes to need more than its fifth, the desktops' share shrinks to make room, to no less than half the ceiling.
+A fifth of the combined ceiling, at most 4 GiB, is kept for OpenTeam's own process on the computer, which runs every bot. All desktops together share the rest: about **9.6 GiB** on a host with 16 GB of RAM, and **44 GiB** with 64 GB. If that process comes to need more than its fifth, the desktops' share shrinks to make room, to no less than half the ceiling. One desktop never gets more than the desktops' share, so on a small host its limit is below 10 GiB.
 
 When a desktop hits its limit, or the desktops together use up their share, Linux kills one of their processes, usually the browser tab using the most memory. Unsaved work in it is lost, and the tab shows an error page until it is reloaded; a bot reloads it the next time it uses the browser. Other desktops and OpenTeam's own process keep running. The combined ceiling itself is reached only if OpenTeam's own process grows faster than the desktops' share can shrink; that can stall the computer or restart it.
 
-To change the limits, set these in the install directory's `.env`:
+To change the limits, open **Settings → Computers → Advanced** in the desktop app:
 
-- `OPENTEAM_DESKTOP_MEMORY_LIMIT` (default `10g`): each desktop.
-- `OPENTEAM_COMPUTER_MEMORY_LIMIT` (default `12g`): the whole computer, still capped at 75% of RAM. Use a smaller value to leave more room for other services.
+- **Computer memory**: the combined ceiling. Automatic is 75% of the host's RAM, which is also the most it can be; a larger choice has the same effect as Automatic. Choose less to leave more room for other services on the host.
+- **Memory per desktop**: each desktop's limit. Automatic is 10 GiB.
 
-Sizes use binary units: `10g` is 10 × 1024³ bytes. Apply a change with `openteam stop` and then `openteam start`; this recreates the computer and interrupts running work.
+A change applies within a minute, without restarting the computer. The part kept for OpenTeam's own process and the desktops' share follow the new ceiling. If a limit is lowered below what is in use, Linux kills processes in the desktops, largest first, until they fit. It can kill several at once, and a desktop that loses its own display starts again, without its open windows, the next time it is used. Lower a limit while the desktops are quiet. Sizes use binary units: 8 GB is 8 × 1024³ bytes.
+
+### Limits in `.env`
+
+Earlier versions set these limits in the install directory's `.env`, as `OPENTEAM_COMPUTER_MEMORY_LIMIT` and `OPENTEAM_DESKTOP_MEMORY_LIMIT` (for example `12g`). A line that is still there keeps applying, as the most the matching setting can choose. To let the limit follow the host and the settings, remove the line, then run `openteam stop` and `openteam start`; this recreates the computer and interrupts running work. New installs have neither line.
 
 ### Old browser tabs
 

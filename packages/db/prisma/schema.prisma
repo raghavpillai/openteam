@@ -1309,6 +1309,15 @@ model ComputerBrowserSettings {
   updatedAt DateTime @updatedAt
 }
 
+// Settings > Computers. Whole GiB; null is Automatic: three quarters of the host's memory for the
+// computer, 10 GiB for each desktop.
+model ComputerMemorySettings {
+  id String @id @default("global")
+  computerMemoryGb Int?
+  desktopMemoryGb Int?
+  updatedAt DateTime @updatedAt
+}
+
 // Desired egress/order survives disconnects. Server fallback requires an explicit ranked entry.
 model BrowserNetworkSettings {
   id String @id @default("global")

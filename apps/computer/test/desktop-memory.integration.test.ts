@@ -16,7 +16,7 @@ async function output(command: string, args: string[], id: string) {
   return { code, signal, stdout: Buffer.concat(chunks).toString(), stderr: Buffer.concat(errors).toString() };
 }
 
-test.skipIf(!enabled)("10 GiB is per desktop and inherited by ordinary and sudo descendants", async () => {
+test.skipIf(!enabled)("10 GiB, or the desktops' share where that is less, is per desktop and inherited by ordinary and sudo descendants", async () => {
   const ids = ["memory-a/../../supervisor", "memory-b"];
   const before = process.env.OPENTEAM_DESKTOP_MEMORY_LIMIT;
   process.env.OPENTEAM_DESKTOP_MEMORY_LIMIT = "10g";
@@ -24,8 +24,11 @@ test.skipIf(!enabled)("10 GiB is per desktop and inherited by ordinary and sudo 
     const [a, b] = ids.map(id => desktopMemoryForSpawn(id)!);
     expect(a).not.toBe(b);
     expect(a).toMatch(/\/desktops\/[a-f0-9]{64}$/);
+    const size = async (path: string) => Number(await readFile(path, "utf8"));
+    const share = await size("/sys/fs/cgroup/memory.max") - await size("/sys/fs/cgroup/supervisor/memory.min");
     for (const group of [a!, b!]) {
-      expect((await readFile(`${group}/memory.max`, "utf8")).trim()).toBe("10737418240");
+      // The kernel rounds limits down to whole pages.
+      expect(Math.abs(await size(`${group}/memory.max`) - Math.min(10 * 1024 ** 3, share))).toBeLessThan(65_536);
       expect((await readFile(`${group}/memory.swap.max`, "utf8")).trim()).toBe("0");
     }
     const result = await output("/bin/sh", ["-c", 'id -u; cat /proc/self/cgroup; sh -c "cat /proc/self/cgroup"; if echo max > "$1/memory.max" 2>/dev/null; then exit 20; fi; if echo 0 > /sys/fs/cgroup/supervisor/cgroup.procs 2>/dev/null; then exit 21; fi; exit 0', "probe", a!], ids[0]!);

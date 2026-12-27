@@ -25,7 +25,10 @@ test.skipIf(process.env.OPENTEAM_TEST_DESKTOP_MEMORY !== "1")("two capped headed
     const endpoints: string[] = [];
     for (const id of ids) {
       const group = desktopMemoryForSpawn(id)!;
-      expect((await readFile(`${group}/memory.max`, "utf8")).trim()).toBe("10737418240");
+      // 10 GiB, or the desktops' share where that is less; the kernel rounds limits down to whole pages.
+      const size = async (path: string) => Number(await readFile(path, "utf8"));
+      const share = await size("/sys/fs/cgroup/memory.max") - await size("/sys/fs/cgroup/supervisor/memory.min");
+      expect(Math.abs(await size(`${group}/memory.max`) - Math.min(10 * 1024 ** 3, share))).toBeLessThan(65_536);
       const endpoint = await broker.browserEndpointForAgent(id, "/workspace");
       endpoints.push(endpoint);
       const browser = await driver.playwright.chromium.connectOverCDP(endpoint);

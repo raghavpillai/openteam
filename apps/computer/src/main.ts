@@ -1,7 +1,7 @@
 import { FormPreparationError } from "./user-form-host";
 import { startBrowserNetwork } from "./browser-network";
 import { ComputerDisplaySettings } from "./display-settings";
-import { startSharedDesktopLimit } from "./desktop-memory";
+import { startMemoryLimits } from "./desktop-memory";
 import { desktopIdleCloseMs } from "./screen/idle";
 import { FORM_PREPARATION_FAILURE_MESSAGES } from "@openteam/contracts";
 import { timingSafeEqual } from "node:crypto";
@@ -72,7 +72,15 @@ const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId 
   });
 });
 screens.startTabUnload((botId) => runtime.screenBusy(botId), (botId) => runtime.formTabs(botId));
-startSharedDesktopLimit();
+// Settings > Computers > Advanced can set how much memory the computer and each desktop may use.
+startMemoryLimits(async () => {
+  const response = await fetch(
+    `${process.env.OPENTEAM_SERVER_URL ?? "http://127.0.0.1:8787"}/api/v0/internal/computer-memory`,
+    { headers: { authorization: `Bearer ${controlToken}` }, signal: AbortSignal.timeout(5_000) }
+  );
+  if (!response.ok) throw new Error("Computer memory settings are unavailable");
+  return response.json();
+});
 // Settings > Computers can ask for browsers and desktops nobody has used for a while to be closed.
 // It is off unless set there, and a server that cannot be asked changes nothing.
 let idleCloseMs = 0;

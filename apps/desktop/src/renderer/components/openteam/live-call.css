@@ -856,8 +856,10 @@
   display: none;
 }
 
-/* In the sidebar, on the row of the bot on the call: the mark and the time, in the bot's color. */
+/* On the row of the bot on the call, and at the top of its chat: the mark and the time, in the green of a call that
+ * is on. */
 .live-call-badge {
+  color: #248a3d;
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -867,6 +869,10 @@
   font-weight: 500;
   line-height: 16px;
   animation: live-call-clear 300ms ease both;
+}
+
+[data-theme="dark"] .live-call-badge {
+  color: #30d158;
 }
 
 /* A finished call in the chat opens to what was said (see LiveExpander). */

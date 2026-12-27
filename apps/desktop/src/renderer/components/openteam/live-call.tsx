@@ -1144,14 +1144,17 @@ function Identity({
   );
 }
 
-/** In the sidebar, on the row of the bot you're on a call with: a small moving mark and how long it's been. */
-export function LiveCallBadge({ botId, color }: { botId: string; color?: string }) {
+/**
+ * Which bot the call is with, said in green wherever that bot is named: on its row in the sidebar, and at the top of
+ * its chat. A small moving mark and how long it's been.
+ */
+export function LiveCallBadge({ botId }: { botId: string }) {
   const call = useLiveCall();
   const here = call.botId === botId && onCall(call.status);
   const now = useNow(here && call.status === "live");
   if (!here) return null;
   return (
-    <span className="live-call-badge" data-live-call-badge="" style={{ color: color || FALLBACK_COLOR }}>
+    <span className="live-call-badge" data-live-call-badge="">
       <LiveBars className="live-bars-small" moving={call.status === "live" && !call.muted} />
       {call.status === "live" && call.startedAt ? elapsed(now - call.startedAt) : "…"}
       <span className="sr-only"> on a call</span>

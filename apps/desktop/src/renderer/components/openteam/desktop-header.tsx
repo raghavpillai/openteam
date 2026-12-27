@@ -16,6 +16,7 @@ import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { LiveCallBadge } from "./live-call";
 
 export function DesktopHeader({
   agentNameById,
@@ -175,7 +176,10 @@ export function DesktopHeader({
                       <MessageCircle className="size-4 text-violet-500" />
                     )}
                   </span>
-                  <span className="desktop-conversation-name truncate">{selected.name}</span>
+                  <span className="desktop-conversation-name flex items-center gap-1.5">
+                    <span className="truncate" data-conversation-name="">{selected.name}</span>
+                    {selectedBot ? <LiveCallBadge botId={selectedBot.id} /> : null}
+                  </span>
                   <ChevronRight
                     aria-hidden
                     className="desktop-conversation-chevron size-3 shrink-0"

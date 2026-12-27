@@ -621,6 +621,8 @@ private extension Color {
   static let liveQuiet = NativePalette.text.opacity(0.6)
   /// Hang up, and nothing else.
   static let liveEnd = Color(uiColor: .systemRed)
+  /// A call that is on, wherever the Bot it is with is named: its row in the list, and the top of its chat.
+  static let liveOn = NativePalette.color("248A3D", "30D158")
 }
 
 /// The call's glass. One small view, so the iOS 26 Liquid Glass effect can take its place here and nowhere else.
@@ -1473,13 +1475,42 @@ struct LiveCallButton: View {
       taps += 1
       engine.start(bot, api: api)
     } label: {
-      Image(systemName: "waveform").font(.system(size: 18, weight: .regular))
+      // On a call with this Bot the button is the call's mark, at the top of its chat: green, and moving while it's live.
+      Image(systemName: "waveform").font(.system(size: 18, weight: here ? .semibold : .regular))
         .symbolEffect(.bounce, value: taps)
-        .foregroundStyle(NativePalette.text).opacity(here ? 0.35 : 1).frame(width: 44, height: 44)
+        .symbolEffect(.variableColor.iterative, options: .repeating, isActive: here && engine.state.status == "live" && !engine.state.muted)
+        .foregroundStyle(here ? Color.liveOn : NativePalette.text).frame(width: 44, height: 44)
         .animation(.easeOut(duration: 0.25), value: here)
     }.buttonStyle(LiveCallPress()).accessibilityLabel(here ? "On a call with \(bot.name)" : "Call \(bot.name)")
       .sensoryFeedback(.impact(weight: .light), trigger: taps)
       .accessibilityIdentifier("live-call")
+  }
+}
+
+/// Which conversation the call is in, said in green on its row in the list: a small moving mark and how long it's been.
+struct LiveCallMark: View {
+  let channelId: String
+  @Environment(\.accessibilityReduceMotion) private var still
+  var body: some View {
+    let engine = LiveCallEngine.shared
+    let state = engine.state
+    if state.active, engine.bot?.dmChannelId == channelId {
+      HStack(spacing: 4) {
+        Image(systemName: "waveform").font(.system(size: 12, weight: .semibold))
+          .symbolEffect(.variableColor.iterative, options: .repeating, isActive: state.status == "live" && !state.muted)
+        if state.status == "live", let startedAt = state.startedAt {
+          let start = Date(timeIntervalSince1970: startedAt / 1000)
+          TimelineView(.periodic(from: start, by: 1)) { context in
+            let seconds = max(0, Int(context.date.timeIntervalSince(start) + 0.05))
+            Text(clock(Double(seconds))).monospacedDigit().contentTransition(.numericText(value: Double(seconds)))
+              .animation(still ? nil : .snappy(duration: 0.32), value: seconds)
+          }
+        }
+      }
+      .font(.system(size: 13, weight: .medium)).foregroundStyle(Color.liveOn).fixedSize()
+      .accessibilityElement(children: .ignore).accessibilityLabel("On a call")
+      .accessibilityIdentifier("live-call-mark")
+    }
   }
 }
 

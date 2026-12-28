@@ -457,6 +457,7 @@ const readLazyClosures = async () => {
       channelLibrary: ["src/renderer/components/openteam/channel-library.tsx"],
       avatarPicker: ["src/renderer/components/openteam/avatar-picker.tsx"],
       screenBotBridge: ["src/renderer/lib/screenbot-bridge.ts"],
+      liveCallEngine: ["packages/live/src/call.ts"],
       avatarGaze: ["packages/design-tokens/src/robot-avatar-gaze.ts"],
       keyboardSettings: ["src/renderer/components/openteam/settings/keyboard.tsx"],
       botScreen: ["src/renderer/components/openteam/bot-screen.tsx"],

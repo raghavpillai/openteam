@@ -55,7 +55,8 @@ function captureWorkspaceShape(channelId: string | null): boolean {
 
   const pane = main.getBoundingClientRect();
   const surface = main.querySelector(".desktop-conversation-surface")?.getBoundingClientRect();
-  const name = main.querySelector(".desktop-conversation-name");
+  // The name alone: a call's mark beside it comes and goes.
+  const name = main.querySelector("[data-conversation-name]") ?? main.querySelector(".desktop-conversation-name");
   const nameWidth = name ? (() => { const r = document.createRange(); r.selectNodeContents(name); return r.getBoundingClientRect().width; })() : 0;
   const composerTop = main.querySelector("textarea")?.closest('[class*="rounded-[22px]"], [class*="rounded-[18px]"]')?.getBoundingClientRect().top ?? pane.bottom;
   const active = main.querySelector('div.absolute.inset-0[aria-hidden="false"]') ?? main;

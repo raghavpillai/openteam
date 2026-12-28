@@ -166,7 +166,11 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // so that one which never answers cannot hold the outbox: 1,462,895 B.
 // A send with files whose delivery could not be confirmed is checked and sent again by
 // itself, and an upload the server cannot store is given up: 1,464,196 B.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_464_700);
+// Live calls: the call's bar on the composer with its captions and settings, its styles, the
+// call button, the mark on the sidebar row and in the header, a call's record in the chat, and
+// the voices, speeds and languages a call can be set to: 1,526,753 B (+62,179). The call engine
+// is not in it: it loads when a call is first started (liveCallEngine below).
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_527_300);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -249,7 +253,9 @@ atMost("startup CSS bytes", startupCssBytes, 225_000);
 // With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
 // With the "Close unused browsers" setting under Settings → Computers → Advanced: 18,025,125 B.
 // With the memory settings beside it: 18,028,196 B.
-atMost("renderer bytes", result.renderer.bytes, 18_028_800);
+// Live calls (the call UI, the lazy call engine, the call pill's own page and the Live calls
+// settings): 18,138,751 B (+110,555).
+atMost("renderer bytes", result.renderer.bytes, 18_139_400);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -292,7 +298,8 @@ atMost("renderer bytes", result.renderer.bytes, 18_028_800);
 // Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
 // With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
 // With the "Close unused browsers" setting: 4,549,105 B. With the memory settings: 4,550,533 B.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_551_100);
+// Live calls: 4,589,169 B (+38,636).
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_589_700);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -312,7 +319,8 @@ const updaterChunks = result.electron.files.filter(file => /^chunks\/main(?:-[^.
 if (updaterChunks.length !== 1) failures.push("Expected exactly one Electron updater chunk");
 else atMost("Electron updater chunk bytes", updaterChunks[0]!.bytes, 600_000);
 // Main with the Share location settings bridge measures 10,154 bytes.
-electronFileBudget("preload.cjs", 10_500);
+// With the call pill's bridge (the call reported to its floating window, and the pill's buttons back): 10,521.
+electronFileBudget("preload.cjs", 10_700);
 // AwaitShell adds the bounded RE2 engine and durable job/environment receipts.
 // Measured unminified utility: 280,140 bytes; retain the total Electron ceiling.
 electronFileBudget("host-utility.js", 285_000);
@@ -338,7 +346,8 @@ const lazyBudgets: Record<string, number> = {
   // With the time limit on the message request and the delivery lookup: 876,127 B.
   // With unconfirmed sends that carry files sent again by themselves: 877,428 B.
   // With the client calls for the computer memory settings: 877,910 B.
-  workspace: 878_400,
+  // Live calls, without the engine (see the startup budget above): 939,713 B (+61,803).
+  workspace: 939_800,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
   largeCode: 600_000,
@@ -386,7 +395,8 @@ const lazyBudgets: Record<string, number> = {
   channelLibrary: 7_100,
   avatarPicker: 20_000,
   // The main window's half of ScreenBots: Bot list and durable delivery for the overlay.
-  screenBotBridge: 3_500,
+  // The call pill is given a Bot's avatar by the same resizing: 3,517.
+  screenBotBridge: 3_550,
   // Bot avatar life: spring-driven pointer gaze, click reactions, idle fidgets, neighbours glancing
   // over, shyness and dozing, loaded on the first hover or press or once the app is idle:
   // measured 12,204 B.
@@ -497,7 +507,12 @@ const lazyBudgets: Record<string, number> = {
   // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
   // Settings cleanup.
   // Saved-key replacement and explicit deletion (#197): 41,955.
-  settingsTranscription: 44_500,
+  // Live calls on the same page (which voice service, its key, voice, speed and language): 48,088.
+  settingsTranscription: 48_500,
+  // The Live call engine: the session with the voice, handoffs to the agent and their results,
+  // reconnects and chat search. Fetched when a call is first started (or its button reached for):
+  // 34,580.
+  liveCallEngine: 35_000,
   // The attachment composer send animation loads when a preview opens.
   attachmentComposerFlight: 5_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).

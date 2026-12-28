@@ -456,9 +456,12 @@ struct NativeMessageList: UIViewControllerRepresentable {
     positioning = true
     // The new frame first moves the offset by UIKit's own amount, corrected
     // below. A Core Animation commit from another thread landing in between
-    // would show the rows displaced for a frame (about one in 150 steps in
-    // the simulator); the transaction lock keeps the step whole.
-    CATransaction.lock()
+    // shows the rows displaced for a frame (about one in 150 steps in the
+    // simulator). The transaction lock would keep the step whole, and must
+    // not be held here: the new frame tells the rows' SwiftUI views, which
+    // wait for SwiftUI's own lock, and SwiftUI's render thread takes the two
+    // in the other order. With something animating (a call's bar does all
+    // call long) each waited on the other and the app stopped for good.
     UIView.performWithoutAnimation {
       let offset = table.contentOffset.y
       let padding = restingPadding
@@ -468,7 +471,6 @@ struct NativeMessageList: UIViewControllerRepresentable {
       layoutTable()
       table.contentOffset = CGPoint(x: table.contentOffset.x, y: offset - change)
     }
-    CATransaction.unlock()
     positioning = wasPositioning
     // Not a viewport resize: nothing on screen moved.
     if lastBounds == size { lastBounds = table.bounds.size }

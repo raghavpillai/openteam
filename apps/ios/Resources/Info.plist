@@ -47,10 +47,14 @@
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>When Share location is on in OpenTeam Settings, each message you send includes this iPhone’s location so your bots can answer questions about what is near you.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>OpenTeam records voice notes and sends them to your server for transcription when you choose the microphone.</string>
+	<string>OpenTeam uses the microphone for voice notes, which go to your server for transcription, and for calls with your Bots.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>NSUserActivityTypes</key>
 	<array>
 		<string>INSendMessageIntent</string>
+		<string>INStartCallIntent</string>
+		<string>INStartAudioCallIntent</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
@@ -59,7 +63,9 @@
 	</dict>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>remote-notification</string>
+		<string>voip</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

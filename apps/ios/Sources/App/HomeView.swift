@@ -1309,6 +1309,7 @@ struct ChannelRow: View {
               .background(NativePalette.text.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
               .layoutPriority(1)
           }
+          LiveCallMark(channelId: channel.id).layoutPriority(1)
           Spacer(minLength: 8)
           if let date = last?.date {
             Text(InboxPresentation.dateLabel(date)).font(.system(size: 13)).foregroundStyle(NativePalette.chatFaint).fixedSize()

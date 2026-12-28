@@ -34,6 +34,7 @@ import {
 } from "electron";
 import type { AppUpdater } from "electron-updater";
 import { applicationMenuTemplate } from "./application-menu";
+import { LiveCallPill } from "./live-call-pill";
 import { DesktopScreenBot } from "./screenbot";
 import { ScreenBotShortcutController, requestInputMonitoring } from "./screenbot-shortcut";
 import { desktopSignIn, desktopSignOut } from "./auth-client";
@@ -1038,6 +1039,7 @@ const createWindow = async () => {
 
   mainWindow.once("ready-to-show", () => mainWindow?.show());
   const disposeWindowActivity = bindWindowActivity(mainWindow);
+  const disposeLiveCallPill = liveCallPill.bind(mainWindow);
   mainWindow.on("close", (event) => {
     if (process.platform === "darwin" && !isQuitting) {
       event.preventDefault();
@@ -1060,6 +1062,7 @@ const createWindow = async () => {
   });
   mainWindow.once("closed", () => {
     disposeWindowActivity();
+    disposeLiveCallPill();
     screenBotShortcut.setRecording(false);
     screenbot.closeOverlay();
     pluginOAuth.closeAll();
@@ -1117,6 +1120,17 @@ const screenbot = new DesktopScreenBot({
   focusMainWindow: () => focusMainWindow(),
   stageDelivery: (stagingId, bytes) => stageDeliveryFile(deliveryStageDirectory(), { stagingId, bytes }),
   discardDelivery: (stagingId) => discardDeliveryFiles(deliveryStageDirectory(), [stagingId]),
+});
+const liveCallPill = new LiveCallPill({
+  preloadPath: join(import.meta.dirname, "call-pill-preload.cjs"),
+  loadPage: async (window) => {
+    const rendererUrl = devRendererUrl();
+    if (rendererUrl) await window.loadURL(new URL("call-pill.html", rendererUrl.endsWith("/") ? rendererUrl : `${rendererUrl}/`).href);
+    else await window.loadFile(join(import.meta.dirname, "..", "dist", "call-pill.html"));
+  },
+  mainWindow: () => mainWindow,
+  focusMainWindow: () => focusMainWindow(),
+  spotPath: join(app.getPath("userData"), "live-call-pill.json"),
 });
 
 const installApplicationMenu = (screenBotAccelerator: string | null, settingsAccelerator = keyboardShortcuts.get("settings")) => {
@@ -1445,6 +1459,7 @@ app.on("before-quit", () => {
   pluginOAuth.closeAll();
   screenBotShortcut.dispose();
   screenbot.dispose();
+  liveCallPill.dispose();
   isQuitting = true;
   mainWindow?.webContents.send("openteam:notifications:activity-changed");
   if (desktopUpdateTimer) clearInterval(desktopUpdateTimer);

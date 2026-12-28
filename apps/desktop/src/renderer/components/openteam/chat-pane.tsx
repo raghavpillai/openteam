@@ -1,4 +1,6 @@
 import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-core/questions";
+import { liveCallNotesLength, parseLiveCallNotes, withoutCallerWords } from "@openteam/live/messages";
+import { LiveCallButton, LiveCaptions, LiveExpander, liveCallRecordTitle } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";
 import { AttachmentComposerSource } from "./attachment-composer";
@@ -47,9 +49,9 @@ import {
   replyTargetFor,
 } from "@openteam/product-core";
 import {
+  AudioLines,
   Check,
   ChevronDown,
-  ChevronRight,
   CircleAlert,
   Clock3,
   Copy,
@@ -175,6 +177,8 @@ interface ChatPaneProps {
   botById: ReadonlyMap<string, BotView>;
   activeRun?: RunView;
   runtime: ClientSnapshot["runtime"];
+  /** Calls can be made (the voice they run on has its key): the composer offers one in a bot's chat. */
+  liveCallAvailable?: boolean;
   mutate: Mutate;
   threadContextMessageIds?: ReadonlySet<string>;
   searchContextMessageIds?: ReadonlySet<string>;
@@ -363,6 +367,63 @@ const copyRequestId = (message: ChannelMessageView) => {
 };
 
 
+/**
+ * A finished call in the chat (the notes it posted for the agent), as one quiet line: what the call produced and how
+ * long it ran. It opens to what was said.
+ */
+function LiveCallRecord({
+  lines,
+  length,
+  messageId,
+  spaced,
+}: {
+  lines: { who: string; text: string }[];
+  length: string | null;
+  messageId: string;
+  spaced: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const title = liveCallRecordTitle(lines);
+  return (
+    <div
+      className={`live-call-record flex flex-col items-center px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${spaced ? " mt-3" : ""}`}
+      data-channel-event="live-call"
+      data-message-id={messageId}
+      data-open={open}
+    >
+      <ButtonPrimitive
+        aria-expanded={open}
+        aria-label={`Call: ${title}${length ? `, ${length}` : ""}. ${open ? "Hide" : "Show"} what was said`}
+        className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2 outline-none transition-colors hover:bg-[#f1f1f1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 dark:hover:bg-[#252525]"
+        onClick={() => setOpen(!open)}
+        title={title}
+        type="button"
+      >
+        <AudioLines className="size-3 shrink-0" strokeWidth={2} />
+        <span className="max-w-[360px] truncate" data-live-call-title="">
+          {title}
+        </span>
+        {length ? (
+          <>
+            <span aria-hidden>·</span>
+            <span className="shrink-0 tabular-nums">{length}</span>
+          </>
+        ) : null}
+      </ButtonPrimitive>
+      <LiveExpander className="w-full max-w-[420px]" open={open}>
+        <div className="pt-1.5">
+          <div
+            className="overflow-hidden rounded-[20px] border-[0.5px] border-border bg-[var(--conversation-surface)] text-left"
+            data-live-call-transcript=""
+          >
+            <LiveCaptions botName="Bot" lines={lines} />
+          </div>
+        </div>
+      </LiveExpander>
+    </div>
+  );
+}
+
 const MessageRow = memo(function MessageRow({
   message,
   channel,
@@ -480,6 +541,17 @@ const MessageRow = memo(function MessageRow({
       >
         Renamed to {channelEvent.to}
       </div>
+    );
+  }
+  const liveCallLines = message.sender === "user" ? parseLiveCallNotes(message.content) : null;
+  if (liveCallLines) {
+    return (
+      <LiveCallRecord
+        length={liveCallNotesLength(message.content)}
+        lines={liveCallLines}
+        messageId={message.id}
+        spaced={separatedFromPrevious}
+      />
     );
   }
   if (interruptedEvent) {
@@ -705,7 +777,9 @@ const MessageRow = memo(function MessageRow({
                           data-group-position={groupPosition}
                           from={from}
                         >
-                          <MessageResponse>{displayContent}</MessageResponse>
+                          <MessageResponse>
+                            {from === "user" ? withoutCallerWords(displayContent) : displayContent}
+                          </MessageResponse>
                         </MessageContent>
                         {actions}
                       </div>
@@ -717,7 +791,7 @@ const MessageRow = memo(function MessageRow({
                     data-message-bubble-id={message.id}
                     from={from}
                   >
-                    <MessageResponse>{message.content}</MessageResponse>
+                    <MessageResponse>{from === "user" ? withoutCallerWords(message.content) : message.content}</MessageResponse>
                   </MessageContent>
                 )}
                 {!actionsBesideCaption && actions}
@@ -1004,6 +1078,7 @@ export const ChatPane = memo(function ChatPane({
   botById,
   activeRun,
   runtime,
+  liveCallAvailable = false,
   mutate,
   threadContextMessageIds,
   searchContextMessageIds,
@@ -1754,6 +1829,8 @@ export const ChatPane = memo(function ChatPane({
                 }
               />
             )}
+            {/* Room for a call's bar, which floats above the composer: the newest message rests above it. */}
+            <div aria-hidden className="live-call-room" />
           </ConversationContent>
           <ConversationViewportAnchor
             active={composerExpanded || pendingAttachmentCount > 0}
@@ -1790,6 +1867,11 @@ export const ChatPane = memo(function ChatPane({
             <PromptInput
               focusRequest={composerFocusRequest}
               transcriptionConfigured={runtime.transcription === "configured" && !threadState?.open}
+              emptyAction={
+                liveCallAvailable && channel.kind === "bot_dm" && selectedBot && canSend ? (
+                  <LiveCallButton bot={selectedBot} />
+                ) : undefined
+              }
               voiceNotesInMessages={capabilities.voiceNoteMessages === true}
               uploadCapabilities={capabilities.uploads}
               disabled={!canSend}

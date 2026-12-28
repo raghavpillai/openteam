@@ -9,8 +9,8 @@ type Bridge = NonNullable<NonNullable<Window["openteam"]>["screenbot"]>;
 
 const avatarCache = new Map<string, Promise<string | undefined>>();
 
-/** Custom avatars are authenticated resources; the overlay gets a small data URL instead. */
-const avatarDataUrl = (bot: BotView): Promise<string | undefined> => {
+/** Custom avatars are authenticated resources; the app's other windows (the overlay, the call's pill) get a small data URL instead. */
+export const avatarDataUrl = (bot: Pick<BotView, "id" | "hasAvatar" | "updatedAt">): Promise<string | undefined> => {
   if (!bot.hasAvatar) return Promise.resolve(undefined);
   const key = `${bot.id}:${bot.updatedAt}`;
   const cached = avatarCache.get(key);

@@ -22,6 +22,9 @@ import { api } from "./client/openteam-api";
 import { preloadMarkdownRenderers, preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
+import { LiveCallBar } from "./components/openteam/live-call";
+import { LiveCallPillLink } from "./hooks/use-live-call-pill";
+import { useLiveCallAvailable } from "./lib/live/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
 import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
 import { Sidebar } from "./components/openteam/sidebar";
@@ -375,6 +378,7 @@ export default function App() {
   });
   const appReady = Boolean(snapshot);
   const pluginUpdateKeys = usePluginUpdates(appReady, pluginsOpen, liveConnected);
+  const liveCallAvailable = useLiveCallAvailable(snapshot?.runtime.transcription ?? "missing");
   const pluginUpdatesAvailable = pluginUpdateKeys.size > 0;
 
   const markChannelRead = useCallback(
@@ -1328,6 +1332,24 @@ export default function App() {
     [ensureMessageLoaded, selectSidebarChannel, showRoutineSection]
   );
 
+  // From the call's bar: back to the chat the call is in, or to a result it landed there (the jump a search makes).
+  const openCallChat = useCallback((bot: BotView) => selectSidebarChannel(bot.dmChannelId), [selectSidebarChannel]);
+  const openCallMessage = useCallback(
+    (bot: BotView, messageId: string) =>
+      selectSearchResult({
+        id: messageId,
+        kind: "message",
+        title: "",
+        subtitle: "",
+        channelId: bot.dmChannelId,
+        messageId,
+        botId: null,
+        url: null,
+        createdAt: "",
+      }),
+    [selectSearchResult]
+  );
+
   if (!snapshot) {
     // A first run keeps setup's frame on screen between signing in and the server check, and
     // says so in it, with a retry, when the server can't be loaded.
@@ -1438,6 +1460,16 @@ export default function App() {
                 selectedBot={selectedBot}
               />
             )}
+            {/* The call, floating above the composer in whatever chat is up. */}
+            <LiveCallBar
+              bots={snapshot.bots}
+              chat={pendingBot || landing ? null : selected?.id}
+              onOpenChat={openCallChat}
+              onOpenMessage={openCallMessage}
+              selectedBotId={a2aExchange || pendingBot || landing ? undefined : selectedBot?.id}
+            />
+            {/* The same call, floating over other apps while this window isn't the one in use. */}
+            <LiveCallPillLink bots={snapshot.bots} onOpenChat={openCallChat} />
 
             <VersionMismatchBanner />
             <ModelStatusBanner
@@ -1501,6 +1533,7 @@ export default function App() {
                             historyByChannel.get(channelId)?.threadContextTruncated ?? false
                           }
                           activeRun={index.activeRunByChannel.get(channelId)}
+                          liveCallAvailable={liveCallAvailable}
                           agentNameById={index.agentNameById}
                           botById={index.botById}
                           channel={channel}

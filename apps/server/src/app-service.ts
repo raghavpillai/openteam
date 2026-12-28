@@ -17,6 +17,7 @@ import { Effect } from "effect";
 import { join, resolve } from "node:path";
 import { readStoredVoiceNote, TranscriptionService } from "./transcription/service";
 import { TranscriptionStore } from "./transcription/store";
+import { LiveStore } from "./live/store";
 import { PgBoss } from "pg-boss";
 import { EventWakeup } from "./event-wakeup";
 import { AdministrationService } from "./services/administration-service";
@@ -47,6 +48,7 @@ const ASSET_ID = /^[a-f0-9]{64}$/;
 
 export class AppService {
   readonly transcription: TranscriptionService;
+  readonly live: LiveStore;
   readonly apnsSettings: ApnsSettingsStore;
   readonly webProviders: WebProviderSettingsService;
   readonly routineWebhooks: RoutineWebhooksService;
@@ -121,6 +123,7 @@ export class AppService {
     this.transcription = new TranscriptionService(
       new TranscriptionStore(join(this.agentData.root, "transcription.json"))
     );
+    this.live = new LiveStore(join(this.agentData.root, "live.json"));
     this.screens = new ScreenService(
       this.prisma,
       this.agentData.root,

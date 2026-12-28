@@ -25,6 +25,8 @@ final class AppStore {
   private(set) var foundServer: FoundServer?
   private var authGeneration = UUID()
   private var pendingDeepLink: URL?
+  /// A Bot the phone asked the app to call (see `call(botID:)`) before the app was ready to.
+  private var pendingCall: String?
   var requiresAuthentication: Bool { record?.mode == "required" }
   var server = UserDefaults.standard.string(forKey: "server") ?? ""
   var userName = ""
@@ -3079,9 +3081,24 @@ final class AppStore {
     await open(id, messageID: message)
   }
   private func routePendingDeepLink() async {
+    if phase == .ready, let botID = pendingCall {
+      pendingCall = nil
+      await call(botID: botID)
+    }
     guard phase == .ready, let url = pendingDeepLink else { return }
     pendingDeepLink = nil
     await deepLink(url)
+  }
+  /// Calls a Bot, as the phone asks when one of its calls is picked from Recents: opens its chat and starts the
+  /// call. Only the phone can ask (it isn't a link), so nothing outside can start a call.
+  func call(botID: String) async {
+    guard phase == .ready else {
+      pendingCall = botID
+      return
+    }
+    guard let bot = bots.first(where: { $0.id == botID }), let api else { return }
+    await open(bot.dmChannelId)
+    LiveCallEngine.shared.start(bot, api: api)
   }
   func setSystemDiscoveryEnabled(_ enabled: Bool) {
     guard let record, !testing else { return }
@@ -3229,6 +3246,8 @@ final class AppStore {
         }
       }
       if !testing { try SecureSession.clear() }
+      // A call is this account's: it ends here, not left running with nothing on screen to hang it up.
+      LiveCallEngine.shared.signedOut()
       clearSystemContent()
       #if canImport(UIKit)
         NativeNotifications.shared.reset()
@@ -3275,6 +3294,7 @@ final class AppStore {
   func beginReauthentication() {
     let defaults = UserDefaults.standard
     defaults.set(true, forKey: LocalDataReset.pendingKey)
+    LiveCallEngine.shared.signedOut()
     clearSystemContent()
     lifecycle?.cancel()
     lifecycle = nil
@@ -3305,6 +3325,7 @@ final class AppStore {
     focusedMessage = nil
     focusedRoutine = nil
     pendingDeepLink = nil
+    pendingCall = nil
     busy = []
     sending = false
     online = false

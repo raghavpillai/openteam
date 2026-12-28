@@ -29,6 +29,62 @@ export interface TranscriptionResult {
   text: string;
 }
 
+/** Which full-duplex voice Live calls run on: OpenAI Live (the Voice notes OpenAI key) or Gemini Live (its own key). */
+export type LiveProviderName = "openai" | "gemini";
+
+export interface LiveSettingsView {
+  provider: LiveProviderName;
+  hasGeminiKey: boolean;
+  /** Last four characters only. */
+  geminiKeySuffix: string | null;
+  /** Whether Voice notes hold an OpenAI key (what OpenAI Live calls use). */
+  openaiReady: boolean;
+}
+
+export interface LiveSettingsInput {
+  provider: LiveProviderName;
+  /** Omit or leave blank to keep the saved key; null removes it. Never returned to clients. */
+  geminiApiKey?: string | null;
+}
+
+/**
+ * Starts a Live call with a bot. The client sends its WebRTC offer; the server starts a full-duplex voice session with
+ * the bot's identity and recent chat fixed in it (with a key that never leaves the server) and returns the answer.
+ */
+export interface LiveSessionInput {
+  /** The client's WebRTC SDP offer (audio track and the provider's event data channel). */
+  sdp: string;
+  timeZone?: string;
+  callerName?: string;
+  /** One of the provider's Live voices (see liveVoices in @openteam/live); anything else uses the default. */
+  voice?: string;
+  /** Pace preference, 0.5 to 1.5 (1 is normal). */
+  speed?: number;
+  /** The language calls should use (BCP 47, see LIVE_LANGUAGES); unset follows the caller. */
+  language?: string;
+  /** When this device's last call with the bot ended (epoch ms): what landed since goes into the greeting. */
+  lastCallEndedAt?: number;
+  /** The call so far, when the connection dropped and this session picks the call back up. */
+  resume?: { who: "caller" | "assistant"; text: string }[];
+  /** Why a new session picks the call up: the line dropped, or the caller switched voices. */
+  resumeReason?: "dropped" | "voice";
+  /** Gemini: reattach this offer to the call's interaction, which keeps a dropped call for a minute. */
+  attach?: string;
+  /** Another of the caller's bots put this call through. */
+  handoff?: { from: string; summary: string };
+}
+
+export interface LiveSessionView {
+  /** The WebRTC SDP answer. */
+  sdp: string;
+  /** The voice's session (OpenAI) or interaction (Gemini) ID. */
+  sessionId: string | null;
+  provider: LiveProviderName;
+  model: string;
+  /** The bot's chat, where delegated work is posted. */
+  conversationId: string;
+}
+
 export const MAX_VOICE_NOTE_MS = 300_000;
 export const MAX_VOICE_NOTE_BYTES = 25 * 1024 * 1024;
 export const MIN_VOICE_NOTE_MS = 500;

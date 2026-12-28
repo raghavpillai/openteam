@@ -86,8 +86,9 @@ export default defineConfig({
     // Keep the shared plugin marks and authorization out of parent screen chunks.
     // Select controls and Marketplace refresh logic follow their own importers.
     rolldownOptions: {
-      // The floating screenbot composer is its own small page (src/renderer/screenbot).
-      input: { index: "index.html", screenbot: "screenbot.html" },
+      // The floating screenbot composer and the call's pill are their own small pages (src/renderer/screenbot,
+      // src/renderer/call-pill).
+      input: { index: "index.html", screenbot: "screenbot.html", "call-pill": "call-pill.html" },
       output: {
         codeSplitting: {
           groups: [{

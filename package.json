@@ -11,6 +11,7 @@
     "packages/contracts",
     "packages/db",
     "packages/design-tokens",
+    "packages/live",
     "packages/messaging",
     "packages/product-core",
     "packages/plugin-sdk",

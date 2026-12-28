@@ -21,6 +21,8 @@ import UIKit
   private var held = false
   private var meter: Timer?
   private var ticks = 0
+  /// A reading of the levels is out and not back yet.
+  private var reading = false
   /// When a reading last had sound in it.
   private var soundAt = Date.distantPast
   /// This call has been put on the speaker (see `activated`).
@@ -198,6 +200,8 @@ import UIKit
     // Closing a connection waits on its threads: not on the main one, where the call's bar is saying goodbye.
     if let peer = peers.removeValue(forKey: id) { DispatchQueue.global(qos: .userInitiated).async { peer.close() } }
     heard[id] = nil
+    // A reading that was out on this connection may never come back.
+    reading = false
     guard peers.isEmpty else { return }
     meter?.invalidate()
     meter = nil
@@ -227,9 +231,20 @@ import UIKit
     // With the app out of sight nothing draws the levels; the engine still listens to them, at a slower pace.
     ticks += 1
     guard UIApplication.shared.applicationState == .active || ticks % 3 == 0 else { return }
-    guard let id = peers.keys.max(), let peer = peers[id] else { return }
-    peer.sound { [weak self] sound in
-      DispatchQueue.main.async { MainActor.assumeIsolated { self?.measured(id, sound) } }
+    guard !reading, let id = peers.keys.max(), let peer = peers[id] else { return }
+    // Asking a connection for its statistics waits on its threads, and while it is being set up (the microphone and
+    // speaker opening) they can be busy for a while: asked from here that wait would be the whole app's. So it is asked
+    // elsewhere, one reading at a time.
+    reading = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      peer.sound { [weak self] sound in
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            self?.reading = false
+            self?.measured(id, sound)
+          }
+        }
+      }
     }
   }
 

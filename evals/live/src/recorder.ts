@@ -1,9 +1,9 @@
 /**
- * Builds a CallTrace from realtime wire events (OpenAI/xAI realtime shape) plus the caller's own actions,
+ * Builds a CallTrace from realtime wire events (OpenAI realtime shape) plus the caller's own actions,
  * and keeps the live state that reactive triggers need: is the assistant audible, has it replied yet, what just happened.
  *
  * Playback is modeled, not measured: each output_audio.delta extends the playhead by its duration
- * (PCM16 mono at the session rate), and a client truncate stops it. On Grok Bot this matched the
+ * (PCM16 mono at the session rate), and a client truncate stops it. On the reference client this matched the
  * client's own heard-ms ledger to within one chunk in the 2026-12-14 barge-in capture.
  */
 import type {

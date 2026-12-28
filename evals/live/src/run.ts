@@ -1,15 +1,15 @@
 #!/usr/bin/env bun
 /**
  * bun src/run.ts --list
- * bun src/run.ts --target grok --scenario smoke-recall[,memory-ladder-10m] [--repeat 3] [--no-judge]
- * bun src/run.ts --target grok --category memory
+ * bun src/run.ts --target reference --scenario smoke-recall[,memory-ladder-10m] [--repeat 3] [--no-judge]
+ * bun src/run.ts --target reference --category memory
  * bun src/run.ts --rescore results/<run-dir>          (re-grade saved traces, e.g. after adding a judge key)
  */
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { byId, scenarios } from "../scenarios/catalog";
-import { GrokDriver } from "./grok-driver";
+import { ReferenceDriver } from "./reference-driver";
 import { type Driver, runScenario } from "./runner";
 import { renderTranscript, scoreTrace } from "./score";
 import type { CallTrace, Scenario, ScenarioResult } from "./types";
@@ -17,7 +17,7 @@ import type { CallTrace, Scenario, ScenarioResult } from "./types";
 const { values } = parseArgs({
   options: {
     list: { type: "boolean" },
-    target: { type: "string", default: "grok" },
+    target: { type: "string", default: "reference" },
     scenario: { type: "string" },
     category: { type: "string" },
     repeat: { type: "string", default: "1" },
@@ -38,9 +38,9 @@ if (values.list) {
 }
 
 function driverFor(target: string): Driver {
-  if (target === "grok") return new GrokDriver(Number(values.port), values.relaunch);
+  if (target === "reference") return new ReferenceDriver(Number(values.port), values.relaunch);
   throw new Error(
-    `no driver for target "${target}" (OpenBot Live driver lands with the feature; see README)`
+    `no driver for target "${target}" (see README for supported clients)`
   );
 }
 

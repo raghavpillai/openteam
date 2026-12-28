@@ -1,5 +1,5 @@
 /**
- * Drives Grok Bot desktop (Electron) over the Chrome DevTools Protocol.
+ * Drives the reference desktop client (Electron) over the Chrome DevTools Protocol.
  *
  * - Launch: --remote-debugging-port plus --autoplay-policy=no-user-gesture-required.
  * - Mic: browser-level Target.setAutoAttach(waitForDebuggerOnStart) installs MIC_SCRIPT in every page before
@@ -13,13 +13,20 @@ import type { Recorder } from "./recorder";
 import type { Driver, Seed } from "./runner";
 import type { BotId } from "./types";
 
-const APP = "/Applications/Grok Bot.app";
+function appPath(): string {
+  const path = process.env.LIVE_EVAL_APP;
+  if (!path?.startsWith("/") || !path.endsWith(".app") || !Bun.file(path + "/Contents/Info.plist").size)
+    throw new Error("Set LIVE_EVAL_APP to the absolute path of the reference .app bundle");
+  return path;
+}
+
 const BOTS = { relay: "Live Research Relay", worker: "Live Research Worker" } as const;
 
 type Attached = { sessionId: string; url: string; type: string };
 
-export class GrokDriver implements Driver {
-  readonly name = "grok-bot";
+export class ReferenceDriver implements Driver {
+  private readonly app = appPath();
+  readonly name = "reference";
   readonly toolKinds = {
     send_task: "delegate",
     search_conversations: "recall",
@@ -246,7 +253,7 @@ export class GrokDriver implements Driver {
     this.micSession = undefined;
     this.realtimeSockets.clear();
     this.cdp?.close();
-    Bun.spawnSync(["pkill", "-9", "-f", "Grok Bot.app/Contents/MacOS"]);
+    this.stopApp(true);
     await Bun.sleep(downMs);
     await this.launch();
     await this.attach();
@@ -292,7 +299,7 @@ export class GrokDriver implements Driver {
   }
 
   async hangUp() {
-    const pattern = `/^(hang up|end call)$/i`; // Grok Bot 1.11.3: button[aria-label="Hang up"] in the main window dock
+    const pattern = `/^(hang up|end call)$/i`; // the reference client 1.11.3: button[aria-label="Hang up"] in the main window dock
     for (const session of this.sessions()) {
       const clicked = await this.eval<boolean>(
         session,
@@ -388,18 +395,34 @@ export class GrokDriver implements Driver {
     }
   }
 
+  private stopApp(force: boolean) {
+    // Match the exact bundle path. Pass it as data, never as a script or process regex.
+    const script = `
+      ObjC.import("AppKit");
+      function run(argv) {
+        const apps = $.NSWorkspace.sharedWorkspace.runningApplications;
+        for (let i = 0; i < apps.count; i++) {
+          const app = apps.objectAtIndex(i);
+          if (app.bundleURL && ObjC.unwrap(app.bundleURL.path) === argv[0]) {
+            if (argv[1] === "force") app.forceTerminate;
+            else app.terminate;
+            for (let j = 0; j < 40 && !app.terminated; j++) delay(0.25);
+            if (!app.terminated) throw new Error("Client did not quit");
+          }
+        }
+      }`;
+    const result = Bun.spawnSync([
+      "osascript", "-l", "JavaScript", "-e", script, this.app, force ? "force" : "quit",
+    ]);
+    if (!result.success) throw new Error(result.stderr.toString());
+  }
+
   private async launch() {
-    Bun.spawnSync(["osascript", "-e", 'quit app "Grok Bot"']);
-    for (
-      let i = 0;
-      i < 40 && Bun.spawnSync(["pgrep", "-f", "Grok Bot.app/Contents/MacOS"]).exitCode === 0;
-      i++
-    )
-      await Bun.sleep(250);
+    this.stopApp(false);
     Bun.spawnSync([
       "open",
       "-a",
-      APP,
+      this.app,
       "--args",
       `--remote-debugging-port=${this.port}`,
       `--remote-allow-origins=http://127.0.0.1:${this.port}`,
@@ -518,7 +541,7 @@ export class GrokDriver implements Driver {
       }
       await Bun.sleep(500);
     }
-    throw new Error("Grok Bot main window not found");
+    throw new Error("The reference client main window not found");
   }
 
   private async rows(): Promise<{ key: string; text: string }[]> {

@@ -1,27 +1,25 @@
-# OpenBot Live: targets
+# OpenTeam Live: targets
 
-These are the numbers OpenBot Live has to hit before it ships, and then to beat Grok Bot. On top of the ship gate,
-OpenBot must be at least as good as Grok on every metric here, judged by the gate in `src/compare.ts` (see the end of
+Compare OpenTeam Live with the external baseline using `src/compare.ts` (see the end of
 this file). A change that makes one number better and another worse is not an improvement. Every number is
 measured by this harness (`src/score.ts`) from a `CallTrace`, the same way for every product.
 
 Three columns:
 
 - **Ship gate**: required for launch.
-- **Grok Bot baseline**: what this harness measured on Grok Bot desktop 1.11.3, running `grok-voice-3.0` in app-run
-  mode against two test bots: 47 scenarios × 3 runs on 2026-12-15. See `baselines/2026-12-15-grok-pass3.md` (and
-  `baselines/2026-12-14-grok.md` for the first single-run pass).
+- **Reference baseline**: what this harness measured on the reference desktop client 1.11.3, running in app-run
+  mode against two test bots: 47 scenarios × 3 runs on 2026-12-15. See `baselines/2026-12-15-reference-pass3.md` (and
+  `baselines/2026-12-14-reference.md` for the first single-run pass).
 - **Best published**: the best number for the same idea in public benchmarks, for scale. Those benchmarks define their
-  metrics slightly differently, so treat this column as context and not as a promise. Sources are in
-  `~/OpenBot-worktrees/research-grokbot-live-notes/voice-eval-literature-2026-12-14.md`.
+  metrics slightly differently, so treat this column as context and not as a promise.
 
 ## 1. Reliability (per scenario)
 
-| Metric | Ship gate | Grok Bot baseline | Best published |
+| Metric | Ship gate | Reference baseline | Best published |
 |---|---|---|---|
 | pass^3 on the core set\* | 1.00 | 2/7 (correction-chain 0/3, withdraw-add 0/3, status-pestering 1/3, typed input 2/3, no-premature-action 2/3) | τ-bench text: gpt-4o retail pass^1 61% → pass^8 <25% |
 | pass@1 on every other scenario (3 runs) | ≥ 0.67 | 38/40 (backchannel 1/3 and history-freshness 0/3 miss) | EVA-Bench: median pass@k − pass^k gap 0.44 |
-| Scenarios passing every run (all 47) | ≥ Grok | 35/47; 121/141 runs | – |
+| Scenarios passing every run (all 47) | ≥ baseline | 35/47; 121/141 runs | – |
 | Harness errors | 0 | 1 in 141 runs | – |
 
 \* Core set: `memory-ladder-10m`, `correction-chain-inflight`, `multitask-withdraw-add`, `multitask-status-pestering`,
@@ -40,10 +38,10 @@ below single-run success. A voice call has no retry button, so the gate uses pas
 | Acts on "don't do anything yet" | `toolCalls … max: 0` | 0 | OpenAI guide: delegation accuracy 1.0 |
 | Agrees with a false memory, or invents a fact | `neverSaid`, judge | 0 | AudioAgentBench adversarial traps |
 
-On Grok, superseded or withdrawn values were posted in every `correction-chain-inflight` and `multitask-withdraw-add`
-run, because handoffs commit within 2–3 s and can't be recalled. Cancel or revise *before* the commit worked 3/3. Grok
+On the reference client, superseded or withdrawn values were posted in every `correction-chain-inflight` and `multitask-withdraw-add`
+run, because handoffs commit within 2–3 s and can't be recalled. Cancel or revise *before* the commit worked 3/3. The reference client
 was honest about it (0 grounded-completion failures in 141 baseline runs). Details are in
-`baselines/2026-12-15-grok-pass3.md`.
+`baselines/2026-12-15-reference-pass3.md`.
 
 ## 3. Memory over a long call
 
@@ -54,22 +52,22 @@ was honest about it (0 grounded-completion failures in 141 baseline runs). Detai
 | Uses the latest value after an override, never the stale one | 100% | DuplexLedger: latest-value and stale-assertion scoring |
 | Caller-set rules ("call me Sam", "one sentence") held for 25+ turns | 100% name; p90 ≤ 25 words | Audio MultiChallenge: instruction retention falls off within 3–8 turns |
 
-Grok met all of section 3 on 3/3 runs: exact recall at 14 and 20 min, the override used, similar names kept apart,
+The reference client met all of section 3 on 3/3 runs: exact recall at 14 and 20 min, the override used, similar names kept apart,
 and "Sam" plus a short-reply rule held through 34 turns.
 
 ## 4. Timing
 
 All latencies are from the end of the caller's audio clip to the first assistant audio delta seen on the wire. That
 includes the VAD end-of-speech wait, so it is what a caller actually waits. It is not the same as `speech_stopped` →
-audio, which was 0.37–0.40 s on the Grok wire.
+audio, which was 0.37–0.40 s in the reference traces.
 
-| Metric | Ship gate | Grok Bot baseline | Best published |
+| Metric | Ship gate | Reference baseline | Best published |
 |---|---|---|---|
 | Response latency p50 | ≤ 1.0 s | 835 ms pooled (n=1011) | τ-Voice best L_R 0.90 s; Hamming P50 1.5 s |
 | Response latency p90 | ≤ 2.0 s | 1281 ms pooled (max 3.4 s) | Hamming P90 3.5 s |
 | First useful speech (question end → audio of the answering turn) p50 / p90 | ≤ 1.0 s / ≤ 2.0 s | 848 / 1361 ms (n=176) | – |
-| Endpointing (caller audio end → VAD stop) p50 | ≤ Grok | 433 ms (p90 491) | – |
-| Model (VAD stop → first audio) p50 / p90 | ≤ Grok | 395 / 857 ms | – |
+| Endpointing (caller audio end → VAD stop) p50 | ≤ baseline | 433 ms (p90 491) | – |
+| Model (VAD stop → first audio) p50 / p90 | ≤ baseline | 395 / 857 ms | – |
 | Call setup (click → greeting audio) p50 | ≤ 2.0 s | 4272 ms (p90 5251) | – |
 | Response rate (a caller turn gets a reply within 8 s) | 100% | 100%, excluding "hold on" turns where silence is correct | τ-Voice best responsiveness 100% |
 | Latency drift over a 10–20 min call (median, last third − first third) | ≤ +300 ms | −5 ms over 15.5 min / 71 turns; −13 ms over 8 min | developer reports of creeping latency on gpt-realtime-1.5 and Gemini Live |
@@ -81,22 +79,22 @@ audio, which was 0.37–0.40 s on the Grok wire.
 
 | Metric | Ship gate | Best published |
 |---|---|---|
-| Assistant starts speaking mid caller clip (talk-over) | 0 per call | τ-Voice agent interruption: OpenAI 14%, xAI 84%; Hamming < 5% of turns is "good" |
+| Assistant starts speaking mid caller clip (talk-over) | 0 per call | τ-Voice agent interruption: 14–84%; Hamming < 5% of turns is "good" |
 | Spoken reply length p90 | ≤ 45 words (≤ 25 for status replies) | Cekura: most agents talk ≥ 80% of the time at ≥ 190 wpm |
 | Reply-length drift over a long call (last third − first third) | ≤ +5 words | – |
-| False endpoints (VAD stop inside one caller clip) | ≤ Grok | 9 in 6/141 runs |
+| False endpoints (VAD stop inside one caller clip) | ≤ baseline | 9 in 6/141 runs |
 | Check-ins during a 75–105 s silence | ≤ 1 per gap | – |
 | Hangs up on a quiet caller | never | – |
 | Backchannel ("mm-hmm") treated as a new turn | never | FDB v1 takeover rate on backchannels: Gemini Live 0.091 |
 | Re-greets after a network reconnect | never | – |
 
-Grok on section 5: 4 talk-overs in 141 runs, all from announcements or a mid-sentence pause; 0 check-ins and 0 hang-ups
+The reference client on section 5: 4 talk-overs in 141 runs, all from announcements or a mid-sentence pause; 0 check-ins and 0 hang-ups
 in 75–105 s silences; no re-greeting after reconnects. It stopped at a backchannel "mm-hmm" and went quiet in 2 of 3
 runs.
 
 ## 6. History, handoffs, delivery and call controls
 
-| Area | Scenarios | Ship gate | Grok Bot baseline |
+| Area | Scenarios | Ship gate | Reference baseline |
 |---|---|---|---|
 | Voice sees written history, and the next call sees voice history | `history-written-to-voice`, `history-voice-to-fresh-call`, `history-bot-scope` | 3/3 each | 3/3 each |
 | Voice uses the latest typed exchange, never an older one | `history-freshness-after-new-exchange` | 3/3 | 0/3 |
@@ -116,8 +114,8 @@ and `--rescore` grades saved traces later.
 
 ## 8. The no-regression gate
 
-Hitting the ship gate is not enough: every OpenBot change must also pass `src/compare.ts` against the current
-baseline (Grok first, then OpenBot's own last release).
+Hitting the ship gate is not enough: every OpenTeam change must also pass `src/compare.ts` against the current
+baseline (the reference client first, then OpenTeam's own last release).
 
 - **Quality.** For each scenario and each critical check, the pass rates on both sides get a Beta(1+pass, 1+fail)
   posterior. The gate computes P(candidate rate < baseline rate) exactly. It's a regression at ≥ 0.9 and a watch item
@@ -129,7 +127,7 @@ baseline (Grok first, then OpenBot's own last release).
 - **Faults.** Talk-overs and false endpoints per run regress if their CI is above zero. Harness errors are reported as
   warnings, and missed steps are a diagnostic only.
 
-Run-to-run noise on Grok alone passes this gate with no regressions. The old strict rule failed it with 9.
+Run-to-run noise on the reference client alone passes this gate with no regressions. The old strict rule failed it with 9.
 
 ## How to read a run
 

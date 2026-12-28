@@ -1,5 +1,5 @@
 /**
- * Replays a real Grok Bot call (2026-12-14, Worker bot, redacted to the realtime events the recorder reads) and checks
+ * Replays a real call from the reference client (2026-12-14, Worker bot, redacted to the realtime events the recorder reads) and checks
  * the modeled playback against what the product's own client reported: when the caller barged in, the client sent
  * conversation.item.truncate with audio_end_ms = 5173, i.e. it had played 5.173 s of the counting reply.
  */
@@ -10,7 +10,7 @@ import { Recorder } from "../src/recorder";
 import { botPosts, metrics, renderTranscript } from "../src/score";
 import type { CallTrace } from "../src/types";
 
-const frames = readFileSync(join(import.meta.dir, "fixtures", "grok-bargein-wire.jsonl"), "utf8")
+const frames = readFileSync(join(import.meta.dir, "fixtures", "reference-bargein-wire.jsonl"), "utf8")
   .trim()
   .split("\n")
   .map((line) => JSON.parse(line) as { t: number; dir: "in" | "out"; ev: any });
@@ -41,7 +41,7 @@ test("modeled playback matches the client's heard-ms ledger at barge-in", () => 
   const reported = frames.find((f) => f.ev.type === "conversation.item.truncate")!.ev.audio_end_ms;
   expect(reported).toBe(5173);
   expect(modeledAtTruncate).toHaveLength(1);
-  // Measured 2026-12-14: modeled 5173 ms vs reported 5173 ms. Grok's ledger also counts from first-delta arrival.
+  // Measured 2026-12-14: modeled 5173 ms vs reported 5173 ms. The reference client's ledger also counts from first-delta arrival.
   expect(Math.abs(modeledAtTruncate[0] - reported)).toBeLessThan(50);
 });
 
@@ -49,7 +49,7 @@ test("truncated reply keeps only what the caller heard", () => {
   const { rec } = replay();
   const trace: CallTrace = rec.finish({
     scenarioId: "replay",
-    target: "grok-bot",
+    target: "reference",
     startedAt: "",
     vars: {},
     stepsFired: [],

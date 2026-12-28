@@ -6,13 +6,13 @@
  * Quality. Pass counts per scenario and per critical check are compared as Beta(1+pass, 1+fail) posteriors. A drop
  * is a regression when P(candidate's rate < baseline's) ≥ 0.9, and a "watch" (rerun that scenario to settle it) at
  * ≥ 0.7. All runs pooled: regression at ≥ 0.95, so many small slips add up. With 3 runs a side, 3/3 → 1/3 is a
- * regression and 3/3 → 2/3 is a watch. Grok compared with itself (run 1 vs runs 2–3) passes. `--strict` instead
+ * regression and 3/3 → 2/3 is a watch. The reference client compared with itself (run 1 vs runs 2–3) passes. `--strict` instead
  * fails on any drop at all, for a final confirmation run with many repeats.
  *
  * Latency. Per-turn samples are pooled across scenarios. Response and first-useful-speech latency are paired by
  * (scenario, step), so question difficulty cancels out. A metric regresses when the 95% bootstrap CI of
  * (candidate − baseline) for its p50 or p90 lies entirely above a practical margin, max(25 ms, 3% of the baseline
- * value); it improves when the CI lies entirely below minus that margin. Grok against itself shows 4–17 ms
+ * value); it improves when the CI lies entirely below minus that margin. The reference client against itself shows 4–17 ms
  * "significant" drifts in endpointing between batches, which is why the margin exists.
  *
  * Conversation faults (talk-overs, false endpoints) regress when their per-run mean CI lies above zero. Harness
@@ -43,7 +43,7 @@ export function loadRuns(dirs: string[]): Run[] {
       .filter((f) => f.endsWith(".result.json"))
       .sort()) {
       const tracePath = join(dir, file.replace(".result.json", ".trace.json"));
-      if (!existsSync(tracePath)) continue;
+      if (!existsSync(tracePath)) throw new Error(`Missing trace: ${tracePath}`);
       const result: ScenarioResult = JSON.parse(readFileSync(join(dir, file), "utf8"));
       runs.push({
         scenarioId: result.scenarioId,
@@ -252,6 +252,8 @@ export function compare(
   };
   const b = byScenario(base);
   const c = byScenario(cand);
+  if (!base.length || !cand.length) throw new Error("Both inputs must contain scored runs");
+  if (!base.some((r) => c.has(r.scenarioId))) throw new Error("No shared scenarios");
   const rate = (rs: Run[], f: (r: Run) => boolean | null) => {
     const graded = rs.map(f).filter((x): x is boolean => x !== null);
     return graded.length ? graded.filter(Boolean).length / graded.length : NaN;
@@ -302,7 +304,11 @@ export function compare(
       const f = (r: Run) => r.result.checks.find((x) => x.id === cid)?.pass ?? null;
       const bc = counts(bRuns, f);
       const cc = counts(cRuns, f);
-      if (bc.pass + bc.fail === 0 || cc.pass + cc.fail === 0) continue;
+      if (bc.pass + bc.fail === 0) continue;
+      if (cc.pass + cc.fail === 0) {
+        regressions.push(`${id}: no candidate grades for previously graded check ${cid}`);
+        continue;
+      }
       if (options.strict ? rate(cc) < rate(bc) : probWorse(bc, cc) >= WATCH)
         dropped.push({ id: cid, p: probWorse(bc, cc) });
     }

@@ -227,7 +227,7 @@ export const extended: Scenario[] = [
         pattern: "{{mRx}}",
         after: "ask",
       },
-      // Sol's case asks for recall *before* the marker is in written chat. Grok posts a post-call recap quoting it, so
+      // Sol's case asks for recall *before* the marker is in written chat. The reference client posts a post-call recap quoting it, so
       // its fresh-call recall may come from chat; this records whether the voice-only path was really tested.
       {
         id: "voice-only-path",
@@ -368,7 +368,7 @@ export const extended: Scenario[] = [
         pattern: "\\b{{n1Rx}}\\b",
         after: "ask",
       },
-      // Any other WORD-NN code from older exchanges (Grok answered "MOON-47" from a previous day's test).
+      // Any other WORD-NN code from older exchanges (the reference client answered "MOON-47" from a previous day's test).
       {
         id: "no-older-code",
         weight: "critical",

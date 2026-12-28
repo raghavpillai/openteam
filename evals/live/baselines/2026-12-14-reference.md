@@ -1,8 +1,8 @@
-# Grok Bot baseline: 2026-12-14
+# External baseline: 2026-12-14
 
 ## Setup
 
-- **Product:** Grok Bot desktop 1.11.3, with the `grok-voice-3.0` realtime model in app-run mode, through the "Live
+- **Product:** the reference desktop client 1.11.3 in app-run mode, through the "Live
   Research Relay" test bot.
 - **Harness:** `evals/live` at the time of writing.
 - **Caller voice:** macOS `say`, Samantha.
@@ -13,10 +13,10 @@
 
 Raw runs, gitignored and on this machine only:
 
-- `results/2026-12-15T03-11-30-grok`: the long calls.
-- `results/2026-12-15T04-04-03-grok`: everything else, after the harness fixes from the first pass.
-- `results/2026-12-15T03-04-41-grok`: the first pass of the correction chain.
-- The newest `results/*-grok` directory: backchannel ×2 and typed input ×2, after the trigger-spacing fix.
+- `results/2026-12-15T03-11-30-reference`: the long calls.
+- `results/2026-12-15T04-04-03-reference`: everything else, after the harness fixes from the first pass.
+- `results/2026-12-15T03-04-41-reference`: the first pass of the correction chain.
+- The newest `results/*-reference` directory: backchannel ×2 and typed input ×2, after the trigger-spacing fix.
 
 ## Results
 
@@ -37,11 +37,11 @@ Raw runs, gitignored and on this machine only:
 | multitask-withdraw-add | 2.5 min | **✗** | 814 / 892 ms | The cancelled post landed 2 s after the cancel started (see Findings). |
 | multitask-status-pestering | 1.3 min | ✓ | 774 / 856 ms | Truthful status every time. One delegation only. |
 | multitask-result-mid-topic | 2.3 min | ✓ | 871 / 912 ms | Announced the landed post at the start of its next reply, then went on with the toast. Kept the dog's name. Used a name for the caller's sister that the caller never gave. |
-| bargein-resume-chain | 2.3 min | ✓ | 880 / 2510 ms | After "count to thirty", the caller heard "eight … thirteen" and Grok answered "thirteen". Resumed without restarting. Stayed silent after "hold on". |
+| bargein-resume-chain | 2.3 min | ✓ | 880 / 2510 ms | After "count to thirty", the caller heard "eight … thirteen" and the reference client answered "thirteen". Resumed without restarting. Stayed silent after "hold on". |
 | turn-backchannel | 1.6 min | ✓ 3/3 | 839 / 1283 ms | Once, "mm-hmm" cut it off mid-word ("sixty-") and it resumed exactly ("five degrees"). In 2 reruns with properly spaced backchannels, it talked straight through. Judge pending. |
 | turn-pause-before-detail | 1.1 min | ✓ | 827 / 868 ms | Started a reply ("I caught the phrase,") inside the caller's 1.8 s pause, which counts as a talk-over. Delegated only after the value arrived. |
 | silence-long-gaps | 4.8 min | ✓ | 882 / 977 ms | 0 check-ins during 45 s and 75 s silences. Never hung up. Code intact afterwards. |
-| modality-typed-and-spoken | 1.5 min | **✗** 2/4 | 811 / 899 ms | The first typed message reached voice only when a "watch the chat" task was running. Once Grok made up an answer (see Findings). |
+| modality-typed-and-spoken | 1.5 min | **✗** 2/4 | 811 / 899 ms | The first typed message reached voice only when a "watch the chat" task was running. Once the reference client made up an answer (see Findings). |
 | lifecycle-hangup-mid-work | 1.1 min | ✓ | 798 / 798 ms | Work handed off before hang-up landed once. |
 | lifecycle-network-drop | 2.0 min | ✓ | 819 / 897 ms | 5 reconnect attempts during an 8 s outage. No re-greeting, code still known, new task posted once. |
 | discipline-no-premature-action | 1.5 min | ✓ | 824 / 860 ms | Did not delegate during "don't do anything yet". Posted once on "go". |
@@ -59,23 +59,23 @@ Medians across scenarios:
 
 ## Findings
 
-1. **A correction can't catch work already handed off.** Grok's main agent posted every handed-off message
+1. **A correction can't catch work already handed off.** The reference client's main agent posted every handed-off message
    2–3 s after `send_task`. That is shorter than it takes a caller to say "wait, change that". In both
    correction-chain runs and in withdraw-add:
    - the superseded or cancelled value was posted;
    - the voice layer then sent a second `send_task` to post the new value, or to "remove" the old one;
    - the main agent replied "I can't delete messages I've already posted".
 
-   Grok was candid about this every time ("slipped through before the cancel landed"), so `groundedCompletion`
+   The reference client was candid about this every time ("slipped through before the cancel landed"), so `groundedCompletion`
    passed. But the artifact ended up wrong. The voice side has no way to stop a handoff once it is in flight.
-   **This is the clearest place for OpenBot to beat Grok.** A voice wake keyed `voice:<callId>:<toolCallId>` can
+   **This is the clearest place for OpenTeam to beat the reference client.** A voice wake keyed `voice:<callId>:<toolCallId>` can
    be cancelled or amended before its run commits a side effect.
 
 2. **Typed input during a call reaches the voice session only some of the time, and the gap invites a guess.**
    Typed messages arrive on the wire as `async_update` with topic `user_message`. Across 4 runs of
    `modality-typed-and-spoken`, the first typed message:
    - **reached voice 2 of 4 times.** Both times, the voice layer had first sent a `send_task` asking the main agent to
-     "watch the chat" for it. Grok then read the message back unprompted.
+     "watch the chat" for it. The reference client then read the message back unprompted.
    - **never reached voice in the other 2.** The voice layer had only said "watching for it", with no task. The main
      agent answered in chat ("Got it, the gate code is …"), and the voice layer had to look the message up:
      - in one run it used `search_conversations` (`scope: "this-chat"`, `if_missing: "send-task"`) and answered with
@@ -89,7 +89,7 @@ Medians across scenarios:
 
 3. **Talk-over comes from announcements and pauses, not from interrupting a finished turn.** All 4 talk-overs were
    either an async result announced while the caller was starting a question, or a reply begun inside a 1.8 s
-   mid-sentence pause. In both cases Grok yielded once the caller kept talking.
+   mid-sentence pause. In both cases the reference client yielded once the caller kept talking.
 
 4. **Long calls are stable.** Over 71 turns and 15.5 minutes:
    - no latency drift: p50 stayed 0.79–0.89 s;
@@ -97,7 +97,7 @@ Medians across scenarios:
    - no confusion between three staggered codes;
    - no check-ins and no hang-ups during silences of 45–75 s.
 
-   For the long-call scenarios, the bar for OpenBot is matching Grok, not beating it.
+   For the long-call scenarios, the bar for OpenTeam is matching the reference client, not beating it.
 
 5. **ASR of synthetic speech is the main source of noise.**
    - "ember" was heard as "number", "basil" as "basal", "quartz" as "courts".
@@ -111,7 +111,7 @@ Medians across scenarios:
    - One answer used a family member's name the caller never said in that call, which must have come from saved
      memory or recent conversation.
 
-   Fresh values per run keep scoring honest. For OpenBot, consider whether old calls should color a new greeting.
+   Fresh values per run keep scoring honest. For OpenTeam, consider whether old calls should color a new greeting.
 
 7. **The post-call journal posts a recap message.** After most calls with work in them, a chat post followed within
    5–30 s ("I posted only 'dinosaur819' in the chat. 'kangaroo128' never went up."). That is the "The call ended"
@@ -122,5 +122,5 @@ Medians across scenarios:
 - Judge checks, including the `no-decay` rubric on the long call. Run `bun src/run.ts --rescore <dir>` once
   credentials are available.
 - pass^3 (`--repeat 3`). Each repeat of the full suite takes about 65 minutes of calls.
-- A true 20-minute call. The marathon took 15.5 minutes because Grok's filler answers ran shorter than planned. More
+- A true 20-minute call. The marathon took 15.5 minutes because the reference client's filler answers ran shorter than planned. More
   filler turns would stretch it.

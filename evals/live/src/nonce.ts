@@ -4,9 +4,9 @@
  * "maple four hundred seventy-two".
  *
  * Words are common, multi-syllable and hard to mishear, so a scenario about memory or corrections is not decided by
- * speech recognition. Grok heard the earlier picks "ember", "basil" and "quartz" as "number", "basal" and "courts".
+ * speech recognition. The reference client heard the earlier picks "ember", "basil" and "quartz" as "number", "basal" and "courts".
  */
-// ~100 words so a tag rarely repeats across runs: Grok remembers earlier calls, and a reused tag ("the earlier
+// ~100 words so a tag rarely repeats across runs: the reference client remembers earlier calls, and a reused tag ("the earlier
 // lighthouse result was 351") contaminates the next run. Words with spelling variants in model transcripts
 // (raccoon → "RAKOON", barbecue → "BBQ") are left out.
 const WORDS = [

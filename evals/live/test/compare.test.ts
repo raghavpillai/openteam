@@ -128,3 +128,18 @@ test("a scenario the candidate skipped fails unless --subset", () => {
   expect(compare(base, cand).regressions).toContain("t: not run by the candidate");
   expect(compare(base, cand, { subset: true }).regressions).toEqual([]);
 });
+
+test("empty or disjoint inputs cannot pass the gate", () => {
+  const rows = [run("s", [800])];
+  expect(() => compare([], rows)).toThrow("scored runs");
+  expect(() => compare(rows, [])).toThrow("scored runs");
+  expect(() => compare(rows, [run("other", [800])], { subset: true })).toThrow("No shared");
+});
+
+test("dropping a graded critical check cannot hide a regression", () => {
+  const baseline = [run("s", [800])];
+  const candidate = [run("s", [800], true, {})];
+  expect(compare(baseline, candidate).regressions).toContain(
+    "s: no candidate grades for previously graded check ok"
+  );
+});

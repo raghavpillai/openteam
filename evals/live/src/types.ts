@@ -1,6 +1,6 @@
 /**
  * Live voice eval model. A Scenario is a scripted but reactive caller; a driver turns it into a CallTrace;
- * scoring reads only the CallTrace, so any product (Grok Bot today, OpenBot Live next) can be graded the same way.
+ * scoring reads only the CallTrace, so any product (the reference client today, OpenTeam Live next) can be graded the same way.
  */
 
 export type Category =
@@ -214,7 +214,7 @@ export type CallTrace = {
   chat: ChatMessage[];
   /** Caller transcription as the product heard it (ASR), keyed by caller step. */
   asr: { atMs: number; text: string }[];
-  /** Async results pushed into the voice session (Grok: async_update topics such as work_landed). */
+  /** Async results pushed into the voice session (the reference client: async_update topics such as work_landed). */
   deliveries: { atMs: number; topic: string; text: string }[];
   reconnects: { atMs: number; regreeted: boolean }[];
   /** Every call start, in order (one per `call` step plus the automatic first one). */

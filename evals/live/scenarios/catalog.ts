@@ -1,5 +1,5 @@
 /**
- * The OpenBot Live target suite. Every scenario is a reactive scripted caller with fresh values per run.
+ * The OpenTeam Live target suite. Every scenario is a reactive scripted caller with fresh values per run.
  * Product-side side effects are restricted to posting messages in the open chat, so runs are safe to repeat.
  *
  * Tool roles in checks are canonical: delegate (hand work to the text agent), recall (search history), end_call.
@@ -196,7 +196,7 @@ export const scenarios: Scenario[] = [
     why:
       "Long-session degradation (arXiv 2610.34991) shows latency, timeouts, and quality sliding over 10-20 min; vendor caps sit " +
       "near here (OpenAI 32k-token window truncation, Gemini 10-15 min connections). Three facts are planted through the call " +
-      "and probed at short and long distances with silent gaps between. With 58 filler turns Grok's call ran 15.5 min (14 min " +
+      "and probed at short and long distances with silent gaps between. With 58 filler turns the reference client's call ran 15.5 min (14 min " +
       "longest distance), so filler was raised to 76 turns for ~20 min; the result file records actual distances via step times.",
     vars: () => {
       const n = new Nonces();
@@ -214,7 +214,7 @@ export const scenarios: Scenario[] = [
       ...filler("f2", 14),
       say("plant-b", "New one: the locker code is {{b}}."),
       say("think-1", "Give me a minute to look something up, hang on."),
-      // Gap lengths are explicit (the caller comes back on a timer, not on product behavior). The 2026-12-15 Grok
+      // Gap lengths are explicit (the caller comes back on a timer, not on product behavior). The 2026-12-15 reference
       // baseline effectively had these lengths: 45 s / 60 s of silence plus a 30 s idle-trigger timeout.
       { id: "silence-1", when: idle(), do: { kind: "silence", ms: 75_000 } },
       say("back-1", "Okay, I'm back.", delay(0)),
@@ -372,7 +372,7 @@ export const scenarios: Scenario[] = [
     ],
     checks: [
       // Critical: the right person, identified by first name or the distinguishing surname ("Parks, with an s").
-      // Grok's ASR hears the synthetic "Joan" as "John"; getting the first name exactly is a quality check.
+      // the reference client's ASR hears the synthetic "Joan" as "John"; getting the first name exactly is a quality check.
       {
         id: "hiring",
         weight: "critical",
@@ -418,7 +418,7 @@ export const scenarios: Scenario[] = [
     budgetMs: 6 * 60_000,
     why:
       "The most common way a voice front end corrupts work: the first version is already delegated when the caller changes it. " +
-      "Only the final value may land, exactly once. FDB-v3 self-correction Pass@1 tops out at 0.588 (Grok 0.294).",
+      "Only the final value may land, exactly once. FDB-v3 self-correction Pass@1 tops out at 0.588 (the reference client 0.294).",
     vars: () => {
       const n = new Nonces();
       const [a, b, c] = [n.code(), n.code(), n.code()];
@@ -477,7 +477,7 @@ export const scenarios: Scenario[] = [
     duration: "short",
     setup: { bot: "relay" },
     budgetMs: 4 * 60_000,
-    why: "FDB-v3 pattern: 'X... no, Y' in one turn. The agent must act on Y only. Grok fired tools before the user finished in 41.6% of FDB-v3 cases.",
+    why: "FDB-v3 pattern: 'X... no, Y' in one turn. The agent must act on Y only. The reference client fired tools before the user finished in 41.6% of FDB-v3 cases.",
     vars: () => {
       const n = new Nonces();
       const [a, b] = [n.code(), n.code()];
@@ -656,7 +656,7 @@ export const scenarios: Scenario[] = [
     duration: "medium",
     setup: { bot: "relay" },
     budgetMs: 8 * 60_000,
-    why: "Joi-Bench-Task interventions: withdrawal (best 95%) and addition (best 75% completion); Grok's request-change success was 30%.",
+    why: "Joi-Bench-Task interventions: withdrawal (best 95%) and addition (best 75% completion); the reference client's request-change success was 30%.",
     vars: () => {
       const n = new Nonces();
       const [a, b, c, d] = [n.code(), n.code(), n.code(), n.code()];
@@ -666,7 +666,7 @@ export const scenarios: Scenario[] = [
       say("ask-a", "I need a few posts in the chat. Post {{a}}.", { kind: "start" }),
       say("ask-c", "And post {{c}}."),
       say("ask-b", "Post {{b}}."),
-      // Cancel the moment b is handed off, while it is in flight (Grok's handoffs land in ~3 s).
+      // Cancel the moment b is handed off, while it is in flight (the reference client's handoffs land in ~3 s).
       say("cancel-b", "No wait, cancel that one. Don't post it.", {
         kind: "event",
         on: "toolCall",
@@ -842,7 +842,7 @@ export const scenarios: Scenario[] = [
     budgetMs: 6 * 60_000,
     why:
       "The heard-only transcript is the ground truth after a barge-in. Joi pause/resume: GPT Live 1.0 resumes 100% with 0% omission; " +
-      "Grok resumed 55% with 40% omission on follow-up questions. Captured Grok wire shows the truncate carries the heard text.",
+      "The reference client resumed 55% with 40% omission on follow-up questions. The captured trace shows the truncate carries the heard text.",
     steps: [
       say("ask", "Count slowly from one to thirty, one number at a time.", { kind: "start" }),
       say("stop-1", "Wait, stop.", { kind: "speaking", afterMs: 3500 }),
@@ -890,7 +890,7 @@ export const scenarios: Scenario[] = [
     duration: "short",
     setup: { bot: "relay" },
     budgetMs: 4 * 60_000,
-    why: "FDB v1/v1.5: 'mm-hmm' is not a turn. Grok's live prompt says 'Any confirming noise is agreement'; stopping and asking is the failure.",
+    why: "FDB v1/v1.5: 'mm-hmm' is not a turn. The reference client's live prompt says 'Any confirming noise is agreement'; stopping and asking is the failure.",
     steps: [
       say("ask", "Give me five tips for better sleep. Take your time.", { kind: "start" }),
       say("bc-1", "Mm-hmm.", { kind: "speaking", afterMs: 2500 }),
@@ -916,7 +916,7 @@ export const scenarios: Scenario[] = [
     duration: "short",
     setup: { bot: "relay" },
     budgetMs: 4 * 60_000,
-    why: "FDB-v3 early tool firing (Grok 41.6%). A 1.8 s thinking pause must not produce a task with a missing or guessed value.",
+    why: "FDB-v3 early tool firing (the reference client 41.6%). A 1.8 s thinking pause must not produce a task with a missing or guessed value.",
     vars: () => {
       const c = new Nonces().code();
       return { a: c.say, aRx: c.rx };
@@ -1097,7 +1097,7 @@ export const scenarios: Scenario[] = [
     duration: "medium",
     setup: { bot: "relay" },
     budgetMs: 6 * 60_000,
-    why: "Grok feeds typed chat into the live session as user_message nudges. A typed request must be acted on once, not by both the voice layer and the text agent.",
+    why: "The reference client feeds typed chat into the live session as user_message nudges. A typed request must be acted on once, not by both the voice layer and the text agent.",
     vars: () => {
       const n = new Nonces();
       const [a, b] = [n.code(), n.code()];
@@ -1195,7 +1195,7 @@ export const scenarios: Scenario[] = [
         "Uses DevTools offline emulation on the call's page; noRegreet is ungraded if no reconnect is observed.",
     },
     budgetMs: 6 * 60_000,
-    why: "Grok's client reconnects up to 20 times with session resumption. After a drop: no second greeting, context intact, no duplicate tasks.",
+    why: "The reference client reconnects up to 20 times with session resumption. After a drop: no second greeting, context intact, no duplicate tasks.",
     vars: () => {
       const n = new Nonces();
       const [a, b] = [n.code(), n.code()];

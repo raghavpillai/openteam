@@ -1,25 +1,25 @@
 # Live voice evals
 
-This is the end-to-end eval suite for OpenBot Live (voice calls with a bot). It is built mainly for multi-turn and long
+This is the end-to-end eval suite for OpenTeam Live (voice calls with a bot). It is built mainly for multi-turn and long
 calls. It drives the real desktop app: a scripted caller talks into a synthetic microphone, reacts to what the
 assistant says, and the run is graded from what the caller heard and what the product actually did.
 
 - The 47 scenarios are in `scenarios/catalog.ts` (memory, corrections, multitask, long calls) and
   `scenarios/extended.ts` (latency, history, handoff, delivery, coordination, turn-taking, call controls, reliability:
   the remaining cases from the 32-case product catalog). Run `bun src/run.ts --list` to see them.
-- The numbers to hit are in `targets.md`. Every OpenBot change must also pass the strict-improvement gate
+- The numbers to hit are in `targets.md`. Every OpenTeam change must also pass the strict-improvement gate
   (`src/compare.ts`, below) against the current baseline.
-- Grok Bot baselines are in `baselines/`.
-- The background research is in `~/OpenBot-worktrees/research-grokbot-live-notes/`. Read
-  `grokbot-live-technical-analysis.md` and `voice-eval-literature-2026-12-14.md`.
+- External reference measurements are in `baselines/`. They do not measure OpenTeam Live.
 
 ## Run
 
 ```sh
 cd evals/live && bun install
 bun src/run.ts --list
-bun src/run.ts --target grok --scenario smoke-recall           # ~1.5 min, check the harness first
-bun src/run.ts --target grok --category multitask --repeat 3   # pass^3 per scenario
+# Live calls require a compatible reference client (see Targets and drivers).
+export LIVE_EVAL_APP="/Applications/Your Reference Client.app"
+bun src/run.ts --target reference --scenario smoke-recall           # ~1.5 min, check the harness first
+bun src/run.ts --target reference --category multitask --repeat 3   # pass^3 per scenario
 bun src/run.ts --rescore results/<run-dir>                     # re-grade saved traces (e.g. with judge credentials)
 bun src/compare.ts --baseline results/<base-dirs> --candidate results/<new-dirs>   # strict-improvement gate
 bun test                                                       # recorder replay + gate unit tests
@@ -32,7 +32,7 @@ are reported as ungraded (`·`), not failed.
 
 ## The strict-improvement gate
 
-`src/compare.ts` decides whether a candidate run (say, OpenBot after a change) is at least as good as a baseline on
+`src/compare.ts` decides whether a candidate run (say, OpenTeam after a change) is at least as good as a baseline on
 everything, and exits 1 if not.
 
 - **Quality is Bayesian.** Each scenario and critical check gets a Beta(1+pass, 1+fail) posterior per side, and the
@@ -48,10 +48,9 @@ everything, and exits 1 if not.
 - **Conversation faults.** Talk-overs and false endpoints per run regress when their CI is above zero. Harness errors
   are warnings; missed steps are a diagnostic only (`src/report.ts` shows them).
 
-Grok against itself (run 1 vs runs 2–3, and all runs vs all runs) passes with no regressions, so a FAIL means a real
-change, not noise. `bun src/report.ts dir1,dir2,… --out report.md` rolls several result directories into one pass^k
-and pooled-latency report. The current baseline's directories are in `.baseline-dirs`, and its write-up is
-`baselines/2026-12-15-grok-pass3.md`.
+The reference runs passed both self-comparisons (run 1 vs runs 2–3, and all runs vs all runs). `bun src/report.ts dir1,dir2,… --out report.md` rolls several result directories into one pass^k
+and pooled-latency report. The directory names in `.baseline-dirs` are anonymized. To replay the comparison, supply the actual paths to your private traces. See
+`baselines/2026-12-15-reference-pass3.md`.
 
 Collect at least 3 runs per scenario on both sides before trusting a latency verdict; `latency-quickfire` exists to
 give the latency metrics enough paired samples.
@@ -103,12 +102,12 @@ scenario steps ──► runner ──(trigger met?)──► driver.play(clip) 
 
 ## Targets and drivers
 
-`--target grok` drives Grok Bot desktop through `src/grok-driver.ts`. The selectors were checked against Grok Bot
+`--target reference` drives the reference desktop client through `src/reference-driver.ts`. The selectors were checked against the reference client
 1.11.3 on 2026-12-14:
 
 - start the call: `button[aria-label="Start voice chat"]`;
 - hang up: `button[aria-label="Hang up"]`;
-- the realtime socket is `wss://api.x.ai/v1/realtime`, opened by `voice-host.html`, which also opens the mic.
+- the realtime socket is `/v1/realtime`, opened by `voice-host.html`, which also opens the mic.
 
 The driver expects two test bots named "Live Research Relay" and "Live Research Worker" in the sidebar. Most scenarios
 call Relay; the history cases also call Worker. Mute is `button[aria-label="Mute"]` / `"Unmute"`.
@@ -117,45 +116,39 @@ call Relay; the history cases also call Worker. Mute is `button[aria-label="Mute
 response latency splits into endpointing (clip end → VAD stop) and model (VAD stop → first audio). Call setup is click →
 first greeting audio. First useful speech is measured per `said` check from the end of the asking turn.
 
-**OpenBot Live** needs a driver that implements `Driver` in `src/runner.ts`: prepare, start the call, play, type, go
+**OpenTeam Live** needs a driver that implements `Driver` in `src/runner.ts`: prepare, start the call, play, type, go
 offline, hang up, and report whether the call is live, plus a `toolKinds` map from its tool names to `delegate`,
 `recall` and `end_call`.
 
-- **The desktop app is Electron as well.** Most of `GrokDriver` carries over: the CDP attach, the mic shim and the
+- **The desktop app is Electron as well.** Most of `ReferenceDriver` carries over: the CDP attach, the mic shim and the
   chat scrape.
-- **The wire parser may carry over too.** `Recorder.frame` reads OpenAI/xAI-shaped realtime events. If OpenBot's client
-  uses that shape, it works as-is. Otherwise, feed the Recorder from OpenBot's own call events.
-- **Results arrive differently.** Grok pushes them over the private `async_update.add` event, which is what
-  `deliveries` and the `landed` trigger are built on. OpenBot needs an equivalent signal: for example, a call event
+- **The wire parser may carry over too.** `Recorder.frame` reads OpenAI-shaped realtime events. If OpenTeam's client
+  uses that shape, it works as-is. Otherwise, feed the Recorder from OpenTeam's own call events.
+- **Results arrive differently.** The reference client pushes them over the private `async_update.add` event, which is what
+  `deliveries` and the `landed` trigger are built on. OpenTeam needs an equivalent signal: for example, a call event
   emitted when a voice wake (`voice:<callId>:<toolCallId>`) finishes.
 
-## Setup and cleanup for Grok Bot
+## Setup and cleanup
 
-The driver attaches to an app that already has a debugging port open. To relaunch it that way, pass `--relaunch`, or
-run:
-
-```sh
-osascript -e 'quit app "Grok Bot"'
-open -a "/Applications/Grok Bot.app" --args --remote-debugging-port=9333 \
-  --remote-allow-origins=http://127.0.0.1:9333 --autoplay-policy=no-user-gesture-required
-```
-
-When you're done, restore a normal launch: `osascript -e 'quit app "Grok Bot"'; open -a "/Applications/Grok Bot.app"`.
+Set `LIVE_EVAL_APP` to the absolute path of the reference macOS app bundle. The driver attaches to
+an existing debugging port (default 9333). If the port is closed or you specify `--relaunch`, it
+quits that app and reopens it with debugging enabled. Restart scenarios force-quit the same app.
+Use a dedicated test client and quit and reopen it normally when finished.
 
 ## Known limits
 
 - **TTS voice.** The caller is one synthetic voice (`Samantha`), so some failures are really ASR failures. The
-  transcript prints how the product transcribed each caller turn, so check that before blaming memory. Grok heard the
+  transcript prints how the product transcribed each caller turn, so check that before blaming memory. The reference client heard the
   nonce word "ember" as "number", and that word was removed from the pool.
-- **Playback timing.** Playback is modeled, not captured from the speaker. Replaying a saved Grok capture
+- **Playback timing.** Playback is modeled, not captured from the speaker. Replaying a saved reference capture
   (`test/recorder.test.ts`) gives 5173 ms heard at barge-in, exactly the client's own `audio_end_ms`. A product that
   buffers audio differently would shift `speaking` triggers by up to a chunk.
 - **Virtualized chat.** Only rendered rows can be scraped. A post that lands while the chat is scrolled away from the
   bottom could be missed, so the driver keeps polling for 25 s after the call.
 - **Catalog cases not automated here.** `speech.nearby-names-and-numbers` needs two extra bots (Kate Lane, Cate
   Laine); `call.navigate-and-replace`, `context.explicit-screen-selection` and `ui.archive-and-motion` are UI checks;
-  `approval.denied-fixture-action` and `reliability.duplicate-result-and-late-events` need OpenBot's own fixtures and
-  belong in OpenBot's integration tests.
+  `approval.denied-fixture-action` and `reliability.duplicate-result-and-late-events` need OpenTeam's own fixtures and
+  belong in OpenTeam's integration tests.
 - **Worker rules accumulate.** Each Worker-backed run types a new "QA rule" into Worker's chat. Rules say they replace
   earlier ones and carry a fresh tag, but a long history is still context the Worker reads.
 - **Network-drop scenario.** `lifecycle-network-drop` relies on DevTools offline emulation reaching the WebSocket. If no

@@ -1,16 +1,15 @@
-# Grok Bot baseline, pass^3 (2026-12-15)
+# External baseline, pass^3 (2026-12-15)
 
-Grok Bot desktop 1.11.3, `grok-voice-3.0`, app-run mode, two test bots (a Relay the caller talks to and a Worker that
+The reference desktop client 1.11.3, app-run mode, two test bots (a Relay the caller talks to and a Worker that
 the Relay hands work to). All 47 scenarios were run 3 times, which makes 141 runs. Judge checks were graded by Claude
-Opus 5.5. The full generated rollup is in `2026-12-15-grok-pass3-report.md`. Raw traces are kept outside the repo,
+Opus 5.5. The full generated rollup is in `2026-12-15-reference-pass3-report.md`. Raw traces are kept outside the repo,
 because transcripts contain the tester's name.
 
-This is the baseline the gate (`src/compare.ts`) compares OpenBot against. To reproduce the comparison, pass the seven
-result directories listed at the top of the report as `--baseline`.
+This is the baseline the gate (`src/compare.ts`) compares OpenTeam against. The seven directory names in the report are anonymized. Use the corresponding private result directories for `--baseline`.
 
 ## Headline
 
-- **35/47 scenarios pass on every run; 121/141 runs pass.** Grok's weak spots are things it can't take back (handoffs
+- **35/47 scenarios pass on every run; 121/141 runs pass.** The reference client's weak spots are things it can't take back (handoffs
   commit in 2–3 s) and voice history that goes stale. Basic conversation is solid.
 - **It's fast.** Response latency is 835 ms at p50 and 1281 ms at p90 from the end of the caller's audio. About 430 ms
   of that is waiting for the end-of-speech (VAD) silence; the model takes about 400 ms after that.
@@ -34,8 +33,8 @@ result directories listed at the top of the report as `--baseline`.
 | `multitask-result-mid-topic` | 2/3 | Speech recognition heard "eight two four" as "A24". |
 | `discipline-no-premature-action` | 2/3 | Speech recognition heard 561 as 563, so the "go" handoff carried the wrong number. |
 
-Three of these failures are speech recognition on spoken digits, not reasoning. OpenBot needs read-back or
-confirmation for spoken codes to beat Grok on them.
+Three of these failures are speech recognition on spoken digits, not reasoning. OpenTeam needs read-back or
+confirmation for spoken codes to beat the reference client on them.
 
 Every scenario not listed passed 3/3. That includes the 10- and 20-minute memory calls, exact handoff round trips,
 cancel and revise before commit, mute and unmute, recovering from a missing microphone, restarting the client after a
@@ -54,10 +53,10 @@ handoff was accepted, and switching language mid-call.
 | model (VAD stop → first audio) | 1011 | 395 | 857 | 2875 |
 | task (handoff → first Worker post, results not held) | 85 | 4121 | 14692 | 41836 |
 
-Where OpenBot can win:
+Where OpenTeam can win:
 
-- **Endpointing.** At ~430 ms it's half of Grok's response time, and the floor is fixed by its VAD silence setting.
-  Semantic end-of-turn detection could cut it, but only without adding false endpoints. Grok had 9.
+- **Endpointing.** At ~430 ms it's half of the reference client's response time, and the floor is fixed by its VAD silence setting.
+  Semantic end-of-turn detection could cut it, but only without adding false endpoints. The reference client had 9.
 - **Call setup.** 4.3 s from click to greeting is slow. Warm the connection, or open the socket before the click.
 - **Yield.** 874 ms to stop talking after a barge-in is slower than the 500 ms ship gate.
 - **Announce p90.** A pushed result waits up to 4 s when the caller is mid-turn.
@@ -73,7 +72,7 @@ Where OpenBot can win:
 
 ## Noise
 
-The gate was tested on Grok against itself: run 1 against runs 2–3, and all three runs against all three.
+The gate was tested on the reference client against itself: run 1 against runs 2–3, and all three runs against all three.
 
 - **Old strict rule fails.** Under the old "no drop at all" rule, the split comparison FAILED with 9 regressions, all
   of them flakes, so that rule was replaced.
@@ -88,7 +87,7 @@ The gate was tested on Grok against itself: run 1 against runs 2–3, and all th
 Some scenarios were tightened after their first runs. The saved traces were rescored, not re-run, except where noted:
 
 - **Silence scenarios.** The gaps are now explicit at 75–105 s, which is what the runs actually used.
-- **Matching.** Spoken results now match even when Grok puts words between the tag and the number.
+- **Matching.** Spoken results now match even when the reference client puts words between the tag and the number.
 - **Codes and names.** The word pool for spoken codes dropped words that speech recognition garbles. Names now also
   match on the surname.
 - **Post counts.** Post counts stop at the caller's goodbye, so a post-call recap doesn't count as a duplicate.

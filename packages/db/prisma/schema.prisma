@@ -325,6 +325,8 @@ model Subagent {
   progressRevision Int            @default(0)
   scopeUpdates     Json           @default("[]")
   recoveryAttempts Int            @default(0)
+  /// Automatic recoveries this task has had in all. Unlike recoveryAttempts it is never reset.
+  recoveriesScheduled Int         @default(0)
   nextCheckAt      DateTime?
   deadlineAt       DateTime?
   result           String?
@@ -1297,6 +1299,22 @@ model ComputerDisplaySettings {
   id String @id @default("global")
   width Int @default(1280)
   height Int @default(800)
+  updatedAt DateTime @updatedAt
+}
+
+// Settings > Computers. 0 keeps bots' browsers and desktops open however long they sit unused.
+model ComputerBrowserSettings {
+  id String @id @default("global")
+  idleCloseMinutes Int @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+// Settings > Computers. Whole GiB; null is Automatic: three quarters of the host's memory for the
+// computer, 10 GiB for each desktop.
+model ComputerMemorySettings {
+  id String @id @default("global")
+  computerMemoryGb Int?
+  desktopMemoryGb Int?
   updatedAt DateTime @updatedAt
 }
 

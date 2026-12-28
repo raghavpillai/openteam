@@ -60,6 +60,23 @@ describe("native computer tools", () => {
     await expect(executor.read({ path: join(root, "large.dat") }, root)).rejects.toThrow("Error: File content is binary data, not text");
   });
 
+  test("Read returns text that holds a few control characters, without them", async () => {
+    const root = await temporary();
+    const executor = new NativeToolExecutor({ agentDir: root, controlToken: "test-token" });
+    const coloured = join(root, "build.log");
+    await writeFile(coloured, "\u001b[32mPASS\u001b[0m unit\n\u001b[31mFAIL\u001b[0m e2e\u0007\n\u0001 retry");
+    expect((await executor.read({ path: coloured }, root)).content[0]).toEqual({ type: "text", text: "     1|PASS unit\n     2|FAIL e2e\n     3| retry" });
+    await writeFile(join(root, "blob.dat"), Buffer.from("text and then\u0000a NUL"));
+    await expect(executor.read({ path: join(root, "blob.dat") }, root)).rejects.toThrow("Error: File content is binary data, not text");
+
+    // Past the streaming threshold only the first bytes are judged; nothing later may leak a NUL.
+    const large = join(root, "terminal.log");
+    const row = `\u001b[36m${"y".repeat(90)}\u001b[0m`;
+    await writeFile(large, `${Array.from({ length: 94_372 }, () => row).join("\n")}\nlate\u0000 NUL\u0007`);
+    const tail = await executor.read({ path: large, offset: -2 }, root);
+    expect(tail.content[0]).toEqual({ type: "text", text: `... 94371 lines not shown ...\n 94372|${"y".repeat(90)}\n 94373|late NUL` });
+  });
+
   test("Read exposes supported agent files while fencing stores and host metadata", async () => {
     const root = await temporary();
     const sandRoot = join(root, "sand-data");

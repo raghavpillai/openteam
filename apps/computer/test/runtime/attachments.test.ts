@@ -1,7 +1,7 @@
 import { test, expect } from "bun:test";
 import { mkdir, writeFile, symlink, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { attachmentPath, attachmentRoots, loadAttachmentImages } from "../../src/runtime/attachments";
+import { attachmentPath, attachmentRoots, loadAttachmentImages, uploadedAttachmentRoots } from "../../src/runtime/attachments";
 import { tempDirs } from "../temp";
 const tempDir = tempDirs();
 
@@ -10,6 +10,10 @@ test("attachment roots include only the trusted owner's uploads", () => {
   expect(attachmentRoots(owner)).toHaveLength(2);
   expect(attachmentRoots(owner)[1]).toEndWith(`/agents/${owner}/attachments`);
   expect(attachmentRoots("../../.pi")).toEqual(["/workspace"]);
+  // Browser uploads take the same folder, where the server saves a message's files, and no other.
+  expect(uploadedAttachmentRoots(owner)).toEqual([attachmentRoots(owner)[1]!]);
+  expect(uploadedAttachmentRoots("../../.pi")).toEqual([]);
+  expect(uploadedAttachmentRoots()).toEqual([]);
 });
 
 test("media paths accept workspace and owner uploads but reject sibling and symlink escapes", async () => {

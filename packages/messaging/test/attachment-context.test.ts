@@ -12,7 +12,7 @@ test("a message's files read as the reference words them, plus their names: file
   const pdf = ref("a", "DockSchedule.pdf", { byteSize: 658, mimeType: "application/pdf", kind: "pdf" });
   const context = attachedFilesContext([at(video), at(photo), at(pdf)], [video, photo, pdf], new Set([photo.assetId]));
   expect(context.note).toBe([
-    "The user attached these files. They're stored off your box at the paths below, where Shell and the browser can't see them; open them with Read.",
+    "The user attached these files. They're stored off your box at the paths below, where Shell can't see them; open them with Read. To put one on a website, give its path to the browser subagent: a browser upload takes these paths as they are.",
     `- ${at(pdf)} ("DockSchedule.pdf", 658 B)`,
     `- ${at(photo)} ("photo-5.jpg", 60 KB): an image already shown to you inline, so use this path only when you need to send it on`,
     `- ${at(video)} ("clip.mp4", 74 KB): a video, so hand this path to the watchVideo subagent via Task file_attachments to watch it`,

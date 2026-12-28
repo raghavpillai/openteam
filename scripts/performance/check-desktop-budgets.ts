@@ -168,9 +168,9 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // itself, and an upload the server cannot store is given up: 1,464,196 B.
 // Live calls: the call's bar on the composer with its captions and settings, its styles, the
 // call button, the mark on the sidebar row and in the header, a call's record in the chat, and
-// the voices, speeds and languages a call can be set to: 1,526,375 B (+62,179). The call engine
+// the voices, speeds and languages a call can be set to: 1,526,753 B (+62,179). The call engine
 // is not in it: it loads when a call is first started (liveCallEngine below).
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_526_900);
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_527_300);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -251,9 +251,11 @@ atMost("startup CSS bytes", startupCssBytes, 225_000);
 // Resumable uploads, their retries and the upload badge: 18,020,354 B (+7,984).
 // With the time limit on the message request and the delivery lookup: 18,021,255 B.
 // With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
+// With the "Close unused browsers" setting under Settings → Computers → Advanced: 18,025,125 B.
+// With the memory settings beside it: 18,028,196 B.
 // Live calls (the call UI, the lazy call engine, the call pill's own page and the Live calls
-// settings): 18,133,215 B (+110,659).
-atMost("renderer bytes", result.renderer.bytes, 18_133_800);
+// settings): 18,138,751 B (+110,555).
+atMost("renderer bytes", result.renderer.bytes, 18_139_400);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -295,8 +297,9 @@ atMost("renderer bytes", result.renderer.bytes, 18_133_800);
 // with their message, 4,544,961 B (+5,398).
 // Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
 // With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
-// Live calls: 4,586,980 B (+38,662).
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_587_500);
+// With the "Close unused browsers" setting: 4,549,105 B. With the memory settings: 4,550,533 B.
+// Live calls: 4,589,169 B (+38,636).
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_589_700);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -342,7 +345,8 @@ const lazyBudgets: Record<string, number> = {
   // Resumable uploads, their retries and the upload badge: 875,226 B (+8,088).
   // With the time limit on the message request and the delivery lookup: 876,127 B.
   // With unconfirmed sends that carry files sent again by themselves: 877,428 B.
-  // Live calls, without the engine (see the startup budget above): 939,335 B (+61,907).
+  // With the client calls for the computer memory settings: 877,910 B.
+  // Live calls, without the engine (see the startup budget above): 939,713 B (+61,803).
   workspace: 939_800,
   // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
   workspaceShapeCapture: 3_500,
@@ -490,8 +494,15 @@ const lazyBudgets: Record<string, number> = {
   // Same shared client change: 19,319 bytes.
   // Server subpage navigation and connection status measure 34,010 B. The webhook form
   // and its Select load separately when opened, with a measured 47,187 B closure.
-  settingsServer: 35_000,
+  // The "Close unused browsers" row under Advanced: 35,539 B. Its Select loads
+  // separately when Advanced opens (settingsIdleClose).
+  settingsServer: 36_000,
   settingsWebhooks: 48_000,
+  // The Select for that row: 29,379 B.
+  settingsIdleClose: 30_000,
+  // The memory rows under Advanced, with their Select: 31,415 B. They load separately too,
+  // which keeps the Server page at 35,842 B.
+  settingsMemory: 32_000,
   // Dedicated Voice notes page: load retry, provider marks, busy indicators and
   // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
   // Settings cleanup.

@@ -45,13 +45,16 @@ import {
 import { ComputerEventQueue } from "./computer-event-queue";
 import { InferenceProviderService } from "./inference-providers";
 import { assertGraphicalModel, requireInferenceModel } from "./inference-models";
+import { TurnConflictError, TurnRefusedError } from "./turn-start-errors";
 import { decodeInlineImages, loadAttachmentImages } from "./runtime/attachments";
 import {
   compactionExtension,
   compactionObservation,
   inferCompaction,
   publishCompaction,
+  releaseAdoptedImages,
 } from "./runtime/compaction";
+import { dropSummarizedImagesFromFile, releaseSummarizedImages } from "./runtime/session-images";
 import { textFromContent } from "./runtime/content";
 import { graphicalFinalReport } from "./runtime/graphical-completion";
 import { attachSession, routeEvent, startAgentMessage } from "./runtime/events";
@@ -63,7 +66,8 @@ import { untrustedResultsExtension } from "./runtime/untrusted-results";
 import { extendModelRetries, streamDeadlines } from "./runtime/stream-deadlines";
 import { directDynamicToolsExtension } from "./runtime/direct-dynamic-tools";
 import { endsOnUndeliveredWork, enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder, reportedRequestComplete } from "./runtime/prompt-context";
-import { endTurnHoldExtension } from "./runtime/end-turn-hold";
+import { endTurnHoldExtension, keepHeldTurnOpen } from "./runtime/end-turn-hold";
+import { isPromiseVerdictYes, PROMISE_JUDGE_TIMEOUT_MS, promiseJudgeRequest, type PromiseQuestion, typedUserRequest } from "./runtime/promise-hold";
 import { prepareDynamicToolCatalog } from "./runtime/catalog-snapshot";
 import { pinUserInfo } from "./runtime/user-info-snapshot";
 import { DiskPressureMonitor, reminderStepPersisted } from "./runtime/disk-pressure";
@@ -106,6 +110,7 @@ export class ComputerRuntime {
     for (const active of this.activeByRun.values()) if (active.botId === botId || active.screenBotId === botId) return true;
     return this.tools.userForms.waitsOnBrowser(botId).catch(() => true);
   }
+  formTabs(botId: string) { return this.tools.userForms.waitingTabs(botId); }
   stopBackgroundShells(botId: string) { return this.tools.stopBackgroundShells(botId); }
 
   private readonly activeByRun = new Map<string, ActiveTurn>();
@@ -284,10 +289,10 @@ export class ComputerRuntime {
     signal?.throwIfAborted();
     const modelRef = parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
-      throw new Error(`Run ${request.runId} is already active`);
+      throw new TurnConflictError(`Run ${request.runId} is already active`);
     }
     if (this.activeByContext.has(request.contextSessionId)) {
-      throw new Error(`Context ${request.contextSessionId} already has an active Pi turn`);
+      throw new TurnConflictError(`Context ${request.contextSessionId} already has an active Pi turn`);
     }
 
     const queue = new ComputerEventQueue();
@@ -301,6 +306,7 @@ export class ComputerRuntime {
       botId: request.botId,
       contextSessionId: request.contextSessionId,
       screenBotId: request.screenBotId ?? request.botId,
+      attachmentOwnerBotId: request.attachmentOwnerBotId ?? request.botId,
       conversationId: request.conversationId,
       channelId: request.channelId,
       deliveryId: request.deliveryId,
@@ -336,6 +342,7 @@ export class ComputerRuntime {
       userAcknowledged: false,
       initialUserStarted: false,
       initialUserClientId: request.clientMessageId,
+      userRequestText: (request.requestSource ?? "turn") === "turn" ? typedUserRequest(request.content) : undefined,
       pluginNamespaces: request.dynamicNamespaces ?? [],
       pluginRuntimePackages: request.pluginRuntimePackages as import("@openteam/plugin-sdk").PluginRuntimePackage[] | undefined,
       pluginAbortController: new AbortController(),
@@ -353,7 +360,7 @@ export class ComputerRuntime {
       const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
       signal?.throwIfAborted();
       if (!authentication) {
-        throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+        throw new TurnRefusedError(`Pi inference provider ${modelRef.providerId} is not configured`);
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {
@@ -393,6 +400,7 @@ export class ComputerRuntime {
       const sessionPath = request.sessionPath
         ? assertSessionPath(this.sessionsDir, request.sessionPath)
         : await existingContextSessionPath(this.sessionsDir, active.contextSessionId);
+      await this.releaseStoredImages(active.contextSessionId, sessionPath);
       const contextState = await this.contextState(active.contextSessionId);
       await this.compactionArchive.enforceSizeLimit(active.contextSessionId, sessionPath);
       const uploaded = await prepareUserImages(decodeInlineImages(request.images ?? []));
@@ -503,6 +511,32 @@ export class ComputerRuntime {
     };
   }
 
+  /**
+   * Before the conversation is opened whole: shrink what an earlier version stored, or
+   * what a crash left between adopting a summary and rewriting the file.
+   */
+  private async releaseStoredImages(contextSessionId: string, sessionPath: string | null): Promise<void> {
+    try {
+      const archiveBytes = await this.compactionArchive.redactStoredImages(contextSessionId);
+      const leafId = sessionPath
+        ? (await this.compactionArchive.latest(contextSessionId))?.piBoundary?.leafId
+        : undefined;
+      const session = sessionPath && leafId ? await dropSummarizedImagesFromFile(sessionPath, leafId) : null;
+      if (archiveBytes > 0 || session) {
+        console.info(JSON.stringify({
+          event: "conversation.images_released",
+          contextSessionId,
+          archiveBytes,
+          sessionBytesBefore: session?.before ?? null,
+          sessionBytesAfter: session?.after ?? null,
+        }));
+      }
+    } catch (error) {
+      // Housekeeping only. A damaged archive is reported by the turn's own checks.
+      console.warn("Could not drop summarized images from a stored conversation", error);
+    }
+  }
+
   private async recoverStagedCompaction(contextSessionId: string): Promise<void> {
     // Startup may recover before constructing its reader. Once a live reader
     // exists, a separate manager must not adopt a different coordinate system.
@@ -574,7 +608,7 @@ export class ComputerRuntime {
   }
 
   async infer(request: {
-    kind?: ComputerInferenceRequest["kind"];
+    kind?: ComputerInferenceRequest["kind"] | "promise-check";
     images?: RuntimeImage[];
     instructions: string;
     prompt: string;
@@ -756,6 +790,7 @@ export class ComputerRuntime {
     active.compactionReadPiMessages = compactionHistory.read;
     active.compactionReadPiBoundary = compactionHistory.boundary;
     active.compactionUsageInvalidated = compactionHistory.hasUnmeasuredRecovery;
+    await releaseSummarizedImages(sessionManager, compactionHistory.archiveLeafId);
     let model = this.resolveModel(modelRef);
     if (active.subagentType === "computerUse" && !model.input.includes("image")) {
       // Refresh stale saved capabilities before rejecting a graphical task.
@@ -792,7 +827,10 @@ export class ComputerRuntime {
         inferenceMetricsExtension(active.runId),
         pluginComponentsExtension(active),
         untrustedResultsExtension(),
-        endTurnHoldExtension(active),
+        endTurnHoldExtension(active, {
+          pendingReturn: () => this.tools.pendingReturn(active),
+          judge: (question, signal) => this.judgePromise(active, question, signal),
+        }),
         directDynamicToolsExtension({
           registered: () => active.session?.getActiveToolNames() ?? this.tools.directToolNames(active),
           cursor: () => this.tools.cursorToolNames(active),
@@ -825,6 +863,7 @@ export class ComputerRuntime {
       } : options));
     session.subscribe((event) => deadlines.observe(event));
     extendModelRetries(session);
+    keepHeldTurnOpen(active, session.agent);
     return session;
   }
 
@@ -856,6 +895,19 @@ export class ComputerRuntime {
       request,
       signal
     );
+  }
+
+  /** One short side call on the turn's own model at its lowest reasoning setting; see promise-hold.ts. */
+  private async judgePromise(active: ActiveTurn, question: PromiseQuestion, signal: AbortSignal): Promise<boolean> {
+    return isPromiseVerdictYes(await this.infer({
+      kind: "promise-check",
+      ...promiseJudgeRequest(question),
+      cwd: active.cwd,
+      timeoutMs: PROMISE_JUDGE_TIMEOUT_MS,
+      model: formatPiModelRef(active.modelRef),
+      reasoning: "off",
+      signal,
+    }));
   }
 
   private customTools(active: ActiveTurn) {
@@ -922,7 +974,10 @@ export class ComputerRuntime {
           ...compactionObservation(active),
           infer: (request, signal) => this.inferCompaction(active, request, signal),
         });
-        if (adopted) publishCompaction(active, adopted);
+        if (adopted) {
+          publishCompaction(active, adopted);
+          await releaseAdoptedImages(this.compaction, session.sessionManager, active.contextSessionId);
+        }
       }
       if (active.pluginAbortController?.signal.aborted || active.lastStopReason === "aborted") status = "interrupted";
       else if (active.lastStopReason === "error") {

@@ -250,10 +250,15 @@ dbIt("concurrent duplicate milestones save and wake once without finishing or re
   for (const report of reports) expect(report).toEqual(reports[0]!);
   expect(await h.db.inboxEvent.count({ where: { botId: f.parent.id, type: "subagent.progress" } })).toBe(1);
   expect(await h.db.subagent.findUnique({ where: { id: f.sub.id } })).toMatchObject({ status: "running", currentRunId: f.childRun.id, progressRevision: 1 });
-  await expect(reportTaskProgress(h.db, h.messaging, f.context, { ...f.progress, summary: "A different result" })).rejects.toThrow("milestone key");
+  // The same key with new content is new progress, saved once however often it is retried.
+  const reused = { ...f.progress, summary: "A different result" };
+  expect(await reportTaskProgress(h.db, h.messaging, f.context, reused)).toMatchObject({ saved: true, revision: 2, progress: { summary: "A different result" } });
+  expect(await reportTaskProgress(h.db, h.messaging, { ...f.context, callId: crypto.randomUUID() }, reused)).toMatchObject({ revision: 2 });
+  expect(await h.db.subagent.findUnique({ where: { id: f.sub.id } })).toMatchObject({ status: "running", progressRevision: 2 });
+  expect(await h.db.inboxEvent.count({ where: { botId: f.parent.id, type: "subagent.progress" } })).toBe(2);
   await expect(reportTaskProgress(h.db, h.messaging, { ...f.context, botId: f.parent.id }, f.progress)).rejects.toThrow("current, active");
   await reportTaskProgress(h.db, h.messaging, f.context, { ...f.progress, key: "later-stage", summary: "A later stage is verified" });
-  expect(await reportTaskProgress(h.db, h.messaging, f.context, f.progress)).toMatchObject({ revision: 2, deferred: false, progress: { summary: "A later stage is verified" } });
+  expect(await reportTaskProgress(h.db, h.messaging, f.context, f.progress)).toMatchObject({ revision: 3, deferred: false, progress: { summary: "A later stage is verified" } });
 });
 
 dbIt("an initial partial report keeps ownership without copying private report text into progress", async h => {
@@ -375,7 +380,7 @@ dbIt("verified completion clears its wait, rejects changed-key replay and stays 
   expect(await requestProgressSnapshot(h.db, bot.id, bot.channelId!)).toEqual([]);
   expect(await dispatchRequestChecks(h.db, h.messaging, new Date(Date.now() + 86400_000))).toBe(0);
   await h.db.$transaction(tx => settleRequestProgress(tx, h.messaging, bot.id, context.runId));
-  await expect(reportRequestProgress(h.db, context, { ...complete, summary: "different" })).rejects.toThrow("different progress");
+  await expect(reportRequestProgress(h.db, context, { ...complete, summary: "different" })).rejects.toThrow("already complete");
   await expect(h.db.$transaction(tx => ensureRequestForTask(tx, bot.id, context.runId))).rejects.toThrow("completed request");
 });
 
@@ -394,7 +399,7 @@ dbIt("a continuation that names an older request is told which request it belong
   await h.db.subagent.create({ data: {
     parentBotId: bot.id, childBotId: worker.id, parentRunId: older.id, requestRunId: older.id,
     parentChannelId: bot.channelId!, launchCallId: crypto.randomUUID(), description: "Older check",
-    prompt: "Read the older case.", subagentType: "executor", status: "waiting", outputPath: h.dir,
+    prompt: "Read the older case.", subagentType: "executor", status: "waiting", nextCheckAt: new Date(Date.now() + 3600_000), outputPath: h.dir,
   } });
   const { root, run } = await runningCompletion(h, bot);
   const context = h.context(bot, { runId: run.id, origin: "background_revival" });
@@ -506,4 +511,73 @@ dbIt("a restart posts one chat notice per cut-off user turn and wakes no bot", a
   expect(jobs.filter(job => job[0] === "bot-wake")).toHaveLength(0);
   const statuses = await h.db.run.findMany({ where: { botId: bot.id }, select: { id: true, status: true } });
   expect(Object.fromEntries(statuses.map(row => [row.id, row.status]))).toEqual({ [cutOff.id]: "interrupted", [routine.id]: "interrupted", [finished.id]: "completed" });
+});
+
+// ---- Blocked workers ----
+
+const blockChild = async (h: Harness, id: string, context: ToolContext) => {
+  await reportTaskProgress(h.db, h.messaging, context, {
+    key: `blocked:${context.runId}`, state: "blocked", summary: "The site wants a login.", evidence: ["page:login"],
+    remaining: ["Read the case"], nextAction: "Ask for a login.", blockSource: "capability",
+  } as never);
+  await h.db.run.update({ where: { id: context.runId }, data: { status: "completed" } });
+  const attempt = await h.db.subagentAttempt.findUniqueOrThrow({ where: { childRunId: context.runId } });
+  await settleTask(h, id, attempt.id, context.runId);
+};
+const blocked = async (h: Harness) => {
+  const bot = await owner(h);
+  const service = subagents(h);
+  const parent = await h.turn(bot, "Inspect the case.");
+  const child = await launch(h, service, parent);
+  await blockChild(h, child.id, await activate(h, child.id));
+  const read = () => h.db.subagent.findUniqueOrThrow({ where: { id: child.id } });
+  expect(await read()).toMatchObject({ status: "waiting", nextCheckAt: null });
+  const checks = () => h.db.inboxEvent.findMany({ where: { botId: bot.id, type: "request.check" } });
+  const deliverPending = () => h.db.inboxEvent.updateMany({ where: { botId: bot.id, status: "pending" }, data: { status: "completed" } });
+  return { bot, service, parent, child, read, checks, deliverPending };
+};
+
+dbIt("MessageSubagent resumes a blocked worker, once per call", async h => {
+  const f = await blocked(h);
+  const message = { subagent_id: `sand-subagent-${f.child.id}`, message: "Use the guest page instead." };
+  const context = { ...f.parent, callId: crypto.randomUUID() };
+  expect(await f.service.message(context, message)).toContain("running in the background");
+  const resumed = await f.read();
+  expect(resumed).toMatchObject({ status: "queued", recoveryAttempts: 0, requestRunId: f.parent.runId });
+  await f.service.message(context, message);
+  expect((await f.read()).currentRunId).toBe(resumed.currentRunId);
+  expect(await h.db.inboxEvent.count({ where: { botId: f.child.childBotId } })).toBe(2);
+});
+
+dbIt("the not-running answer keeps waiting workers apart from running ones", async h => {
+  const f = await blocked(h);
+  const answer = await f.service.message(f.parent, { subagent_id: crypto.randomUUID(), message: "Hello" });
+  expect(answer).toContain("No subagents are running right now. Waiting, not running: sand-subagent-" + f.child.id);
+});
+
+dbIt("a request can finish with a blocked worker, which stops with it", async h => {
+  const f = await blocked(h);
+  const tools = new InternalToolService(h.db, h.messaging, {} as never, async () => {}, {} as never, f.service, {} as never, {} as never);
+  await Effect.runPromise(tools.execute({ ...f.parent, tool: "ReportRequestProgress", callId: crypto.randomUUID(),
+    arguments: { key: "done", state: "complete", summary: "Found it another way.", evidence: ["message:sent"], remaining: [] } } as never));
+  expect((await f.read()).status).toBe("stopped");
+  expect((await h.db.run.findUniqueOrThrow({ where: { id: f.parent.runId } })).requestProgress).toMatchObject({ state: "complete" });
+});
+
+dbIt("a blocked worker's request is raised with the parent after its own report, unless it is old", async h => {
+  const f = await blocked(h);
+  const settle = () => h.db.$transaction(tx => settleRequestProgress(tx, h.messaging, f.bot.id, f.parent.runId));
+  await h.db.run.update({ where: { id: f.parent.runId }, data: { status: "completed" } });
+  // The worker's own blocker report is still on its way.
+  await settle();
+  expect(await f.checks()).toHaveLength(0);
+  await f.deliverPending();
+  await h.db.$executeRaw`UPDATE "Subagent" SET "updatedAt" = now() - interval '2 days' WHERE id = ${f.child.id}::uuid`;
+  await settle();
+  expect(await f.checks()).toHaveLength(0);
+  await h.db.$executeRaw`UPDATE "Subagent" SET "updatedAt" = now() WHERE id = ${f.child.id}::uuid`;
+  await settle();
+  const checks = await f.checks();
+  expect(checks).toHaveLength(1);
+  expect((checks[0]!.payload as { content: string }).content).toContain(`sand-subagent-${f.child.id}`);
 });

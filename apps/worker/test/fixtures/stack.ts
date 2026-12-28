@@ -46,6 +46,8 @@ function streamed(response: Promise<Response>): Response {
 export async function startStack(options: {
   turn?: (input: Turn, call: Call) => Promise<TurnScript>;
   infer?: (body: { kind: string; prompt: string }) => string;
+  /** An answer the computer gives instead of taking the turn, such as a 400 with its reason. */
+  refuse?: (input: Turn) => Response | undefined;
   streaming?: boolean;
   truncate?: boolean;
 } = {}) {
@@ -54,8 +56,16 @@ export async function startStack(options: {
   const turns: Turn[] = [];
   const contextReads: string[] = [];
   const errors: unknown[] = [];
+  /** The latest transcript copied to the computer for each bot. */
+  const transcripts = new Map<string, unknown>();
   const stack = {
-    root, turns, contextReads, errors,
+    root, turns, contextReads, errors, transcripts,
+    /** A frozen computer: it accepts connections and never answers. */
+    computerDown: false,
+    /** A computer that is restarting: every request is turned away at once. */
+    computerRestarting: false,
+    /** A computer too slow to take a turn that still answers its checks. */
+    computerFrozen: false,
     app: undefined as unknown as AppService,
     worker: undefined as WakeWorker | undefined,
     call: (input: Turn, tool: string, args: unknown, callId: string = crypto.randomUUID()) =>
@@ -134,8 +144,11 @@ export async function startStack(options: {
     idleTimeout: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
+      if (stack.computerDown) return new Promise<Response>(() => {});
+      if (stack.computerRestarting) return new Response("The computer is restarting", { status: 503 });
       if (path === "/health") return Response.json({ status: "ready", inference: { ready: true, authenticated: true } });
       if (path === "/v1/task-capabilities") return Response.json({ desktopAvailable: true, boxAvailable: true });
+      if (stack.computerFrozen) return new Promise<Response>(() => {});
       if (path === "/v1/agent-stores" && request.method === "GET") return Response.json({ agents: [] });
       if (path === "/v1/infer") return Response.json({ text: options.infer?.(await request.json() as never) ?? "NONE" });
       if (path === "/v1/directories") {
@@ -153,10 +166,17 @@ export async function startStack(options: {
         contextReads.push(context);
         return Response.json({ type: "context.state", contextSessionId: context, epoch: 0, archives: [] });
       }
+      const transcriptOf = path.match(/^\/v1\/transcripts\/([^/]+)$/)?.[1];
+      if (transcriptOf && request.method === "PUT") {
+        transcripts.set(transcriptOf, await request.json());
+        return Response.json({ ok: true });
+      }
       if (/\/background-shells\/stop$/.test(path)) return Response.json({ stopped: 0 });
       if (path !== "/v1/turns") return Response.json({ ok: true, quarantined: [] });
       const input = (await request.json()) as Turn;
       turns.push(input);
+      const refusal = options.refuse?.(input);
+      if (refusal) return refusal;
       return options.streaming ? streamed(runTurn(input)) : runTurn(input);
     },
   });

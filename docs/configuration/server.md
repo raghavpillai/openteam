@@ -43,7 +43,7 @@ The [install directory](../getting-started/installation.md#where-openteam-is-ins
 - `compose.yaml`: the Docker services for your version
 - `installation.json`: a record of how the server was installed
 
-Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates), [update backup retention](../manage/backups.md#update-backups), and [desktop memory limits](#desktop-memory-limits). Setup and updates keep the lines you add.
+Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates) and [update backup retention](../manage/backups.md#update-backups). Setup and updates keep the lines you add.
 
 Backup retention is read at the next update. For the other settings, run `openteam stop` and then `openteam start`, which recreates the containers whose settings changed and interrupts running tasks. `openteam start` alone does nothing while the server is running. The next update also applies them.
 
@@ -55,23 +55,33 @@ If you have an **iMessage (SSH)** connection, it keeps working across updates. I
 
 ## Desktop memory limits
 
-Each bot desktop can use up to **10 GiB** of memory by default, including its browser, apps, and the commands it runs. The whole computer has a combined ceiling: the smaller of **12 GiB** and **75% of the host's RAM** (the Docker VM's RAM on macOS). A desktop also can't use more than what's left of the combined ceiling. These are ceilings, not reservations, and the computer doesn't use swap.
+The whole computer has a combined memory ceiling of **75% of the host's RAM** (the Docker VM's RAM on macOS) by default. Each bot desktop can use up to **10 GiB** of it, including its browser, apps, and the commands it runs. These are ceilings, not reservations, and the computer doesn't use swap.
 
-When a desktop hits its limit, Linux may kill one of its processes, and unsaved work in that process is lost. Hitting the combined ceiling may restart the computer.
+A fifth of the combined ceiling, at most 4 GiB, is kept for OpenTeam's own process on the computer, which runs every bot. All desktops together share the rest: about **9.6 GiB** on a host with 16 GB of RAM, and **44 GiB** with 64 GB. If that process comes to need more than its fifth, the desktops' share shrinks to make room, to no less than half the ceiling. One desktop never gets more than the desktops' share, so on a small host its limit is below 10 GiB.
 
-To change the limits, set these in the install directory's `.env`:
+When a desktop hits its limit, or the desktops together use up their share, Linux kills one of their processes, usually the browser tab using the most memory. Unsaved work in it is lost, and the tab shows an error page until it is reloaded; a bot reloads it the next time it uses the browser. Other desktops and OpenTeam's own process keep running. The combined ceiling itself is reached only if OpenTeam's own process grows faster than the desktops' share can shrink; that can stall the computer or restart it.
 
-- `OPENTEAM_DESKTOP_MEMORY_LIMIT` (default `10g`): each desktop.
-- `OPENTEAM_COMPUTER_MEMORY_LIMIT` (default `12g`): the whole computer, still capped at 75% of RAM. Use a smaller value to leave more room for other services.
+To change the limits, open **Settings → Computers → Advanced** in the desktop app:
 
-Sizes use binary units: `10g` is 10 × 1024³ bytes. Apply a change with `openteam stop` and then `openteam start`; this recreates the computer and interrupts running work.
+- **Computer memory**: the combined ceiling. Automatic is 75% of the host's RAM, which is also the most it can be; a larger choice has the same effect as Automatic. Choose less to leave more room for other services on the host.
+- **Memory per desktop**: each desktop's limit. Automatic is 10 GiB.
 
-### Idle desktops
+A change applies within a minute, without restarting the computer. The part kept for OpenTeam's own process and the desktops' share follow the new ceiling. If a limit is lowered below what is in use, Linux kills processes in the desktops, largest first, until they fit. It can kill several at once, and a desktop that loses its own display starts again, without its open windows, the next time it is used. Lower a limit while the desktops are quiet. Sizes use binary units: 8 GB is 8 × 1024³ bytes.
 
-A bot's browser closes after **30 minutes** without use, which frees most of its memory. The bot's next browser or computer action opens it again with the same profile (sign-ins, cookies, history and saved passwords) and the tabs it had open. The tabs reload with their recent history and any text typed into forms. If nothing else is running on that desktop (no app or command a bot or you started), the desktop stops too and starts again on next use.
+### Limits in `.env`
 
-Nothing closes while the bot or one of its helpers is working, a page is still receiving data (a support chat, a call or a playing video, for example), a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
+Earlier versions set these limits in the install directory's `.env`, as `OPENTEAM_COMPUTER_MEMORY_LIMIT` and `OPENTEAM_DESKTOP_MEMORY_LIMIT` (for example `12g`). A line that is still there keeps applying, as the most the matching setting can choose. To let the limit follow the host and the settings, remove the line, then run `openteam stop` and `openteam start`; this recreates the computer and interrupts running work. New installs have neither line.
 
-To change the time, set `OPENTEAM_DESKTOP_IDLE_MINUTES` in `.env` (for example `60`), or `0` to keep browsers and desktops open. Apply it with `openteam stop` and then `openteam start`.
+### Old browser tabs
 
-The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.
+Bots' browsers stay open. When the computer, the desktops together, or one desktop passes about **75%** of its memory limit, OpenTeam unloads the background tabs that have gone unused longest, until memory is back under about 65%. An unloaded tab stays in its window with its title and address, and its page loads again when the bot or you open it.
+
+A tab is kept loaded while it is in front, playing sound, was used in the last 10 minutes, has text typed into it, or is still exchanging data with its site (a support chat, for example). Close to the limit, tabs unused for 2 minutes can also be unloaded, and after 30 minutes unused so can tabs with typed text or a live connection. Text typed into such a tab may be lost.
+
+### Closing unused browsers
+
+Bots' browsers and desktops stay open by default. To close ones left unused, open **Settings → Computers → Advanced** in the desktop app and choose a time under **Close unused browsers**. The change applies within a minute, without a restart. The bot's next browser or computer action opens the browser again with the same profile and tabs.
+
+Nothing closes while the bot or one of its helpers is working, a page is still receiving data, a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
+
+The limits need Linux [cgroup v2](https://www.kernel.org/doc/html/latest/admin-guide/cgroup-v2.html); if they can't be set up, the computer doesn't start. The desktops' shared limit is the exception: where the host refuses it, the computer's log says so once at start and the computer runs with the other two limits only. Administrator (`sudo`) commands on the bots' computer can change or bypass them, so treat them as default budgets, not a security boundary.

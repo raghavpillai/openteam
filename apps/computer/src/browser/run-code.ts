@@ -125,7 +125,9 @@ process.stdin.on('end', async () => {
   .replace(/openteam-ref(?:-frame)?=/g,'aria-ref=');
  const within=(root,path)=>{const part=nodePath.relative(root,path);return part==='' || (part!=='..'&&!part.startsWith('..'+nodePath.sep)&&!nodePath.isAbsolute(part));};
  try {
-  const {modulePath, endpoint, targets, selected, code, maxBytes, maxImages, imageBytes, pdfBytes, refEngine, workspace, downloads, refPages, chooser} = JSON.parse(input);
+  const {modulePath, endpoint, targets, selected, code, maxBytes, maxImages, imageBytes, pdfBytes, refEngine, workspace, attachments, downloads, refPages, chooser, unloaded} = JSON.parse(input);
+  // Setting a page up loads an unloaded tab again; the patched Playwright leaves these alone.
+  process.env.OPENTEAM_UNLOADED_TABS = (unloaded || []).join(',');
   const playwright = require(modulePath);
   // A crashed tab blocks the connection; fail fast and clearly instead of using the whole script limit.
   browser = await playwright.chromium.connectOverCDP(endpoint,{timeout:10000}).catch(error=>{throw new Error('Could not attach to the browser within 10 seconds; a tab may have crashed. Take a snapshot to recover it, then retry. ('+String(error&&error.message||error).split('\n')[0]+')');});
@@ -303,11 +305,12 @@ process.stdin.on('end', async () => {
    finally{await p.mainFrame().evaluate(key=>globalThis.__sandSnapshotScopes&&globalThis.__sandSnapshotScopes.delete(key),scope).catch(()=>{});}
   };
 
-  const UPLOAD_RULE='uploads accept absolute paths under '+workspace+' or in-memory { name, mimeType, buffer }';
+  const UPLOAD_RULE='uploads accept absolute paths under '+workspace+', paths of attachments from the conversation, or in-memory { name, mimeType, buffer }';
+  const uploadable=file=>nodePath.isAbsolute(file)&&[workspace,...attachments].some(root=>within(root,nodePath.resolve(file)));
   const uploadFiles=async(api,files)=>{
    const list=Array.isArray(files)?files:[files];
    if(!list.length||!list.every(file=>typeof file==='string'))return files;
-   for(const file of list)if(!nodePath.isAbsolute(file)||!within(workspace,nodePath.resolve(file)))throw deny(api,UPLOAD_RULE);
+   for(const file of list)if(!uploadable(file))throw deny(api,UPLOAD_RULE);
    const read=(await ask({type:'files',paths:list})).map(file=>({name:file.name,mimeType:file.mimeType,buffer:Buffer.from(file.buffer,'base64')}));
    return Array.isArray(files)?read:read[0];
   };
@@ -453,7 +456,7 @@ process.stdin.on('end', async () => {
     const list = Array.isArray(files) ? files : [files];
     let body;
     if (list.length && list.every(file => typeof file === 'string')) {
-     for (const file of list) if (!nodePath.isAbsolute(file) || !within(workspace,nodePath.resolve(file))) throw deny('FileChooser.setFiles',UPLOAD_RULE);
+     for (const file of list) if (!uploadable(file)) throw deny('FileChooser.setFiles',UPLOAD_RULE);
      body = {paths: list};
     } else if (list.every(file => file && typeof file === 'object' && file.buffer !== undefined))
      body = {payloads: list.map(file => ({name: String(file.name), mimeType: String(file.mimeType || 'application/octet-stream'), buffer: Buffer.from(file.buffer).toString('base64')}))};
@@ -547,14 +550,18 @@ interface RunCodeInput {
   targets: string[];
   selected: string;
   code: string;
-  /** Uploads are limited to absolute paths under this directory. */
+  /** Uploads are limited to absolute paths under this directory and the attachment folders. */
   workspace?: string;
+  /** Folders of files the bot was given in its own conversations. */
+  attachments?: string[];
   /** Where Chrome saves downloads, for messages. */
   downloads?: string;
   /** Tabs with snapshot refs; true when some refs belong to cross-origin frames. */
   refPages?: Record<string, boolean>;
   /** A file chooser held by the parent connection, offered as the second argument. */
   chooser?: { target: string; multiple: boolean } | null;
+  /** Tabs unloaded to save memory. The script's connection leaves them unloaded, so it does not see them. */
+  unloaded?: string[];
 }
 interface RunCodeResult {
   payload: { result?: unknown; error?: { code: RunCodeErrorCode; message: string }; stdio: Array<{ type: string; text: string }> };
@@ -640,8 +647,8 @@ export async function runBrowserCode(input: RunCodeInput, signal?: AbortSignal, 
       }
     });
     child.stdin!.end(JSON.stringify({
-      ...input, workspace: input.workspace ?? "/workspace", downloads: input.downloads ?? "the Downloads folder",
-      refPages: input.refPages ?? {}, chooser: input.chooser ?? null,
+      ...input, workspace: input.workspace ?? "/workspace", attachments: input.attachments ?? [], downloads: input.downloads ?? "the Downloads folder",
+      refPages: input.refPages ?? {}, chooser: input.chooser ?? null, unloaded: input.unloaded ?? [],
       modulePath: require.resolve("playwright-core"), refEngine: REF_ENGINE,
       maxBytes: RUN_CODE_MAX_BYTES, maxImages: RUN_CODE_MAX_IMAGES, imageBytes: RUN_CODE_IMAGE_BYTES, pdfBytes: RUN_CODE_PDF_BYTES,
     }));

@@ -1,3 +1,20 @@
+diff --git a/lib/server/chromium/crBrowser.js b/lib/server/chromium/crBrowser.js
+--- a/lib/server/chromium/crBrowser.js
++++ b/lib/server/chromium/crBrowser.js
+@@ -152,6 +152,13 @@ class CRBrowser extends import_browser.Browser {
+       });
+       return;
+     }
++    // OpenTeam: a tab unloaded to save memory has no page process, and setting
++    // one up here would load it again. The connection leaves those tabs alone.
++    if (targetInfo.type === "page" && (process.env.OPENTEAM_UNLOADED_TABS || "").split(",").includes(targetInfo.targetId)) {
++      session.detach().catch(() => {
++      });
++      return;
++    }
+     (0, import_assert.assert)(!this._crPages.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
+     (0, import_assert.assert)(!this._backgroundPages.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
+     (0, import_assert.assert)(!this._serviceWorkers.has(targetInfo.targetId), "Duplicate target " + targetInfo.targetId);
 diff --git a/lib/server/chromium/crPage.js b/lib/server/chromium/crPage.js
 --- a/lib/server/chromium/crPage.js
 +++ b/lib/server/chromium/crPage.js
@@ -79,3 +96,89 @@ diff --git a/lib/server/chromium/crPage.js b/lib/server/chromium/crPage.js
    }
    _handleException(exceptionDetails) {
      this._page.emitOnContextOnceInitialized(import_browserContext.BrowserContext.Events.PageError, (0, import_crProtocolHelper.exceptionToError)(exceptionDetails), this._page);
+diff --git a/lib/server/dom.js b/lib/server/dom.js
+--- a/lib/server/dom.js
++++ b/lib/server/dom.js
+@@ -73,10 +73,14 @@
+   }
+   injectedScript() {
+     if (!this._injectedScriptPromise) {
++      // OpenTeam: the injected script compiles custom selector engines with the
++      // page's eval, and a page can replace that with a function that throws.
++      // They are compiled as part of this protocol call instead, which never
++      // asks the page, and added once the injected script exists.
+       const customEngines = [];
+       const selectorsRegistry = this.frame._page.browserContext.selectors();
+       for (const [name, { source: source2 }] of selectorsRegistry._engines)
+-        customEngines.push({ name, source: `(${source2})` });
++        customEngines.push(`[${JSON.stringify(name)}, (${source2})]`);
+       const sdkLanguage = this.frame._page.browserContext._browser.sdkLanguage();
+       const options = {
+         isUnderTest: (0, import_utils.isUnderTest)(),
+@@ -84,14 +88,17 @@
+         testIdAttributeName: selectorsRegistry.testIdAttributeName(),
+         stableRafCount: this.frame._page.delegate.rafCountForStablePosition(),
+         browserName: this.frame._page.browserContext._browser.options.name,
+-        customEngines
++        customEngines: []
+       };
+       const source = `
+-        (() => {
++        ((engines) => {
+         const module = {};
+         ${rawInjectedScriptSource.source}
+-        return new (module.exports.InjectedScript())(globalThis, ${JSON.stringify(options)});
+-        })();
++        const injected = new (module.exports.InjectedScript())(globalThis, ${JSON.stringify(options)});
++        for (const [name, engine] of engines)
++          injected._engines.set(name, engine);
++        return injected;
++        })([${customEngines.join(", ")}]);
+       `;
+       this._injectedScriptPromise = this.rawEvaluateHandle(source).then((handle) => {
+         handle._setPreview("InjectedScript");
+diff --git a/lib/server/frames.js b/lib/server/frames.js
+--- a/lib/server/frames.js
++++ b/lib/server/frames.js
+@@ -1311,8 +1311,10 @@
+       const resolved = await progress.race(this.selectors.resolveInjectedForSelector(selector, options, scope));
+       if (!resolved)
+         return continuePolling;
+-      const { log, success, value } = await progress.race(resolved.injected.evaluate((injected, { info, callbackText: callbackText2, taskData: taskData2, callId, root }) => {
+-        const callback = injected.eval(callbackText2);
++      // OpenTeam: the callback was compiled in the page with its eval, which a
++      // page can replace with a function that throws. It is compiled as part
++      // of the protocol call instead, which never asks the page.
++      const task = (injected, { info, taskData: taskData2, callId, root }, callback) => {
+         const element = injected.querySelector(info.parsed, root || document, info.strict);
+         if (!element)
+           return { success: false };
+@@ -1320,7 +1322,8 @@
+         if (callId)
+           injected.markTargetElements(/* @__PURE__ */ new Set([element]), callId);
+         return { log: log2, success: true, value: callback(injected, element, taskData2) };
+-      }, { info: resolved.info, callbackText, taskData, callId: progress.metadata.id, root: resolved.frame === this ? scope : void 0 }));
++      };
++      const { log, success, value } = await progress.race(js.evaluateExpression(resolved.injected._context, `((task, callback) => (injected, data) => task(injected, data, callback))(${task}, ${callbackText})`, { returnByValue: true, isFunction: true }, resolved.injected, { info: resolved.info, taskData, callId: progress.metadata.id, root: resolved.frame === this ? scope : void 0 }));
+       if (log)
+         progress.log(log);
+       if (!success)
+diff --git a/lib/server/javascript.js b/lib/server/javascript.js
+--- a/lib/server/javascript.js
++++ b/lib/server/javascript.js
+@@ -211,8 +211,13 @@
+       throw new JavaScriptErrorInEvaluate("JSHandles can be evaluated only in the context they were created!");
+     utilityScriptObjects.push(handle);
+   }
+-  const utilityScriptValues = [options.isFunction, options.returnByValue, expression, args.length, ...args];
+-  const script = `(utilityScript, ...args) => utilityScript.evaluate(...args)`;
++  // OpenTeam: the utility script compiles what it is given with the page's
++  // eval, and a page can replace that with a function that throws. A function
++  // is compiled as part of the protocol call instead, which never asks the
++  // page; the utility script is handed the result in place of its eval.
++  const compiled = options.isFunction === true;
++  const utilityScriptValues = [options.isFunction, options.returnByValue, compiled ? "" : expression, args.length, ...args];
++  const script = compiled ? `((fn) => (utilityScript, ...args) => ({ __proto__: utilityScript, global: { eval: () => fn } }).evaluate(...args))(${expression})` : `(utilityScript, ...args) => utilityScript.evaluate(...args)`;
+   try {
+     return await context.evaluateWithArguments(script, options.returnByValue || false, utilityScriptValues, utilityScriptObjects);
+   } finally {

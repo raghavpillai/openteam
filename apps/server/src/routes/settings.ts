@@ -20,6 +20,14 @@ export async function settingsRoutes(context: RouteContext): Promise<Response | 
     if(request.method==="GET")return json(await app.machines.display());
     if(request.method==="PATCH")return json(await app.machines.saveDisplay(await request.json()));
   }
+  if (path === "/api/server-settings/computer-browser") {
+    if (request.method === "GET") return json(await app.machines.browser());
+    if (request.method === "PATCH") return json(await app.machines.saveBrowser(await request.json().catch(() => null)));
+  }
+  if (path === "/api/server-settings/computer-memory") {
+    if (request.method === "GET") return json(await app.machines.memory());
+    if (request.method === "PATCH") return json(await app.machines.saveMemory(await request.json().catch(() => null)));
+  }
   if(path === "/api/server-settings/machines") {
     if(request.method === "GET")return json(await app.machines.list(true));
     if(request.method === "POST")return json(await app.machines.save(await request.json()));

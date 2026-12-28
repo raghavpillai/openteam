@@ -27,7 +27,6 @@ import {
   isSummary,
   messagesHavePrefixByValue,
   partitionForBotSummary,
-  redactBotArchiveMessages,
   reduceBotSummaryInputMessages,
   replaceBotUserInfo,
   sha256,
@@ -355,6 +354,11 @@ export class BotCompactionCoordinator {
     return blob ? compactionEvent(contextSessionId, blob) : null;
   }
 
+  /** The last stored entry the adopted summary replaces, when its archive records one. */
+  async summarizedLeafId(contextSessionId: string): Promise<string | null> {
+    return (await this.store.latest(contextSessionId))?.piBoundary?.leafId ?? null;
+  }
+
   /** Keep the 90% launch non-blocking, but wait before another request when
    * the best available usage reaches the advertised window (or image limit). */
   async waitForModelCapacity(input: BotObservation, signal: AbortSignal): Promise<void> {
@@ -491,8 +495,8 @@ export class BotCompactionCoordinator {
       lastUserMessage: pending.partition.lastUserMessage,
       preservedTailMessages: tail,
       durableBlocks: pending.durableBlocks,
-      summarizedMessages: redactBotArchiveMessages(
-        pending.partition.messagesToSummarize.filter((message) => !isSummary(message))
+      summarizedMessages: pending.partition.messagesToSummarize.filter(
+        (message) => !isSummary(message)
       ),
       tokensBefore: pending.tokensBefore,
       tokensAfter,
@@ -951,8 +955,8 @@ export class BotCompactionCoordinator {
       preservedTailMessages: tail,
       durableBlocks: pending.durableBlocks,
       ...(external ? { flavor: "external" as const } : {}),
-      summarizedMessages: redactBotArchiveMessages(
-        pending.partition.messagesToSummarize.filter((message) => !isSummary(message))
+      summarizedMessages: pending.partition.messagesToSummarize.filter(
+        (message) => !isSummary(message)
       ),
       tokensBefore: pending.tokensBefore,
       tokensAfter,

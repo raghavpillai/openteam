@@ -72,7 +72,8 @@ for tab in tabs if isinstance(tabs, list) else []:
     if [ -n "${OPENTEAM_BROWSER_EXTENSIONS:-}" ]; then
       set -- --load-extension="$OPENTEAM_BROWSER_EXTENSIONS" "$@"
     fi
-    # Same features off as BROWSER_DISABLED_FEATURES in apps/computer/src/screen-broker.ts.
+    # Same features off as BROWSER_DISABLED_FEATURES in apps/computer/src/screen-broker.ts, and the
+    # same one on as TAB_UNLOAD_FEATURE in apps/computer/src/screen/tab-unload.ts.
     exec "$tools/google-chrome" \
       --no-sandbox \
       --test-type \
@@ -81,6 +82,7 @@ for tab in tabs if isinstance(tabs, list) else []:
       --disable-default-apps \
       --hide-crash-restore-bubble \
       --disable-features=Translate,BackForwardCache \
+      --enable-features=WebContentsDiscard \
       --user-data-dir="$browser_profile" \
       --remote-debugging-address=127.0.0.1 \
       --remote-allow-origins='*' \

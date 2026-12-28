@@ -2,7 +2,7 @@
 // test gets its own browser, unauthenticated context and temp root; nothing
 // adopts the user's tabs. Set OPENTEAM_BROWSER_TEST_EXECUTABLE to run them.
 import { test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrowserUseSession } from "../../src/browser/use";
@@ -63,6 +63,30 @@ export async function withRealSession(run: (s: RealSession) => Promise<void>, ar
     await browser.close();
     await driver.stop();
     for (const server of servers) server.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+/**
+ * A session attached over the browser's DevTools endpoint, as the runtime's are; browser_run_code
+ * needs one, since each script makes its own connection.
+ */
+export async function withConnectedSession(run: (s: { session: BrowserUseSession; root: string; origin: string }) => Promise<void>, html: string) {
+  const root = await mkdtemp(join(tmpdir(), "openteam-browser-"));
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } }) });
+  const driver = await outOfProcessPlaywright();
+  const profile = join(root, "profile");
+  const chrome = await driver.playwright.chromium.launchPersistentContext(profile, {
+    executablePath: process.env.OPENTEAM_BROWSER_TEST_EXECUTABLE, headless: true, args: ["--remote-debugging-port=0"],
+  });
+  try {
+    const endpoint = `http://127.0.0.1:${(await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]}`;
+    const session = await BrowserUseSession.connect(endpoint, root, false, join(root, "Downloads"));
+    await run({ session, root, origin: `http://127.0.0.1:${server.port}` });
+  } finally {
+    await chrome.close();
+    await driver.stop();
+    server.stop(true);
     await rm(root, { recursive: true, force: true });
   }
 }

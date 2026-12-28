@@ -129,6 +129,9 @@ const PROGRESS_REMINDER =
   "<system_reminder>\nYou have made several tool calls without a SendToUser, so the user is currently watching silence. Actually invoke the SendToUser tool now. Make a real tool/function call, not text you write. Plain assistant text is NEVER shown to the user; only a real SendToUser tool invocation reaches them, so if you don't call the tool they just keep seeing silence. Send one brief update in a complete sentence, saying what you found or what happens next, not a play-by-play of each step, before continuing.\n</system_reminder>";
 export const END_TURN_HOLD_REMINDER =
   "<system_reminder>\nYour turn did not end. This end_turn call succeeded, but a call alongside it failed; see that call's result. If the failure matters to the user, fix it without resending what already went out. Otherwise, stop.\n</system_reminder>";
+/** The closing message told the user more work was coming, and nothing will bring the agent back to it. */
+export const PROMISE_HOLD_REMINDER =
+  "<system_reminder>\nYour turn did not end. The message you just sent was delivered, and it tells the user you are going to do more work. Nothing is running that will bring you back to that work: no helper, background command, scheduled check or routine. If you stop now, the user waits until they write to you again. Do that work now, in this turn, and send the result when you have it. If it can only happen later, schedule what will bring you back to it before you stop. If the work is in fact already done, or it truly cannot go on until the user does something, end your turn again without sending another message.\n</system_reminder>";
 
 /** Sent once per turn after a response is cut off at the output limit, as in the reference. */
 export const OUTPUT_LIMIT_REMINDER =

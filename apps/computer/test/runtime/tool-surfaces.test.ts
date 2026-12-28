@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AUTOMATION_PARENT_ONLY_TOOLS, AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED } from "@openteam/contracts";
 import { BROWSER_USE_TOOLS } from "../../src/browser/use";
 import { ComputerRuntime } from "../../src/runtime";
+import { TurnConflictError } from "../../src/turn-start-errors";
 import { compactionObservation } from "../../src/runtime/compaction";
 import { withFetch } from "./tool-fixtures";
 
@@ -187,7 +188,10 @@ describe("local turn plumbing", () => {
     const contextSessionId = crypto.randomUUID();
     const first = runtime.run(turnRequest({ contextSessionId }));
     await entered;
-    await expect(runtime.run(turnRequest({ contextSessionId, runId: crypto.randomUUID() }))).rejects.toThrow("already has an active Pi turn");
+    const conflict = await runtime.run(turnRequest({ contextSessionId, runId: crypto.randomUUID() })).catch((error: Error) => error);
+    // A conflict is answered 409, which the worker offers again instead of failing the turn.
+    expect(conflict).toBeInstanceOf(TurnConflictError);
+    expect(conflict.message).toContain("already has an active Pi turn");
     rejectSetup(new Error("setup failed"));
     await expect(first).rejects.toThrow("setup failed");
     expect(runtime.diagnostics.activeTurns).toBe(0);
@@ -214,6 +218,23 @@ test('browser workers retain their parent desktop session', async () => {
   await tools.callBrowserUse({...turn,botId:'another-worker',screenBotId:'desktop-b'},'browser_console_messages',{});
   expect(tools.browserUseSessions.get('another-worker')).toBe(other);
   expect(used).toEqual(['first','other']);
+});
+
+test('browser uploads take files from the conversations of the bot a turn works for', async () => {
+  const tools = runtimeTools() as any;
+  tools.screens.browserEndpointForAgent = async () => 'http://unused-test-endpoint';
+  tools.screens.readySession = async (id: string) => ({botId:id,profileDirectory:'/tmp/browser-fixture',humanTakeoverUntil:0,humanActiveAt:0,agentInputPaused:false});
+  const parent = '11111111-1111-4111-8111-111111111111', worker = '22222222-2222-4222-8222-222222222222';
+  const configured: unknown[][] = [];
+  const browser = {connected:true, configureUploads(...roots: unknown[]){ configured.push(roots); }, registerPrivateValues(){}, async execute(){ return {content:[],details:{}}; }};
+  tools.browserUseSessions.set(worker, browser); tools.browserSessionScreens.set(worker, parent);
+  tools.browserUseSessions.set(parent, browser); tools.browserSessionScreens.set(parent, parent);
+  const data = process.env.OPENTEAM_AGENT_DATA_ROOT ?? '/home/box/agent-data';
+  // A worker is its own bot; the paths in its task are its parent's attachments.
+  await tools.callBrowserUse({botId:worker,screenBotId:parent,attachmentOwnerBotId:parent,cwd:'/workspace',runId:'run',requestSource:'turn'},'browser_file_upload',{});
+  await tools.callBrowserUse({botId:parent,screenBotId:parent,cwd:'/workspace',runId:'run',requestSource:'turn'},'browser_file_upload',{});
+  for (const roots of configured) expect(roots[2]).toEqual([`${data}/agents/${parent}/attachments`]);
+  expect(configured).toHaveLength(2);
 });
 
 test('browser calls and forms on an already connected browser mark that desktop for the turn-end snapshot', async () => {

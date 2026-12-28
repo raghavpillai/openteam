@@ -25,6 +25,8 @@ export interface ActiveTurn {
   botId: string;
   contextSessionId: string;
   screenBotId: string;
+  /** Whose conversations this turn's attachments came from: the bot itself, or a subagent's parent. */
+  attachmentOwnerBotId?: string;
   conversationId: string;
   channelId: string;
   deliveryId: string | null;
@@ -94,6 +96,16 @@ export interface ActiveTurn {
   /** The closing send or reaction; a hold's reminder rides on its result. */
   endTurnCallId?: string;
   endTurnHolds?: number;
+  /** Text of the latest response's closing send, until a hold reopens the turn; a closing reaction alone has none. */
+  endTurnText?: string;
+  /** The closing call a hold kept the turn open on; its result must not end the tool loop. */
+  heldEndTurnCallId?: string;
+  /** The typed message this turn answers, when a person started it. */
+  userRequestText?: string;
+  /** What this turn started or scheduled that wakes the agent again by itself (see promise-hold.ts). */
+  expectedReturns?: Set<string>;
+  /** The turn was held open once because its closing message promised work nothing had started. */
+  promiseHoldUsed?: boolean;
   acknowledgedCardOutcomes?: Set<string>;
   /** computerUse only: failure classes of the current run of failed calls. */
   toolFailureStreak?: string[];

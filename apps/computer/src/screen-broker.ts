@@ -1,5 +1,5 @@
 import { ComputerControlStore, type ComputerControl } from "./screen/control-store";
-import { desktopProcessIds, removeDesktopMemory } from "./desktop-memory";
+import { desktopMemoryGroup, desktopProcessIds, removeDesktopMemory } from "./desktop-memory";
 import { type ChildProcess } from "node:child_process";
 import { closeSync, openSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import type { Readable } from "node:stream";
@@ -13,7 +13,9 @@ import { spawnAgentProcess as spawn, agentProcessIdentity, AGENT_SEARCH_PATHS, a
 import { clearStoppedBrowserCaches } from "./browser/cache-maintenance";
 import { BrowserBroker } from "./browser/broker";
 import { BrowserProfileAuthority, RESTORE_TABS_MARKER } from "./browser/profile-authority";
-import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
+import { computerMemoryShare, EMERGENCY_AT, memoryShare, noteFrontTabs, refreshUnloadedTabs, TAB_UNLOAD_FEATURE, UNLOAD_AT, unloadTabs } from "./screen/tab-unload";
+import { unloadedTabIds } from "./browser/unloaded-tabs";
+import { clearOldSessions, ensureRestoredTabs, hasSavedSession, markCleanExit, openTabs, processAlive, profileBrowserPid, readRestoreMarker, writeRestoreMarker, type AgentTabs, type SavedTabLease } from "./screen/restore-tabs";
 import { prepareDownloadPreferences } from "./browser/download-preferences";
 import { prepareOfficeProfile } from "./screen/office-profile";
 import { prepareBrowserExtensions } from "./screen/browser-extensions";
@@ -35,7 +37,7 @@ import {
 } from "./screen/processes";
 import type { ScreenSession, ScreenStatus } from "./screen/types";
 import { activeFrameViewers, streamScreenFrames } from "./screen/frame-stream";
-import { desktopIdleCloseMs, downloadOpen, drivenBy, establishedSockets, ownedByDesktop, processTree, receivedRecently, tcpClientsConnected } from "./screen/idle";
+import { downloadOpen, drivenBy, establishedSockets, ownedByDesktop, processTree, receivedRecently, tcpClientsConnected } from "./screen/idle";
 import { captureDesktop } from "./screen/capture";
 
 const WIDTH = 1280;
@@ -74,6 +76,8 @@ const DESKTOP_RENDER_TIMEOUT_MS = 30_000;
 const RESTORE_SETTLE_MS = 10_000;
 
 const DESKTOP_CONFIG_ROOT = "/usr/share/openteam-desktop/config";
+/** The browser is running, or was just started, and its DevTools port answers nothing. */
+export const BROWSER_ENDPOINT_UNANSWERED = "Chromium did not expose its page-control endpoint";
 
 /**
  * Chromium features bots' browsers run without; docker/openteam-screen-launch passes the same list.
@@ -92,6 +96,9 @@ export class ScreenBroker {
   // Persisted IDs select durable profile directories, not live display capacity.
   private readonly slotByBot = new Map<string, number>();
   private restoreTail: Promise<void> = Promise.resolve();
+  private tabUnloadTimer?: ReturnType<typeof setInterval>;
+  private tabsRefreshedAt = 0;
+  private tabUnloadQuietUntil = 0;
   private agentTabsSource?: (botId: string) => AgentTabs | undefined;
   private readonly liveSlotByBot = new Map<string, number>();
   private readonly destroyedBotIds = new Set<string>();
@@ -236,13 +243,83 @@ export class ScreenBroker {
     return lease;
   }
 
-  startIdleClose(isBusy: (botId: string) => boolean | Promise<boolean>, idleMs = desktopIdleCloseMs(), everyMs = 60_000): void {
+  /**
+   * Keep the computer under its memory limits by unloading old background tabs. Browsers and
+   * their tabs stay open; a tab loads again when the bot or a person next shows it. `keep` names
+   * tabs that must stay as they are: a form waiting for the user points at elements in its page.
+   */
+  startTabUnload(isBusy: (botId: string) => boolean | Promise<boolean>, keep: (botId: string) => Promise<string[]>, everyMs = 15_000): void {
+    if (this.tabUnloadTimer) return;
+    let running = false;
+    this.tabUnloadTimer = setInterval(() => {
+      if (running) return;
+      running = true;
+      void this.unloadOldTabs(isBusy, keep)
+        .catch((error) => console.warn("tab unload failed", error))
+        .finally(() => { running = false; });
+    }, everyMs);
+    this.tabUnloadTimer.unref?.();
+  }
+
+  private async unloadOldTabs(isBusy: (botId: string) => boolean | Promise<boolean>, keep: (botId: string) => Promise<string[]>): Promise<void> {
+    const open = [...this.sessions.values()].filter((session) => session.state === "ready" && !session.destroyed &&
+      !session.closing && session.browserProcess && !processHasExited(session.browserProcess));
+    const ports = open.map((session) => session.browserDebugPort);
+    await noteFrontTabs(ports);
+    // A person may have loaded a tab again by clicking it. Asking opens a page in every browser, so not every sweep.
+    if (unloadedTabIds().length && Date.now() - this.tabsRefreshedAt >= 60_000) {
+      this.tabsRefreshedAt = Date.now();
+      await refreshUnloadedTabs(ports);
+    }
+    const ownShare = (session: ScreenSession) => {
+      const group = desktopMemoryGroup(session.botId);
+      return group ? memoryShare(group) : null;
+    };
+    const computer = computerMemoryShare() ?? 0;
+    const pressed = open.filter((session) => Math.max(computer, ownShare(session) ?? 0) >= UNLOAD_AT);
+    if (!pressed.length) return void (this.tabUnloadQuietUntil = 0);
+    // A sweep asks every background tab what it holds. One that found nothing to unload is not
+    // repeated at once, unless the limit is about to be hit.
+    const highest = Math.max(computer, ...pressed.map((session) => ownShare(session) ?? 0));
+    if (Date.now() < this.tabUnloadQuietUntil && highest < EMERGENCY_AT) return;
+    const targets = (await Promise.all(pressed.map(async (session) => {
+      try {
+        return [{
+          debugPort: session.browserDebugPort,
+          busy: await isBusy(session.botId),
+          keep: await keep(session.botId),
+          driven: await this.browserDriven(session),
+          share: () => ownShare(session),
+        }];
+      } catch (error) {
+        // Without knowing which of its tabs must stay as they are, none of this browser's is touched.
+        console.warn("tab unload skipped a browser", error instanceof Error ? error.message : String(error));
+        return [];
+      }
+    }))).flat();
+    const unloaded = await unloadTabs(targets, () => computerMemoryShare());
+    this.tabUnloadQuietUntil = unloaded ? 0 : Date.now() + 45_000;
+    if (unloaded) console.info(`Unloaded ${unloaded} old background tab(s) to free memory; computer memory is now at ${Math.round((computerMemoryShare() ?? 0) * 100)}%`);
+  }
+
+  /** Whether a process of the bot's own, on its desktop, drives the browser through its DevTools port. */
+  private async browserDriven(session: ScreenSession): Promise<boolean> {
+    const browser = session.browserProcess;
+    if (!browser?.pid) return false;
+    const tree = processTree(browser.pid);
+    const desktop = (this.desktopProcesses(session.botId) ?? []).filter((pid) => !tree.has(pid));
+    return desktop.length > 0 && drivenBy(await establishedSockets(), new Set(desktop), session.browserDebugPort);
+  }
+
+  /** `idleMs` is read every sweep, so a changed setting applies without a restart. 0 closes nothing. */
+  startIdleClose(isBusy: (botId: string) => boolean | Promise<boolean>, idleMs: number | (() => number | Promise<number>), everyMs = 60_000): void {
     if (!idleMs || this.idleCloseTimer) return;
     let running = false;
     this.idleCloseTimer = setInterval(() => {
       if (running) return;
       running = true;
-      void this.closeIdle(isBusy, idleMs)
+      void Promise.resolve(typeof idleMs === "function" ? idleMs() : idleMs)
+        .then((limit) => limit ? this.closeIdle(isBusy, limit) : undefined)
         .catch((error) => console.warn("idle desktop close failed", error))
         .finally(() => { running = false; });
     }, everyMs);
@@ -296,7 +373,24 @@ export class ScreenBroker {
     return Boolean(browser && !processHasExited(browser)) || this.onlyDesktopRunning(session);
   }
 
-  private async closeBrowser(session: ScreenSession, browser: ChildProcess): Promise<void> {
+  /**
+   * Stops a bot's browser that has stopped answering. Its next use starts it again with the tabs
+   * it had, as after an idle close. For a browser call, which already holds the bot's input queue.
+   */
+  async stopUnresponsiveBrowser(botId: string): Promise<void> {
+    const session = this.sessions.get(botId);
+    if (!session || session.destroyed || session.closing) return;
+    // One started from the desktop panel or a shell is not this process's child; its profile lock names it.
+    const browser = session.browserProcess && !processHasExited(session.browserProcess)
+      ? session.browserProcess : profileBrowserPid(session.profileDirectory);
+    if (browser === null) return;
+    const closing = this.closeBrowser(session, browser, true);
+    session.closing = closing.then(() => undefined, () => undefined);
+    try { await closing; }
+    finally { session.closing = undefined; }
+  }
+
+  private async closeBrowser(session: ScreenSession, browser: ChildProcess | number, unanswered = false): Promise<void> {
     // Share the latest sign-in state first, as at shutdown; the exit listener saves the profile.
     // A stuck attach must not hold the close (and so the bot's next use): stopping the browser ends it.
     await Promise.race([this.browserBroker.detach(session.botId), new Promise((resolve) => setTimeout(resolve, 10_000).unref?.())]);
@@ -304,8 +398,23 @@ export class ScreenBroker {
     // exits; the marker names the bot and its pages, so a stale session can be told apart.
     let agentTabs: AgentTabs | undefined;
     try { agentTabs = this.agentTabsSource?.(session.botId); } catch { /* the tabs still reopen */ }
-    const tabs = await openTabs(session.browserDebugPort, agentTabs?.committed);
+    let tabs = await openTabs(session.browserDebugPort, agentTabs?.committed);
+    // A browser that no longer answers lists nothing, and may not have saved its session: the
+    // agent's own record of its tabs reopens them.
+    if (unanswered && !tabs.length) tabs = (agentTabs?.lease.views ?? []).map(([, url]) => url).filter((url) => /^(https?|file):/.test(url));
     await writeRestoreMarker(session.profileDirectory, { botId: session.botId, tabs, ...(agentTabs ? { lease: agentTabs.lease } : {}) }).catch(() => undefined);
+    if (typeof browser === "number") {
+      const exited = async (timeoutMs: number) => {
+        for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; await new Promise((resolve) => setTimeout(resolve, 100)))
+          if (!processAlive(browser)) return true;
+        return !processAlive(browser);
+      };
+      try {
+        process.kill(browser, "SIGTERM");
+        if (!(await exited(5_000))) { process.kill(browser, "SIGKILL"); await exited(1_000); }
+      } catch { /* already gone */ }
+      return;
+    }
     browser.kill("SIGTERM");
     await waitForProcessExit([browser], 5_000);
     if (!processHasExited(browser)) {
@@ -630,7 +739,7 @@ export class ScreenBroker {
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    throw new Error("Chromium did not expose its page-control endpoint");
+    throw new Error(BROWSER_ENDPOINT_UNANSWERED);
   }
 
   /** Records that a bot's browser or desktop was used, for the next turn-end snapshot. */
@@ -1096,6 +1205,7 @@ export class ScreenBroker {
           "--password-store=basic",
           "--hide-crash-restore-bubble",
           `--disable-features=${BROWSER_DISABLED_FEATURES.join(",")}`,
+          `--enable-features=${TAB_UNLOAD_FEATURE}`,
           ...managedBrowserNetworkArguments(extensions),
           ...(extensions.length ? [`--load-extension=${extensions.join(",")}`] : []),
           `--user-data-dir=${session.profileDirectory}`,

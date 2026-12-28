@@ -105,6 +105,8 @@ function messagesAtBoundary(branch: SessionEntry[], boundary: Boundary, id: stri
 }
 
 export interface CompactionHistory {
+  /** The last stored entry the archive's summary replaced when the session was opened. */
+  archiveLeafId: string | null;
   read(): BotMessage[];
   boundary(): Boundary | undefined;
   acceptCompaction(entryId: string): void;
@@ -130,11 +132,13 @@ export async function prepareCompactionHistory(
   let leaf = manager.getLeafId();
   let recovered: BotMessage[] | undefined;
   let unmeasuredRecovery = false;
+  let archiveLeafId: string | null = null;
   if (archive) {
     let boundary = archive.piBoundary;
     // Length alone cannot prove ancestry, even on a seemingly healthy branch.
     if (!boundary) boundary = legacyBoundary(branch, archive, contextSessionId);
     if (boundary) {
+      archiveLeafId = boundary.leafId;
       const base = messagesAtBoundary(branch, boundary, contextSessionId);
       if (base.length !== archive.piBaseMessageCount) return olderContext(contextSessionId);
       if (basis !== boundary.compactionEntryId) {
@@ -154,6 +158,7 @@ export async function prepareCompactionHistory(
   // Cache the last durable view only when needed. On an unexpected native
   // compaction, reconstruct from the accepted basis once, even if counts grew.
   return {
+    archiveLeafId,
     read() {
       const currentLeaf = manager.getLeafId();
       const appended: SessionEntry[] = [];

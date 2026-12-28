@@ -41,3 +41,24 @@ test("browser execution redacts before persisting complete large results", async
   expect(saved).not.toContain("fixture-private-value");
   expect(saved).toContain("observation");
 });
+test("redaction keeps a result's data intact when a protected value is all digits", async () => {
+  const session = new (BrowserUseSession as any)({}, { on() {} }, await directory());
+  session.registerPrivateValues(["12"]);
+  session.executeWithDialogs = async () => ({ content: [{ type: "text", text: "Row 12 of 120" }], details: { width: 1280, row: "12", exact: 12, nested: [{ bytes: 512 }] } });
+  const result = await session.execute("browser_snapshot", {});
+  expect(result.content).toEqual([{ type: "text", text: "Row [REDACTED] of [REDACTED]0" }]);
+  expect(result.details).toEqual({ width: 1280, row: "[REDACTED]", exact: "[REDACTED]", nested: [{ bytes: 512 }] });
+});
+test("redaction covers a protected value's URL-encoded and base64 forms, and failures", async () => {
+  const session = new (BrowserUseSession as any)({}, { on() {} }, await directory());
+  const value = "pass word/1+2";
+  session.registerPrivateValues([value, "ab"]);
+  const forms = [value, encodeURIComponent(value), "pass+word%2F1%2B2", Buffer.from(value).toString("base64"), Buffer.from(value).toString("base64url")];
+  session.executeWithDialogs = async () => ({ content: [{ type: "text", text: forms.join(" | ") }], details: { url: `https://example.com/?q=${forms[1]}` } });
+  const result = await session.execute("browser_snapshot", {});
+  expect(result.content).toEqual([{ type: "text", text: forms.map(() => "[REDACTED]").join(" | ") }]);
+  expect(result.details).toEqual({ url: "https://example.com/?q=[REDACTED]" });
+  // A short value is redacted as it is; its encodings would match ordinary text.
+  session.executeWithDialogs = async () => { throw new Error(`could not type ${value} (ab, ${Buffer.from("ab").toString("base64")})`); };
+  await expect(session.execute("browser_type", {})).rejects.toThrow("could not type [REDACTED] ([REDACTED], YWI=)");
+});

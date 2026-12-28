@@ -29,6 +29,9 @@ import { systemVersion } from "./system-version";
 import { missingPluginPackages } from "@openteam/plugins";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
+import { handleUnhandledRejections, noteClientDisconnects } from "./unhandled-rejections";
+
+handleUnhandledRejections();
 
 const port = Number(process.env.OPENTEAM_PORT ?? 8787);
 
@@ -104,6 +107,7 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api\/v0(?=\/|$)/, "/api");
     const networkRequest=request;
+    noteClientDisconnects(request, path);
     const requestIpServer={requestIP:()=>requestServer.requestIP(networkRequest)};
     try {
       if (request.method === "GET" && path === "/api/machines/channel/browser-network-identity") {
@@ -198,6 +202,14 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
       if(request.method === "GET" && path === "/api/internal/computer-display") {
         if(!authorizedInternal(request))return json({error:"Unauthorized"},401);
         return json(await app.machines.display());
+      }
+      if (request.method === "GET" && path === "/api/internal/computer-browser") {
+        if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
+        return json(await app.machines.browser());
+      }
+      if (request.method === "GET" && path === "/api/internal/computer-memory") {
+        if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
+        return json(await app.machines.memory());
       }
       if (request.method === "POST" && path === "/api/internal/tools/call") {
         if (!authorizedInternal(request)) {

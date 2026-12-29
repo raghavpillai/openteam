@@ -32,6 +32,7 @@ There are three ways to sign a bot in:
 
 - **Type it yourself.** Take over the bot's screen and sign in to the site directly. Never paste a password into the chat.
 - **Fill in a secure form.** When a page needs something you have to type, such as a login or a one-time code, the bot can show a form in the chat. Passwords and codes you enter there go straight into the page in the bot's browser; the bot never sees them.
+- **Pay with a saved card.** Share only the cards you want bots to use through the 1Password plugin. For a purchase you request, the bot asks you to approve the exact total before paying. Card details the bot reads can appear in the conversation and model context.
 - **Use saved logins.** Add the **1Password** plugin with a read-only service account token. The bot looks up the matching login with the 1Password CLI and types it into the site. Values it reads appear in the conversation.
 
 On a Mac, a bot can also import your Chrome sign-ins; see [use your own computer](#use-your-own-computer).

@@ -10,7 +10,7 @@ Some settings apply to one device, some to one bot, and some to your whole serve
 | **Keyboard** | ScreenBot capture shortcut, search, sidebar, settings, dictation, and previous/next bot shortcuts |
 | **Computer** | The current computer's name and Messages access and permissions |
 | **Model** | AI provider and account, model, reasoning effort, and connection test |
-| **Voice notes** | Transcription provider, model, API key, language, and connection test |
+| **Voice notes** | Transcription provider, model, API key, language, connection test, and Live call settings |
 | **Server** | Computer network priority and connection test, connected server version and a link to Updates, server activity, remote access, connected computers, and the bot screen size |
 | **Providers** | Which service bots use for [web search and page fetching](web-search.md), and those services' API keys |
 | **Updates** | Desktop app and server updates |
@@ -24,6 +24,12 @@ On desktop, **Settings → General → Use bot colors for messages** colors your
 On desktop, **Settings → Server** shows the server address, version, and live CPU, RAM, and disk usage, with a link to **View updates**. Open **Webhooks** for public delivery, **Remote access** for private Tailscale access, or **Connected computers** to manage devices. **Advanced** contains manual bridge connections and the bot display size.
 
 If you can't open Settings to sign out, choose **OpenTeam → Force Log Out** on macOS or **File → Force Log Out** on Windows or Linux. This clears the saved sign-in on that desktop and returns you to the sign-in screen.
+
+## Live calls
+
+In **Settings → Voice notes → Live calls**, choose OpenAI or Gemini for your server. OpenAI uses the OpenAI key you set for voice notes. For Gemini, add a Gemini API key in the Live calls section. Choose the speaking voice and language on each device.
+
+Open a bot’s chat and start a call. Allow microphone access when prompted. On iPhone, you can lock the screen or switch apps while talking. Use the Lock Screen controls to mute or hang up. If calls are unavailable after upgrading the app, check that your server has also been updated.
 
 ## Keyboard shortcuts and ScreenBot
 

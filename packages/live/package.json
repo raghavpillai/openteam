@@ -1,6 +1,6 @@
 {
   "name": "@openteam/live",
-  "version": "0.0.22",
+  "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",

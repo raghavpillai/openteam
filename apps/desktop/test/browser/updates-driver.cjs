@@ -11,9 +11,90 @@ module.exports = async (fixture) => {
   };
 
   open({ width: 806, height: 518 });
+  const tray = `document.querySelector('.sidebar-update-trigger')`;
+  const rows = `document.querySelectorAll('.sidebar-update-tray button')`;
+  await load("&plugins=6");
+  const checkLayout = async (theme) => {
+    const failure = await js(`(() => {
+      document.documentElement.dataset.theme = "${theme}";
+      const sidebar = document.querySelector("aside");
+      const account = document.querySelector("[data-sidebar-account-trigger]");
+      const apps = document.querySelector("[data-sidebar-connect-apps]");
+      const labels = [...account.querySelectorAll(".sidebar-server-label > span")];
+      for (let width = 240; width <= 400; width++) {
+        sidebar.style.width = width + "px";
+        const trigger = ${tray}.getBoundingClientRect();
+        if (!trigger.width || account.getBoundingClientRect().right > trigger.left ||
+            apps.getBoundingClientRect().left < trigger.right ||
+            labels.length !== 2 || labels.some(label => !label.clientWidth || label.scrollWidth > label.clientWidth)) {
+          return width;
+        }
+      }
+      sidebar.style.width = "280px";
+      return null;
+    })()`);
+    if (failure !== null) throw new Error(`Footer collision or truncation at ${failure}px in ${theme} mode`);
+    reports.push(`Server and update controls fit every expanded width in ${theme} mode`);
+  };
+  await checkLayout("light");
+  await checkLayout("dark");
+
+  // Hidden Electron windows need keyboard input directed at the renderer.
+  const input = fixture.win.webContents.debugger;
+  const pressKey = async (key, code) => {
+    for (const type of ["keyDown", "keyUp"]) {
+      await input.sendCommand("Input.dispatchKeyEvent", {
+        type, key, code: key, windowsVirtualKeyCode: code, text: key === "Enter" ? "\r" : "",
+      });
+    }
+  };
+  input.attach();
+  try {
+    await input.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await js(`${tray}.focus()`);
+    await pressKey("Enter", 13);
+    await fixture.until(`${rows}.length === 2 && document.activeElement === ${rows}[0]`);
+    await assert(`${rows}[1].textContent.includes("6 plugin updates")`, "one tray shows desktop and plugin updates");
+    await assert(`getComputedStyle(document.querySelector('.sidebar-update-tray')).animationName === 'none'`, "tray respects reduced motion");
+    await pressKey("Escape", 27);
+    await fixture.until(`!${rows}.length && document.activeElement === ${tray}`, "Escape returns focus to the trigger");
+  } finally {
+    input.detach();
+  }
+  await click(tray);
+  await click(`${rows}[1]`);
+  await assert(`fixture.reviews === 1 && !${rows}.length && !fixture.downloads`, "Review opens plugins without starting the desktop download");
+  await click(tray);
+  await js("fixture.failDownload=true");
+  await click(`${rows}[0]`);
+  await assert(`document.querySelector('.sidebar-update-tray [role=alert]') && !${rows}[0].disabled`, "tray download failures allow retry");
+  await js("fixture.failDownload=false");
+  await click(`${rows}[0]`);
+  await assert(`${tray}.textContent === '42%' && ${rows}[0].disabled && fixture.downloads === 2`, "tray progress disables repeat downloads");
+  await js("fixture.emit({status:'downloaded',progress:100})");
+  await fixture.until(`!${rows}.length && !!document.querySelector('[role=alertdialog]')`);
+  await click(button("Not now"));
+  await click(tray);
+  await js("fixture.emit({status:'downloaded'})");
+  await pause(200);
+  await assert(`${tray}.getAttribute("aria-expanded") === "true"`, "duplicate ready events leave the reopened tray alone");
+  await click(`${rows}[0]`);
+  await assert(`!fixture.installs && !!document.querySelector('[role=alertdialog]')`, "tray restart still requires confirmation");
+  await load("&plugins=1");
+  await js("fixture.emit({status:'idle'})");
+  await click(tray);
+  await assert(`${rows}.length === 1 && ${rows}[0].textContent.includes('1 plugin update')`, "plugin-only updates keep the tray available");
   await load();
+  await js("fixture.emit({status:'idle'})");
+  await fixture.until(`!${tray}`);
+  await click("document.querySelector('[data-sidebar-connect-apps]')");
+  await assert("fixture.reviews === 1", "no updates leaves the ordinary apps shortcut available");
+  await js("fixture.emit({status:'available'})");
+  await fixture.until(`!!${tray}`);
   await assert(`document.querySelector('[data-desktop-update-badge="available"]')?.textContent.includes('Update')`, "update badge shows before opening the account menu");
-  await click(`document.getElementById('account')`);
+  await click(`document.querySelector('[data-sidebar-account-trigger]')`);
   await assert(`document.querySelector('[data-desktop-update-card]')?.textContent.includes('OpenTeam 0.47.0')`, "account menu card names the available release");
   await js(`fixture.failDownload=true`);
   await click(button("Download update"));
@@ -30,7 +111,7 @@ module.exports = async (fixture) => {
   await js(`fixture.emit({status:'downloaded'})`);
   await pause(100);
   await assert(`!document.querySelector('[role=alertdialog]')`, "repeated progress respects dismissal");
-  await click(`document.getElementById('account')`);
+  await click(`document.querySelector('[data-sidebar-account-trigger]')`);
   await click(button("Restart to update"));
   await assert(`!!document.querySelector('[role=alertdialog]')`, "account restart action reopens the dialog");
   await js(`fixture.failInstall=true`);
@@ -41,7 +122,7 @@ module.exports = async (fixture) => {
   await assert(`fixture.installs===2 && ${button("Restarting…")}.disabled`, "restart submits once while pending");
 
   await load("&compact");
-  await click(`document.getElementById('account')`);
+  await click(`document.querySelector('[data-sidebar-account-trigger]')`);
   await assert(`!!document.querySelector('[data-desktop-update-badge]') && !!${button("Download update")}`, "collapsed sidebar badge leads to the update action");
   await js(`fixture.emit({status:'error'})`);
   await assert(`!document.querySelector('[data-desktop-update-badge]')&&!document.querySelector('[data-desktop-update-card]')`, "a failed check does not claim an update");

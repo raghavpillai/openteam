@@ -139,7 +139,7 @@ if (params.get("view") === "server") {
     currentVersion: "0.46.0", latestVersion: "0.47.0", status: "available", progress: null,
     message: null, failureKind: null, track: "stable", downloadUrl: "https://example.invalid",
   };
-  const fixture = (window.fixture = { installs: 0, downloads: 0, failDownload: false, failInstall: false, emit });
+  const fixture = (window.fixture = { reviews: 0, installs: 0, downloads: 0, failDownload: false, failInstall: false, emit });
   window.openteam = {
     versions: { app: "0.46.0" },
     updates: {
@@ -159,17 +159,15 @@ if (params.get("view") === "server") {
     },
   } as unknown as NonNullable<Window["openteam"]>;
   const [
-    { AccountMenu },
+    { SidebarAccountFooter },
     { DesktopUpdateDialog },
     { TooltipProvider },
     { default: UpdatesSettings },
-    { Button },
   ] = await Promise.all([
     import("../../src/renderer/components/openteam/sidebar"),
     import("../../src/renderer/components/openteam/desktop-update-dialog"),
     import("../../src/renderer/components/ui/tooltip"),
     import("../../src/renderer/components/openteam/settings/updates"),
-    import("../../src/renderer/components/ui/button"),
   ]);
   const compact = params.has("compact");
   render(
@@ -185,19 +183,13 @@ if (params.get("view") === "server") {
           data-sidebar-compact={compact}
           style={{ width: compact ? 88 : 280 }}
         >
-          <div className="sidebar-account-footer">
-            <AccountMenu compact={compact} onOpenSettings={() => {}}>
-              <Button
-                aria-label="Account"
-                id="account"
-                className="sidebar-account-button relative w-full rounded-[11px] hover:bg-subtle data-[state=open]:bg-subtle"
-                variant="ghost"
-              >
-                <span className="sidebar-account-avatar">AB</span>
-                <span className="sidebar-account-name">Account</span>
-              </Button>
-            </AccountMenu>
-          </div>
+          <SidebarAccountFooter
+            compact={compact}
+            serverConnection="connected"
+            pluginUpdateCount={Number(params.get("plugins"))}
+            onOpenPlugins={() => { fixture.reviews++; }}
+            onOpenSettings={() => {}}
+          />
         </aside>
       )}
     </TooltipProvider>

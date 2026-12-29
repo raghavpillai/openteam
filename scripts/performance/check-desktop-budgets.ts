@@ -299,7 +299,9 @@ atMost("renderer bytes", result.renderer.bytes, 18_139_400);
 // With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
 // With the "Close unused browsers" setting: 4,549,105 B. With the memory settings: 4,550,533 B.
 // Live calls: 4,589,169 B (+38,636).
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_589_700);
+// v0.1.0 with adaptive plugin artwork and separate sign-in code: 4,591,897 B.
+// Keep the raw renderer, startup and workspace limits unchanged.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_592_200);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -358,7 +360,8 @@ const lazyBudgets: Record<string, number> = {
   // The Library API method adds shared client code: measured 73,850 bytes.
   // Main at 2090e228 measures 75,627 (unchanged by ScreenBot).
   // Optional setup and default preferences: 77,950 B; keep this panel lazy.
-  pluginDetail: 79_000,
+  // Adaptive plugin artwork in the detail header brings this to 79,943 B.
+  pluginDetail: 80_000,
   pluginConnection: 49_000,
   pluginStudio: 43_000,
   privateSkills: 36_600,

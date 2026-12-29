@@ -83,21 +83,11 @@ export default defineConfig({
     outDir: "dist",
     // Let lifecycle/resource modules follow automatic chunking. Fixed groups can
     // import React from their importing entry and create an initialization cycle.
-    // Keep the shared plugin marks and authorization out of parent screen chunks.
-    // Select controls and Marketplace refresh logic follow their own importers.
+    // Let each plugin screen pull in only the artwork and authorization UI it uses.
     rolldownOptions: {
       // The floating screenbot composer and the call's pill are their own small pages (src/renderer/screenbot,
       // src/renderer/call-pill).
       input: { index: "index.html", screenbot: "screenbot.html", "call-pill": "call-pill.html" },
-      output: {
-        codeSplitting: {
-          groups: [{
-            name: "plugin-common",
-            test: /(?:plugins\/(?:plugin-mark|plugin-authorization)|product-core\/src\/plugin-authorization)\.(?:ts|tsx)$/,
-            includeDependenciesRecursively: false,
-          }],
-        },
-      },
     },
   },
 });

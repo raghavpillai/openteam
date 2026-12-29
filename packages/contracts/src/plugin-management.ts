@@ -156,6 +156,15 @@ export interface PluginPackageView {
   hasRollback: boolean;
   update: { definition: PluginDefinition; digest: string; changes: string[] } | null;
 }
+/** A subset of the full package response so older servers can still serve this view. */
+export interface PluginPackageSummary extends Omit<PluginPackageView, "definition" | "update"> {
+  definition: { version: string; skills: { name: string }[] };
+  update: {
+    definition: { version: string; connections: { key: string }[] };
+    digest: string;
+    changes: string[];
+  } | null;
+}
 export interface PluginComposerView {
   items: Array<{
     id: string;

@@ -18,6 +18,29 @@ const authClient = (status: number) => createOpenTeamAuthClient({
 });
 
 describe("mobile-safe OpenTeam client", () => {
+  test("plugin review requests a cancellable summary and accepts full responses from older servers", async () => {
+    const legacy = {
+      definition: { version: "1.0", skills: [], files: { "notes.txt": "old" } },
+      digest: "installed",
+      update: {
+        definition: { version: "1.1", connections: [{ key: "calendar" }], files: { "notes.txt": "new" } },
+        digest: "candidate", changes: ["Change supporting package files"],
+      },
+    };
+    const { calls, fetch } = recordingFetch(() => Response.json(legacy));
+    const client = createOpenTeamClient({ baseUrl: "https://openteam.test", fetch });
+    const controller = new AbortController();
+    const review = await client.pluginPackageSummary("test/plugin", controller.signal);
+    expect(calls[0]?.url).toBe("https://openteam.test/api/v0/plugins/test%2Fplugin/package?view=summary");
+    controller.abort();
+    expect(calls[0]?.init?.signal?.aborted).toBe(true);
+    expect(review.update?.definition.connections.map(({ key }) => key)).toEqual(["calendar"]);
+    await client.updatePlugin("test/plugin", review.update!.digest, review.digest);
+    expect(JSON.parse(String(calls[1]?.init?.body))).toEqual({ digest: "candidate", installedDigest: "installed" });
+    expect((await client.pluginPackage("test/plugin")).definition.files).toEqual(legacy.definition.files);
+    expect(calls[2]?.url).toBe("https://openteam.test/api/v0/plugins/test%2Fplugin/package");
+  });
+
   test("rejects unsafe configured server URLs in every client", () => {
     expect(() => normalizeBaseUrl("file:///tmp/openteam")).toThrow("HTTP or HTTPS");
     expect(() => normalizeBaseUrl("https://owner:secret@openteam.test")).toThrow("username or password");

@@ -2,6 +2,7 @@ import {
   ApiError,
   type PluginManagementView,
   type PluginPackageView,
+  type PluginPackageSummary,
   type PluginSkillInput,
   type PluginUpdatesView,
 } from "@openteam/contracts";
@@ -514,6 +515,24 @@ export class PluginManagement {
     }
     return { pluginKeys };
   };
+
+  // Compare complete packages on the server, but never send their files to the review dialog.
+  packageSummary = (key: string) =>
+    Effect.map(this.package(key), ({ definition, update, digest, skillSyncStatus, skillSyncError, hasRollback }): PluginPackageSummary => ({
+      definition: { version: definition.version, skills: definition.skills.map(({ name }) => ({ name })) },
+      digest,
+      skillSyncStatus,
+      skillSyncError,
+      hasRollback,
+      update: update && {
+        definition: {
+          version: update.definition.version,
+          connections: update.definition.connections.map(({ key }) => ({ key })),
+        },
+        digest: update.digest,
+        changes: update.changes,
+      },
+    }));
 
   package = (key: string) =>
     serviceEffect(async (): Promise<PluginPackageView> => {

@@ -1,5 +1,5 @@
 import type { PluginCatalogItemView, PluginInstallView } from "@openteam/contracts";
-import type { PluginPackageView } from "@openteam/contracts/plugin-management";
+import type { PluginPackageSummary } from "@openteam/contracts/plugin-management";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { Check, ChevronRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -8,7 +8,7 @@ import { PluginMark } from "./plugin-mark";
 import { PluginButton, usePluginOperation } from "./plugin-ui";
 
 export function usePluginPackage(key: string, installedDigest: string | undefined, settingsEpoch: number, updateAvailable?: boolean) {
-  const [view, setView] = useState<PluginPackageView | null>(null);
+  const [view, setView] = useState<PluginPackageSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const retry = useCallback(() => setAttempt((count) => count + 1), []);
@@ -18,7 +18,7 @@ export function usePluginPackage(key: string, installedDigest: string | undefine
     const controller = new AbortController();
     setView(null);
     setError(null);
-    void api.pluginPackage(key, AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]))
+    void api.pluginPackageSummary(key, AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]))
       .then((value) => {
         if (!controller.signal.aborted) setView(value);
       })

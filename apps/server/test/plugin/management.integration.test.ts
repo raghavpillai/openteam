@@ -146,7 +146,16 @@ dbIt("management preserves accounts, direct tool execution and snapshots through
   expect((await run(service.management.packageUpdates())).pluginKeys).toContain(key);
   expect((await run(service.management.package(key))).update?.changes).toContain("Change supporting package files");
   await run(service.management.saveDraft(draft.id, { ...definition, version: "1.1.0", skills: [{ ...definition.skills[0]!, body: "Updated instructions" }] }));
-  const review = await run(service.management.package(key));
+  const review = await run(service.management.packageSummary(key));
+  const full = await run(service.management.package(key));
+  expect(review.definition).toEqual({ version: base.version, skills: [{ name: "fixture-skill" }] });
+  expect(review.update?.definition).toEqual({
+    version: "1.1.0",
+    connections: definition.connections.map(({ key }) => ({ key })),
+  });
+  expect(review.digest).toBe(full.digest);
+  expect(review.update?.digest).toBe(full.update?.digest);
+  expect(review.update?.changes).toEqual(full.update?.changes);
   expect(review.update?.changes).toContain("Change skill: fixture-skill");
   await expect(run(service.management.update(key, "stale"))).rejects.toThrow("review");
   await expect(run(service.management.update(key, review.update!.digest, { installedDigest: "stale" }))).rejects.toThrow("installation changed");

@@ -1,0 +1,14 @@
+name: Verify release image
+on:
+  push:
+    branches: [release/check-computer-010]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash scripts/test-computer-image.sh ghcr.io/raghavpillai/openteam-computer@sha256:85b75444c9936b96bb4be04f02d8d497855a06c032737beed2ee263e73fec4b1

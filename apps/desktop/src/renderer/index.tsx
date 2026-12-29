@@ -1,10 +1,10 @@
 import { StrictMode, useEffect, useState, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
-import { Toaster } from "sonner";
 import { AuthGate } from "./components/openteam/auth-gate";
 import { DesktopUpdateDialog } from "./components/openteam/desktop-update-dialog";
 import { FirstRunShell, isFirstRun } from "./components/openteam/first-run-shell";
 import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
+import { AppToaster } from "./components/ui/app-toaster";
 import { installPerformanceMonitoring } from "./lib/performance";
 import { initializeTheme } from "./lib/theme";
 import { installWindowVisibility } from "./lib/window-visibility";
@@ -62,14 +62,7 @@ if (!root) throw new Error("OpenTeam renderer root is missing");
 
 createRoot(root).render(
   <StrictMode>
-    {/* App sets --toast-inset-right so toasts stay clear of the open details panel. */}
-    <Toaster
-      closeButton
-      offset={{ right: "calc(var(--toast-inset-right, 0px) + 24px)" }}
-      position="bottom-right"
-      richColors
-      theme="system"
-    />
+    <AppToaster />
     <DesktopUpdateDialog />
     <AuthGate>
       <WindowResourceActivity>

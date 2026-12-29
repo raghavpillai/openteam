@@ -15,6 +15,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { cn } from "../../lib/cn";
+import { setToastInset } from "../../lib/toast-inset";
 import {
   dismissLiveCallError,
   endLiveCall,
@@ -716,6 +717,7 @@ export function LiveCallBar({
     if (!host) return;
     host.toggleAttribute("data-live-call-easing", true);
     host.style.setProperty("--live-call-inset", roomy ? `${INSET}px` : "0px");
+    setToastInset("call", roomy ? INSET : null);
     const done = setTimeout(() => host.removeAttribute("data-live-call-easing"), 700);
     return () => clearTimeout(done);
   }, [roomy]);

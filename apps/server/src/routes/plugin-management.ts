@@ -44,7 +44,12 @@ const routes = [
   effectRoute("POST", /^\/api\/plugin-sources\/([^/]+)\/refresh$/, ({ app }, id) => app.plugins.management.refreshSource(id)),
   effectRoute("DELETE", /^\/api\/plugin-sources\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteSource(id)),
   effectRoute("GET", "/api/plugins/updates", ({ app }) => app.plugins.management.packageUpdates()),
-  effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app }, id) => app.plugins.management.package(decodeURIComponent(id))),
+  effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app, url }, id) => {
+    const key = decodeURIComponent(id);
+    return url.searchParams.get("view") === "summary"
+      ? app.plugins.management.packageSummary(key)
+      : app.plugins.management.package(key);
+  }),
   bodyRoute("POST", /^\/api\/plugins\/([^/]+)\/update$/, PluginUpdateInput, ({ app }, id, input) =>
     app.plugins.management.update(decodeURIComponent(id), input.digest, { installedDigest: input.installedDigest })
   ),

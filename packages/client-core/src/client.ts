@@ -10,6 +10,7 @@ import type {
   PluginConfigurationView,
   PluginManagementView,
   PluginPackageView,
+  PluginPackageSummary,
   PluginUpdatesView,
   PluginSkillInput,
   PluginDraftView,
@@ -398,6 +399,8 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       }),
     removePluginSource: (id: string) =>
       transport.request(`/api/v0/plugin-sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    pluginPackageSummary: (key: string, signal?: AbortSignal) =>
+      transport.request<PluginPackageSummary>(`/api/v0/plugins/${encodeURIComponent(key)}/package?view=summary`, { signal }),
     pluginPackage: (key: string, signal?: AbortSignal) =>
       transport.request<PluginPackageView>(`/api/v0/plugins/${encodeURIComponent(key)}/package`, { signal }),
     pluginUpdates: (signal?: AbortSignal) =>

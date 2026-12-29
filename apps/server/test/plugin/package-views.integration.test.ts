@@ -2,6 +2,8 @@ import { expect } from "bun:test";
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
 import type { PluginDefinition } from "@openteam/plugin-sdk";
+import type { RouteContext } from "../../src/routes/context";
+import { pluginQueryRoutes } from "../../src/routes/plugin-query";
 import { PluginService } from "../../src/services/plugin-service";
 import { canonicalJson, catalogView, definitionFromManifest } from "../../src/services/plugin/values";
 import { dbIt } from "../harness";
@@ -59,6 +61,16 @@ dbIt("listings and package views keep their digests, update checks and rollback 
     return install;
   };
 
+  const requestPackage = async (query: string) => {
+    const url = new URL(`http://localhost/api/plugins/${key}/package${query}`);
+    const response = await pluginQueryRoutes({
+      app: { plugins: service } as RouteContext["app"],
+      request: new Request(url), path: url.pathname, url, authMode: "disabled", authenticatedSessionId: null,
+    });
+    expect(response?.status).toBe(200);
+    return response!.text();
+  };
+
   await run(service.install(key));
   const installed = await row();
   expect(installed.sourceDigest).toBe(`sha256:${joined(installed.manifest)}`);
@@ -87,11 +99,26 @@ dbIt("listings and package views keep their digests, update checks and rollback 
   view = await run(service.management.package(key));
   expect(view.update?.digest).toBe(joined(catalog[0]));
   expect(view.update?.changes).toContain("Change supporting package files");
+  // Both versions carry multi-megabyte binaries. A review needs only the change list and identifiers.
+  const [summary, full] = await Promise.all([requestPackage("?view=summary"), requestPackage("")]);
+  expect(Buffer.byteLength(summary)).toBeLessThan(1024);
+  expect(JSON.parse(summary)).toEqual({
+    definition: { version: "1.0.0", skills: [{ name: "fixture" }] },
+    digest: view.digest, hasRollback: false, skillSyncStatus: "ready", skillSyncError: null,
+    update: {
+      definition: { version: "1.0.0", connections: [{ key: "remote" }] },
+      digest: view.update!.digest, changes: view.update!.changes,
+    },
+  });
+  expect(JSON.parse(full)).toEqual(view);
   await run(service.management.update(key, view.update?.digest ?? ""));
   const updated = await row();
   expect(updated.sourceDigest).toBe(`sha256:${joined(updated.manifest)}`);
   expect((await listed()).packageDigest).toBe(joined(updated.manifest));
   expect(await run(service.management.package(key))).toMatchObject({ digest: joined(updated.manifest), hasRollback: true, update: null });
+  expect(JSON.parse(await requestPackage("?view=summary"))).toMatchObject({
+    digest: joined(updated.manifest), hasRollback: true, update: null,
+  });
   expect((await updateCheck()).available).toBe(false);
 
   await run(service.management.update(key, "", { rollback: true }));
@@ -123,5 +150,6 @@ dbIt("listings and package views keep their digests, update checks and rollback 
   const scalar = await listed(scalarKey);
   expect(scalar.packageDigest).toBe(joined("scalar"));
   expect(scalar.catalog).toBeUndefined();
+  await expect(run(service.management.packageSummary(scalarKey))).rejects.toThrow("Plugin not installed");
   await expect(run(service.management.package(scalarKey))).rejects.toThrow("Plugin not installed");
 }, 60_000);

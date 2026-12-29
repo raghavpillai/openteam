@@ -123,6 +123,7 @@ import { BotAvatar, ChannelAvatar } from "./avatar";
 import { SERVER_LABEL, ServerIdentity, type ServerConnection, serverConnectionLabel } from "./server-identity";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
+import { SidebarUpdateTray } from "./sidebar-update-tray";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
 import { SidebarActivityProvider, useSidebarComposing } from "./sidebar-activity";
 import { SidebarUnreadAvatar, SidebarUnreadDot } from "./sidebar-unread";
@@ -217,22 +218,27 @@ function sameUnreadJumpTargets(left: SidebarUnreadJumpTargets, right: SidebarUnr
 type SidebarVirtualJumpHandler = (id: string) => boolean;
 const VIRTUAL_SECTIONS_JUMP_KEY = "virtual-sections";
 
-export function AccountMenu({
-  children,
-  compact = false,
+export const SidebarAccountFooter = memo(function SidebarAccountFooter({
+  compact,
+  onOpenPlugins,
   onOpenSettings,
+  pluginUpdateCount,
+  serverConnection,
 }: {
-  children: React.ReactNode;
-  compact?: boolean;
+  compact: boolean;
+  onOpenPlugins: () => void;
   onOpenSettings: () => void;
+  pluginUpdateCount: number;
+  serverConnection: ServerConnection;
 }) {
+  const [trayOpen, setTrayOpen] = useState(false);
   const auth = useAuthSession();
   // The footer shows the server, so the menu says who is signed in to it.
   const account = accountPresentation(auth.user, auth.mode);
   const signedIn = auth.user ? `Signed in as ${account.name}` : account.detail;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const openingUpdateDialog = useRef(false);
+  const handoffFocus = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [update, setUpdate] = useState<OpenTeamUpdateStatus | null>(null);
   const [startingDownload, setStartingDownload] = useState(false);
@@ -246,8 +252,9 @@ export function AccountMenu({
       if (!active) return;
       setUpdate(next);
       if (next.status === "downloaded") {
-        openingUpdateDialog.current = true;
+        handoffFocus.current = true;
         setMenuOpen(false);
+        setTrayOpen(false);
       }
     });
     // The badge must be visible before the account menu has ever been opened.
@@ -266,16 +273,8 @@ export function AccountMenu({
     update?.status ?? ""
   );
   const progress = update ? desktopUpdateProgress(update) : null;
-  const updateLabel =
-    update?.status === "downloaded"
-      ? "Restart"
-      : update?.status === "downloading"
-        ? progress === null
-          ? "Updating"
-          : `${progress}%`
-        : update?.status === "installing"
-          ? "Restarting"
-          : "Update";
+  const showTray = !compact && (hasUpdate || pluginUpdateCount > 0);
+  if (!showTray && trayOpen) setTrayOpen(false);
   const updateDescription =
     update?.status === "downloaded"
       ? "Update ready. Restart to update OpenTeam."
@@ -288,8 +287,9 @@ export function AccountMenu({
     if (!update || startingDownloadRef.current) return;
     setUpdateError(null);
     if (update.status === "downloaded") {
-      openingUpdateDialog.current = true;
+      handoffFocus.current = true;
       setMenuOpen(false);
+      setTrayOpen(false);
       requestDesktopUpdateRestart(update);
       return;
     }
@@ -309,13 +309,13 @@ export function AccountMenu({
   const openExternal = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
 
   return (
-    <>
+    <div className="sidebar-account-footer" data-has-tray={showTray || undefined}>
       <DropdownMenu
         open={menuOpen}
         onOpenChange={(open) => {
           setMenuOpen(open);
           if (!open) return;
-          openingUpdateDialog.current = false;
+          handoffFocus.current = false;
           setUpdateError(null);
           void window.openteam?.updates
             .status()
@@ -328,27 +328,32 @@ export function AccountMenu({
       >
         <div className="relative min-w-0" data-account-update={hasUpdate || undefined}>
           <DropdownMenuTrigger aria-describedby={hasUpdate ? updateDescriptionId : undefined} asChild>
-            {children}
+            <ButtonPrimitive
+              aria-label={`${SERVER_LABEL}, ${serverConnectionLabel(serverConnection)}`}
+              data-server-connection={serverConnection}
+              data-sidebar-account-trigger=""
+              className="sidebar-account-button"
+              title={`${SERVER_LABEL} · ${serverConnectionLabel(serverConnection)}`}
+              type="button"
+            >
+              <ServerIdentity connection={serverConnection} />
+            </ButtonPrimitive>
           </DropdownMenuTrigger>
           {hasUpdate ? (
             <>
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "pointer-events-none absolute flex items-center justify-center gap-1 rounded-full bg-blue-600 font-medium text-white shadow-[0_0_0_2px_var(--sidebar)] dark:bg-blue-400 dark:text-[#10243a]",
-                  compact
-                    ? "right-1 top-1 size-4"
-                    : "right-2 top-1/2 h-5 -translate-y-1/2 px-1.5 text-[10px]"
-                )}
-                data-desktop-update-badge={update?.status}
-              >
-                {update?.status === "downloaded" ? (
-                  <RotateCw className="size-2.5" strokeWidth={2.5} />
-                ) : (
-                  <ArrowUp className="size-2.5" strokeWidth={2.5} />
-                )}
-                {!compact ? updateLabel : null}
-              </span>
+              {compact && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-1 top-1 flex size-4 items-center justify-center rounded-full bg-blue-600 text-white shadow-[0_0_0_2px_var(--sidebar)] dark:bg-blue-400 dark:text-[#10243a]"
+                  data-desktop-update-badge={update?.status}
+                >
+                  {update?.status === "downloaded" ? (
+                    <RotateCw className="size-2.5" strokeWidth={2.5} />
+                  ) : (
+                    <ArrowUp className="size-2.5" strokeWidth={2.5} />
+                  )}
+                </span>
+              )}
               <span className="sr-only" id={updateDescriptionId} role="status">
                 {updateDescription}
               </span>
@@ -359,9 +364,9 @@ export function AccountMenu({
           align={compact ? "end" : "start"}
           aria-label="Account"
           onCloseAutoFocus={(event) => {
-            if (!openingUpdateDialog.current) return;
+            if (!handoffFocus.current) return;
             event.preventDefault();
-            openingUpdateDialog.current = false;
+            handoffFocus.current = false;
           }}
           className="w-[264px] max-w-[calc(100vw-16px)] rounded-[16px] border-0 bg-[#fcfcfc] p-2 antialiased shadow-[inset_0_0_0_0.5px_#d9d9d9,0_8px_22px_rgba(0,0,0,0.10),0_2px_6px_rgba(0,0,0,0.04)] dark:bg-popover dark:shadow-[inset_0_0_0_0.5px_#3a3a3a,0_8px_22px_rgba(0,0,0,0.10),0_2px_6px_rgba(0,0,0,0.04)]"
           side={compact ? "right" : "top"}
@@ -403,6 +408,68 @@ export function AccountMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {showTray && (
+        <SidebarUpdateTray
+          desktop={hasUpdate ? update : null}
+          error={updateError}
+          handoffFocus={handoffFocus}
+          onOpenChange={(open) => {
+            if (open) {
+              handoffFocus.current = false;
+              setUpdateError(null);
+            }
+            setTrayOpen(open);
+          }}
+          onOpenPlugins={onOpenPlugins}
+          onUpdate={downloadUpdate}
+          open={trayOpen}
+          pluginCount={pluginUpdateCount}
+          startingDownload={startingDownload}
+        />
+      )}
+      <ButtonPrimitive
+        aria-label="Connect apps"
+        className="sidebar-connect-apps"
+        data-marketplace-trigger=""
+        data-sidebar-connect-apps=""
+        onClick={onOpenPlugins}
+        title={showTray ? "Connect apps" : undefined}
+        type="button"
+      >
+        <span className="sidebar-connect-glyph" aria-hidden="true">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect x="3" y="3" width="7" height="7" rx="1" />
+            <rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" />
+            <path d="M17.5 14v7M14 17.5h7" />
+          </svg>
+        </span>
+        <span className="sidebar-connect-content" aria-hidden="true">
+          <span>Connect apps</span>
+          <span className="sidebar-connect-logos">
+            {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
+              <span
+                className="sidebar-connect-logo"
+                key={logo}
+                style={{ "--logo-index": index } as React.CSSProperties}
+              >
+                <span className="sidebar-connect-logo-face">
+                  <img alt="" draggable={false} height="16" src={logo} width="16" />
+                </span>
+              </span>
+            ))}
+          </span>
+        </span>
+      </ButtonPrimitive>
 
       <AlertDialog onOpenChange={setSignOutOpen} open={signOutOpen}>
         <AlertDialogContent className="max-w-[430px] rounded-[16px]">
@@ -429,9 +496,9 @@ export function AccountMenu({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </div>
   );
-}
+});
 
 export type BotRowAction =
   | "togglePin"
@@ -3225,73 +3292,13 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       </SidebarCollapseMotion>
-      <div className="sidebar-account-footer">
-        <AccountMenu compact={compact} onOpenSettings={onOpenSettings}>
-          <ButtonPrimitive
-            aria-label={`${SERVER_LABEL}, ${serverConnectionLabel(serverConnection)}`}
-            data-server-connection={serverConnection}
-            data-sidebar-account-trigger=""
-            className="sidebar-account-button"
-            title={`${SERVER_LABEL} · ${serverConnectionLabel(serverConnection)}`}
-            type="button"
-          >
-            <ServerIdentity connection={serverConnection} />
-          </ButtonPrimitive>
-        </AccountMenu>
-        <ButtonPrimitive
-          aria-label={pluginUpdateLabel || "Connect apps"}
-          className="sidebar-connect-apps"
-          data-marketplace-trigger=""
-          data-sidebar-connect-apps=""
-          data-plugin-updates={pluginUpdateCount > 0 || undefined}
-          onClick={onOpenPlugins}
-          title={pluginUpdateLabel || undefined}
-          type="button"
-        >
-          {pluginUpdateCount > 0 ? (
-            <span className="flex items-center gap-1.5 text-[13px] font-medium text-blue-800 dark:text-blue-200" aria-hidden="true">
-              <ArrowUp className="size-3.5 shrink-0" strokeWidth={2.2} />
-              {pluginUpdateCount} {pluginUpdateCount === 1 ? "update" : "updates"}
-            </span>
-          ) : (
-            <>
-              <span className="sidebar-connect-glyph" aria-hidden="true">
-                <svg
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.7"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                >
-                  <rect x="3" y="3" width="7" height="7" rx="1" />
-                  <rect x="14" y="3" width="7" height="7" rx="1" />
-                  <rect x="3" y="14" width="7" height="7" rx="1" />
-                  <path d="M17.5 14v7M14 17.5h7" />
-                </svg>
-              </span>
-              <span className="sidebar-connect-content" aria-hidden="true">
-                <span>Connect apps</span>
-                <span className="sidebar-connect-logos">
-                  {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
-                    <span
-                      className="sidebar-connect-logo"
-                      key={logo}
-                      style={{ "--logo-index": index } as React.CSSProperties}
-                    >
-                      <span className="sidebar-connect-logo-face">
-                        <img alt="" draggable={false} height="16" src={logo} width="16" />
-                      </span>
-                    </span>
-                  ))}
-                </span>
-              </span>
-            </>
-          )}
-        </ButtonPrimitive>
-      </div>
+      <SidebarAccountFooter
+        compact={compact}
+        onOpenPlugins={onOpenPlugins}
+        onOpenSettings={onOpenSettings}
+        pluginUpdateCount={pluginUpdateCount}
+        serverConnection={serverConnection}
+      />
 
       <div
         aria-label="Resize sidebar"

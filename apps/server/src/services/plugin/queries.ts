@@ -9,7 +9,6 @@ import type {
   PluginInstallView,
   PluginSettingsView,
 } from "@openteam/contracts";
-import { createHash } from "node:crypto";
 import {
   ApiError,
   PLUGIN_BOT_ACCESS_PAGE_SIZE,
@@ -18,12 +17,13 @@ import {
   PLUGIN_CONNECTION_STATUS_MAX_IDS,
 } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifests, withPluginPackages } from "@openteam/messaging";
 import type { PluginDefinition } from "@openteam/plugin-sdk";
 import { loadConnectionNamespaces } from "./namespaces";
 import { serviceEffect } from "../service-utils";
+import { backfillManifestDigest, listedManifests, storedManifestDigest } from "./manifests";
 import {
   catalogView,
-  canonicalJson,
   connectionConfigured,
   connectionSetupPhase,
   connectionCallbackMode,
@@ -36,6 +36,7 @@ import {
   toolSnapshot,
 } from "./values";
 import { pluginSecretOwner } from "../process-secrets";
+import { accountDetails } from "./account-details";
 
 export class PluginQueries {
   constructor(
@@ -44,14 +45,32 @@ export class PluginQueries {
     private readonly definition: (pluginKey: string) => Promise<PluginDefinition | undefined>,
     private readonly publicUrl: string
   ) {}
+  /** Installations as listings show them: package files stay in Postgres and the digest is the stored one. */
+  private listedInstalls = async () => {
+    const manifests = await listedManifests(this.prisma);
+    const installs = await this.prisma.pluginInstallation.findMany({
+      where: { id: { in: [...manifests.keys()] } },
+      omit: { manifest: true, previousManifest: true },
+      include: { connections: true },
+      orderBy: { installedAt: "desc" },
+    });
+    const listed = [];
+    for (const install of installs) {
+      const stored = manifests.get(install.id);
+      if (!stored) continue;
+      // Installed by an older server: one manifest at a time, so a first listing reads a single package at once.
+      const packageDigest =
+        storedManifestDigest(stored.sourceDigest) ?? (await backfillManifestDigest(this.prisma, install.id));
+      if (packageDigest !== undefined) listed.push({ ...install, manifest: stored.manifest, packageDigest });
+    }
+    return listed;
+  };
+
   settings = () =>
     serviceEffect(async (): Promise<PluginSettingsView> => {
       const [catalog, installs, botCount, activity, pluginSecrets] = await Promise.all([
         this.catalog(),
-        this.prisma.pluginInstallation.findMany({
-          include: { connections: true },
-          orderBy: { installedAt: "desc" },
-        }),
+        this.listedInstalls(),
         this.prisma.bot.count({ where: { status: { not: "archived" } } }),
         this.prisma.pluginActivity.findMany({
           include: { installation: { select: { pluginKey: true } } },
@@ -68,9 +87,7 @@ export class PluginQueries {
         catalog: catalog.map((plugin) => catalogView(plugin, installedKeys.has(plugin.key))),
         installs: installs.map(
           (install): PluginInstallView => ({
-            packageDigest: createHash("sha256")
-              .update(canonicalJson(install.manifest))
-              .digest("hex"),
+            packageDigest: install.packageDigest,
             catalog: definitionFromManifest(install.manifest)
               ? catalogView(definitionFromManifest(install.manifest)!, true)
               : undefined,
@@ -86,9 +103,13 @@ export class PluginQueries {
             configuredEnvironment: pluginSecrets
               .filter((secret) => secret.ownerKey === pluginSecretOwner(install.pluginKey))
               .map((secret) => secret.name),
-            connections: install.connections.map((connection) =>
-              connectionView(this.publicUrl, install.pluginKey, connection, definitionFromManifest(install.manifest))
-            ),
+            connections: install.connections.map((connection) => {
+              const definition = definitionFromManifest(install.manifest);
+              return {
+                ...connectionView(this.publicUrl, install.pluginKey, connection, definition),
+                accountDetails: accountDetails(install.pluginKey, connection, definition),
+              };
+            }),
           })
         ),
         botCount,
@@ -124,6 +145,10 @@ export class PluginQueries {
             id: string;
             authType: string;
             connectorKey: string;
+            pluginKey: string;
+            endpoint: string | null;
+            transport: string;
+            accountIdentity: string | null;
             status: PluginConnectionStatusesView["connections"][number]["status"];
             statusMessage: string | null;
             configuration: Prisma.JsonValue;
@@ -134,6 +159,7 @@ export class PluginQueries {
           }>>(Prisma.sql`
             SELECT c."id", c."authType", c."connectorKey", c."status", c."statusMessage",
               c."configuration", c."credentials", c."toolSnapshot", c."updatedAt",
+              c."transport", c."endpoint", c."accountIdentity", i."pluginKey",
               jsonb_build_object(
                 'key', i."pluginKey", 'name', i."name", 'skills', '[]'::jsonb,
                 'setup', i."manifest"->'setup', 'setupFields', i."manifest"->'setupFields',
@@ -145,27 +171,31 @@ export class PluginQueries {
             FROM "PluginConnection" c JOIN "PluginInstallation" i ON i."id" = c."installationId"
             WHERE c."id" IN (${Prisma.join(ids)}) ORDER BY c."id"
           `)
-        ).map((connection) => ({
-          id: connection.id,
-          revision: connection.updatedAt.toISOString(),
-          status: connection.status,
-          statusMessage: connection.statusMessage,
-          authorizationUrl:
-            typeof jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl ===
-            "string"
-              ? String(jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl)
-              : null,
-          authorizationExpiresAt: oauthAuthorizationExpiry(connection.credentials),
-            ...(definitionFromManifest(connection.manifest)?.connections.find(
+        ).map((connection) => {
+          const definition = definitionFromManifest(connection.manifest);
+          return {
+            id: connection.id,
+            revision: connection.updatedAt.toISOString(),
+            accountDetails: accountDetails(connection.pluginKey, connection, definition),
+            status: connection.status,
+            statusMessage: connection.statusMessage,
+            authorizationUrl:
+              typeof jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl ===
+              "string"
+                ? String(jsonObject(jsonObject(connection.credentials).oauth).authorizationUrl)
+                : null,
+            authorizationExpiresAt: oauthAuthorizationExpiry(connection.credentials),
+            ...(definition?.connections.find(
               (c) => c.key === connection.connectorKey
             )?.deviceLink
               ? { deviceLink: publicDeviceLink(connection.credentials) }
               : {}),
-          oauthCallbackMode: connectionCallbackMode(this.publicUrl, connection),
-          setupPhase: connectionSetupPhase(connection, definitionFromManifest(connection.manifest)),
-          configured: connectionConfigured(connection, definitionFromManifest(connection.manifest)),
-          tools: publicTools(connection.toolSnapshot),
-        })),
+            oauthCallbackMode: connectionCallbackMode(this.publicUrl, connection),
+            setupPhase: connectionSetupPhase(connection, definition),
+            configured: connectionConfigured(connection, definition),
+            tools: publicTools(connection.toolSnapshot),
+          };
+        }),
       };
     });
 
@@ -294,16 +324,17 @@ export class PluginQueries {
         status: { in: ["ready", "needs_auth", "error"] },
         installation: { status: "installed" },
       },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
       orderBy: { createdAt: "asc" },
-    });
+    }).then((rows) => withPluginManifests(this.prisma, rows));
     return pluginDynamicNamespaces(connections, await loadConnectionNamespaces(this.prisma));
   };
 
   skillInstructions = async (botId: string): Promise<string> => {
     const installations = await this.prisma.pluginInstallation.findMany({
       where: { status: "installed" },
-    });
+      ...WITHOUT_PLUGIN_PACKAGE,
+    }).then((rows) => withPluginPackages(this.prisma, rows));
     const sections = installations.flatMap((installation) => {
       const plugin = definitionFromManifest(installation.manifest);
       return (plugin?.skills ?? []).map(
@@ -329,7 +360,8 @@ export class PluginQueries {
         this.dynamicNamespaces(botId),
         this.prisma.pluginInstallation.findMany({
           where: { status: "installed" },
-        }),
+          ...WITHOUT_PLUGIN_PACKAGE,
+        }).then((rows) => withPluginPackages(this.prisma, rows)),
         this.prisma.pluginPrivateSkill.findMany({
           where: { enabledBotIds: { array_contains: [botId] } },
         }),

@@ -1,10 +1,12 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { auth, UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { InvalidRequestError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ResultSchema, ToolSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { discoverAllTools, MCP_TOOL_CALL_TIMEOUT_MS, repairedToolsPage, type PluginToolDefinition } from "@openteam/plugin-sdk";
+import { toolOutputValidator } from "@openteam/plugin-sdk/json-schema";
 import { ApiError } from "@openteam/contracts";
 
 /** Bun's fetch otherwise gives up on a quiet tool call after 300 seconds, inside its own budget. */
@@ -21,10 +23,16 @@ const withAbort = <T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> => 
   });
 };
 
+/**
+ * A 401, or the provider rejecting the saved refresh token. The SDK restarts sign-in itself only
+ * for `invalid_grant`; providers such as X answer a revoked refresh token with `invalid_request`.
+ * Client errors (`invalid_client`) stay setup errors, and server errors stay transient.
+ */
 export const isMcpAuthorizationError = (error: unknown): boolean =>
-  error instanceof UnauthorizedError || (error instanceof StreamableHTTPError && error.code === 401);
+  error instanceof UnauthorizedError || (error instanceof StreamableHTTPError && error.code === 401) ||
+  error instanceof InvalidRequestError || error instanceof InvalidTokenError;
 
-export interface HttpMcpConnectionOptions {
+interface HttpMcpConnectionOptions {
   endpoint: string;
   headers?: Record<string, string>;
   authProvider?: OAuthClientProvider;
@@ -308,6 +316,7 @@ export class McpHttpClientManager {
       { name: "openteam", version: "0.0.0" },
       {
         capabilities: {},
+        jsonSchemaValidator: toolOutputValidator,
         listChanged: {
           tools: {
             onChanged: () => {

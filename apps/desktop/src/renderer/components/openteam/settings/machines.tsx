@@ -1,14 +1,14 @@
 import { Input } from "../../ui/input";
 import { Button } from "../../ui/button";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { useWindowVisible } from "../../../hooks/use-window-active";
 import { Monitor, MoreHorizontal } from "lucide-react";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
 import { api } from "../../../client/openteam-api";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "../../ui/dropdown-menu";
 import { lastOpened } from "./last-opened";
+import { preloadable } from "./preloadable";
 import {
-  SectionLabel,
   SettingsGroup,
   SkeletonBar,
   SkeletonControl,
@@ -16,6 +16,9 @@ import {
   settingsInput,
   settingsSecondaryButton,
 } from "./ui";
+
+const IdleCloseSelect = preloadable(() => import("./idle-close-select")).Component;
+const MemorySettings = preloadable(() => import("./memory-settings")).Component;
 
 type Machine = Awaited<ReturnType<typeof api.machines>>[number];
 
@@ -114,7 +117,6 @@ export function MachineSettings() {
     finally { setBusy(false); }
   };
   return <>
-    <SectionLabel>Manage devices</SectionLabel>
     <SettingsGroup>
       {!loaded ? (
         <div aria-label="Loading devices" role="status">
@@ -135,6 +137,50 @@ export function MachineSettings() {
 const fieldClass = settingsInput;
 const buttonClass = settingsSecondaryButton;
 
+const IDLE_CLOSE_CHOICES: ReadonlyArray<readonly [minutes: number, label: string]> = [
+  [0, "Never"], [30, "After 30 minutes"], [60, "After 1 hour"], [180, "After 3 hours"], [720, "After 12 hours"], [1440, "After 1 day"],
+];
+
+/** Whether bots' browsers close when left unused. Saved on change. */
+function IdleCloseSetting() {
+  const [minutes, setMinutes] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = useCallback(() => {
+    setError(null);
+    void api.computerBrowser().then((saved) => setMinutes(saved.idleCloseMinutes))
+      .catch((e) => setError(clientErrorMessage(e, "Could not load the browser setting")));
+  }, []);
+  useEffect(load, [load]);
+  const save = async (next: number) => {
+    const previous = minutes;
+    setMinutes(next); setError(null);
+    try { setMinutes((await api.saveComputerBrowser({ idleCloseMinutes: next })).idleCloseMinutes); }
+    catch (e) { setMinutes(previous); setError(clientErrorMessage(e, "Could not save the browser setting")); }
+  };
+  // A time saved another way (the API) is still shown.
+  const choices = minutes === null || IDLE_CLOSE_CHOICES.some(([value]) => value === minutes)
+    ? IDLE_CLOSE_CHOICES : [...IDLE_CLOSE_CHOICES, [minutes, `After ${minutes} minutes`] as const];
+  return (
+    <div className="border-t border-black/[0.065] py-3 dark:border-white/[0.07]">
+      <div className="flex flex-wrap items-center gap-2 text-[12.5px]">
+        <span className="mr-auto">Close unused browsers</span>
+        {minutes === null ? (
+          // Without the saved value there is nothing true to show: not "Never", which it may not be.
+          error ? <Button size="xs" variant="secondary" type="button" className={buttonClass} onClick={load}>Try again</Button> : <SkeletonControl width={132} />
+        ) : (
+          <Suspense fallback={<SkeletonControl width={132} />}>
+            <IdleCloseSelect minutes={minutes} choices={choices} onChange={(next) => void save(next)} />
+          </Suspense>
+        )}
+      </div>
+      {error && <p role="alert" className="mt-1.5 text-[12px] text-red-600 dark:text-red-400">{error}</p>}
+      <p className="mt-1.5 text-[12px] leading-4 text-foreground-secondary">
+        A bot’s browser stays open with its tabs unless you choose a time. A closed browser opens again, with the same tabs, the next time the bot uses it.
+      </p>
+    </div>
+  );
+}
+
 /** Manual bridges and the bot's screen size: rarely needed, kept out of the device list. */
 export function AdvancedComputerSettings() {
   const [display,setDisplay]=useState({width:1280,height:800});
@@ -150,7 +196,6 @@ export function AdvancedComputerSettings() {
     finally { setBusy(false); }
   };
   return <>
-    <SectionLabel>Advanced</SectionLabel>
     <SettingsGroup>
       <details className="animated-disclosure border-b border-black/[0.065] py-3 text-[12.5px] dark:border-white/[0.07]"><summary>Connect a bridge manually</summary>
       <form className="flex flex-wrap gap-2 pt-2.5" onSubmit={event => { event.preventDefault(); void change(async () => { await api.registerMachine(address); setAddress(""); }); }}>
@@ -177,6 +222,8 @@ export function AdvancedComputerSettings() {
         {error && <p role="alert" className="mt-1.5 text-[12px] text-red-600 dark:text-red-400">{error}</p>}
         <p className="mt-1.5 text-[12px] leading-4 text-foreground-secondary">{displaySaved ? "Saved. " : ""}Applies to newly opened box desktops. Restart an existing box desktop to apply it there.</p>
       </form>
+      <IdleCloseSetting />
+      <Suspense fallback={null}><MemorySettings /></Suspense>
     </SettingsGroup>
   </>;
 }

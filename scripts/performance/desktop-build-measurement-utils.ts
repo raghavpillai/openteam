@@ -79,9 +79,21 @@ export async function matchesResignedMacExecutable(source: Buffer, packaged: Buf
   finally { await rm(directory, { recursive: true, force: true }); }
 }
 
-export const PACKAGED_APP_TOP_LEVEL = ["dist", "dist-electron", "package.json"] as const;
+/** Only these first-party macOS helpers may change through distribution signing. */
+export const isSignedMacHelper = (path: string, platform: NodeJS.Platform = process.platform) =>
+  platform === "darwin" &&
+  (path === "dist-electron/screenbot-keys" || path === "dist-electron/location.node");
 
-export type ReleaseArtifactKind = "appImage" | "asar" | "dmg" | "nsis" | "zip";
+/** The location bridge is the sole supported native Node addon, and must be unpacked. */
+export const isExpectedNativeModule = (
+  path: string,
+  unpacked: boolean,
+  platform: NodeJS.Platform = process.platform
+) => platform === "darwin" && unpacked && path === "dist-electron/location.node";
+
+const PACKAGED_APP_TOP_LEVEL = ["dist", "dist-electron", "package.json"] as const;
+
+type ReleaseArtifactKind = "appImage" | "asar" | "dmg" | "nsis" | "zip";
 
 export const releaseArtifactKind = (path: string): ReleaseArtifactKind | null => {
   const name = basename(path);
@@ -121,7 +133,7 @@ export const validatePackagedTopLevel = (actualNames: string[]) => {
   };
 };
 
-export interface PackagedMetadataExpectation {
+interface PackagedMetadataExpectation {
   license?: unknown;
   author?: unknown;
   description?: unknown;

@@ -4,6 +4,8 @@ import { extname, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import {
   isReleaseArtifactLocation,
+  isSignedMacHelper,
+  isExpectedNativeModule,
   matchesResignedMacExecutable,
   releaseArtifactKind,
   validatePackagedPackageJson,
@@ -153,9 +155,9 @@ const readAsarInventory = async (path: string) => {
         if (packaged.unpacked) {
           try {
             const packagedBytes = await readFile(resolve(`${path}.unpacked`, current.packagePath));
-            if (sourceBytes.equals(packagedBytes) ||
-              (current.packagePath === "dist-electron/screenbot-keys" &&
-                await matchesResignedMacExecutable(sourceBytes, packagedBytes))) matched += 1;
+            if (isSignedMacHelper(current.packagePath)
+              ? await matchesResignedMacExecutable(sourceBytes, packagedBytes)
+              : sourceBytes.equals(packagedBytes)) matched += 1;
             else changed.push(current.packagePath);
           } catch {
             missing.push(current.packagePath);
@@ -226,7 +228,8 @@ const readAsarInventory = async (path: string) => {
           nodeModules: paths.filter((candidate) => candidate.includes("node_modules/")),
           sourceMaps: paths.filter((candidate) => candidate.endsWith(".map")),
           wasm: paths.filter((candidate) => candidate.endsWith(".wasm")),
-          nativeModules: paths.filter((candidate) => candidate.endsWith(".node")),
+          nativeModules: paths.filter((candidate) => candidate.endsWith(".node") &&
+            !isExpectedNativeModule(candidate, entries.get(candidate)?.unpacked === true)),
           stalePreload: paths.filter((candidate) => candidate.endsWith("/preload.js")),
           missingTopLevel: topLevelValidation.missing,
           unexpectedTopLevel: topLevelValidation.unexpected,
@@ -416,6 +419,7 @@ const readLazyClosures = async () => {
     };
     const boundarySources = {
       workspace: ["src/renderer/App.tsx"],
+      workspaceShapeCapture: ["src/renderer/lib/workspace-shape-capture.ts"],
       largeCode: ["src/renderer/components/ai-elements/message-response/large-code.tsx"],
       pluginDetail: ["src/renderer/components/openteam/plugin-detail-view.tsx"],
       pluginConnection: ["src/renderer/components/openteam/plugins/connection-configuration.tsx"],
@@ -444,6 +448,7 @@ const readLazyClosures = async () => {
       a2aExchange: ["src/renderer/components/openteam/a2a-exchange-sheet.tsx"],
       questionMotion: ["src/renderer/components/openteam/question-card-motion.ts"],
       draftSendFlight: ["src/renderer/components/openteam/external-draft-send-flight.ts"],
+      userFormSeal: ["src/renderer/components/openteam/user-form-seal.ts"],
       asyncTasks: ["src/renderer/components/openteam/async-tasks-panel.tsx"],
       desktopDialogs: ["src/renderer/components/openteam/desktop-dialogs.tsx"],
       richPresentation: ["src/renderer/components/openteam/presentation/presentation-message.tsx"],
@@ -452,6 +457,8 @@ const readLazyClosures = async () => {
       channelLibrary: ["src/renderer/components/openteam/channel-library.tsx"],
       avatarPicker: ["src/renderer/components/openteam/avatar-picker.tsx"],
       screenBotBridge: ["src/renderer/lib/screenbot-bridge.ts"],
+      liveCallEngine: ["packages/live/src/call.ts"],
+      avatarGaze: ["packages/design-tokens/src/robot-avatar-gaze.ts"],
       keyboardSettings: ["src/renderer/components/openteam/settings/keyboard.tsx"],
       botScreen: ["src/renderer/components/openteam/bot-screen.tsx"],
       vncProtocol: ["node_modules/@novnc/novnc/core/rfb.js"],
@@ -469,6 +476,7 @@ const readLazyClosures = async () => {
       signIn: ["src/renderer/components/openteam/sign-in-flow.tsx"],
       pluginSettings: ["src/renderer/components/openteam/plugin-settings.tsx"],
       pluginManagement: ["src/renderer/components/openteam/plugins/plugin-workspace.tsx"],
+      pluginPackageReview: ["src/renderer/components/openteam/plugins/plugin-package-review.tsx"],
       skillImport: ["src/renderer/components/openteam/plugins/skill-import.ts"],
       pluginSettingsDetail: ["src/renderer/components/openteam/plugin-settings-detail.tsx"],
       search: ["src/renderer/components/openteam/search-dialog.tsx"],
@@ -484,6 +492,10 @@ const readLazyClosures = async () => {
       settingsComputer: ["src/renderer/components/openteam/settings/computer.tsx"],
       settingsModel: ["src/renderer/components/openteam/settings/model.tsx"],
       settingsServer: ["src/renderer/components/openteam/settings/server.tsx"],
+      settingsWebhooks: ["src/renderer/components/openteam/settings/webhook-tunnels.tsx"],
+      settingsIdleClose: ["src/renderer/components/openteam/settings/idle-close-select.tsx"],
+      settingsMemory: ["src/renderer/components/openteam/settings/memory-settings.tsx"],
+      attachmentComposerFlight: ["src/renderer/components/openteam/attachment-composer-flight.tsx"],
       settingsTranscription: ["src/renderer/components/openteam/settings/transcription.tsx"],
       settingsProviders: ["src/renderer/components/openteam/settings/providers.tsx"],
       settingsUpdates: ["src/renderer/components/openteam/settings/updates.tsx"],

@@ -13,7 +13,11 @@ struct OpenTeamApp: App {
     let store = AppStore()
     _store = State(initialValue: store)
     AppDependencyManager.shared.add(dependency: store)
-    if !Self.systemTestHost { TeamAppShortcuts.updateAppShortcutParameters() }
+    if !Self.systemTestHost {
+      TeamAppShortcuts.updateAppShortcutParameters()
+      NetworkWatch.shared.start { [weak store] in store?.networkChanged(reachable: $0) }
+      BackgroundUploads.shared.wake = { [weak store] in store?.restoreForFinishedUploads() }
+    }
   }
   var body: some Scene {
     WindowGroup {
@@ -25,8 +29,6 @@ struct OpenTeamApp: App {
             Color.clear
           } else if ProcessInfo.processInfo.arguments.contains("--composer-latency-control") {
             ComposerLatencyControl()
-          } else if ProcessInfo.processInfo.arguments.contains("--bot-motion-lab") {
-            RobotMotionLab()
           } else {
             LaunchContentView()
           }
@@ -42,6 +44,10 @@ struct OpenTeamApp: App {
       .preferredColorScheme(selectedAppearance)
       .onChange(of: scenePhase) { _, phase in
         store.setForeground(phase == .active)
+        // Handed over as the app stops being frontmost, not once it is in the background:
+        // iOS runs a transfer started from the background only when it suits it.
+        if phase != .active { store.enterBackground() }
+        if phase == .active { LocationSharing.shared.refresh() }
         // iOS caches a launch picture for a new appearance or orientation at launch.
         if phase == .background {
           store.cancelPendingVoiceRecording()
@@ -57,6 +63,17 @@ struct OpenTeamApp: App {
         } while !Task.isCancelled
       }
       .onOpenURL { url in Task { await store.deepLink(url) } }
+      // A call with a Bot picked from the phone's Recents.
+      .onContinueUserActivity(LiveCallSystem.redials[0]) { activity in
+        guard let botID = LiveCallSystem.botID(from: activity) else { return }
+        Task { await store.call(botID: botID) }
+      }
+      .onContinueUserActivity(LiveCallSystem.redials[1]) { activity in
+        guard let botID = LiveCallSystem.botID(from: activity) else { return }
+        Task { await store.call(botID: botID) }
+      }
+      // The call's bar sits outside the content above, so it is handed the store again.
+      .modifier(LiveCallPresenter()).environment(store)
       .sheet(item: $store.systemDraft) { draft in
         SystemDraftPicker(draft: draft).environment(store)
       }
@@ -84,11 +101,6 @@ struct OpenTeamApp: App {
     }
   }
   private var selectedAppearance: ColorScheme? {
-    #if DEBUG
-      if ProcessInfo.processInfo.arguments.contains("--bot-motion-lab") {
-        return ProcessInfo.processInfo.arguments.contains("--lab-dark") ? .dark : .light
-      }
-    #endif
     return appearance == "dark" ? .dark : appearance == "light" ? .light : nil
   }
 }
@@ -116,7 +128,11 @@ struct ChannelAvatar: View {
   var groupStyle: GroupAvatarLayout.Style = .cluster
   var showsActivity = true
   var animatesWhenInactive = false
+  /// A still picture of the Bot, whatever it is doing.
+  var isPortrait = false
   var showsInboxActivity = false
+  /// The colour behind the avatar, which the activity badge cuts its outline from.
+  var badgeRing: Color = NativePalette.background
   @State private var photo: UIImage?
   var body: some View {
     let bot = store.bot(for: channel)
@@ -125,11 +141,11 @@ struct ChannelAvatar: View {
       run.channelId == channel.id || (run.channelId == nil && (run.botId == bot?.id || channel.members.contains { $0.botId == run.botId }))
     }
     func motion(_ botID: String?) -> RobotAvatarMode {
-      guard showsActivity, store.activeChannel == channel.id || animatesWhenInactive, let botID,
+      guard showsActivity, !isPortrait, store.activeChannel == channel.id || animatesWhenInactive,
+        let botID,
         channel.members.contains(where: { $0.botId == botID })
       else { return .still }
-      return runs.contains { $0.botId == botID && ["running", "queued"].contains($0.status) }
-        ? .thinking : .idle
+      return store.avatarMode(botId: botID, channelId: channel.id)
     }
     return Group {
       if let photo {
@@ -137,11 +153,14 @@ struct ChannelAvatar: View {
           Circle())
           .accessibilityIdentifier("channel-photo-" + channel.id)
       } else if channel.isGroup {
-        GroupChannelAvatar(channel: channel, size: size, style: groupStyle)
+        GroupChannelAvatar(
+          channel: channel, size: size, style: groupStyle,
+          isLive: showsActivity && !isPortrait
+            && (store.activeChannel == channel.id || animatesWhenInactive))
       } else {
         BotGlyph(
           color: Color(hex: bot?.color ?? "7C5CFC"), kind: bot?.icon ?? "chip", size: size,
-          mode: motion(bot?.id))
+          mode: motion(bot?.id), seed: bot?.id)
           .scaleEffect(artworkScale)
       }
     }.overlay(alignment: .bottomTrailing) {
@@ -158,7 +177,7 @@ struct ChannelAvatar: View {
                   .foregroundStyle(.white)
               }
             }
-            .background(NativePalette.background, in: Circle().inset(by: -2))
+            .background(badgeRing, in: Circle().inset(by: -2))
             .offset(x: 2, y: 2)
             .accessibilityLabel(activity == .needsAnswer ? "Waiting for your answer" : "Working")
             .accessibilityIdentifier("channel-activity-" + channel.id)

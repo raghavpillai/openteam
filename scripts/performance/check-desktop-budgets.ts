@@ -142,7 +142,35 @@ if (!result.renderer.workspaceStartup) failures.push("Workspace startup closure 
 // Question card redesign (option tiles with checkbox/radio controls, inline custom
 // answer, Skip/Send footer, receipts), with its motion in a lazy module. The draft cards'
 // send-off brought the same-base build to 1,341,722 B; with the question work: 1,349,562 B.
-else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_350_500);
+// Live bot avatars on that base (motion specs, expressions and
+// activity states for every avatar on screen; gaze and pokes stay lazy): 1,389,111.
+// v0.0.20: the persistent update queue shared with workspace update status measures
+// 1,399,867 B. The Updates and plugin detail panels remain dynamic entries.
+// The startup skeleton (the workspace's remembered layout drawn while the session, bundle and
+// snapshot load, then held in the transcript until it lays out): 1,409,698 B versus the same
+// main build's 1,399,740 B. Measuring the layout stays out of the entry bundle.
+// v0.0.21 QA: the server footer, photo recovery and view delta handling are present at
+// startup. Loading the layout recorder after the first snapshot brings this to 1,414,174 B
+// from 1,416,872 B.
+// v0.0.22 chat send and scroll updates with routine and plugin navigation measure 1,432,534 B.
+// The user-form card redesign (site header, pill actions, focus rings, and the hooks and
+// styles its lazily loaded seal motion needs) measures 1,437,827 B on that base (+5,293).
+// Its buttons reuse the permission-button styles.
+// Loading the Markdown renderers and common plugins with the first snapshot, and the
+// early workspace import, measure 1,438,218 B on that base (+391).
+// Main at 34e1142a measures 1,440,351 B (over its own limit). Upload-on-attach, send progress,
+// the durable voice note and its journal, which restores at startup: 1,453,901 B (+13,550).
+// Resumable uploads that retry by themselves, the upload badge on a composer chip and
+// sending a message with files again when the connection returns: 1,461,994 B (+8,093).
+// Their chaos-test fixes, and a time limit on the message request and on the delivery lookup
+// so that one which never answers cannot hold the outbox: 1,462,895 B.
+// A send with files whose delivery could not be confirmed is checked and sent again by
+// itself, and an upload the server cannot store is given up: 1,464,196 B.
+// Live calls: the call's bar on the composer with its captions and settings, its styles, the
+// call button, the mark on the sidebar row and in the header, a call's record in the chat, and
+// the voices, speeds and languages a call can be set to: 1,526,753 B (+62,179). The call engine
+// is not in it: it loads when a call is first started (liveCallEngine below).
+else atMost("signed-in workspace startup bytes", result.renderer.workspaceStartup.bytes, 1_527_300);
 const startupCssBytes = result.renderer.startup.files
   .filter((file) => file.path.endsWith(".css"))
   .reduce((total, file) => total + file.bytes, 0);
@@ -155,7 +183,9 @@ const startupCssBytes = result.renderer.startup.files
 // Main at 2090e228: 201,404 B; ScreenBot' settings row adds 450 (201,854).
 // Main at f17447de (#315 file previews): 220,564 B; with this branch, 220,625.
 // v0.0.18 measured startup CSS: 221,640 B.
-atMost("startup CSS bytes", startupCssBytes, 222_000);
+// Main at 34e1142a measures 224,402 B (over its own limit); send progress and the voice note
+// pill add 387 (224,789).
+atMost("startup CSS bytes", startupCssBytes, 225_000);
 // September 16: worker isolation and the complete memory/plugin/settings UI
 // measure 15.90 MB / 3.887 MB gzip. Account for the worker's separate runtime;
 // retain the existing entry, CSS and grammar-total ceilings.
@@ -213,7 +243,19 @@ atMost("startup CSS bytes", startupCssBytes, 222_000);
 // Includes generation-fenced photo loading and ScreenBot ownership; no new dependency.
 // With the draft send-off flight and the question card redesign and its lazy motion module:
 // 17,918,336 B / 4,488,047 gzip.
-atMost("renderer bytes", result.renderer.bytes, 17_920_000);
+// Live bot avatars on that base: 17,968,276 B / 4,502,509 gzip.
+// The map credit that folds into a button brings the renderer to 17,973,455 bytes.
+// v0.0.20 independent updates and plugin defaults: 17,990,164 B total renderer.
+// Upload-on-attach, send progress and voice notes sent with their message: 18,012,370 B
+// (+15,731 on 34e1142a, which measures 17,996,639).
+// Resumable uploads, their retries and the upload badge: 18,020,354 B (+7,984).
+// With the time limit on the message request and the delivery lookup: 18,021,255 B.
+// With unconfirmed sends that carry files sent again by themselves: 18,022,556 B.
+// With the "Close unused browsers" setting under Settings → Computers → Advanced: 18,025,125 B.
+// With the memory settings beside it: 18,028,196 B.
+// Live calls (the call UI, the lazy call engine, the call pill's own page and the Live calls
+// settings): 18,138,751 B (+110,555).
+atMost("renderer bytes", result.renderer.bytes, 18_139_400);
 // +10 KB (2026-09) for Settings → Providers and its provider logos (~9 KB gzip).
 // Measured total with the former saved-login screen: 4,016,715 bytes.
 // The first-run wizard and settings measure 4,022,126 bytes gzip (2026-10); with the
@@ -244,7 +286,22 @@ atMost("renderer bytes", result.renderer.bytes, 17_920_000);
 // Main at f17447de: 4,174,402; with this branch, 4,178,761.
 // Main at 02abba39 with the presentation/MapLibre payload and polish: 4,467,610.
 // Continuous voice-bar exit/reversal animations bring the v0.0.19 build to 4,490,661 B.
-atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_492_000);
+// Main at 331378a9 with shared avatar life, location and the compact map credit:
+// 4,506,780 B gzip. Keep the startup and individual lazy-module ceilings unchanged.
+// The same production build compresses to 4,511,856 B.
+// v0.0.21 QA: remembered workspace and Marketplace layouts, provider-aware voice note
+// settings and view delta handling bring the production build to 4,518,322 B gzip.
+// v0.0.22 measures 4,535,475 B after isolating routine types, webhook settings and plugin Select.
+// The user-form card redesign and its lazily loaded seal motion: 4,538,097 B.
+// Main at 34e1142a measures 4,539,563 B; upload-on-attach, send progress and voice notes sent
+// with their message, 4,544,961 B (+5,398).
+// Resumable uploads, their retries and the upload badge: 4,547,637 B (+2,676).
+// With the request time limits and unconfirmed sends sent again by themselves: 4,548,318 B.
+// With the "Close unused browsers" setting: 4,549,105 B. With the memory settings: 4,550,533 B.
+// Live calls: 4,589,169 B (+38,636).
+// v0.1.0 with adaptive plugin artwork and separate sign-in code: 4,591,897 B.
+// Keep the raw renderer, startup and workspace limits unchanged.
+atMost("renderer gzip bytes", result.renderer.gzipBytes, 4_592_200);
 atMost("build-analysis metadata bytes", result.renderer.buildMetadata.bytes, 256_000);
 // October 1 release baseline, including the native launcher and current tool
 // contracts: 2,447,064 bytes with pinned Bun 1.4.2. The same sources with Bun
@@ -257,11 +314,15 @@ const electronFileBudget = (path: string, maximum: number) => {
   else atMost(`Electron ${path} bytes`, file.bytes, maximum);
 };
 // v0.0.18 scoped ScreenBot dictation and pinned public transport: 176,039 B.
-electronFileBudget("main.js", 177_000);
+// Main at 331378a9 with location sharing and notification focus/read fences: 178,901 B.
+// Native location IPC and independent update downloads: 180,733 B.
+electronFileBudget("main.js", 182_000);
 const updaterChunks = result.electron.files.filter(file => /^chunks\/main(?:-[^.]+)?\.js$/.test(file.path));
 if (updaterChunks.length !== 1) failures.push("Expected exactly one Electron updater chunk");
 else atMost("Electron updater chunk bytes", updaterChunks[0]!.bytes, 600_000);
-electronFileBudget("preload.cjs", 10_000);
+// Main with the Share location settings bridge measures 10,154 bytes.
+// With the call pill's bridge (the call reported to its floating window, and the pill's buttons back): 10,521.
+electronFileBudget("preload.cjs", 10_700);
 // AwaitShell adds the bounded RE2 engine and durable job/environment receipts.
 // Measured unminified utility: 280,140 bytes; retain the total Electron ceiling.
 electronFileBudget("host-utility.js", 285_000);
@@ -280,7 +341,17 @@ if (result.renderer.violations.wasm.length > 0) {
 // Measured shell/initial: 19,493 / 54,628 B; microphone stays below its unchanged
 // 12 KB limit. Adjust only measured feature closures; retain all boundary audits.
 const lazyBudgets: Record<string, number> = {
-  workspace: 800_000,
+  // Live bot avatars measure 834,003 B. v0.0.22 measures 848,931 B; the user-form card
+  // redesign and its motion, 854,131 B. Upload-on-attach, send progress and voice notes
+  // sent with their message, 867,138 B (+12,802 on 34e1142a, which measures 854,336).
+  // Resumable uploads, their retries and the upload badge: 875,226 B (+8,088).
+  // With the time limit on the message request and the delivery lookup: 876,127 B.
+  // With unconfirmed sends that carry files sent again by themselves: 877,428 B.
+  // With the client calls for the computer memory settings: 877,910 B.
+  // Live calls, without the engine (see the startup budget above): 939,713 B (+61,803).
+  workspace: 939_800,
+  // The recorder starts after the workspace loads. Its incremental closure is 3,174 B.
+  workspaceShapeCapture: 3_500,
   largeCode: 600_000,
   // Sign-in recovery (Start again, session-mismatch guidance) and plugin setup
   // secrets for Bot processes bring the measured October closure to 51,380 bytes.
@@ -288,11 +359,13 @@ const lazyBudgets: Record<string, number> = {
   // 73,336, 46,419, 40,512 and 36,231.
   // The Library API method adds shared client code: measured 73,850 bytes.
   // Main at 2090e228 measures 75,627 (unchanged by ScreenBot).
-  pluginDetail: 76_500,
-  pluginConnection: 46_800,
-  pluginStudio: 40_900,
+  // Optional setup and default preferences: 77,950 B; keep this panel lazy.
+  // Adaptive plugin artwork in the detail header brings this to 79,943 B.
+  pluginDetail: 80_000,
+  pluginConnection: 49_000,
+  pluginStudio: 43_000,
   privateSkills: 36_600,
-  settingsMicrophone: 12_000,
+  settingsMicrophone: 13_500,
   basicMarkdown: 600_000,
   advancedRich: 600_000,
   cjk: 600_000,
@@ -306,6 +379,9 @@ const lazyBudgets: Record<string, number> = {
   questionMotion: 23_000,
   // The draft card's Send/Discard flight loads on the first press: measured 7,655 B.
   draftSendFlight: 8_000,
+  // The user-form card's seal (the typed characters gathered into a drop that lands in the
+  // tile) loads on the first press: measured 9,763 B.
+  userFormSeal: 10_500,
   asyncTasks: 20_000,
   desktopDialogs: 25_000,
   // forms.tsx no longer has a caller or manifest entry in the baseline build.
@@ -317,20 +393,26 @@ const lazyBudgets: Record<string, number> = {
   mapRenderer: 925_000,
   inspector: 150_000,
   // Conversation attachment index; document parsers remain separately lazy.
-  // Main at f17447de (#315): 6,725, unchanged by this branch.
-  channelLibrary: 7_000,
+  // Main at f17447de (#315): 6,725, unchanged by this branch. Voice notes in the shared
+  // delivery payload: 7,013.
+  channelLibrary: 7_100,
   avatarPicker: 20_000,
   // The main window's half of ScreenBots: Bot list and durable delivery for the overlay.
-  screenBotBridge: 3_500,
+  // The call pill is given a Bot's avatar by the same resizing: 3,517.
+  screenBotBridge: 3_550,
+  // Bot avatar life: spring-driven pointer gaze, click reactions, idle fidgets, neighbours glancing
+  // over, shyness and dozing, loaded on the first hover or press or once the app is idle:
+  // measured 12,204 B.
+  avatarGaze: 12_500,
   // Settings › Keyboard: the screenbot trigger and the app's rebindable shortcuts, each with a
   // recorder, Change and Reset.
-  keyboardSettings: 17_000,
+  keyboardSettings: 19_000,
   // Persistent ownership, reconnect recovery and handoff controls: 27,676 B.
   // This closure stays dynamic; noVNC retains its separate lazy boundary.
   botScreen: 28_000,
   vncProtocol: 280_000,
   // Main at f17447de (#315 gooey preview composer): 32,418, unchanged by this branch.
-  fileAttachment: 32_500,
+  fileAttachment: 35_000,
   pdfPreview: 1_500_000,
   docxPreview: 550_000,
   spreadsheetPreview: 550_000,
@@ -377,51 +459,74 @@ const lazyBudgets: Record<string, number> = {
   // 69,096 with the web search stage's shared tint and five-step progress.
   signIn: 69_500,
   // 40,608 with Messages (#165); 62,814 with the shared Select (#187).
-  pluginSettings: 64_000,
+  // The remembered Marketplace reached 67,068 B. Keeping the shared Select with its
+  // callers brings the Marketplace to 43,230 B.
+  // v0.0.22 Marketplace measures 48,866 B after restoring the separate Select imports.
+  pluginSettings: 50_000,
   pluginSettingsDetail: 30_000,
-  pluginManagement: 38_000,
+  pluginManagement: 46_500,
+  pluginPackageReview: 17_000,
   skillImport: 100_000,
   search: 100_000,
   groupAvatarEditor: 10_000,
   // Model and Voice notes navigation with the shared Radix chunks: 42,789 bytes;
-  // 46,297 with the Timezone page.
-  settingsInitial: 55_000,
+  // 46,297 with the Timezone page; 56,026 on main with Share location.
+  settingsInitial: 59_000,
   // The Voice notes entry and microphone icon bring the settings shell to 10,728;
   // 11,132 with the Messages entry and the Settings cleanup.
   // Shared SettingsLink navigation (#199/#201) brings the closure to 11,557.
   // v0.0.13 shared control styles: 13,550, without the ~21 KB Select dependency.
   // Shared controls/client code with message-color settings: 13,966 bytes.
   // The Keyboard entry and its icon: 14,714.
-  settingsShell: 20_000,
+  settingsShell: 22_000,
   settingsAbout: 10_000,
-  // Main already measures 33,930 with auto-review rules; 37,276 with Timezone.
-  settingsGeneral: 42_000,
+  // Main already measures 33,930 with auto-review rules; 37,276 with Timezone;
+  // 42,696 with Share location.
+  settingsGeneral: 45_000,
   settingsComputer: 31_000,
   // Dedicated network priority controls, including their on-demand stylesheet.
-  settingsNetwork: 26_000,
+  settingsNetwork: 27_500,
   // Provider sign-in, model selection and testing now load only on Settings → Model.
   // Includes onboarding's shared searchable picker and compact popover (53,386 bytes).
   // v0.0.13 styled controls and dropdown wrapper: 56,267 bytes.
-  settingsModel: 60_000,
+  settingsModel: 61_000,
   // Activity and Remote access stay in Server; measured 10,389 after extraction.
   // Connected version/update navigation and the moved machine controls (#201/#211)
   // measure 17,312. Browser network settings retain their separate lazy boundary.
   // v0.0.13 shared control styles: 18,849 bytes; network and Select remain lazy.
   // Same shared client change: 19,319 bytes.
-  settingsServer: 25_000,
+  // Server subpage navigation and connection status measure 34,010 B. The webhook form
+  // and its Select load separately when opened, with a measured 47,187 B closure.
+  // The "Close unused browsers" row under Advanced: 35,539 B. Its Select loads
+  // separately when Advanced opens (settingsIdleClose).
+  settingsServer: 36_000,
+  settingsWebhooks: 48_000,
+  // The Select for that row: 29,379 B.
+  settingsIdleClose: 30_000,
+  // The memory rows under Advanced, with their Select: 31,415 B. They load separately too,
+  // which keeps the Server page at 35,842 B.
+  settingsMemory: 32_000,
   // Dedicated Voice notes page: load retry, provider marks, busy indicators and
   // responsive fields. Still lazy; its measured closure is 40,488 bytes; 41,304 after the
   // Settings cleanup.
   // Saved-key replacement and explicit deletion (#197): 41,955.
-  settingsTranscription: 44_500,
+  // Live calls on the same page (which voice service, its key, voice, speed and language): 48,088.
+  settingsTranscription: 48_500,
+  // The Live call engine: the session with the voice, handoffs to the agent and their results,
+  // reconnects and chat search. Fetched when a call is first started (or its button reached for):
+  // 34,580.
+  liveCallEngine: 35_000,
+  // The attachment composer send animation loads when a preview opens.
+  attachmentComposerFlight: 5_000,
   // Search and Fetch pages with inlined 40 px WebP logos (~10 KB of the total).
-  settingsProviders: 32_000,
+  settingsProviders: 34_000,
   // Shares lucide's triangle-alert chunk with Providers. The signed-out
   // compatibility guard brings the measured October release closure to 10,250 bytes.
   // Unified server updates with stages, idle confirmation and restart recovery
   // (#201) measure 17,768; this UI remains lazy.
   // v0.0.13 compact shared buttons/styles: 18,677 bytes.
-  settingsUpdates: 21_000,
+  // Server-first queue review/progress/retry controls: 26,459 B, still lazy.
+  settingsUpdates: 28_500,
 };
 if (!result.renderer.lazyClosures) {
   failures.push("Vite manifest/lazy closures were not found; run a current desktop build");

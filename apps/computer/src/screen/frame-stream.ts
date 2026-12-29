@@ -2,10 +2,15 @@ import { spawnAgentProcess as spawn, agentProcessIdentity } from "../agent-proce
 import { environment, removeProcess } from "./processes";
 import type { ScreenSession } from "./types";
 
-export const FRAME_STREAM_CONTENT_TYPE = "multipart/x-mixed-replace; boundary=openteam-frame";
 type Subscriber = { next?: Buffer; wake?: () => void; closed: boolean; error?: Error };
 type Feed = { subscribers: Set<Subscriber>; latest?: Buffer; stopped: boolean; stop: () => void };
 const feeds = new WeakMap<ScreenSession, Feed>();
+
+/** People currently watching this desktop's live video. */
+export function activeFrameViewers(session: ScreenSession): number {
+  const feed = feeds.get(session);
+  return feed && !feed.stopped ? feed.subscribers.size : 0;
+}
 
 /** Share complete frames; slow viewers retain only the newest frame. */
 export async function streamScreenFrames(

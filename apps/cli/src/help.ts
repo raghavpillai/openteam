@@ -30,6 +30,7 @@ Your installation:
   stop          Stop OpenTeam
   logs          View troubleshooting logs
   tailscale     Enable, inspect, or disable private Tailscale HTTPS
+  webhooks      Manage public webhook tunnels
   notifications  Configure iOS push credentials or show their status
   uninstall     Remove OpenTeam services and CLI
 
@@ -45,6 +46,30 @@ ${directoryOption}
 
 Run "openteam <command> --help" for command options.`,
 
+  webhooks: `${heading("openteam webhooks <enable|status|disable>", "Publish the OpenTeam webhook gateway with Tailscale Funnel or Cloudflare Tunnel.")}
+
+  enable        Start the gateway and configure a public tunnel
+  status        Check the gateway and configured public URLs
+  disable       Disconnect the selected tunnel
+
+${directoryOption}
+${helpHint}`,
+  "webhooks-enable": `${heading("openteam webhooks enable --provider <funnel|cloudflare> [options]", "Configure public delivery for routine webhooks.")}
+
+  --https-port <port>   Funnel listener port (default: 8443)
+  --hostname <host>     Cloudflare published hostname
+  --token-stdin         Read a Cloudflare Tunnel token from stdin
+  --json                Print status as JSON
+${directoryOption}
+${helpHint}`,
+  "webhooks-status": `${heading("openteam webhooks status [--json]", "Show public webhook URLs and verify routing.")}
+
+${directoryOption}
+${helpHint}`,
+  "webhooks-disable": `${heading("openteam webhooks disable --provider <funnel|cloudflare> [--json]", "Disconnect an OpenTeam-managed webhook tunnel.")}
+
+${directoryOption}
+${helpHint}`,
   tailscale: `${heading("openteam tailscale <enable|status|disable>", "Manage private HTTPS with Tailscale Serve on this server host.")}
 
 Commands:

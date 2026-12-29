@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Announcements
 image: /blog/images/openteam-desktop-mobile.png
 imageAlt: The OpenTeam desktop app and iPhone app showing the same chat with a Research bot that compared three vendors and set up a weekday pricing check
-related: claude-cowork-alternative, openclaw-alternative, best-self-hosted-ai-agents
+related: openclaw-vs-hermes-agent-vs-openteam, ai-agent-own-computer, self-host-ai-agents
 ---
 
 **OpenTeam is an open-source, self-hosted Grok Bot alternative: software that runs a team of AI bots on a machine you own, each working on its own Linux desktop. It's free under GPL-3.0 and runs with Docker on macOS, Linux or Windows, with the model provider you choose or a local model.**
@@ -32,7 +32,7 @@ OpenTeam's goal fits in one line: self-hosted AI agents that keep working on you
 
 **A machine you own.** Conversations, files, memory and website sign-ins stay on your server. You pick the model provider, or run a local model so requests stay on your hardware too.
 
-None of these ideas is new. xAI's [Grok Bot](https://x.ai/news/introducing-grok-bot), launched on August 11, brought the first three together as a hosted service. OpenTeam follows the same design, and its agent tools, prompt and built-in skills are built for compatibility with Grok Bot's. The difference is the fourth idea: it's open source, and it runs on hardware you control with the model provider you choose.
+None of these ideas is new. xAI's [Grok Bot](https://grok.com/news/introducing-grok-bot), launched on August 11, brought the first three together as a hosted service. OpenTeam follows the same design, and its agent tools, prompt and built-in skills are built for compatibility with Grok Bot's. The difference is the fourth idea: it's open source, and it runs on hardware you control with the model provider you choose.
 
 ## What each bot gets
 

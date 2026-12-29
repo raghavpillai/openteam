@@ -4,6 +4,7 @@ import type { CliOptions } from "./arguments";
 import {
   installationExists,
   parseEnvironment,
+  preserveWebhookProfiles,
   readManifest,
   replaceEnvironmentValue,
   writeFileAtomic,
@@ -122,7 +123,7 @@ export async function tailscaleStatus(
   }
   return result;
 }
-export async function verifyTailscaleEndpoint(url: string): Promise<void> {
+async function verifyTailscaleEndpoint(url: string): Promise<void> {
   const readiness = await inspectPublicReadiness(url);
   const errors = [readiness.dns, readiness.endpoint, readiness.tls]
     .filter((c) => c && !c.ok)
@@ -178,7 +179,7 @@ export async function configureTailscale(
       OPENTEAM_PUBLIC_HOST: "127.0.0.1",
       OPENTEAM_PUBLIC_URL: url,
       OPENTEAM_AUTH_URL: url,
-      COMPOSE_PROFILES: "direct",
+      COMPOSE_PROFILES: preserveWebhookProfiles("direct", env.get("COMPOSE_PROFILES")),
     };
     let next = previous;
     for (const [key, value] of Object.entries(values))

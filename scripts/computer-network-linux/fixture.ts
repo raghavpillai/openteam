@@ -145,7 +145,7 @@ if (process.argv[2] === "--computer-network-probe") {
         });
   const diagnostic = createNetworkDiagnostics("computer", (line) =>
     appendFileSync("/run/relay-events.jsonl", line + "\n", { mode: 0o600 }));
-  const proxy = createBrowserProxy(open, 80, diagnostic);
+  const proxy = createBrowserProxy(open, Number(process.env.RELAY_CAPACITY ?? 80), diagnostic);
   await proxy.listen(18791);
   await startComputerDns(
     process.env.UPSTREAM_SOCKS

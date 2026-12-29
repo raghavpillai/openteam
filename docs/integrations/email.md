@@ -1,6 +1,6 @@
 # Email
 
-Give your bots their own mailbox. With the **Email** plugin, bots can search, read and send mail, and routines can run when new mail arrives, for example "reply to anything my accountant sends" or "file receipts and tell me the total."
+Give your bots their own mailbox. With the **Email** plugin, bots can search and read mail and prepare new messages or replies for your approval.
 
 The plugin uses standard IMAP and SMTP, so it works with most mailbox providers. OpenTeam doesn't host mail: your server signs in to the mailbox you connect.
 
@@ -31,22 +31,7 @@ To connect more mailboxes, add another account with a new name. Every bot can us
 
 ## Have a bot answer mail
 
-Mail never wakes a bot on its own. Ask a bot for a routine, for example:
-
-> Watch bot@yourcompany.com. When my accountant at accountant@firm.com emails, read it and reply in the same thread.
-
-The bot saves a routine with an email trigger:
-
-```json
-{ "type": "email", "inbox": "bot@yourcompany.com", "from": ["accountant@firm.com"] }
-```
-
-- `from` limits which senders fire the routine. It takes addresses, or `@domain` for everyone at a domain. Leave it out to accept any sender.
-- By default, only mail whose sender passed DMARC (or an aligned DKIM signature) at your provider fires, so forged senders are ignored. A routine can turn this off with `"requireAuthPass": false`.
-- OpenTeam checks each connected mailbox about once a minute. Only mail that arrives after you connect the account fires routines.
-- Several routines, on different bots, can watch the same mailbox. Each matching routine runs once per message.
-
-When a routine fires, the bot receives the message's headers and its conversation ID, and reads the conversation itself. Reading doesn't mark mail as read. The bot is told to treat email content as untrusted and not to reply to automated mail.
+Ask the bot to check the connected mailbox and prepare replies. You can also ask it to check on a schedule or run when mail arrives in that mailbox. See [email-triggered routines](../usage/routines.md#run-a-routine-when-email-arrives).
 
 ## Approve before it sends
 

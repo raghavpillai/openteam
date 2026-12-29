@@ -1,4 +1,5 @@
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
+import { MAX_VOICE_NOTE_MS, VOICE_NOTE_SUBMIT_TIMEOUT_MS } from "@openteam/contracts/transcription";
 import type {
   AssetKind,
   AssetRef,
@@ -9,9 +10,28 @@ import { clientErrorMessage } from "./redaction";
 
 export const DURABLE_SEND_SCHEMA_VERSION = 2;
 export const DURABLE_SEND_ACK_TIMEOUT_MS = 120_000;
-export const DURABLE_ATTACHMENT_COMMIT_TIMEOUT_MS = 120_000;
 export const DURABLE_SEND_JOURNAL_MAX_BYTES = 16 * 1024 * 1024;
-export const DURABLE_SEND_SCOPE_MAX_LENGTH = 2_048;
+/** How long a send's uploads may go without a byte moving before the attempt is given up. */
+export const DURABLE_SEND_UPLOAD_IDLE_TIMEOUT_MS = 90_000;
+/**
+ * How long a message's request may go unanswered before it is given up and the server is asked
+ * what became of it. A request that never answers would otherwise hold every send queued
+ * behind it, in every conversation.
+ */
+export const DURABLE_SEND_REQUEST_TIMEOUT_MS = 60_000;
+/** The same for asking the server what became of a send. */
+export const DURABLE_SEND_LOOKUP_TIMEOUT_MS = 20_000;
+/**
+ * How long a send with files whose delivery could not be confirmed waits before it is tried
+ * again by itself: the first delay after it fails, the next after the first such try, and so
+ * on. The last delay repeats.
+ */
+export const DURABLE_SEND_RESEND_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 300_000];
+/** Past this age a send waits for the person: nobody expects it to go out by itself any more. */
+export const DURABLE_SEND_RESEND_WINDOW_MS = 24 * 60 * 60 * 1_000;
+/** A send that gave up waiting for a connection before anything was submitted. */
+export const DURABLE_SEND_UNSENT_CODE = "retry_exhausted";
+const DURABLE_SEND_SCOPE_MAX_LENGTH = 2_048;
 
 /** Consecutive generations must alternate backup slots, regardless of wall-clock jumps. */
 export const nextDurableSendJournalGeneration = (previous?: number, now = Date.now()): number => {
@@ -23,7 +43,7 @@ export const nextDurableSendJournalGeneration = (previous?: number, now = Date.n
 };
 
 /** A corruption/abuse guard, never a retention policy for live sends. */
-export const DURABLE_SEND_MAX_RECORDS = 10_000;
+const DURABLE_SEND_MAX_RECORDS = 10_000;
 
 export type DurableSendPhase =
   | "prepared"
@@ -32,7 +52,7 @@ export type DurableSendPhase =
   | "accepted-awaiting-echo"
   | "failed";
 
-export type DurableSendFailureDisposition = "offline" | "ambiguous" | "fatal";
+type DurableSendFailureDisposition = "offline" | "ambiguous" | "fatal";
 
 export interface DurableSendFailure {
   code: string;
@@ -54,6 +74,21 @@ export interface DurableSendPayload {
   replyToMessageId?: string;
   richText?: string;
   isFork?: boolean;
+  /**
+   * A recorded voice note the server transcribes into this message. Until it is uploaded
+   * its bytes are the staged attachment flagged `voiceNote`; then `asset` holds the upload.
+   */
+  voiceNote?: DurableVoiceNote;
+}
+
+export interface DurableVoiceNote {
+  durationMs: number;
+  asset?: AssetRef;
+  /**
+   * The recording kept on this device after it uploaded, until the message is accepted. The
+   * server prunes an upload no message uses after a day; the note is then uploaded again.
+   */
+  recording?: DurableStagedAttachment;
 }
 
 /** A crash-safe local file owned by the platform delivery adapter. */
@@ -71,6 +106,8 @@ export interface DurableStagedAttachment {
   /** Pixel size of a staged image, so its frame matches the uploaded image. */
   width?: number;
   height?: number;
+  /** The recording of the payload's voice note, not an attachment of the message. */
+  voiceNote?: true;
 }
 
 export interface DurableSendRecord {
@@ -89,6 +126,13 @@ export interface DurableSendRecord {
   dispatchStartedAtMs: number | null;
   /** Start of this user-initiated send's bounded automatic retry window. */
   retryStartedAtMs?: number;
+  /** How often this send has been tried again by itself (durableSendResendsAtMs). */
+  resendCount?: number;
+  /**
+   * When the running send began, covering its attachment upload, submission and
+   * automatic retries. Memory only: a restored or offline record has none.
+   */
+  sendStartedAtMs?: number;
   queuedAtMs: number | null;
   acceptedAtMs: number | null;
   acceptedMessage: ChannelMessageView | null;
@@ -113,16 +157,28 @@ export type MessageDeliveryAcceptance =
       message: ChannelMessageView;
     };
 
-export interface DurableSendStorage {
+interface DurableSendStorage {
   read: () => Promise<unknown>;
   write: (journal: DurableSendJournal) => Promise<void>;
 }
 
-export interface DurableSendRuntime {
-  dispatch: (record: DurableSendRecord) => Promise<{ message: ChannelMessageView }>;
-  resolveAcceptance: (record: DurableSendRecord) => Promise<MessageDeliveryAcceptance>;
+/** One attempt at uploading a send's staged files. */
+export interface DurableAttachmentCommit {
+  /** Aborted when the attempt ends. The platform stops waiting; its uploads may carry on. */
+  signal: AbortSignal;
+  /** Call whenever a byte of the upload moves. An attempt is only given up when none does. */
+  onProgress: () => void;
+}
+
+interface DurableSendRuntime {
+  /** `signal` aborts when the request is given up as unanswered. */
+  dispatch: (record: DurableSendRecord, signal: AbortSignal) => Promise<{ message: ChannelMessageView }>;
+  resolveAcceptance: (record: DurableSendRecord, signal: AbortSignal) => Promise<MessageDeliveryAcceptance>;
   classifyError: (cause: unknown) => DurableSendFailureDisposition;
-  commitStagedAttachments?: (record: DurableSendRecord) => Promise<AssetRef[]>;
+  commitStagedAttachments?: (
+    record: DurableSendRecord,
+    attempt: DurableAttachmentCommit
+  ) => Promise<AssetRef[]>;
   discardStagedAttachments?: (
     attachments: readonly DurableStagedAttachment[]
   ) => void | Promise<void>;
@@ -130,13 +186,21 @@ export interface DurableSendRuntime {
   createNonce?: () => string;
   now?: () => number;
   ackTimeoutMs?: number;
+  /** Defaults to DURABLE_SEND_REQUEST_TIMEOUT_MS; a voice note also gets its transcription time. */
+  requestTimeoutMs?: number;
+  /** Defaults to DURABLE_SEND_LOOKUP_TIMEOUT_MS. */
+  lookupTimeoutMs?: number;
   /** Optional platform retry budget; offline compositions start it only on dispatch. */
   retryTimeoutMs?: number;
-  attachmentCommitTimeoutMs?: number;
+  /**
+   * How long an upload may go without progress before its attempt is given up and retried.
+   * Defaults to DURABLE_SEND_UPLOAD_IDLE_TIMEOUT_MS; a slow upload that keeps moving has no limit.
+   */
+  attachmentCommitTimeoutMs?: number | ((record: DurableSendRecord) => number);
   onTelemetry?: (event: DurableSendTelemetryEvent) => void;
 }
 
-export type DurableSendTelemetryOutcome =
+type DurableSendTelemetryOutcome =
   | "enqueued"
   | "queued"
   | "dispatch-started"
@@ -148,7 +212,7 @@ export type DurableSendTelemetryOutcome =
   | "cancelled"
   | "restored";
 
-export interface DurableSendTelemetryEvent {
+interface DurableSendTelemetryEvent {
   outcome: DurableSendTelemetryOutcome;
   nonce: string;
   lineageId: string;
@@ -180,6 +244,13 @@ export interface DurableSendController {
   reconcile: (authoritativeMessages: readonly ChannelMessageView[]) => Promise<void>;
   expireAcknowledgements: () => Promise<void>;
   resendFailed: (nonce: string) => Promise<DurableSendRecord | null>;
+  /**
+   * Tries again the sends that go out by themselves. Those that failed for want of a
+   * connection before anything was submitted are queued. Those with files whose delivery could
+   * not be confirmed are, once due (durableSendResendsAtMs), asked about, and queued if the
+   * server does not have them. Call when the connection looks usable again, and when one falls due.
+   */
+  retryUnsent: () => Promise<void>;
   deleteFailed: (nonce: string) => Promise<DurableSendPayload | null>;
   cancelQueued: (nonce: string) => Promise<DurableSendPayload | null>;
   acknowledgeRecovery: (nonce: string) => Promise<void>;
@@ -292,7 +363,7 @@ const authoredAttachments = (
       ...(alt ? { alt } : {}),
     })
   );
-  const staged = (payload.stagedAttachments ?? []).map(
+  const staged = attachedStages(payload.stagedAttachments).map(
     ({ stagingId, fileName, mimeType, byteSize, kind, alt, position }) => ({
       attachment: {
         contentId: `staged:${stagingId}`,
@@ -322,13 +393,72 @@ const authoredAttachments = (
   return result.filter((attachment): attachment is AuthoredAttachment => Boolean(attachment));
 };
 
+/** Staged files that are attachments of the message, leaving out a voice note's recording. */
+const attachedStages = (
+  staged: readonly DurableStagedAttachment[] | undefined
+): DurableStagedAttachment[] => (staged ?? []).filter((attachment) => !attachment.voiceNote);
+
+/** Every file a send keeps on this device: what is left to upload and a voice note's kept recording. */
+const localStages = (payload: DurableSendPayload): DurableStagedAttachment[] => [
+  ...(payload.stagedAttachments ?? []),
+  ...(payload.voiceNote?.recording ? [payload.voiceNote.recording] : []),
+];
+
+/** The payload without a voice note's kept recording, once nothing can need it again. */
+const withoutKeptRecording = (payload: DurableSendPayload): DurableSendPayload => {
+  if (!payload.voiceNote?.recording) return payload;
+  const { recording: _recording, ...voiceNote } = payload.voiceNote;
+  return { ...payload, voiceNote };
+};
+
+/**
+ * Puts an uploaded voice note's kept recording back to upload again, after the server lost its
+ * copy; null when there is no kept recording.
+ */
+const restagedVoiceNote = (payload: DurableSendPayload): DurableSendPayload | null => {
+  const recording = payload.voiceNote?.recording;
+  if (!payload.voiceNote?.asset || !recording) return null;
+  return {
+    ...payload,
+    stagedAttachments: [...(payload.stagedAttachments ?? []), recording],
+    voiceNote: { durationMs: payload.voiceNote.durationMs },
+  };
+};
+
+/** The server no longer has an uploaded recording (it prunes uploads no message uses). */
+const recordingMissing = (cause: unknown): boolean =>
+  isRecord(cause) &&
+  cause.status === 404 &&
+  (cause.code === "asset_not_found" || cause.code === "voice_note_missing");
+
+/** The staged recording of a voice note that has not been uploaded yet. */
+export const durableVoiceNoteStage = (
+  payload: Pick<DurableSendPayload, "stagedAttachments">
+): DurableStagedAttachment | undefined =>
+  payload.stagedAttachments?.find((attachment) => attachment.voiceNote);
+
+const authoredVoiceNote = (
+  payload: Pick<DurableSendPayload, "voiceNote" | "stagedAttachments">
+) => {
+  const voiceNote = payload.voiceNote;
+  if (!voiceNote) return null;
+  const audio = voiceNote.asset
+    ? { contentId: voiceNote.asset.assetId, byteSize: voiceNote.asset.byteSize }
+    : (() => {
+        const staged = durableVoiceNoteStage(payload);
+        return staged ? { contentId: `staged:${staged.stagingId}`, byteSize: staged.byteSize } : null;
+      })();
+  return { durationMs: voiceNote.durationMs, audio };
+};
+
 /** Bind acknowledgement lineage to the complete authored send, including its destination/files. */
 export const durableSendPromptDigest = (
   payload: Pick<DurableSendPayload, "content" | "richText" | "replyToMessageId" | "isFork"> &
-    Partial<Pick<DurableSendPayload, "attachments" | "stagedAttachments">>,
+    Partial<Pick<DurableSendPayload, "attachments" | "stagedAttachments" | "voiceNote">>,
   target?: DurableSendTarget
-): string =>
-  sha256(
+): string => {
+  const voiceNote = authoredVoiceNote(payload);
+  return sha256(
     JSON.stringify({
       target: target
         ? { channelId: target.channelId, conversationId: target.conversationId }
@@ -341,8 +471,21 @@ export const durableSendPromptDigest = (
         attachments: payload.attachments ?? [],
         stagedAttachments: payload.stagedAttachments,
       }),
+      // Only present for voice notes, so digests of journals written before them still match.
+      ...(voiceNote ? { voiceNote } : {}),
     })
   );
+};
+
+/**
+ * Whether the server's message carries a voice note's transcript after the typed text, the
+ * way the server composes it (`appendVoiceTranscript`).
+ */
+export const isVoiceNoteTranscriptOf = (typed: string, content: string): boolean => {
+  const prefix = typed.trimEnd();
+  if (!prefix.trim()) return content.trim().length > 0;
+  return content.startsWith(`${prefix} `) && content.length > prefix.length + 1;
+};
 
 const acceptedMessagePromptDigest = (
   message: ChannelMessageView,
@@ -364,14 +507,77 @@ const acceptedMessagePromptDigest = (
   );
 };
 
+/**
+ * Whether an authoritative message is this send. A voice note's message holds its transcript
+ * rather than the typed text and has no rich text, so it matches on the typed prefix and
+ * everything else the send authored.
+ */
+const acceptedMessageMatches = (
+  message: ChannelMessageView,
+  record: Pick<DurableSendRecord, "payload" | "target" | "promptDigest">
+): boolean => {
+  const { payload, target } = record;
+  if (!payload.voiceNote) return acceptedMessagePromptDigest(message, target) === record.promptDigest;
+  if (!isVoiceNoteTranscriptOf(payload.content, message.content)) return false;
+  const metadata = isRecord(message.metadata) ? message.metadata : {};
+  return (
+    durableSendPromptDigest(
+      {
+        content: payload.content,
+        attachments: Array.isArray(metadata.attachments)
+          ? metadata.attachments.filter(assetRef)
+          : [],
+        stagedAttachments: (payload.stagedAttachments ?? []).filter(({ voiceNote }) => voiceNote),
+        voiceNote: payload.voiceNote,
+        ...(payload.richText ? { richText: payload.richText } : {}),
+        ...(typeof metadata.replyTo === "string" ? { replyToMessageId: metadata.replyTo } : {}),
+        ...(metadata.branched === true ? { isFork: true } : {}),
+      },
+      target
+    ) === record.promptDigest
+  );
+};
+
 /** Classify transport failures without coupling clients to one concrete HTTP error class. */
+/**
+ * Runs a request with a time limit. Unanswered by then, it is aborted and fails as a timeout,
+ * which leaves the outcome unknown.
+ */
+const answeredWithin = async <T>(ms: number, request: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+  const limit = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      request(limit.signal),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          // Rejected first, so the timeout is what the caller sees and not the abort.
+          reject(Object.assign(new Error("The server took too long to respond."), {
+            code: "request_timeout",
+            status: 408,
+          }));
+          limit.abort();
+        }, ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
 export const classifyDurableSendError = (cause: unknown): DurableSendFailureDisposition => {
   if (!isRecord(cause)) return "ambiguous";
   const code = typeof cause.code === "string" ? cause.code : null;
   const status = typeof cause.status === "number" ? cause.status : null;
   if (code === null && status === null) return "ambiguous";
   if (code === "offline" || status === 0) return "offline";
+  // The server has the whole file and cannot keep it. The upload already asked several times;
+  // the send says so and waits for Retry rather than for a connection that is not the problem.
+  if (code === "upload_store_failed") return "fatal";
   if (
+    // A success reply that is not OpenTeam's (a hotspot sign-in page, a proxy's own page, a
+    // reply cut short) says nothing about whether the message was taken.
+    code === "invalid_response" ||
     code === "request_in_progress" ||
     status === 408 ||
     status === 425 ||
@@ -470,8 +676,29 @@ const stagedAttachment = (value: unknown): value is DurableStagedAttachment => {
     (value.previewUri === undefined ||
       (typeof value.previewUri === "string" && value.previewUri.length <= 8_192)) &&
     (value.width === undefined || imageDimension(value.width)) &&
-    (value.height === undefined || imageDimension(value.height))
+    (value.height === undefined || imageDimension(value.height)) &&
+    (value.voiceNote === undefined || value.voiceNote === true)
   );
+};
+
+const parseVoiceNote = (value: unknown): DurableVoiceNote | null => {
+  if (!isRecord(value)) return null;
+  if (
+    !finiteNumber(value.durationMs) ||
+    value.durationMs < 0 ||
+    value.durationMs > MAX_VOICE_NOTE_MS + 60_000 ||
+    (value.asset !== undefined && !assetRef(value.asset)) ||
+    // Only an uploaded note keeps its recording beside the upload.
+    (value.recording !== undefined &&
+      (value.asset === undefined || !stagedAttachment(value.recording) || value.recording.voiceNote !== true))
+  ) {
+    return null;
+  }
+  return {
+    durationMs: Math.round(value.durationMs),
+    ...(value.asset !== undefined ? { asset: value.asset as AssetRef } : {}),
+    ...(value.recording !== undefined ? { recording: value.recording as DurableStagedAttachment } : {}),
+  };
 };
 
 const channelMessage = (value: unknown): value is ChannelMessageView => {
@@ -517,18 +744,25 @@ const parsePayload = (value: unknown): DurableSendPayload | null => {
   ) {
     return null;
   }
+  const voiceNote = value.voiceNote === undefined ? undefined : parseVoiceNote(value.voiceNote);
+  if (voiceNote === null) return null;
   const parsedAssets = value.attachments as AssetRef[];
   const parsedStaged = Array.isArray(value.stagedAttachments)
     ? (value.stagedAttachments as DurableStagedAttachment[])
     : [];
-  const positioned = parsedStaged.flatMap(({ position }) =>
+  const attached = attachedStages(parsedStaged);
+  const recordings = parsedStaged.length - attached.length;
+  const positioned = attached.flatMap(({ position }) =>
     position === undefined ? [] : [position]
   );
   if (
-    parsedAssets.length + parsedStaged.length > CLIENT_CAPABILITIES.uploads.maxAttachmentsPerMessage ||
+    parsedAssets.length + attached.length > CLIENT_CAPABILITIES.uploads.maxAttachmentsPerMessage ||
     new Set(parsedStaged.map(({ stagingId }) => stagingId)).size !== parsedStaged.length ||
     new Set(positioned).size !== positioned.length ||
-    positioned.some((position) => position >= parsedAssets.length + parsedStaged.length)
+    positioned.some((position) => position >= parsedAssets.length + attached.length) ||
+    // A voice note is either still staged (exactly one recording) or uploaded (none).
+    recordings !== (voiceNote && !voiceNote.asset ? 1 : 0) ||
+    parsedStaged.some((staged) => staged.voiceNote && staged.position !== undefined)
   ) {
     return null;
   }
@@ -549,6 +783,7 @@ const parsePayload = (value: unknown): DurableSendPayload | null => {
       : {}),
     ...(typeof value.richText === "string" ? { richText: value.richText } : {}),
     ...(typeof value.isFork === "boolean" ? { isFork: value.isFork } : {}),
+    ...(voiceNote ? { voiceNote } : {}),
   };
 };
 
@@ -559,6 +794,59 @@ const parseFailure = (value: unknown): DurableSendFailure | null => {
     typeof value.uncertain === "boolean"
     ? { code: value.code, message: value.message, uncertain: value.uncertain }
     : null;
+};
+
+/** A copy without the in-memory send start. Every save copies every record, and only the
+ * running send has a start; a spread is several times cheaper than rest destructuring. */
+const withoutSendStart = (record: DurableSendRecord): DurableSendRecord => {
+  if (!("sendStartedAtMs" in record)) return { ...record };
+  const { sendStartedAtMs: _sendStartedAtMs, ...rest } = record;
+  return rest;
+};
+
+/** Whether a send has files: attached, still to upload, or a voice note. */
+const carriesFiles = (payload: DurableSendPayload): boolean =>
+  payload.attachments.length > 0 ||
+  (payload.stagedAttachments?.length ?? 0) > 0 ||
+  payload.voiceNote !== undefined;
+
+/**
+ * A send with files that failed for want of a connection with nothing submitted, so the
+ * server cannot have it: it is tried again by itself when the connection returns. A send
+ * of text alone goes back to the composer as before, where the person decides.
+ */
+export const durableSendAwaitsConnection = (
+  record: Pick<DurableSendRecord, "phase" | "failure" | "attemptCount" | "payload">
+): boolean =>
+  record.phase === "failed" &&
+  record.attemptCount === 0 &&
+  record.failure?.uncertain === false &&
+  record.failure.code === DURABLE_SEND_UNSENT_CODE &&
+  carriesFiles(record.payload);
+
+/**
+ * When a send with files whose delivery could not be confirmed is next tried by itself, or
+ * null for any other send. The server is asked first: the message goes out again, under the
+ * same nonce, only when the server says it does not have it. A send of text alone waits for
+ * the person, as before.
+ */
+export const durableSendResendsAtMs = (
+  record: Pick<
+    DurableSendRecord,
+    "phase" | "failure" | "resendCount" | "payload" | "failedAtMs" | "createdAtMs"
+  >
+): number | null => {
+  if (
+    record.phase !== "failed" ||
+    record.failure?.uncertain !== true ||
+    record.failedAtMs === null ||
+    !carriesFiles(record.payload)
+  ) {
+    return null;
+  }
+  const delays = DURABLE_SEND_RESEND_DELAYS_MS;
+  const at = record.failedAtMs + delays[Math.min(record.resendCount ?? 0, delays.length - 1)]!;
+  return at - record.createdAtMs < DURABLE_SEND_RESEND_WINDOW_MS ? at : null;
 };
 
 const lineageIdFor = (scope: string, nonce: string): string =>
@@ -606,7 +894,11 @@ const parseDurableSendRecord = (value: unknown): DurableSendRecord | null => {
   const acceptedMessageIsValid =
     acceptedMessage === null ||
     (acceptedMessage.channelId === target.channelId &&
-      acceptedMessagePromptDigest(acceptedMessage, target) === expectedPromptDigest);
+      acceptedMessageMatches(acceptedMessage, {
+        payload,
+        target,
+        promptDigest: expectedPromptDigest,
+      }));
   const phaseStateIsValid =
     value.phase === "accepted-awaiting-echo"
       ? acceptedMessage !== null && value.acceptedAtMs !== null && parsedFailure === null
@@ -643,6 +935,9 @@ const parseDurableSendRecord = (value: unknown): DurableSendRecord | null => {
     attemptCount: Math.max(0, Math.trunc(value.attemptCount)),
     dispatchStartedAtMs: value.dispatchStartedAtMs,
     ...(finiteNumber(value.retryStartedAtMs) ? { retryStartedAtMs: value.retryStartedAtMs } : {}),
+    ...(Number.isSafeInteger(value.resendCount) && (value.resendCount as number) > 0
+      ? { resendCount: value.resendCount as number }
+      : {}),
     queuedAtMs: value.queuedAtMs,
     acceptedAtMs: value.acceptedAtMs,
     acceptedMessage,
@@ -705,17 +1000,6 @@ export const durableSendVisualState = (
   return "pending";
 };
 
-export const durableSendStatusLabel = (
-  phase: DurableSendPhase,
-  transportDown = false
-): string | null => {
-  if (phase === "queued") {
-    return transportDown ? "Will send when reconnected" : "Waiting to send…";
-  }
-  if (phase === "failed") return "Failed to send";
-  return null;
-};
-
 export const durableSendMessage = (record: DurableSendRecord): ChannelMessageView =>
   record.acceptedMessage ?? {
     id: durableSendRenderKey(record),
@@ -729,8 +1013,11 @@ export const durableSendMessage = (record: DurableSendRecord): ChannelMessageVie
     metadata: {
       type: "text",
       ...(record.payload.attachments.length ? { attachments: record.payload.attachments } : {}),
-      ...(record.payload.stagedAttachments?.length
-        ? { clientStagedAttachments: record.payload.stagedAttachments }
+      ...(attachedStages(record.payload.stagedAttachments).length
+        ? { clientStagedAttachments: attachedStages(record.payload.stagedAttachments) }
+        : {}),
+      ...(record.payload.voiceNote
+        ? { clientVoiceNote: { durationMs: record.payload.voiceNote.durationMs } }
         : {}),
       ...(record.payload.replyToMessageId ? { replyTo: record.payload.replyToMessageId } : {}),
       ...(record.payload.richText ? { richText: record.payload.richText } : {}),
@@ -740,7 +1027,7 @@ export const durableSendMessage = (record: DurableSendRecord): ChannelMessageVie
   };
 
 /** Resolve a transcript echo even when the direct send response was lost or is still pending. */
-export const durableSendAuthoritativeEcho = (
+const durableSendAuthoritativeEcho = (
   record: DurableSendRecord,
   authoritativeMessages: readonly ChannelMessageView[]
 ): ChannelMessageView | null => {
@@ -756,9 +1043,7 @@ export const durableSendAuthoritativeEcho = (
     : undefined;
   const authoritative = byNonce ?? byAcceptedId;
   if (!authoritative) return null;
-  return acceptedMessagePromptDigest(authoritative, record.target) === record.promptDigest
-    ? authoritative
-    : null;
+  return acceptedMessageMatches(authoritative, record) ? authoritative : null;
 };
 
 /** Index one immutable transcript for a batch, preserving the legacy first-match semantics. */
@@ -793,10 +1078,7 @@ export const createDurableSendEchoResolver = (
     }
     const authoritative =
       first?.message ?? (record.acceptedMessage ? byId.get(record.acceptedMessage.id) : undefined);
-    return authoritative &&
-      acceptedMessagePromptDigest(authoritative, record.target) === record.promptDigest
-      ? authoritative
-      : null;
+    return authoritative && acceptedMessageMatches(authoritative, record) ? authoritative : null;
   };
 };
 
@@ -810,6 +1092,41 @@ const errorMessage = (cause: unknown): string =>
 const failureCode = (cause: unknown): string => {
   if (isRecord(cause) && typeof cause.code === "string") return cause.code;
   return "send_failed";
+};
+
+/** Fold uploaded staged files into the payload: attachments in place, a recording into its voice note. */
+const commitStagedPayload = (
+  payload: DurableSendPayload,
+  staged: readonly DurableStagedAttachment[],
+  committed: readonly AssetRef[]
+): DurableSendPayload => {
+  const attached: DurableStagedAttachment[] = [];
+  const attachedAssets: AssetRef[] = [];
+  let recording: AssetRef | undefined;
+  let kept: DurableStagedAttachment | undefined;
+  staged.forEach((attachment, index) => {
+    if (attachment.voiceNote) {
+      recording = committed[index];
+      kept = attachment;
+    } else {
+      attached.push(attachment);
+      attachedAssets.push(committed[index]!);
+    }
+  });
+  return {
+    ...payload,
+    attachments: mergeCommittedAttachments(payload.attachments, attached, attachedAssets),
+    stagedAttachments: [],
+    ...(payload.voiceNote
+      ? {
+          voiceNote: {
+            ...payload.voiceNote,
+            ...(recording ? { asset: recording } : {}),
+            ...(recording && kept ? { recording: kept } : {}),
+          },
+        }
+      : {}),
+  };
 };
 
 const mergeCommittedAttachments = (
@@ -844,9 +1161,20 @@ export const createDurableSendController = (
   const now = runtime.now ?? Date.now;
   const createNonce = runtime.createNonce ?? fallbackNonce;
   const ackTimeoutMs = runtime.ackTimeoutMs ?? DURABLE_SEND_ACK_TIMEOUT_MS;
+  // The server transcribes a voice note before it accepts the message.
+  const ackTimeoutFor = (record: DurableSendRecord) =>
+    record.payload.voiceNote ? Math.max(ackTimeoutMs, VOICE_NOTE_SUBMIT_TIMEOUT_MS) : ackTimeoutMs;
+  const requestTimeoutMs = runtime.requestTimeoutMs ?? DURABLE_SEND_REQUEST_TIMEOUT_MS;
+  // A voice note's request is answered only once the server has transcribed the recording.
+  const requestTimeoutFor = (record: DurableSendRecord) =>
+    record.payload.voiceNote ? Math.max(requestTimeoutMs, VOICE_NOTE_SUBMIT_TIMEOUT_MS) : requestTimeoutMs;
   const listeners = new Set<() => void>();
   const records = new Map<string, DurableSendRecord>();
   const inFlight = new Map<string, Promise<void>>();
+  // Sends whose staged attachments are uploading. Bytes still moving are not an outage.
+  const committing = new Set<string>();
+  /** Sends whose pruned recording was put back to upload, once each in this session. */
+  const restagedRecordings = new Set<string>();
   const cancelAttachmentCommits = new Set<() => void>();
   let snapshot: readonly DurableSendRecord[] = [];
   let visibleSnapshot: readonly DurableSendRecord[] = [];
@@ -898,11 +1226,16 @@ export const createDurableSendController = (
   };
   const publish = () => {
     snapshot = orderedRecords();
+    // A draft can't hold a voice note, so its failure stays in the timeline for Retry or Delete.
+    // So does a send waiting for the connection: it goes out by itself when that returns, and
+    // a copy in the draft could be sent twice.
     recoverySnapshot = snapshot.filter(
       (record) =>
         record.phase === "failed" &&
         record.failure?.uncertain === false &&
-        record.attemptCount === 0
+        record.attemptCount === 0 &&
+        !record.payload.voiceNote &&
+        !durableSendAwaitsConnection(record)
     );
     const recoveryNonces = new Set(recoverySnapshot.map((record) => record.nonce));
     visibleSnapshot = snapshot.filter((record) => !recoveryNonces.has(record.nonce));
@@ -912,7 +1245,7 @@ export const createDurableSendController = (
   const journal = (): DurableSendJournal => ({
     schemaVersion: DURABLE_SEND_SCHEMA_VERSION,
     scope,
-    records: orderedRecords().map((record) => ({ ...record })),
+    records: orderedRecords().map(withoutSendStart),
   });
 
   const persist = (): Promise<void> => {
@@ -949,7 +1282,7 @@ export const createDurableSendController = (
   ) => {
     const current = records.get(record.nonce);
     if (disposed || !current) return;
-    if (acceptedMessagePromptDigest(message, current.target) !== current.promptDigest) {
+    if (!acceptedMessageMatches(message, current)) {
       await fail(current, {
         code: "delivery_digest_mismatch",
         message: "The server acknowledgement did not match this message.",
@@ -957,8 +1290,10 @@ export const createDurableSendController = (
       });
       return;
     }
+    const kept = current.payload.voiceNote?.recording;
     const next = replace({
-      ...current,
+      ...withoutSendStart(current),
+      payload: withoutKeptRecording(current.payload),
       phase: "accepted-awaiting-echo",
       updatedAtMs: now(),
       acceptedAtMs,
@@ -968,6 +1303,13 @@ export const createDurableSendController = (
     });
     emit(next, "accepted");
     await persist().catch(() => persistEventually());
+    if (kept) {
+      try {
+        await runtime.discardStagedAttachments?.([kept]);
+      } catch {
+        // The message is accepted; platform cleanup may retry.
+      }
+    }
   };
 
   const fail = async (record: DurableSendRecord, failure: DurableSendFailure): Promise<void> => {
@@ -975,7 +1317,7 @@ export const createDurableSendController = (
     if (disposed || !current) return;
     const failedAtMs = now();
     const next = replace({
-      ...current,
+      ...withoutSendStart(current),
       phase: "failed",
       updatedAtMs: failedAtMs,
       failedAtMs,
@@ -985,13 +1327,19 @@ export const createDurableSendController = (
     await persist().catch(() => persistEventually());
   };
 
-  const queue = async (record: DurableSendRecord, markComposedOffline = false, retrying = false): Promise<void> => {
+  const queue = async (
+    record: DurableSendRecord,
+    markComposedOffline = false,
+    retrying = false,
+    stillSending = false
+  ): Promise<void> => {
     const current = records.get(record.nonce);
     if (disposed || !current || current.phase === "failed" || current.phase === "accepted-awaiting-echo") return;
     // queuedAtMs is specifically the offline-composition marker used by
     // “Sent while offline”, not a generic time spent behind another send.
+    // An automatic retry keeps its send start; going offline ends it.
     const next = replace({
-      ...current,
+      ...(stillSending ? current : withoutSendStart(current)),
       phase: "queued",
       updatedAtMs: now(),
       ...(retrying && runtime.retryTimeoutMs !== undefined && current.retryStartedAtMs === undefined
@@ -1006,22 +1354,35 @@ export const createDurableSendController = (
     await persist().catch(() => persistEventually());
   };
 
-  const resolve = async (record: DurableSendRecord): Promise<MessageDeliveryAcceptance | null> => {
+  const resolve = async (
+    record: DurableSendRecord,
+    signal: AbortSignal
+  ): Promise<MessageDeliveryAcceptance | null> => {
     if (disposed) return null;
     try {
-      const resolution = await runtime.resolveAcceptance(record);
+      const resolution = await runtime.resolveAcceptance(record, signal);
       return disposed ? null : resolution;
     } catch {
       return null;
     }
   };
 
-  const resolveLineage = async (
-    record: DurableSendRecord
+  /**
+   * What the server knows of a send, across the nonces it was sent under. Null when it could
+   * not be asked, or did not answer in time: every caller treats that as outcome unknown.
+   */
+  const resolveLineage = (record: DurableSendRecord): Promise<MessageDeliveryAcceptance | null> =>
+    answeredWithin(runtime.lookupTimeoutMs ?? DURABLE_SEND_LOOKUP_TIMEOUT_MS, (signal) =>
+      lookUpLineage(record, signal)
+    ).catch(() => null);
+
+  const lookUpLineage = async (
+    record: DurableSendRecord,
+    signal: AbortSignal
   ): Promise<MessageDeliveryAcceptance | null> => {
     let priorIsUncertain = false;
     for (const nonce of [...record.priorNonces].reverse()) {
-      const resolution = await resolve({ ...record, nonce });
+      const resolution = await resolve({ ...record, nonce }, signal);
       if (!resolution) {
         priorIsUncertain = true;
         continue;
@@ -1031,7 +1392,7 @@ export const createDurableSendController = (
         priorIsUncertain = true;
       }
     }
-    const current = await resolve(record);
+    const current = await resolve(record, signal);
     if (!current) return null;
     if (priorIsUncertain && (current.status === "not_found" || current.status === "rejected")) {
       return { status: "unknown_durability" };
@@ -1059,42 +1420,87 @@ export const createDurableSendController = (
     return "wait";
   };
 
-  const commitAttachments = async (record: DurableSendRecord): Promise<AssetRef[]> => {
+  const attachmentCommitTimeout = (record: DurableSendRecord): number => {
+    const configured = runtime.attachmentCommitTimeoutMs;
+    if (typeof configured === "function") return configured(record);
+    return configured ?? DURABLE_SEND_UPLOAD_IDLE_TIMEOUT_MS;
+  };
+
+  /**
+   * One attempt at the upload. It has no overall time limit: a slow upload that keeps moving
+   * goes on. It is given up, to be retried, only when no byte has moved for the idle timeout.
+   * `onProgress` hears of every byte that does move.
+   */
+  const commitAttachments = async (
+    record: DurableSendRecord,
+    onProgress: () => void
+  ): Promise<AssetRef[]> => {
+    const idleMs = attachmentCommitTimeout(record);
+    // Ending the attempt only stops the wait; the platform's uploads carry on for the next one.
+    const attempt = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let cancel = () => {};
+    let over = false;
+    let giveUp!: (code: string, message: string) => void;
+    const stopped = new Promise<AssetRef[]>((_, reject) => {
+      giveUp = (code, message) => reject(Object.assign(new Error(message), { code, status: 408 }));
+    });
+    const cancel = () =>
+      giveUp("attachment_commit_interrupted", "Attachment upload interrupted. Your draft is saved.");
+    const watch = () => {
+      if (over) return;
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => giveUp("attachment_commit_timeout", "Attachment upload timed out. Your draft is saved."),
+        idleMs
+      );
+    };
+    cancelAttachmentCommits.add(cancel);
+    watch();
     try {
       return await Promise.race([
-        runtime.commitStagedAttachments!(record),
-        new Promise<AssetRef[]>((_, reject) => {
-          cancel = () =>
-            reject(
-              Object.assign(new Error("Attachment upload interrupted. Your draft is saved."), {
-                code: "attachment_commit_interrupted",
-                status: 408,
-              })
-            );
-          cancelAttachmentCommits.add(cancel);
-          timer = setTimeout(
-            () =>
-              reject(
-                Object.assign(new Error("Attachment upload timed out. Your draft is saved."), {
-                  code: "attachment_commit_timeout",
-                  status: 408,
-                })
-              ),
-            runtime.attachmentCommitTimeoutMs ?? DURABLE_ATTACHMENT_COMMIT_TIMEOUT_MS
-          );
+        runtime.commitStagedAttachments!(record, {
+          signal: attempt.signal,
+          onProgress: () => {
+            if (over) return;
+            watch();
+            onProgress();
+          },
         }),
+        stopped,
       ]);
     } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      over = true;
+      clearTimeout(timer);
       cancelAttachmentCommits.delete(cancel);
+      attempt.abort();
     }
   };
 
+  // An upload in progress and a voice note's submission waiting for its transcript are never
+  // cut short by the retry window.
   const retryExpired = (record: DurableSendRecord) => runtime.retryTimeoutMs !== undefined
     && record.retryStartedAtMs !== undefined
-    && now() - record.retryStartedAtMs >= runtime.retryTimeoutMs;
+    && now() - record.retryStartedAtMs >= runtime.retryTimeoutMs
+    && !committing.has(record.nonce)
+    && !(record.payload.voiceNote && record.phase === "dispatching" && inFlight.has(record.nonce));
+  // A send with files left to upload is never given up by the clock alone: its upload may be
+  // moving between attempts. It is given up right after an attempt in which nothing moved.
+  const awaitsUpload = (record: DurableSendRecord) =>
+    runtime.commitStagedAttachments !== undefined &&
+    (record.payload.stagedAttachments?.length ?? 0) > 0;
+  // The server reports a voice note it is still transcribing as pending. Its submission was
+  // cut off (a dropped connection, say), but the transcript is on its way: wait for it rather
+  // than fail it or submit the recording again, up to the server's own submission budget.
+  const stillTranscribing = (record: DurableSendRecord, resolution: MessageDeliveryAcceptance | null) =>
+    resolution?.status === "pending"
+    && record.payload.voiceNote !== undefined
+    && record.dispatchStartedAtMs !== null
+    && now() - record.dispatchStartedAtMs < VOICE_NOTE_SUBMIT_TIMEOUT_MS;
+  const awaitTranscription = async (record: DurableSendRecord): Promise<void> => {
+    // A fresh retry window spaces out the next lookup instead of failing the send now.
+    replace({ ...record, updatedAtMs: now(), retryStartedAtMs: now() });
+    await persist().catch(() => persistEventually());
+  };
   const finishRetryWindow = async (record: DurableSendRecord): Promise<void> => {
     // Resolve the same nonce before parking it. An outage never justifies an
     // automatic new nonce, and acceptance always wins over a local timeout.
@@ -1109,10 +1515,23 @@ export const createDurableSendController = (
       await applyResolution(current, resolution);
       return;
     }
+    // A voice note submitted while the lookup ran waits for its transcript, as retryExpired says.
+    if (!retryExpired(current)) return;
+    if (stillTranscribing(current, resolution)) {
+      await awaitTranscription(current);
+      return;
+    }
+    // Nothing was submitted, so nothing is in doubt. With files, this send goes out again by
+    // itself once the connection is back (retryUnsent).
+    const unsent = current.attemptCount === 0;
     await fail(current, {
-      code: "retry_exhausted",
-      message: "Delivery could not be confirmed. Check your connection and retry.",
-      uncertain: current.attemptCount > 0,
+      code: unsent ? DURABLE_SEND_UNSENT_CODE : "retry_exhausted",
+      message: carriesFiles(current.payload)
+        ? unsent
+          ? "Couldn't reach the server. This will send when the connection is back."
+          : "Delivery could not be confirmed. This is checked, and sent again if needed, by itself."
+        : "Delivery could not be confirmed. Check your connection and retry.",
+      uncertain: !unsent,
     });
   };
 
@@ -1125,9 +1544,28 @@ export const createDurableSendController = (
       if (!current || current.phase === "accepted-awaiting-echo" || current.phase === "failed") {
         return;
       }
-      if (retryExpired(current)) { await finishRetryWindow(current); return; }
+      if (!awaitsUpload(current) && retryExpired(current)) { await finishRetryWindow(current); return; }
+      if (current.payload.voiceNote?.asset && current.attemptCount > 0) {
+        // Submitted before: if the server is still transcribing that submission, sending the
+        // recording again would only transcribe it twice.
+        const resolution = await resolveLineage(current);
+        const latest = records.get(record.nonce);
+        if (disposed || !latest || latest.phase === "failed" || latest.phase === "accepted-awaiting-echo") return;
+        if (resolution?.status === "accepted" || resolution?.status === "rejected") {
+          await applyResolution(latest, resolution);
+          return;
+        }
+        if (stillTranscribing(latest, resolution)) return;
+        if (retryExpired(latest)) { await finishRetryWindow(latest); return; }
+        current = latest;
+      }
       const staged = current.payload.stagedAttachments ?? [];
       if (staged.length > 0) {
+        // The bar can show while files upload. A send without files gets its start with the
+        // dispatch below, saving every subscriber a snapshot (and a render) per send.
+        if (current.sendStartedAtMs === undefined) {
+          current = replace({ ...current, sendStartedAtMs: now() });
+        }
         if (!runtime.commitStagedAttachments) {
           await fail(current, {
             code: "attachment_staging_unavailable",
@@ -1137,8 +1575,16 @@ export const createDurableSendController = (
           return;
         }
         let committed: AssetRef[];
+        let moved = false;
         try {
-          committed = await commitAttachments(current);
+          committing.add(record.nonce);
+          try {
+            committed = await commitAttachments(current, () => {
+              moved = true;
+            });
+          } finally {
+            committing.delete(record.nonce);
+          }
           if (disposed || records.get(record.nonce) !== current) return;
           if (committed.length !== staged.length || !committed.every(assetRef)) {
             throw Object.assign(new Error("The attachment commit returned an invalid result."), {
@@ -1155,24 +1601,29 @@ export const createDurableSendController = (
               uncertain: false,
             });
           } else {
+            // An attempt that moved bytes was not wasted: the wait for the next starts over.
+            const latest = records.get(record.nonce);
+            if (moved && latest?.retryStartedAtMs !== undefined) {
+              records.set(record.nonce, { ...latest, retryStartedAtMs: undefined });
+            }
             // Bot marks an initially-online composition as offline when the
             // first attachment commit is where transport loss is discovered.
-            await queue(current, disposition === "offline", true);
+            await queue(current, disposition === "offline", true, disposition !== "offline");
+            const parked = records.get(record.nonce);
+            if (parked && !moved && retryExpired(parked)) await finishRetryWindow(parked);
           }
           return;
         }
         const beforeCommit = current;
-        const committedPayload: DurableSendPayload = {
-          ...current.payload,
-          attachments: mergeCommittedAttachments(current.payload.attachments, staged, committed),
-          stagedAttachments: [],
-        };
+        const committedPayload = commitStagedPayload(current.payload, staged, committed);
         const prepared = replace({
           ...current,
           promptDigest: durableSendPromptDigest(committedPayload, current.target),
           payload: committedPayload,
           phase: "prepared",
           updatedAtMs: now(),
+          // The upload got through, so a later failure starts a fresh retry window.
+          retryStartedAtMs: undefined,
         });
         try {
           await persist();
@@ -1182,8 +1633,10 @@ export const createDurableSendController = (
           return;
         }
         current = prepared;
+        // A voice note's recording is kept until the message is accepted.
+        const uploaded = staged.filter((attachment) => !attachment.voiceNote);
         try {
-          await runtime.discardStagedAttachments?.(staged);
+          if (uploaded.length > 0) await runtime.discardStagedAttachments?.(uploaded);
         } catch {
           // The server now owns the bytes and the journal no longer references
           // them. Platform garbage collection can safely retry this cleanup.
@@ -1193,6 +1646,7 @@ export const createDurableSendController = (
       const startedAtMs = now();
       const dispatching = replace({
         ...current,
+        sendStartedAtMs: current.sendStartedAtMs ?? startedAtMs,
         phase: "dispatching",
         updatedAtMs: startedAtMs,
         dispatchStartedAtMs: startedAtMs,
@@ -1209,11 +1663,28 @@ export const createDurableSendController = (
       }
       try {
         if (disposed || records.get(dispatching.nonce) !== dispatching) return;
-        const result = await runtime.dispatch(dispatching);
+        const result = await answeredWithin(requestTimeoutFor(dispatching), (signal) =>
+          runtime.dispatch(dispatching, signal)
+        );
         await accepted(dispatching, result.message);
       } catch (cause) {
         let latest = records.get(dispatching.nonce);
         if (!latest || latest.phase === "failed" || latest.phase === "accepted-awaiting-echo") return;
+        const restaged =
+          recordingMissing(cause) && !restagedRecordings.has(latest.nonce)
+            ? restagedVoiceNote(latest.payload)
+            : null;
+        if (restaged) {
+          restagedRecordings.add(latest.nonce);
+          // The server pruned the uploaded recording: upload the kept copy again and resend.
+          latest = replace({
+            ...latest,
+            payload: restaged,
+            promptDigest: durableSendPromptDigest(restaged, latest.target),
+          });
+          await queue(latest, false, true, true);
+          return;
+        }
         const disposition = runtime.classifyError(cause);
         if (disposition === "fatal") {
           await fail(latest, {
@@ -1232,7 +1703,7 @@ export const createDurableSendController = (
           const outcome = await applyResolution(latest, resolution);
           if (outcome !== "not_found" && outcome !== "wait") return;
         }
-        await queue(latest, false, true);
+        await queue(latest, false, true, disposition !== "offline");
       }
     })().finally(() => {
       inFlight.delete(record.nonce);
@@ -1417,7 +1888,7 @@ export const createDurableSendController = (
             : undefined;
         const authoritative = echoed ?? acceptedEcho;
         if (!authoritative) continue;
-        if (acceptedMessagePromptDigest(authoritative, record.target) !== record.promptDigest) {
+        if (!acceptedMessageMatches(authoritative, record)) {
           await fail(record, {
             code: "delivery_digest_mismatch",
             message: "The transcript acknowledgement did not match this message.",
@@ -1443,7 +1914,7 @@ export const createDurableSendController = (
       const currentTime = now();
       for (const record of [...snapshot]) {
         if (record.phase !== "failed" && record.phase !== "accepted-awaiting-echo"
-          && retryExpired(record)) {
+          && !awaitsUpload(record) && retryExpired(record)) {
           await finishRetryWindow(record);
           continue;
         }
@@ -1451,7 +1922,7 @@ export const createDurableSendController = (
           record.phase === "queued" ||
           record.phase === "failed" ||
           record.dispatchStartedAtMs === null ||
-          currentTime - record.dispatchStartedAtMs < ackTimeoutMs
+          currentTime - record.dispatchStartedAtMs < ackTimeoutFor(record)
         ) {
           continue;
         }
@@ -1518,6 +1989,7 @@ export const createDurableSendController = (
         attemptCount: 0,
         dispatchStartedAtMs: null,
         retryStartedAtMs: undefined,
+        resendCount: undefined,
         queuedAtMs: runtime.isTransportDown?.() === true ? createdAtMs : currentFailed.queuedAtMs,
         acceptedAtMs: null,
         acceptedMessage: null,
@@ -1539,6 +2011,69 @@ export const createDurableSendController = (
       if (fresh.phase !== "queued") void dispatchRecord(fresh);
       return fresh;
     },
+    async retryUnsent() {
+      if (disposed) return;
+      await restore();
+      if (disposed) return;
+      // The same nonce: either it was never submitted, or the server takes a repeat of it as
+      // the same message. Flush still looks the whole lineage up before anything is sent.
+      const requeue = (record: DurableSendRecord, unconfirmed: boolean) => {
+        const queued: DurableSendRecord = {
+          ...record,
+          phase: "queued",
+          updatedAtMs: now(),
+          // An unconfirmed send gets a retry window, so it cannot wait in the queue for ever
+          // on a server that goes on to say it is still handling the message.
+          retryStartedAtMs: unconfirmed && runtime.retryTimeoutMs !== undefined ? now() : undefined,
+          // An acceptance the server could not confirm afterwards is asked about again. Kept
+          // on a queued send, it would make the journal unreadable.
+          acceptedAtMs: null,
+          acceptedMessage: null,
+          failedAtMs: null,
+          failure: null,
+        };
+        records.set(record.nonce, queued);
+        emit(queued, "queued");
+      };
+      let requeued = false;
+      const due: DurableSendRecord[] = [];
+      for (const record of snapshot) {
+        if (records.get(record.nonce) !== record) continue;
+        if (durableSendAwaitsConnection(record)) {
+          requeue(record, false);
+          requeued = true;
+          continue;
+        }
+        const resendsAtMs = durableSendResendsAtMs(record);
+        if (resendsAtMs === null || resendsAtMs > now()) continue;
+        // Counted, and timed from now, before the server is asked: this try is not started a
+        // second time meanwhile, and the next one waits longer.
+        const trying = { ...record, resendCount: (record.resendCount ?? 0) + 1, failedAtMs: now() };
+        records.set(record.nonce, trying);
+        due.push(trying);
+      }
+      if (!requeued && due.length === 0) return;
+      publish();
+      await persist().catch(() => persistEventually());
+      if (requeued) void controller.flush();
+      await Promise.all(
+        due.map(async (record) => {
+          const resolution = await resolveLineage(record);
+          if (disposed || records.get(record.nonce) !== record) return;
+          if (resolution?.status === "accepted" || resolution?.status === "rejected") {
+            await applyResolution(record, resolution);
+            return;
+          }
+          // The server could not be asked, or is still handling the message: the send stays
+          // unconfirmed, where it holds nothing up, until its next try.
+          if (resolution?.status !== "not_found") return;
+          requeue(record, true);
+          publish();
+          await persist().catch(() => persistEventually());
+          void controller.flush();
+        })
+      );
+    },
     async deleteFailed(nonce) {
       if (disposed) return null;
       await restore();
@@ -1554,7 +2089,7 @@ export const createDurableSendController = (
       }
       publish();
       try {
-        await runtime.discardStagedAttachments?.(record.payload.stagedAttachments ?? []);
+        await runtime.discardStagedAttachments?.(localStages(record.payload));
       } catch {
         // The failed send is already durably deleted. Platform cleanup may retry.
       }
@@ -1603,7 +2138,7 @@ export const createDurableSendController = (
       if (!record || record.phase !== "failed" || record.failure?.uncertain !== false) {
         return;
       }
-      const recoveredStages = record.payload.stagedAttachments ?? [];
+      const recoveredStages = localStages(record.payload);
       remove(nonce);
       // The composer calls this only after a replacement send has itself been
       // journaled. Keep the acknowledged recovery removed in memory and retry
@@ -1611,7 +2146,7 @@ export const createDurableSendController = (
       await persist().catch(() => persistEventually());
       const retainedStageIds = new Set(
         snapshot.flatMap((candidate) =>
-          (candidate.payload.stagedAttachments ?? []).map(({ stagingId }) => stagingId)
+          localStages(candidate.payload).map(({ stagingId }) => stagingId)
         )
       );
       const orphanedStages = recoveredStages.filter(

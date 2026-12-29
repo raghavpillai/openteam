@@ -57,8 +57,9 @@ export class ScreenService {
 
   async vncEndpoint(botId: string): Promise<{ url: string; password: string }> {
     const bot = await this.requireActiveBot(botId);
+    // viewer=1 starts the desktop's VNC viewer, which the computer runs only for these connections.
     const response = await this.computerFetch(
-      `/v1/screens/${bot.id}?cwd=${encodeURIComponent(bot.defaultDirectory)}`, { method: "GET" }
+      `/v1/screens/${bot.id}?cwd=${encodeURIComponent(bot.defaultDirectory)}&viewer=1`, { method: "GET" }
     );
     if (!response.ok) throw new ApiError(503, "screen_unavailable", "Computer is unavailable");
     const status = await response.json() as ComputerScreenStatus;

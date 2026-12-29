@@ -10,11 +10,10 @@ import VoiceGlowKit
 // The + button and the message pill merge (gooey) into one recording bar, and a voice glow
 // rises from the bottom of the screen behind it. The draft stays untouched underneath.
 
-/// Uses the device preference in production and the same code path for
-/// deterministic reduced-motion simulator audits.
+/// Follows the device's reduced-motion preference.
 @propertyWrapper struct VoiceMotionPreference: DynamicProperty {
   @Environment(\.accessibilityReduceMotion) private var systemReducedMotion
-  var wrappedValue: Bool { systemReducedMotion || VoiceMemoController.previewsReducedMotion }
+  var wrappedValue: Bool { systemReducedMotion }
 }
 
 /// Shared geometry of the recording bar.
@@ -42,9 +41,10 @@ final class VoiceMemoController: ObservableObject {
     case locked
     /// The trash animation, before the composer returns.
     case cancelling
-    /// Uploading the recording; the transcript is sent when it arrives.
+    /// Uploading the recording; the transcript is sent when it arrives. Only for servers
+    /// that can't transcribe a note sent with its message (see `enqueue`).
     case transcribing
-    /// Transcription failed: the recording is kept for retry or discard.
+    /// Stopped or interrupted, or transcription failed: the recording is kept to send or discard.
     case review
   }
 
@@ -66,6 +66,11 @@ final class VoiceMemoController: ObservableObject {
   var transcribe: (@MainActor (URL) async throws -> String?)?
   /// Sends the draft with the transcript appended.
   var deliver: (@MainActor (String) async -> Void)?
+  /// Queues the draft with the recording (its file and length) as one message that the server
+  /// transcribes. Returns false when the server can't, and the note is transcribed here first.
+  /// Throws when the note couldn't be queued; the take is then kept for review. The recording
+  /// is copied, so the controller deletes its own file afterwards.
+  var enqueue: (@MainActor (URL, TimeInterval) throws -> Bool)?
   var report: (@MainActor (Error) -> Void)?
 
   private var touchStart: CGPoint?
@@ -79,6 +84,8 @@ final class VoiceMemoController: ObservableObject {
   private var settleTask: Task<Void, Never>?
   private var flashTask: Task<Void, Never>?
   private var transcription: Task<Void, Never>?
+  /// Ends the background time that lets a sent note finish after the user switches apps.
+  private var endBackgroundTime: (@MainActor () -> Void)?
   /// Identifies the press (or hands-free start) that asked for the microphone.
   private var recordingSession = UUID()
   private var audioObservers = Set<AnyCancellable>()
@@ -130,17 +137,7 @@ final class VoiceMemoController: ObservableObject {
   static func motion(reduceMotion: Bool) -> Animation {
     reduceMotion ? .easeInOut(duration: 0.2) : morph
   }
-  /// Deterministic accessibility preview for simulator audits; release builds
-  /// always follow the device setting.
-  nonisolated static var previewsReducedMotion: Bool {
-    #if DEBUG
-      ProcessInfo.processInfo.arguments.contains("--ui-testing")
-        && ProcessInfo.processInfo.arguments.contains("--qa-reduce-motion")
-    #else
-      false
-    #endif
-  }
-  private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled || Self.previewsReducedMotion }
+  private var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
 
   /// Groups one transition's changes. Deliberately not `withAnimation`: it first flushes
   /// pending changes (the meter updates the recorder every 100 ms), and a view re-evaluated by
@@ -328,25 +325,45 @@ final class VoiceMemoController: ObservableObject {
 
   func send() {
     guard phase == .holding || phase == .locked || phase == .review else { return }
-    var stopped: URL?
     let failure = "The microphone didn't start. Try again."
-    transition {
-      stopped = recorder.stop()
-      if stopped == nil {
+    // The phase changes once, in one transition, after the recording has been handed on.
+    guard let url = recorder.stop() else {
+      transition {
         // The microphone never opened, for example while it waited for permission.
         recorder.cancel()
         hint = failure
+        phase = .idle
       }
-      phase = stopped == nil ? .idle : .transcribing
-    }
-    guard let url = stopped else {
       announce(failure)
       return
     }
     NativeHaptics.voiceSend(source: "composer.voice-send")
+    var queued = false
+    do {
+      queued = try enqueue?(url, recorder.elapsed) ?? false
+    } catch {
+      transition { phase = .review }
+      NativeHaptics.failure(error, source: "composer.error")
+      report?(error)
+      return
+    }
+    if queued {
+      // Sent like a typed message: the outbox uploads it and the server transcribes it.
+      transition {
+        recorder.cancel()
+        phase = .idle
+      }
+      return
+    }
+    transition { phase = .transcribing }
     processingStart = Date()
     transcription?.cancel()
+    endBackgroundTime?()
+    // Switching apps right after sending must not leave the note waiting until the user is back.
+    let end = BackgroundTime.begin("Transcribe voice note")
+    endBackgroundTime = end
     transcription = Task { [weak self] in
+      defer { end() }
       guard let self, let transcribe else { return }
       do {
         let text = try await transcribe(url)
@@ -370,6 +387,8 @@ final class VoiceMemoController: ObservableObject {
     guard phase == .transcribing else { return }
     transcription?.cancel()
     transcription = nil
+    endBackgroundTime?()
+    endBackgroundTime = nil
     NativeHaptics.play(.light, source: "composer.voice-cancel-transcription")
     transition {
       recorder.cancel()
@@ -414,6 +433,8 @@ final class VoiceMemoController: ObservableObject {
     recordingSession = UUID()
     for task in [holdTask, startTask, hintTask, settleTask, flashTask, transcription] { task?.cancel() }
     transcription = nil
+    endBackgroundTime?()
+    endBackgroundTime = nil
     recorder.cancel()
     touchStart = nil
     touchPhase = .idle

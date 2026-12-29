@@ -1,12 +1,13 @@
 {
   "name": "@openteam/contracts",
-  "version": "0.0.19",
+  "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "exports": {
     "./external-draft-revision": "./src/external-draft-revision.ts",
     "./presentation": "./src/presentation.ts",
+    "./user-location": "./src/user-location.ts",
     "./agent-file-access": "./src/agent-file-access.ts",
     "./app-deep-links": "./src/app-deep-links.ts",
     ".": "./src/index.ts",
@@ -40,7 +41,6 @@
     "./messages-send": "./src/messages-send.ts",
     "./bot-recipe": "./src/bot-recipe.ts",
     "./web-search": "./src/web-search.ts",
-    "./automation-webhooks": "./src/automation-webhooks.ts",
     "./tool-contracts": "./src/tool-contracts.ts",
     "./reference-parsers": "./src/reference-parsers.ts",
     "./reference-formatters": "./src/reference-formatters.ts",
@@ -64,11 +64,7 @@
   },
   "dependencies": {
     "effect": "3.22.1",
-    "semver": "7.8.5",
     "@openteam/plugin-sdk": "workspace:*",
     "zod": "3.25.76"
-  },
-  "devDependencies": {
-    "@types/semver": "7.7.1"
   }
 }

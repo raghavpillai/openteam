@@ -1,4 +1,10 @@
-// Composer glyphs shared by the prompt input and its voice memo layer.
+// Composer glyphs and button styles shared by the prompt input, its voice memo layer and the
+// startup skeleton.
+export const SECONDARY_ACTION_CLASS =
+  "size-7 rounded-full bg-[#f0f0f0] text-[#696969] shadow-[inset_0_0_0_0.5px_rgba(20,20,20,0.10)] hover:bg-[#e9e9e9] hover:text-[#1f1f1f] disabled:opacity-100 dark:bg-[#3b3b3b] dark:text-[#a8a8a8] dark:shadow-[inset_0_0_0_0.5px_rgba(255,255,255,0.12)] dark:hover:bg-[#484848] dark:hover:text-[#fafafa]";
+export const VOICE_ACTION_CLASS =
+  "size-7 rounded-full bg-[#77777717] text-[#1414149c] shadow-[inset_0_0_0_0.5px_#1414141a] hover:bg-[#7777772b] hover:text-[#141414] disabled:opacity-40 dark:bg-[#7777772c] dark:text-[#fcfcfc8f] dark:shadow-[inset_0_0_0_0.5px_#fcfcfc1a] dark:hover:bg-[#77777752] dark:hover:text-[#fcfcfc]";
+
 export function BotPlusIcon({ className }: { className?: string }) {
   return (
     <svg aria-hidden="true" className={className} fill="currentColor" viewBox="0 0 300 300">

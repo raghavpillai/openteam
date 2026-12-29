@@ -325,6 +325,8 @@ model Subagent {
   progressRevision Int            @default(0)
   scopeUpdates     Json           @default("[]")
   recoveryAttempts Int            @default(0)
+  /// Automatic recoveries this task has had in all. Unlike recoveryAttempts it is never reset.
+  recoveriesScheduled Int         @default(0)
   nextCheckAt      DateTime?
   deadlineAt       DateTime?
   result           String?
@@ -461,6 +463,9 @@ model Routine {
   pendingNotices  Json                @default("[]")
   raisedNotices   Json                @default("[]")
   runLedger       Json                @default("[]")
+  webhookKeyVersion String?           @db.Uuid
+  webhookSigned   Boolean             @default(false)
+  webhookDeliveries Json              @default("[]")
   revisions       RoutineRevision[]
   executions      RoutineExecution[]
   createdAt       DateTime            @default(now())
@@ -1007,6 +1012,8 @@ model PluginConnection {
   credentials   Json                   @default("{}")
   runtimeGeneration Int                @default(0)
   toolSnapshot  Json                   @default("[]")
+  /// Display identity confirmed by a read-only provider check.
+  accountIdentity String?
   /// Last cursor returned by the connector's declared event poll tool.
   eventCursor   Json?
   eventsPolledAt DateTime?
@@ -1250,24 +1257,10 @@ model WebToolProvider {
   @@id([tool, provider])
 }
 
-model AutomationWebhook {
-  externalAppKey String? @unique
-  id String @id @default(uuid()) @db.Uuid
-  source String
-  ownerKind String
-  ownerId String @db.Uuid
-  configuration Json @default("{}")
-  signingSecret String
-  apiToken String?
-  callbackUrl String
-  enabled Boolean @default(true)
-  status String @default("pending")
-  remoteId String?
-  expiresAt DateTime?
-  statusMessage String?
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-  @@index([ownerKind,ownerId])
+model RoutineWebhookSettings {
+  id String @id
+  origin String
+  provider String
 }
 
 // Single deployment owner's registered physical computers. Offline devices stay listed.
@@ -1306,6 +1299,22 @@ model ComputerDisplaySettings {
   id String @id @default("global")
   width Int @default(1280)
   height Int @default(800)
+  updatedAt DateTime @updatedAt
+}
+
+// Settings > Computers. 0 keeps bots' browsers and desktops open however long they sit unused.
+model ComputerBrowserSettings {
+  id String @id @default("global")
+  idleCloseMinutes Int @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+// Settings > Computers. Whole GiB; null is Automatic: three quarters of the host's memory for the
+// computer, 10 GiB for each desktop.
+model ComputerMemorySettings {
+  id String @id @default("global")
+  computerMemoryGb Int?
+  desktopMemoryGb Int?
   updatedAt DateTime @updatedAt
 }
 
@@ -1352,6 +1361,17 @@ model UserTimeZoneSettings {
   detected  String?
   override  String?
   updatedAt DateTime @updatedAt
+}
+
+/// The newest location a phone or computer sent with a message while Share location was on there.
+model UserLocation {
+  id             String   @id @default("global")
+  latitude       Float
+  longitude      Float
+  accuracyMeters Float?
+  capturedAt     DateTime
+  device         String
+  updatedAt      DateTime @updatedAt
 }
 
 model NotificationPreferences {

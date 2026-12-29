@@ -6,7 +6,7 @@ date: 2026-10-18
 category: Engineering
 image: /blog/images/agent-messaging-steps.png
 imageAlt: A ladder of seven steps for bot-to-bot messaging, from calling another bot like a function to the design OpenTeam runs today, above a table comparing the first step with the final design
-related: ai-agent-memory, introducing-openteam, hermes-agent-alternative
+related: ai-agent-memory, reliable-scheduled-ai-agents, t3-code-ai-agent-mcp
 ---
 
 **AI agents talk to each other by passing messages; the hard part is deciding who speaks next and when to stop. OpenTeam, a self-hosted AI agent team, runs group chats in ordered rounds capped at 3 rounds and 10 bot messages per user message, on Postgres mailboxes rather than A2A. Every message is a database row before any bot acts on it, so nothing between bots is lost.**

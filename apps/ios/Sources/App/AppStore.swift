@@ -25,10 +25,15 @@ final class AppStore {
   private(set) var foundServer: FoundServer?
   private var authGeneration = UUID()
   private var pendingDeepLink: URL?
+  /// A Bot the phone asked the app to call (see `call(botID:)`) before the app was ready to.
+  private var pendingCall: String?
   var requiresAuthentication: Bool { record?.mode == "required" }
   var server = UserDefaults.standard.string(forKey: "server") ?? ""
   var userName = ""
   var accountDisplayName: String { record?.displayName ?? "OpenTeam owner" }
+  var serverConnection: ServerConnection {
+    ServerConnection(online: online, unavailable: connectionUnavailable)
+  }
   var accountServer: String { record?.server ?? server }
   var state = SavedState()
   private(set) var sidebarPluginsVerified = false
@@ -36,7 +41,9 @@ final class AppStore {
   private var drafts: [String: Draft] = [:]
   private var persistenceTask: Task<Void, Never>?
   private var writer: StateWriter?
-  var error: String?
+  var error: String? {
+    didSet { if error != oldValue { notificationRetry = nil } }
+  }
   let reactionMutations = ReactionMutations()
   var online = false
   private(set) var connectionUnavailable = false
@@ -66,8 +73,11 @@ final class AppStore {
   var navigation: [String] = [] {
     didSet {
       ChatOpenTrace.mark("navigation", navigation.joined(separator: ","))
-      navigationGeneration = UUID()
-      openingNotification = nil
+      if !showingNotificationDestination {
+        navigationGeneration = UUID()
+        cancelNotificationOpening()
+        notificationRetry = nil
+      }
       if navigation.last != fetchedOpening { fetchedOpening = nil }
       botVoiceLaunch.cancelPending(unless: navigation.last)
     }
@@ -76,6 +86,19 @@ final class AppStore {
   var focusedMessage: String?
   var focusedNotification: String?
   private(set) var openingNotification: UUID?
+  private var openingNotificationChannel: String?
+  @ObservationIgnored private var notificationLookup: Task<Void, Never>?
+  @ObservationIgnored private var showingNotificationDestination = false
+  private(set) var notificationRetry: (channelID: String, messageID: String?, sequence: String?)?
+  func notificationNeedsPositioning(_ channelID: String) -> Bool {
+    openingNotificationChannel == channelID || notificationRetry?.channelID == channelID
+  }
+  private func cancelNotificationOpening() {
+    notificationLookup?.cancel()
+    notificationLookup = nil
+    openingNotification = nil
+    openingNotificationChannel = nil
+  }
   var activeChannel: String? {
     didSet {
       // The chat's first read after it opens brings what it missed, not arrivals.
@@ -96,6 +119,11 @@ final class AppStore {
   private func show(_ id: String, fetched: Bool) {
     fetchedOpening = fetched && activeChannel != id && historyWindows[id]?.hasLater != true ? id : nil
     navigation = [id]
+  }
+  private func showNotificationDestination(_ id: String, fetched: Bool) {
+    showingNotificationDestination = true
+    defer { showingNotificationDestination = false }
+    if navigation != [id] || fetched { show(id, fetched: fetched) }
   }
   func arrivedLive(_ message: Message) -> Bool {
     guard let caughtUp = caughtUpThrough[message.channelId] else { return false }
@@ -141,22 +169,67 @@ final class AppStore {
   private var unreadIntents: [String: UUID] = [:]
   @ObservationIgnored private var sidebarWrite: (id: UUID, task: Task<JSON?, Never>)?
   private var needsIdentityRefresh = false
+  private var verifiedBootstrapForStartup: UUID?
   @ObservationIgnored private var questionReceiptCaches: [String: QuestionReceiptCache] = [:]
   @ObservationIgnored private var questionReceiptOrder: [String] = []
   private var generation = UUID() {
-    didSet { questionReceiptCaches.removeAll(); questionReceiptOrder.removeAll() }
+    didSet {
+      questionReceiptCaches.removeAll()
+      questionReceiptOrder.removeAll()
+      resetUploads()
+    }
   }
   private var sending = false
   private var flushRequested = false
   private(set) var activeSendID: String?
   private(set) var checkingSendID: String?
-  /// Presentation-only counts; polling a still-processing send is not a failure.
-  private(set) var sendRetryCounts: [String: Int] = [:]
+  /// The active send whose in-chat indicator is due: it has run for two seconds.
+  private(set) var sendIndicatorID: String?
+  /// Upload progress of the active send, 0...1; nil when it uploads nothing.
+  private(set) var activeSendProgress: Double?
+  /// The active send's files, sized when its send began.
+  @ObservationIgnored private var sendUploadPlan: (id: String, plan: UploadProgressPlan)?
+  /// Staged files whose upload has finished, by staged file ID.
+  @ObservationIgnored private var finishedUploads: Set<String> = []
+  @ObservationIgnored private var progressTicker: (id: UUID, task: Task<Void, Never>)?
+  @ObservationIgnored private var sendIndicatorTimer: Task<Void, Never>?
+  /// Uploads of staged files, by staged file ID: begun when the file is attached, or when its
+  /// message is sent. Never saved; the server keeps what each has received.
+  @ObservationIgnored private var uploads: [String: FileUpload] = [:]
+  /// What the composer and pending messages show for each uploading file, by staged file ID.
+  private(set) var uploadStates: [String: AttachmentUploadState] = [:]
+  @ObservationIgnored private var uploadTicker: Task<Void, Never>?
+  /// Wakes uploads waiting to try again when the connection returns.
+  @ObservationIgnored private let uploadGate = UploadRetryGate()
+  @ObservationIgnored private var activePreuploads = 0
+  @ObservationIgnored private var preuploadWaiters: [CheckedContinuation<Void, Never>] = []
+  /// Attached files start uploading at once, so Send usually has nothing left to upload.
+  var preuploadsEnabled = true
+  /// Uploads still running when the app leaves the screen are handed to the system.
+  var backgroundUploadsEnabled =
+    ProcessInfo.processInfo.environment["OPENTEAM_SYSTEM_TEST_HOST"] != "1"
+  /// How long a send waits on its files with no new byte before it steps aside. The upload
+  /// itself carries on, and the message is sent when it finishes.
+  var uploadStallTimeout: Duration = .seconds(90)
+  /// The wait before a failed message with files is sent again by itself.
+  var automaticRetryDelay: @MainActor (Int) -> Duration = { AutomaticSendRetry.delay(afterFailures: $0) }
+  @ObservationIgnored private var automaticRetry: Task<Void, Never>?
+  @ObservationIgnored private var automaticRetryFailures = 0
+  /// Messages already sent again at once because their files finished as the attempt ended.
+  @ObservationIgnored private var promptRetries: Set<String> = []
+  /// Messages whose send has begun in this session; only a first try can find the device
+  /// offline at compose time.
+  @ObservationIgnored private var startedSends: Set<String> = []
   private var requestedSendIDs: Set<String> = []
   var sendStallTimeout: Duration = .seconds(10)
+  /// The base cap on one send attempt; each message adds time for the bytes it uploads.
   var sendOverallTimeout: Duration = .seconds(120)
   private var foreground = true
   private var testing = false
+  /// `start()` is running.
+  @ObservationIgnored private var starting = false
+  /// The account was restored by `restoreForFinishedUploads()` and `start()` has yet to run.
+  @ObservationIgnored private var restoredForUploads = false
   private let testDirectory: URL = {
     #if targetEnvironment(simulator)
       let args = ProcessInfo.processInfo.arguments
@@ -251,7 +324,130 @@ final class AppStore {
   func activeRuns(_ id: String) -> [Run] {
     (state.bootstrap?.activeRuns ?? []).filter { $0.channelId == id && $0.isActive }
   }
+
+  // MARK: Bot avatar activity
+  /// Runs and their live steps for the open conversation and every conversation with a Bot
+  /// at work, so a list row can show the same state as the conversation itself.
+  private(set) var channelActivity: [String: (runs: [Run], items: [RunItem])] = [:]
+  private var watchedRuns = WatchedBotRuns()
+  /// Bumped when a settled run's reaction window ends, so avatars re-read their mode.
+  private(set) var avatarEpoch = 0
+  private var avatarExpiry: Task<Void, Never>?
+  private var avatarClock: Double { ProcessInfo.processInfo.systemUptime }
+  /// What a Bot's avatar shows in one conversation: the desktop's rules, one for one.
+  func avatarMode(botId: String?, channelId: String) -> RobotAvatarMode {
+    guard let botId else { return .still }
+    _ = avatarEpoch
+    // A run that just left the list stays until its conversation says how it ended, so the
+    // avatar goes from its work straight to the outcome.
+    let run =
+      activeRuns(channelId).first { $0.botId == botId }
+      ?? channelActivity[channelId]?.runs.first { $0.botId == botId && $0.isActive }
+    let items = run.flatMap { run in channelActivity[channelId]?.items.filter { $0.runId == run.id } }
+    return BotAvatarActivity.mode(
+      botId: botId, activeRun: run, items: items, latest: latestMessage(channelId),
+      settled: watchedRuns.settled[WatchedBotRuns.key(channelId, botId)], now: avatarClock)
+  }
+  private func observeRuns() {
+    var runs = state.bootstrap?.activeRuns ?? []
+    let known = Set(channelActivity.values.flatMap { $0.runs.map(\.id) })
+    runs = runs.filter { !known.contains($0.id) } + channelActivity.values.flatMap(\.runs)
+    let now = avatarClock
+    watchedRuns.observe(runs: runs, at: now) { self.latestMessage($0) }
+    avatarExpiry?.cancel()
+    guard let next = watchedRuns.settled.values.map({ $0.at + WatchedBotRuns.outcomeSeconds }).min()
+    else { return }
+    avatarExpiry = Task { [weak self] in
+      try? await Task.sleep(for: .seconds(max(0, next - now) + 0.05))
+      guard !Task.isCancelled else { return }
+      self?.avatarEpoch += 1
+    }
+  }
+  /// Load what the Bots in one conversation are doing right now.
+  func refreshChannelActivity(_ id: String) async {
+    guard phase == .ready, let api else { return }
+    let epoch = generation
+    let state = try? await api.get(
+      "/api/v0/channels/\(API.segment(id))/client-state", as: ChannelState.self)
+    guard epoch == generation else { return }
+    guard let state else {
+      // Unreachable: never leave a Bot looking busy on the strength of an old answer.
+      if activeRuns(id).isEmpty { channelActivity[id] = nil }
+      return
+    }
+    channelActivity[id] = (state.runs.map { run in
+      var run = run
+      run.channelId = run.channelId ?? id
+      return run
+    }, state.runItems ?? [])
+    observeRuns()
+  }
+  /// Refresh every conversation with a Bot at work, and forget the ones that went quiet.
+  private static let watchedConversations = 8
+  private var activityRefresh: Task<Void, Never>?
+  private var activityRefreshQueued = false
+  /// One pass at a time; events that arrive during a pass share the next one.
+  private func scheduleActivityRefresh() {
+    guard activityRefresh == nil else {
+      activityRefreshQueued = true
+      return
+    }
+    let epoch = generation
+    activityRefresh = Task { [weak self] in
+      repeat {
+        self?.activityRefreshQueued = false
+        await self?.refreshBusyChannelActivity()
+      } while self?.activityRefreshQueued == true && self?.generation == epoch
+      if self?.generation == epoch { self?.activityRefresh = nil }
+    }
+  }
+  /// A new session starts with nothing known about anyone's work.
+  private func resetAvatarActivity() {
+    activityRefresh?.cancel()
+    activityRefresh = nil
+    activityRefreshQueued = false
+    avatarExpiry?.cancel()
+    channelActivity = [:]
+    watchedRuns = WatchedBotRuns()
+  }
+  private func refreshBusyChannelActivity() async {
+    var busy: [String] = []
+    for run in state.bootstrap?.activeRuns ?? [] where run.isActive {
+      if let id = run.channelId, id != activeChannel, !busy.contains(id) { busy.append(id) }
+    }
+    busy = Array(busy.prefix(Self.watchedConversations))
+    // Read a conversation once more after its Bot stops, to learn how the run ended.
+    let ended = channelActivity.keys.filter { $0 != activeChannel && !busy.contains($0) }
+    let epoch = generation
+    for id in busy + ended {
+      await refreshChannelActivity(id)
+      guard epoch == generation, !Task.isCancelled else { return }
+    }
+    for id in ended where id != activeChannel && activeRuns(id).isEmpty { channelActivity[id] = nil }
+  }
+  /// iOS launched the app with no window because uploads it ran have finished. The saved
+  /// account is restored so those files' messages can be sent. The rest of starting up waits
+  /// for `start()`, which a window brings.
+  func restoreForFinishedUploads() {
+    #if canImport(UIKit)
+      #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("--ui-testing") { return }
+      #endif
+      guard phase == .starting, !starting, backgroundUploadsEnabled,
+        !UserDefaults.standard.bool(forKey: LocalDataReset.pendingKey),
+        let saved = try? SecureSession.read()
+      else { return }
+      server = UserDefaults.standard.string(forKey: "server") ?? server
+      // No window: an upload the system hands back unfinished goes to the system again, since
+      // iOS suspends the app within seconds. A window, when one comes, says so (scenePhase).
+      if BackgroundUploads.appIsOffScreen { foreground = false }
+      guard (try? activate(saved)) != nil else { return }
+      restoredForUploads = true
+    #endif
+  }
   func start() async {
+    starting = true
+    defer { starting = false }
     SystemDiscovery.shared.clear()
     #if DEBUG
       let args = ProcessInfo.processInfo.arguments
@@ -279,11 +475,6 @@ final class AppStore {
         }
       #endif
       testing = args.contains("--ui-testing")
-      #if targetEnvironment(simulator)
-        if testing, args.contains("--qa-interrupted-reset") {
-          UserDefaults.standard.set(true, forKey: LocalDataReset.pendingKey)
-        }
-      #endif
       if let index = args.firstIndex(of: "--server"), args.indices.contains(index + 1) {
         server = args[index + 1]
       }
@@ -302,25 +493,7 @@ final class AppStore {
           await connect(username: "", password: "")
         }
         if let index = args.firstIndex(of: "--open-channel"), args.indices.contains(index + 1) {
-          let channelID = args[index + 1]
-          if let draftIndex = args.firstIndex(of: "--visual-draft"),
-            args.indices.contains(draftIndex + 1)
-          {
-            var value = Draft()
-            value.text = args[draftIndex + 1]
-            saveDraft(value, channel: channelID)
-          }
-          // XCTest's launch transport can truncate literal newline arguments.
-          if let draftIndex = args.firstIndex(of: "--visual-draft-base64"),
-            args.indices.contains(draftIndex + 1),
-            let data = Data(base64Encoded: args[draftIndex + 1]),
-            let text = String(data: data, encoding: .utf8)
-          {
-            var value = Draft()
-            value.text = text
-            saveDraft(value, channel: channelID)
-          }
-          navigation = [channelID]
+          navigation = [args[index + 1]]
         }
         return
       }
@@ -338,7 +511,15 @@ final class AppStore {
       // Restore the established account and its disk cache before doing any
       // networking. Slow identity/bootstrap/settings requests and outbox retries
       // must not trap the user behind the launch robot or hide Re-auth.
-      try activate(saved)
+      // (A launch for finished uploads has restored it already.)
+      if !restoredForUploads || phase != .ready { try activate(saved) }
+      restoredForUploads = false
+      #if canImport(UIKit)
+        // WebKit takes about half a second to start its first renderer. Start it
+        // under the launch cover, so a chat opened as the inbox appears does not
+        // wait behind its loading state for a cold renderer.
+        MessageDocuments.prewarm()
+      #endif
       needsIdentityRefresh = true
       startEvents()
       await routePendingDeepLink()
@@ -496,6 +677,7 @@ final class AppStore {
     // The notification prompt waits until first-run setup is finished.
     try activate(next, persistSession: !testing, requestPushPermission: false)
     apply(bootstrap)
+    verifiedBootstrapForStartup = generation
     #if canImport(UIKit)
       if launchComplete, onboarding != .showing {
         Task { await NativeNotifications.shared.resume(requestPermission: true) }
@@ -535,12 +717,14 @@ final class AppStore {
     focusedNotification = nil
     openingNotification = nil
     needsIdentityRefresh = false
+    verifiedBootstrapForStartup = nil
     stateSyncs.removeAll()
     awaitingInitialSync = !launchComplete
     syncUnavailable = false
     cancelConnectionCheck()
     connectionUnavailable = false
     generation = epoch
+    resetAvatarActivity()
     reactionMutations.cancelAll()
     activeSendID = nil
     checkingSendID = nil
@@ -579,6 +763,11 @@ final class AppStore {
       UserDefaults.standard.bool(forKey: OnboardingDecision.key(server: next.server))
         && !onboardingForcedForQA ? .hidden : .undecided
     phase = .ready
+    #if canImport(UIKit)
+      // Uploads the system finished are taken from here on, not only once the app is on screen:
+      // iOS may have launched it, with no window, to say so.
+      if backgroundUploadsEnabled { attachBackgroundUploads() }
+    #endif
     if systemDiscoveryEnabled { SystemDiscovery.shared.update(session: next, state: nextState) }
     if let pending = pendingSystemItem {
       pendingSystemItem = nil
@@ -641,6 +830,8 @@ final class AppStore {
       }
     }
     confirmDelivery(bootstrap.latestMessages)
+    observeRuns()
+    scheduleActivityRefresh()
     #if canImport(UIKit)
       NativeNotifications.shared.apply(channels: bootstrap.channels)
     #endif
@@ -720,6 +911,7 @@ final class AppStore {
       try? disk.removeFile(file)
       throw error
     }
+    startUpload(file)
   }
   func stagedFileURL(_ file: StagedFile) -> URL? { try? disk?.fileURL(file) }
   func removeStagedFile(_ file: StagedFile, channel: String) {
@@ -727,8 +919,589 @@ final class AppStore {
     next.drafts[channel]?.stagedFiles?.removeAll { $0.id == file.id }
     do {
       try commit(next)
+      forgetUpload(file.id, discarding: true)
       try disk?.removeFile(file)
     } catch { self.error = error.localizedDescription }
+  }
+
+  // MARK: Attachment uploads
+
+  /// Starts uploading a file as soon as it is attached, so on a slow link most of the wait
+  /// passes while the message is still being written. The upload keeps itself going: it tries
+  /// again after a failure, waits out an outage and continues from what the server already
+  /// holds. Send awaits it; removing the file or changing account ends it.
+  private func startUpload(_ file: StagedFile, voiceNote: Bool = false, resumed: Bool = false) {
+    guard preuploadsEnabled, phase == .ready, api != nil, disk != nil, uploads[file.id] == nil
+    else { return }
+    let upload = FileUpload(file: file, voiceNote: voiceNote, epoch: generation)
+    // A file staged by an earlier launch may already be with the server, in part or whole.
+    upload.progress.attempted = resumed
+    uploads[file.id] = upload
+    run(upload, limited: true)
+  }
+  /// Runs the upload in this app, until it finishes, fails for good or is cancelled.
+  private func run(_ upload: FileUpload, limited: Bool) {
+    guard upload.task == nil, upload.result == nil, !upload.inBackground, let api, let disk
+    else { return }
+    let file = upload.file
+    let epoch = upload.epoch
+    let gate = uploadGate
+    startUploadTicker()
+    upload.task = Task { @MainActor [weak self] in
+      guard let self else { return }
+      if limited { await self.acquirePreuploadSlot() }
+      defer { if limited { self.releasePreuploadSlot() } }
+      guard !Task.isCancelled, epoch == self.generation, self.uploads[file.id] === upload else {
+        return
+      }
+      upload.started = true
+      let result: Result<Asset, Error>
+      do {
+        let source = UploadSource(
+          file: file, url: try disk.fileURL(file), voiceNote: upload.voiceNote)
+        let uploader = ResumableUploader(
+          api: api, gate: gate,
+          resumable: { [weak self] in await self?.resumableUploads(epoch) ?? false },
+          online: { [weak self] in try await self?.waitForConnection(epoch) })
+        result = .success(try await uploader.upload(source, progress: upload.progress))
+      } catch {
+        result = .failure(error)
+      }
+      // Cancelled means handed to the system or forgotten; whoever did that owns what follows.
+      guard !Task.isCancelled, epoch == self.generation, self.uploads[file.id] === upload else {
+        return
+      }
+      upload.task = nil
+      self.finish(upload, result)
+    }
+  }
+  private func resumableUploads(_ epoch: UUID) -> Bool {
+    epoch == generation && state.bootstrap?.resumableUploads == true
+  }
+  /// During a confirmed outage an upload waits for the connection, and looks every half minute.
+  private func waitForConnection(_ epoch: UUID) async throws {
+    guard epoch == generation, connectionUnavailable else { return }
+    try await uploadGate.wait(for: .seconds(30))
+  }
+  private func finish(_ upload: FileUpload, _ result: Result<Asset, Error>) {
+    upload.result = result
+    upload.finishedAt = Date()
+    upload.backgroundAttempt = nil
+    let waiters = upload.waiters
+    upload.waiters = [:]
+    for waiter in waiters.values { waiter.resume(with: result) }
+    refreshUploadStates()
+    let id = upload.file.id
+    switch result {
+    case .success:
+      // A message that stopped waiting for this file goes out now that it is uploaded.
+      retryAutomatically(waitingOn: id)
+    case .failure(let error):
+      if (error as? APIError)?.unauthorized == true { handle(error, quiet: true) }
+      // Nothing will finish this file by itself: its message needs the user.
+      for index in state.outbox.indices
+      where state.outbox[index].retriesAutomatically == true
+        && (state.outbox[index].stagedFiles ?? []).contains(where: { $0.id == id })
+      {
+        state.outbox[index].retriesAutomatically = nil
+        state.outbox[index].failure = UserFacingError.message(error)
+        persist()
+      }
+    }
+  }
+  /// At most two uploads run ahead of Send, so they do not crowd out the chat itself.
+  private func acquirePreuploadSlot() async {
+    if activePreuploads < 2 {
+      activePreuploads += 1
+      return
+    }
+    await withCheckedContinuation { preuploadWaiters.append($0) }
+  }
+  private func releasePreuploadSlot() {
+    if preuploadWaiters.isEmpty {
+      activePreuploads = max(0, activePreuploads - 1)
+    } else {
+      preuploadWaiters.removeFirst().resume()
+    }
+  }
+  /// The asset of a staged file, for the message being sent: from the upload begun when it
+  /// was attached, or from one started now. The send waits while bytes keep moving; when they
+  /// stop for `uploadStallTimeout` it steps aside, and the upload carries on without it.
+  private func uploadedAsset(
+    _ file: StagedFile, voiceNote: Bool, sendID: String, epoch: UUID, budget: SendProgressBudget
+  ) async throws -> Asset {
+    // From another account, too old for the server to still have, or refused last time.
+    if let existing = uploads[file.id],
+      existing.epoch != epoch
+        || existing.finishedAt.map({ !PreuploadReuse.isFresh(finishedAt: $0) }) == true
+        || existing.failed
+    {
+      forgetUpload(file.id)
+    }
+    let upload: FileUpload
+    if let existing = uploads[file.id] {
+      upload = existing
+      // Still queued behind other uploads: the message being sent goes first.
+      if !existing.started, existing.result == nil, !existing.inBackground {
+        existing.task?.cancel()
+        existing.task = nil
+      }
+    } else {
+      upload = FileUpload(file: file, voiceNote: voiceNote, epoch: epoch)
+      // Staged before this launch, or sent without an upload at attach: the server may hold
+      // some of it, so ask before sending.
+      upload.progress.attempted = preuploadsEnabled
+      uploads[file.id] = upload
+    }
+    run(upload, limited: false)
+    let counter = upload.progress.counter
+    counter.observe { budget.uploadProgress(file: file.id, bytes: $0) }
+    defer { counter.observe(nil) }
+    if counter.bytes > 0 { budget.uploadProgress(file: file.id, bytes: counter.bytes) }
+    budget.beginUpload(stall: uploadStallTimeout)
+    do {
+      let asset = try await sendOperation(id: sendID, epoch: epoch, budget: budget) {
+        try await upload.value()
+      }
+      budget.endUpload(finished: true)
+      return asset
+    } catch {
+      budget.endUpload(finished: false)
+      throw error
+    }
+  }
+  /// What the composer shows on an attached file.
+  func uploadState(_ file: StagedFile) -> AttachmentUploadState? { uploadStates[file.id] }
+  /// Whether the system is uploading the file while the app is away.
+  func uploadIsWithSystem(_ file: StagedFile) -> Bool { uploads[file.id]?.inBackground == true }
+  /// How far the files of a message that stepped aside have uploaded, 0...1; nil when none of
+  /// them is moving (all uploaded, or waiting for the connection or the next try).
+  func uploadFraction(_ pending: PendingSend) -> Double? {
+    let files = pending.stagedFiles ?? []
+    guard
+      files.contains(where: {
+        if case .uploading = uploadStates[$0.id] { return true }
+        return false
+      })
+    else { return nil }
+    let total = files.reduce(0) { $0 + max(1, $1.byteSize) }
+    let sent = files.reduce(0.0) {
+      $0 + (uploadStates[$1.id]?.fraction ?? 0) * Double(max(1, $1.byteSize))
+    }
+    return total > 0 ? min(1, sent / Double(total)) : nil
+  }
+  private func startUploadTicker() {
+    guard uploadTicker == nil else { return }
+    uploadTicker = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self, self.refreshUploadStates() else { break }
+        do { try await Task.sleep(for: .milliseconds(200)) } catch { break }
+      }
+      self?.uploadTicker = nil
+    }
+  }
+  /// Publishes each upload's state, in whole percents. Returns whether any is still running.
+  @discardableResult private func refreshUploadStates() -> Bool {
+    var running = false
+    for (id, upload) in uploads {
+      let next: AttachmentUploadState
+      switch upload.result {
+      case .success: next = .done
+      case .failure(let error): next = .failed(UserFacingError.message(error))
+      case nil:
+        running = true
+        next =
+          upload.started
+          ? .from(
+            phase: upload.inBackground ? .uploading : upload.progress.phase,
+            sent: upload.progress.counter.bytes, total: upload.file.byteSize,
+            offline: connectionUnavailable)
+          : .waiting
+      }
+      if uploadStates[id] != next { uploadStates[id] = next }
+    }
+    for id in uploadStates.keys where uploads[id] == nil { uploadStates[id] = nil }
+    return running
+  }
+  /// Ends a file's upload. `discarding` also drops what the server holds of it: the user
+  /// removed the file, so those bytes are of no use to anyone.
+  private func forgetUpload(_ fileID: String, discarding: Bool = false) {
+    finishedUploads.remove(fileID)
+    guard let upload = uploads.removeValue(forKey: fileID) else { return }
+    // A request in flight; one still queued behind other uploads has sent nothing.
+    let sending = upload.started ? upload.task : nil
+    upload.task?.cancel()
+    upload.task = nil
+    let waiters = upload.waiters
+    upload.waiters = [:]
+    for waiter in waiters.values { waiter.resume(throwing: CancellationError()) }
+    #if canImport(UIKit)
+      if upload.inBackground { BackgroundUploads.shared.cancel(fileID: fileID) }
+    #endif
+    if discarding, upload.progress.attempted, upload.epoch == generation, let api {
+      Task {
+        // Once the cancelled request has ended, so its last bytes cannot arrive after this.
+        await sending?.value
+        await api.discardUpload(fileID)
+      }
+    }
+    if uploadStates[fileID] != nil { uploadStates[fileID] = nil }
+  }
+  /// Every staged file a draft or a queued message still holds, with whether it is a voice note.
+  private func stagedFilesInUse() -> [(file: StagedFile, voiceNote: Bool)] {
+    state.outbox.flatMap { pending in
+      (pending.stagedFiles ?? []).map { ($0, pending.isVoiceRecording($0)) }
+    } + drafts.values.flatMap { ($0.stagedFiles ?? []).map { ($0, false) } }
+  }
+  /// Uploads with nothing running them: started by an earlier launch, or returned by the
+  /// system while the app was away. Queued messages go first.
+  private func resumeUploads() {
+    guard phase == .ready, preuploadsEnabled else { return }
+    for upload in uploads.values
+    where upload.task == nil && upload.result == nil && !upload.inBackground {
+      upload.handOffs = 0
+      run(upload, limited: false)
+    }
+    for (file, voiceNote) in stagedFilesInUse() where uploads[file.id] == nil {
+      startUpload(file, voiceNote: voiceNote, resumed: true)
+    }
+  }
+
+  // MARK: Uploads while the app is away
+
+  /// The app left the screen. iOS suspends it within seconds, so uploads still running are
+  /// handed to the system, which carries on with them and wakes the app when they finish.
+  func enterBackground() {
+    #if canImport(UIKit)
+      guard phase == .ready, backgroundUploadsEnabled else { return }
+      attachBackgroundUploads()
+      for (file, voiceNote) in stagedFilesInUse() where uploads[file.id] == nil && preuploadsEnabled {
+        let upload = FileUpload(file: file, voiceNote: voiceNote, epoch: generation)
+        upload.progress.attempted = true
+        uploads[file.id] = upload
+      }
+      for upload in uploads.values where upload.result == nil && !upload.inBackground {
+        handOff(upload)
+      }
+    #endif
+  }
+  #if canImport(UIKit)
+    /// Gives the rest of a file to the system as one request. The server keeps what arrives
+    /// even if that request is cut off, so nothing sent this way is lost either.
+    private func handOff(_ upload: FileUpload) {
+      guard let api, let disk, let scope = systemScope, let url = try? disk.fileURL(upload.file)
+      else { return }
+      upload.task?.cancel()
+      upload.task = nil
+      let attempt = UUID().uuidString
+      let rest = BackgroundUploads.remainderURL(attempt: attempt, in: disk.attachmentDirectory)
+      upload.backgroundAttempt = attempt
+      upload.started = true
+      upload.progress.attempted = true
+      let file = upload.file
+      let epoch = generation
+      let source = UploadSource(file: file, url: url, voiceNote: upload.voiceNote)
+      let resumable = state.bootstrap?.resumableUploads == true && !upload.progress.wholeFile
+      let offset = resumable ? Int(upload.progress.acknowledged) : 0
+      let digest = upload.progress.sha256
+      let endBackgroundTime = BackgroundTime.begin("Hand off uploads")
+      startUploadTicker()
+      Task { [weak self] in
+        defer { endBackgroundTime() }
+        // Copying the rest of a large video must not hold the main actor.
+        let prepared = await Task.detached { () -> (URLRequest, URL)? in
+          guard resumable else { return (api.wholeUploadRequest(source), source.url) }
+          guard let body = try? source.remainder(from: offset, at: rest) else { return nil }
+          return (api.uploadRequest(source, offset: offset, sha256: digest), body)
+        }.value
+        guard let self, epoch == self.generation, self.uploads[file.id] === upload,
+          upload.backgroundAttempt == attempt, upload.result == nil
+        else {
+          try? FileManager.default.removeItem(at: rest)
+          return
+        }
+        guard let (request, body) = prepared else {
+          upload.backgroundAttempt = nil
+          if self.foreground { self.run(upload, limited: false) }
+          return
+        }
+        if !resumable { upload.progress.acknowledge(0) }
+        BackgroundUploads.shared.start(
+          request, body: body,
+          ticket: BackgroundUploads.Ticket(
+            fileID: file.id, scope: scope, offset: offset, attempt: attempt))
+      }
+    }
+    /// Takes the system's reports for this account's uploads.
+    private func attachBackgroundUploads() {
+      BackgroundUploads.shared.attach(
+        progress: { [weak self] ticket, sent in
+          guard let self, ticket.scope == self.systemScope,
+            let upload = self.uploads[ticket.fileID], upload.backgroundAttempt == ticket.attempt
+          else { return }
+          upload.progress.inFlight(sent)
+        },
+        restarted: { [weak self] ticket in self?.takeBack(ticket) },
+        finish: { [weak self] outcome in self?.backgroundUploadFinished(outcome) },
+        settled: { [weak self] in await self?.flush() })
+    }
+    /// Adopts uploads the system is still running from before the app was last closed.
+    private func adoptBackgroundUploads() async {
+      guard backgroundUploadsEnabled, let scope = systemScope else { return }
+      let epoch = generation
+      attachBackgroundUploads()
+      let tickets = await BackgroundUploads.shared.running()
+      guard epoch == generation, phase == .ready else { return }
+      // The system no longer runs it and its answer never came: carry on in the app.
+      let live = Set(tickets.map(\.attempt))
+      for upload in uploads.values {
+        if let attempt = upload.backgroundAttempt, !live.contains(attempt) {
+          upload.backgroundAttempt = nil
+        }
+      }
+      if let disk {
+        BackgroundUploads.removeRemainders(in: disk.attachmentDirectory, except: live)
+      }
+      let staged = Dictionary(
+        stagedFilesInUse().map { ($0.file.id, $0) }, uniquingKeysWith: { first, _ in first })
+      for ticket in tickets {
+        guard ticket.scope == scope, let entry = staged[ticket.fileID] else {
+          // Another account's, or for a file since removed.
+          BackgroundUploads.shared.cancel(fileID: ticket.fileID)
+          continue
+        }
+        if let known = uploads[ticket.fileID] {
+          // A task from an earlier trip to the background that the app has since replaced.
+          if known.backgroundAttempt != ticket.attempt {
+            BackgroundUploads.shared.cancel(attempt: ticket.attempt)
+          }
+          continue
+        }
+        let upload = FileUpload(file: entry.file, voiceNote: entry.voiceNote, epoch: epoch)
+        upload.progress.attempted = true
+        upload.progress.acknowledge(Int64(ticket.offset))
+        upload.backgroundAttempt = ticket.attempt
+        upload.started = true
+        uploads[ticket.fileID] = upload
+        startUploadTicker()
+      }
+    }
+    /// The system started the request over, which sends again what the server already has.
+    /// With the app on screen it is quicker to carry on from the server's count here.
+    private func takeBack(_ ticket: BackgroundUploads.Ticket) {
+      guard foreground, ticket.scope == systemScope, let upload = uploads[ticket.fileID],
+        upload.backgroundAttempt == ticket.attempt, upload.result == nil
+      else { return }
+      BackgroundUploads.shared.cancel(attempt: ticket.attempt)
+      upload.backgroundAttempt = nil
+      run(upload, limited: false)
+    }
+    private func backgroundUploadFinished(_ outcome: BackgroundUploads.Outcome) {
+      let ticket = outcome.ticket
+      guard ticket.scope == systemScope, phase == .ready,
+        (outcome.error as? URLError)?.code != .cancelled
+      else { return }
+      if uploads[ticket.fileID] == nil,
+        let entry = stagedFilesInUse().first(where: { $0.file.id == ticket.fileID })
+      {
+        // It finished while the app was closed: there is no record of it in this launch yet.
+        let upload = FileUpload(file: entry.file, voiceNote: entry.voiceNote, epoch: generation)
+        upload.progress.attempted = true
+        upload.progress.acknowledge(Int64(ticket.offset))
+        upload.backgroundAttempt = ticket.attempt
+        upload.started = true
+        uploads[ticket.fileID] = upload
+      }
+      guard let upload = uploads[ticket.fileID], upload.backgroundAttempt == ticket.attempt,
+        upload.result == nil
+      else { return }
+      upload.backgroundAttempt = nil
+      do {
+        if let error = outcome.error { throw error }
+        switch try API.uploadReply(status: outcome.status, data: outcome.data) {
+        case .complete(let asset):
+          upload.progress.acknowledge(Int64(upload.file.byteSize))
+          finish(upload, .success(asset))
+        case .partial(let offset):
+          upload.progress.acknowledge(Int64(min(offset, upload.file.byteSize)))
+          continueUpload(upload)
+        }
+      } catch {
+        let missingRoute = [404, 405].contains((error as? APIError)?.status ?? 0)
+        if missingRoute { upload.progress.wholeFile = true }
+        if UploadRetry.isTransient(error) || missingRoute || error is URLError {
+          continueUpload(upload)
+        } else {
+          finish(upload, .failure(error))
+        }
+      }
+    }
+    /// Carries on with an upload the system gave back unfinished: in the app when it is on
+    /// screen, otherwise with the system again, a few times at most per trip to the background.
+    private func continueUpload(_ upload: FileUpload) {
+      if foreground {
+        run(upload, limited: false)
+      } else if upload.handOffs < 3 {
+        upload.handOffs += 1
+        handOff(upload)
+      }
+    }
+  #endif
+
+  // MARK: Sending again without being asked
+
+  /// Sends again each message that failed for a passing reason and carries files. A message
+  /// still waiting on an upload is left to that upload, which sends it when it finishes
+  /// (`waitingOn`); trying sooner would only hold up the messages queued behind it.
+  private func retryAutomatically(waitingOn finishedFile: String? = nil) {
+    guard phase == .ready else { return }
+    let now = Date()
+    var found = false
+    var changed = false
+    for index in state.outbox.indices where state.outbox[index].retriesAutomatically == true {
+      let pending = state.outbox[index]
+      guard AutomaticSendRetry.applies(to: pending, now: now) else {
+        state.outbox[index].retriesAutomatically = nil
+        changed = true
+        continue
+      }
+      let files = pending.stagedFiles ?? []
+      if let finishedFile, !files.contains(where: { $0.id == finishedFile }) { continue }
+      if files.contains(where: { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }) { continue }
+      state.outbox[index].failure = nil
+      requestedSendIDs.insert(pending.id)
+      found = true
+    }
+    if found || changed { persist() }
+    guard found else { return }
+    // Only a look at every message replaces the timer. One file finishing says nothing about
+    // the messages that were not waiting on it: they still need the timer.
+    if finishedFile == nil {
+      automaticRetry?.cancel()
+      automaticRetry = nil
+    }
+    Task { await flush() }
+  }
+  /// A message left to be sent again by itself always has something set to do it: an upload
+  /// that sends it when it finishes, the connection coming back, or the timer.
+  private func keepAutomaticRetryAlive() {
+    guard phase == .ready, automaticRetry == nil, !connectionUnavailable else { return }
+    let stranded = state.outbox.contains { pending in
+      pending.retriesAutomatically == true && !requestedSendIDs.contains(pending.id)
+        && !(pending.stagedFiles ?? []).contains { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }
+    }
+    if stranded { scheduleAutomaticRetry() }
+  }
+  private func scheduleAutomaticRetry() {
+    automaticRetry?.cancel()
+    automaticRetryFailures += 1
+    let delay = automaticRetryDelay(automaticRetryFailures)
+    let epoch = generation
+    automaticRetry = Task { [weak self] in
+      do { try await Task.sleep(for: delay) } catch { return }
+      guard let self, epoch == self.generation else { return }
+      self.automaticRetry = nil
+      // During a confirmed outage, the connection coming back sends it instead.
+      if self.connectionUnavailable { return }
+      self.retryAutomatically()
+    }
+  }
+  /// The server answered after an outage, or the network changed: everything waiting goes now.
+  private func connectionReturned() {
+    automaticRetryFailures = 0
+    uploadGate.open()
+    resumeUploads()
+    retryAutomatically()
+  }
+  /// The device joined or changed networks (NWPathMonitor).
+  func networkChanged(reachable: Bool) {
+    UploadLinkSpeed.shared.reset()
+    guard reachable, phase == .ready else { return }
+    connectionReturned()
+  }
+  /// The account or server changed: nothing uploaded for the previous one may be used.
+  private func resetUploads() {
+    for upload in uploads.values {
+      upload.task?.cancel()
+      for waiter in upload.waiters.values { waiter.resume(throwing: CancellationError()) }
+      upload.waiters = [:]
+      #if canImport(UIKit)
+        if upload.inBackground { BackgroundUploads.shared.cancel(fileID: upload.file.id) }
+      #endif
+    }
+    uploads = [:]
+    uploadStates = [:]
+    uploadTicker?.cancel()
+    uploadTicker = nil
+    automaticRetry?.cancel()
+    automaticRetry = nil
+    automaticRetryFailures = 0
+    promptRetries = []
+    finishedUploads = []
+    startedSends = []
+    sendUploadPlan = nil
+    activeSendProgress = nil
+    sendIndicatorID = nil
+    sendIndicatorTimer?.cancel()
+    sendIndicatorTimer = nil
+    progressTicker?.task.cancel()
+    progressTicker = nil
+  }
+  /// A send that finishes within two seconds shows nothing. A slower one shows the sending
+  /// indicator, filled with upload progress when the message carries files.
+  private func beginSendIndicator(_ pending: PendingSend, epoch: UUID) {
+    sendIndicatorID = nil
+    sendIndicatorTimer?.cancel()
+    let files = pending.stagedFiles ?? []
+    if sendUploadPlan?.id != pending.id {
+      sendUploadPlan = files.isEmpty ? nil : (pending.id, UploadProgressPlan(files: files))
+    }
+    refreshSendProgress()
+    if sendUploadPlan != nil { startProgressTicker() }
+    let id = pending.id
+    sendIndicatorTimer = Task { [weak self] in
+      do { try await Task.sleep(for: .seconds(SendIndicatorTiming.revealDelay)) } catch { return }
+      guard let self, epoch == self.generation, self.activeSendID == id else { return }
+      self.sendIndicatorID = id
+    }
+  }
+  private func endSendIndicator() {
+    sendIndicatorTimer?.cancel()
+    sendIndicatorTimer = nil
+    sendIndicatorID = nil
+    activeSendProgress = nil
+  }
+  /// Whole percents only: the bar is 24 points wide, and each change redraws the row.
+  private func refreshSendProgress() {
+    guard let current = sendUploadPlan, current.id == activeSendID else {
+      if activeSendProgress != nil { activeSendProgress = nil }
+      return
+    }
+    var sent: [String: Int64] = [:]
+    for id in current.plan.sizes.keys {
+      if let upload = uploads[id] { sent[id] = upload.progress.counter.bytes }
+    }
+    let fraction = current.plan.fraction(sent: sent, finished: finishedUploads)
+      .map { ($0 * 100).rounded() / 100 }
+    if fraction != activeSendProgress { activeSendProgress = fraction }
+  }
+  /// Upload callbacks arrive on URLSession's queue; the bar reads them ten times a second.
+  private func startProgressTicker() {
+    guard progressTicker == nil else { return }
+    let token = UUID()
+    let task = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let store = self, store.sendUploadPlan != nil, store.activeSendID != nil else { break }
+        store.refreshSendProgress()
+        do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+      }
+      if let store = self, store.progressTicker?.id == token { store.progressTicker = nil }
+    }
+    progressTicker = (token, task)
+  }
+  private static func seconds(_ duration: Duration) -> TimeInterval {
+    let parts = duration.components
+    return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
   }
   private func beginStateSync() -> UUID {
     if stateSyncs.isEmpty { syncUnavailable = false }
@@ -737,7 +1510,7 @@ final class AppStore {
     return id
   }
   @discardableResult
-  func refresh(quiet: Bool = false, flushPending: Bool = true) async -> Bool {
+  func refresh(quiet: Bool = false, flushPending: Bool = true, bootstrapAlreadyLoaded: Bool = false) async -> Bool {
     guard let api, phase == .ready else { return false }
     let epoch = generation
     // Independent of bootstrap/settings latency; keep saved icons on screen.
@@ -745,14 +1518,16 @@ final class AppStore {
     let sync = beginStateSync()
     defer { stateSyncs.remove(sync) }
     do {
-      let bootstrap = try await reactionMutations.read {
-        try await api.get("/api/v0/client-bootstrap", as: Bootstrap.self)
+      if !bootstrapAlreadyLoaded {
+        let bootstrap = try await reactionMutations.read {
+          try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
+        }
+        guard epoch == generation, !Task.isCancelled else { return false }
+        apply(bootstrap)
+        online = true
+        syncUnavailable = false
+        persist()
       }
-      guard epoch == generation, !Task.isCancelled else { return false }
-      apply(bootstrap)
-      online = true
-      syncUnavailable = false
-      persist()
       let root = try await api.request("/api/v0/settings")
       guard epoch == generation, !Task.isCancelled else { return false }
       if root["settings"]["sidebarPreferences"]["version"].int == 2 {
@@ -855,6 +1630,7 @@ final class AppStore {
     #if canImport(UIKit)
       // Start WebKit before the first chat with a table or diagram opens; the
       // chat otherwise waits on a cold renderer behind its loading indicator.
+      // A restored account started it in start(); this covers a new sign-in.
       MessageDocuments.prewarm()
     #endif
   }
@@ -894,6 +1670,8 @@ final class AppStore {
     lifecycle?.cancel()
     guard phase == .ready, foreground, launchComplete || testing else { return }
     let epoch = generation
+    let hasFreshBootstrap = verifiedBootstrapForStartup == epoch
+    verifiedBootstrapForStartup = nil
     syncUnavailable = false
     let sync = beginStateSync()
     catchUpSync = sync
@@ -901,14 +1679,27 @@ final class AppStore {
     reportTimeZone()
     lifecycle = Task { [weak self] in
       guard let self else { return }
+      // Uploads do not wait for the session to refresh: offline, that can take a while.
+      // Those the system ran while the app was away come first, so a file it finished is
+      // not uploaded again and one it still runs is not started twice.
+      #if canImport(UIKit)
+        await adoptBackgroundUploads()
+        guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
+      #endif
+      resumeUploads()
+      // Messages an earlier launch left to be sent again by themselves.
+      retryAutomatically()
       // Retain incomplete startup work independently of reachability and of
       // other requests changing the loading indicator while startup is running.
-      var needsReconciliation = !(await refreshSession(epoch: epoch, sync: sync))
+      var needsReconciliation = !(await refreshSession(epoch: epoch, sync: sync,
+        bootstrapAlreadyLoaded: hasFreshBootstrap))
       guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
       // Sending may include a progressing upload. Keep consuming acceptance
       // events while it runs so acknowledgement reconciliation stays responsive.
       Task { if epoch == generation { await flush() } }
       guard epoch == generation, !Task.isCancelled, phase == .ready else { return }
+      await waitForNotificationLookup()
+      guard epoch == generation, !Task.isCancelled else { return }
       if let activeChannel { await loadHistory(activeChannel) }
       syncBackgroundHistories(epoch: epoch)
       var cursor = state.bootstrap?.cursor ?? "0"
@@ -925,12 +1716,22 @@ final class AppStore {
           let reconnectSync = !wasOnline || needsReconciliation ? beginStateSync() : nil
           defer { if let reconnectSync { stateSyncs.remove(reconnectSync) } }
           online = true
-          if reconnectSync != nil || !batch.events.isEmpty
-            || activeChannel.map({ historyLoadFailures.contains($0) }) == true
-          {
+          let recoveringHistory = activeChannel.map { historyLoadFailures.contains($0) } == true
+          if reconnectSync == nil, !recoveringHistory, let last = batch.events.last,
+            batch.events.allSatisfy(hasAppliedReadEvent) {
+            // Acknowledging a message already updated the unread state. Advance
+            // only through this batch so the next poll still observes any edits.
+            cursor = last.sequence
+          } else if reconnectSync != nil || !batch.events.isEmpty || recoveringHistory {
+            // The notification's page may have been captured before these
+            // events. Reconcile after it lands so advancing the cursor cannot
+            // leave its transcript behind.
+            await waitForNotificationLookup()
+            try Task.checkCancellation()
+            guard epoch == generation else { return }
             // Reconcile authoritative bounded projections. Advance the cursor only after reconciliation succeeds.
             let bootstrap = try await reactionMutations.read {
-              try await api.get("/api/v0/client-bootstrap", as: Bootstrap.self)
+              try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
             }
             try Task.checkCancellation()
             guard epoch == generation else { return }
@@ -944,10 +1745,19 @@ final class AppStore {
                 applySidebarSnapshot(root["settings"]["sidebarPreferences"])
               }
             }
+            await waitForNotificationLookup()
+            try Task.checkCancellation()
+            guard epoch == generation else { return }
             if let activeChannel {
+              let historyOpening = historyOpenings[activeChannel]
               // Events on a connection that stayed up are replies arriving now.
               try await fetchHistory(activeChannel, before: nil, api: api, epoch: epoch,
                 live: reconnectSync == nil && !batch.events.isEmpty)
+              // A notification that took ownership during this fetch must be
+              // reconciled against the same events before we move the cursor.
+              if historyOpening != historyOpenings[activeChannel] { continue }
+              // What the avatars show never holds up the next poll.
+              Task { [weak self] in await self?.refreshChannelActivity(activeChannel) }
             }
             syncBackgroundHistories(epoch: epoch)
             cursor = bootstrap.cursor
@@ -968,7 +1778,24 @@ final class AppStore {
       }
     }
   }
-  private func refreshSession(epoch: UUID, sync: UUID) async -> Bool {
+  private func waitForNotificationLookup() async {
+    while !Task.isCancelled, let activeChannel, openingNotificationChannel == activeChannel,
+      let lookup = notificationLookup {
+      await lookup.value
+    }
+  }
+  private func hasAppliedReadEvent(_ event: ProductEvent) -> Bool {
+    guard event.topic == "channel.read", let marker = NotificationReadMarker(json: event.payload),
+      event.entityId == marker.channelId, let channel = channel(marker.channelId),
+      case .number(let unread) = event.payload["unreadCount"],
+      let localUnread = channel.unreadCount, Double(localUnread) == unread,
+      let message = NotificationReads.sequence(channel.notificationState?["lastReadSequence"].string ?? ""),
+      let activity = NotificationReads.sequence(channel.notificationState?["lastReadNotificationSequence"].string ?? "")
+    else { return false }
+    return !NotificationReads.less(message, marker.lastReadSequence)
+      && !NotificationReads.less(activity, marker.lastReadNotificationSequence)
+  }
+  private func refreshSession(epoch: UUID, sync: UUID, bootstrapAlreadyLoaded: Bool) async -> Bool {
     defer { stateSyncs.remove(sync) }
     if needsIdentityRefresh, let saved = record {
       do {
@@ -998,7 +1825,7 @@ final class AppStore {
         return false
       }
     }
-    return await refresh(quiet: true, flushPending: false)
+    return await refresh(quiet: true, flushPending: false, bootstrapAlreadyLoaded: bootstrapAlreadyLoaded)
   }
   /// Replies keep landing in chats that are not open, usually with a notification.
   /// Read the newest page of those chats in the background, one at a time, so
@@ -1041,7 +1868,7 @@ final class AppStore {
     }
     return transcriptBehind(id)
   }
-  func loadHistory(_ id: String, older: Bool = false) async {
+  func loadHistory(_ id: String, older: Bool = false, firstViewport: Bool = false) async {
     guard let api, !busy.contains("history-" + id),
       older || historyWindows[id]?.hasLater != true else { return }
     let epoch = generation
@@ -1049,7 +1876,8 @@ final class AppStore {
     defer { busy.remove("history-" + id) }
     do {
       try await fetchHistory(
-        id, before: older ? histories[id]?.beforeSequence : nil, api: api, epoch: epoch)
+        id, before: older ? histories[id]?.beforeSequence : nil, api: api, epoch: epoch,
+        limit: firstViewport && !hasCachedHistory(id) ? 24 : 60)
     } catch {
       if epoch == generation, !Task.isCancelled,
         !(error is CancellationError), (error as? URLError)?.code != .cancelled
@@ -1061,21 +1889,23 @@ final class AppStore {
     }
   }
   private func fetchHistory(_ id: String, before: String?, api: API, epoch: UUID,
-    live: Bool = false) async throws {
+    live: Bool = false, limit: Int = 60) async throws {
     // Poll reconciliation also comes here. A search context already has its
     // own contiguous page; only explicit pagination should extend that window.
-    guard before != nil || historyWindows[id]?.hasLater != true else { return }
+    guard before != nil ||
+      (historyWindows[id]?.hasLater != true && openingNotificationChannel != id) else { return }
     let windowID = historyWindows[id]?.id
     let opening = historyOpenings[id]
-    var query = ["limit": "60"]
+    var query = ["limit": String(limit)]
     if let before { query["before"] = before }
     let page: History
     ChatOpenTrace.mark("history-request", id + (before == nil ? "" : " older"))
     defer { ChatOpenTrace.mark("history-done", id + " last=" + (messages(id).last?.id ?? "")) }
     do {
       page = try await reactionMutations.read {
-        try await api.get(
-          "/api/v0/channels/\(API.segment(id))/history", as: History.self, query: query)
+        let path = "/api/v0/channels/\(API.segment(id))/history"
+        if before != nil { return try await api.get(path, as: History.self, query: query) }
+        return try await api.getChatView(path, as: History.self, query: query)
       }
     } catch {
       // Superseded reads must not reach the caller's error handling either.
@@ -1126,9 +1956,16 @@ final class AppStore {
   }
   private func confirmDelivery(_ incoming: [Message]) {
     let accepted = Set(incoming.compactMap(\.clientId))
-    let files = state.outbox.filter { accepted.contains($0.id) }.flatMap { $0.stagedFiles ?? [] }
+    let confirmed = state.outbox.filter { accepted.contains($0.id) }
+    guard !confirmed.isEmpty else { return }
     state.outbox.removeAll { accepted.contains($0.id) }
-    for file in files { try? disk?.removeFile(file) }
+    for file in confirmed.flatMap(\.localFiles) {
+      forgetUpload(file.id)
+      try? disk?.removeFile(file)
+    }
+    // A message of ours got through, so the link works: the waits start over.
+    promptRetries.subtract(accepted)
+    automaticRetryFailures = 0
   }
   private func install(_ page: History) {
     state.incompleteHistoryChannels?.remove(page.channelId)
@@ -1142,7 +1979,8 @@ final class AppStore {
   }
   @discardableResult
   func loadContext(_ channelID: String, messageID: String, preservingTimeline: Bool = false,
-    opening: UUID? = nil, historyOpening: UUID? = nil) async -> Bool {
+    opening: UUID? = nil, historyOpening: UUID? = nil, nearbyMessages: Int? = nil,
+    onFailure: ((Error) -> Void)? = nil) async -> Bool {
     guard let api,
       historyOpening == nil || historyOpenings[channelID] == historyOpening else { return false }
     let epoch = generation
@@ -1152,10 +1990,12 @@ final class AppStore {
     // Importing a reply's thread context keeps the current timeline's ownership.
     let request = historyOpening ?? (preservingTimeline ? historyOpenings[channelID] : UUID())
     if !preservingTimeline { historyOpenings[channelID] = request }
+    let query = nearbyMessages.map { ["before": String($0), "after": String($0)] } ?? [:]
     do {
       let page = try await reactionMutations.read {
         try await api.get(
-          "/api/v0/channel-messages/\(API.segment(messageID))/context", as: MessageContext.self)
+          "/api/v0/channel-messages/\(API.segment(messageID))/context", as: MessageContext.self,
+          query: query)
       }
       guard epoch == generation, !Task.isCancelled,
         navigationGeneration == navigation, historyOpenings[channelID] == request,
@@ -1182,7 +2022,9 @@ final class AppStore {
     } catch {
       if epoch == generation, !Task.isCancelled, navigationGeneration == navigation,
         historyOpenings[channelID] == request,
-        !preservingTimeline || historyWindows[channelID]?.id == windowID { handle(error) }
+        !preservingTimeline || historyWindows[channelID]?.id == windowID {
+        if let onFailure { onFailure(error) } else { handle(error) }
+      }
       return false
     }
   }
@@ -1218,7 +2060,8 @@ final class AppStore {
     }
   }
   @discardableResult
-  func loadLatest(_ channelID: String, opening: UUID? = nil, historyOpening: UUID? = nil) async -> Bool {
+  func loadLatest(_ channelID: String, opening: UUID? = nil, historyOpening: UUID? = nil,
+    onFailure: ((Error) -> Void)? = nil) async -> Bool {
     guard let api,
       historyOpening == nil || historyOpenings[channelID] == historyOpening else { return false }
     let epoch = generation
@@ -1227,7 +2070,7 @@ final class AppStore {
     historyOpenings[channelID] = request
     do {
       let page = try await reactionMutations.read {
-        try await api.get(
+        try await api.getChatView(
           "/api/v0/channels/\(API.segment(channelID))/history", as: History.self, query: ["limit": "60"])
       }
       guard epoch == generation, !Task.isCancelled,
@@ -1237,7 +2080,9 @@ final class AppStore {
       return true
     } catch {
       if epoch == generation, !Task.isCancelled, navigationGeneration == navigation,
-        historyOpenings[channelID] == request { handle(error) }
+        historyOpenings[channelID] == request {
+        if let onFailure { onFailure(error) } else { handle(error) }
+      }
       return false
     }
   }
@@ -1422,9 +2267,10 @@ final class AppStore {
       replyToMessageId: current.replyTo ?? threadRootID ?? replyRootID,
       isFork: (current.isFork || threadRootID != nil) ? true : nil)
     var next = savedSnapshot
-    next.outbox.append(
-      PendingSend(
-        channelId: channel.id, input: input, stagedFiles: current.stagedFiles ?? [], draftKey: key))
+    var send = PendingSend(
+      channelId: channel.id, input: input, stagedFiles: current.stagedFiles ?? [], draftKey: key)
+    if connectionUnavailable { send.composedOfflineAt = send.createdAt }
+    next.outbox.append(send)
     var emptyDraft = Draft()
     emptyDraft.replyTo = threadRootID ?? replyRootID
     emptyDraft.isFork = threadRootID != nil
@@ -1440,14 +2286,58 @@ final class AppStore {
         "Your message was not queued because it could not be saved. \(error.localizedDescription)"
     }
   }
+  /// Whether this server transcribes a voice note sent with its message.
+  var voiceNoteMessages: Bool { state.bootstrap?.voiceNoteMessages == true }
+  /// Sends the draft with a recorded voice note as one queued message. The server transcribes
+  /// the recording and appends the transcript, so the composer never waits on the network and
+  /// the note survives going offline or quitting the app like any other queued message.
+  /// The recording is copied into the outbox; the caller may delete its own file afterwards.
+  func sendVoiceNote(
+    fileAt url: URL, duration: TimeInterval, channel: Channel, draftKey: String? = nil,
+    threadRootID: String? = nil, replyRootID: String? = nil
+  ) throws {
+    guard phase == .ready, let disk else {
+      throw APIError("Connect to your server before sending a voice note.")
+    }
+    let key = draftKey ?? channel.id
+    let current = draft(key)
+    let file = try disk.stage(
+      RecordedAudioFile.compacted(Data(contentsOf: url)), fileName: VoiceNoteUpload.fileName,
+      mimeType: VoiceNoteUpload.mimeType)
+    let input = SendInput(
+      content: current.text, attachments: current.attachments,
+      replyToMessageId: current.replyTo ?? threadRootID ?? replyRootID,
+      isFork: (current.isFork || threadRootID != nil) ? true : nil)
+    var send = PendingSend(
+      channelId: channel.id, input: input, stagedFiles: (current.stagedFiles ?? []) + [file],
+      draftKey: key)
+    send.voiceNote = PendingVoiceNote(fileID: file.id, duration: duration)
+    if connectionUnavailable { send.composedOfflineAt = send.createdAt }
+    var next = savedSnapshot
+    next.outbox.append(send)
+    var emptyDraft = Draft()
+    emptyDraft.replyTo = threadRootID ?? replyRootID
+    emptyDraft.isFork = threadRootID != nil
+    next.drafts[key] = emptyDraft
+    do {
+      try commit(next)
+    } catch {
+      try? disk.removeFile(file)
+      throw APIError(
+        "Your voice note was not queued because it could not be saved. \(error.localizedDescription)")
+    }
+    startUpload(file, voiceNote: true)
+    Task { await flush() }
+  }
   /// Forward independently of the recipient's draft, using the durable send queue.
   func forwardAttachment(_ asset: Asset, to channel: Channel) async throws {
     guard phase == .ready, let disk else {
       throw APIError("Connect to your server before forwarding.")
     }
     var next = savedSnapshot
-    next.outbox.append(
-      PendingSend(channelId: channel.id, input: SendInput(content: "", attachments: [asset])))
+    var send = PendingSend(channelId: channel.id, input: SendInput(content: "", attachments: [asset]))
+    if connectionUnavailable { send.composedOfflineAt = send.createdAt }
+    next.outbox.append(send)
     try commit(next)
     #if canImport(UIKit)
       NativeHaptics.play(.light, source: "attachment.forward-send")
@@ -1461,17 +2351,23 @@ final class AppStore {
       #endif
       state.outbox[i].failure = nil
       requestedSendIDs.insert(id)
+      promptRetries.remove(id)
+      automaticRetryFailures = 0
       persist()
     }
     await flush()
   }
   func discard(_ id: String) {
-    let files = state.outbox.first(where: { $0.id == id })?.stagedFiles ?? []
+    let files = state.outbox.first(where: { $0.id == id })?.localFiles ?? []
     var next = savedSnapshot
     next.outbox.removeAll { $0.id == id }
     do {
       try commit(next)
-      for file in files { try? disk?.removeFile(file) }
+      for file in files {
+        forgetUpload(file.id, discarding: true)
+        try? disk?.removeFile(file)
+      }
+      promptRetries.remove(id)
     } catch {
       #if canImport(UIKit)
         NativeHaptics.failure(error, source: "message.discard")
@@ -1485,6 +2381,11 @@ final class AppStore {
       let pending = state.outbox.first(where: { $0.id == id }),
       channel(pending.channelId) == nil, let disk
     else { return false }
+    // A draft cannot hold a recording, and its transcript does not exist yet.
+    guard pending.voiceNote == nil else {
+      error = "A voice note can't be moved to another conversation. Discard it and record it again there."
+      return false
+    }
     var next = savedSnapshot
     var draft = next.drafts[channelID] ?? Draft()
     guard
@@ -1511,6 +2412,11 @@ final class AppStore {
       return false
     }
   }
+  /// Whether a flush sends this message now: it hasn't failed, and after a timeout it waits
+  /// for a requested retry before the same nonce is submitted again.
+  private func willSend(_ pending: PendingSend) -> Bool {
+    pending.failure == nil && (pending.deliveryUnconfirmed != true || requestedSendIDs.contains(pending.id))
+  }
   func flush() async {
     guard let api else { return }
     guard !sending else {
@@ -1519,44 +2425,63 @@ final class AppStore {
     }
     sending = true
     let epoch = generation
+    #if canImport(UIKit)
+      // Messages already sent from the composer still go out if the user switches apps.
+      let endBackgroundTime = state.outbox.contains(where: willSend)
+        ? BackgroundTime.begin("Send messages") : nil
+      defer { endBackgroundTime?() }
+    #endif
     defer {
       if epoch == generation {
         sending = false
         activeSendID = nil
         checkingSendID = nil
-        sendRetryCounts = [:]
+        endSendIndicator()
         if flushRequested {
           flushRequested = false
           Task { await flush() }
+        } else {
+          keepAutomaticRetryAlive()
         }
       }
     }
     // One request per nonce at a time; after a timeout, reconcile before resubmitting that same nonce.
-    for pending in state.outbox where pending.failure == nil
-      && (pending.deliveryUnconfirmed != true || requestedSendIDs.contains(pending.id))
-    {
+    for pending in state.outbox where willSend(pending) {
       requestedSendIDs.remove(pending.id)
       activeSendID = pending.id
-      sendRetryCounts[pending.id] = 0
+      beginSendIndicator(pending, epoch: epoch)
+      let firstRound = startedSends.insert(pending.id).inserted
       checkingSendID = pending.deliveryUnconfirmed == true ? pending.id : nil
       guard epoch == generation, !Task.isCancelled else { return }
       guard let channel = channel(pending.channelId) else {
         if let index = state.outbox.firstIndex(where: { $0.id == pending.id }) {
           state.outbox[index].failure =
             "This conversation is no longer available. Your unsent message remains saved on this iPhone."
+          // Sending it again by itself cannot help.
+          state.outbox[index].retriesAutomatically = nil
           persist()
         }
         continue
       }
-      // Progress extends the stall window, but never the overall cap. Repeated polls,
-      // response bytes and re-uploading the same prefix do not count as progress.
-      let budget = SendProgressBudget(stall: sendStallTimeout, overall: sendOverallTimeout)
+      // Progress extends the stall window, but never the overall cap, which grows with the
+      // bytes left to upload. Repeated polls, response bytes and re-uploading the same
+      // prefix do not count as progress.
+      let uploadBytes = (pending.stagedFiles ?? []).reduce(0) { $0 + $1.byteSize }
+      let budget = SendProgressBudget(
+        stall: sendStallTimeout,
+        overall: AttachmentUploadBudget.overall(base: sendOverallTimeout, uploadBytes: uploadBytes))
       var backoff: Duration = .milliseconds(500)
       var lastDeliveryStatus: String?
       var submitting = false
       var uncertainBeforeSubmission = false
+      // When this voice note went to the server, or was first found still transcribing.
+      var voiceNoteSubmittedAt: ContinuousClock.Instant?
+      // A voice note whose upload the server pruned is uploaded again once per attempt.
+      var restagedRecording = false
+      var tries = 0
       sendAttempt: while true {
         guard epoch == generation, !Task.isCancelled else { return }
+        tries += 1
         guard let current = state.outbox.first(where: { $0.id == pending.id }) else { break }
         do {
           let delivery = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
@@ -1573,6 +2498,14 @@ final class AppStore {
           if delivery.status != lastDeliveryStatus {
             if lastDeliveryStatus != nil || delivery.status != "not_found" { budget.progress() }
             lastDeliveryStatus = delivery.status
+          }
+          if delivery.status == "pending", current.voiceNote != nil || current.input.voiceNote != nil {
+            // Still transcribing a submission whose connection dropped: wait for it like the
+            // submission itself would have, rather than give up on the stall rule.
+            let submitted = voiceNoteSubmittedAt ?? .now
+            voiceNoteSubmittedAt = submitted
+            let left = VoiceNoteUpload.submitTimeout - submitted.duration(to: .now)
+            if left > .zero { budget.allowWait(left) }
           }
           if ["pending", "unknown_durability", "accepted"].contains(delivery.status) {
             checkingSendID = pending.id
@@ -1596,27 +2529,19 @@ final class AppStore {
           }
           for file in current.stagedFiles ?? [] {
             guard let disk else { throw APIError("The saved attachment is unavailable.") }
-            let bytes = try Data(contentsOf: disk.fileURL(file))
-            let (data, _) = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
-              try await api.raw(
-                "/api/v0/assets", method: "POST", data: bytes, contentType: file.mimeType,
-                headers: [
-                  "x-file-name": file.fileName.addingPercentEncoding(
-                    withAllowedCharacters: .alphanumerics) ?? "File"
-                ], timeout: budget.overallRemaining(),
-                uploadProgress: { budget.uploadProgress(file: file.id, bytes: $0) })
-            }
+            let asset = try await uploadedAsset(
+              file, voiceNote: current.isVoiceRecording(file), sendID: pending.id, epoch: epoch,
+              budget: budget)
             guard epoch == generation,
               let index = state.outbox.firstIndex(where: { $0.id == pending.id })
             else { return }
-            let asset = try JSONDecoder().decode(Asset.self, from: data)
             var next = savedSnapshot
-            next.outbox[index].input.attachments.append(asset)
-            next.outbox[index].uploadedFileIDs = next.outbox[index].uploadedFileIDs ?? [:]
-            next.outbox[index].uploadedFileIDs?[asset.assetId + ":" + asset.fileName] = file.id
-            next.outbox[index].stagedFiles?.removeAll { $0.id == file.id }
+            next.outbox[index].commitUpload(asset, of: file)
             try commit(next)
-            try? disk.removeFile(file)
+            forgetUpload(file.id)
+            finishedUploads.insert(file.id)
+            // A voice note's recording is kept until the message is accepted (localFiles).
+            if !current.isVoiceRecording(file) { try? disk.removeFile(file) }
             budget.progress()
           }
           guard let committed = state.outbox.first(where: { $0.id == pending.id }) else {
@@ -1633,10 +2558,45 @@ final class AppStore {
           try commit(next)
           submitting = true
           let targetBot = bot(for: channel)
-          let message = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
-            try await api.send(
-              channel: channel, bot: targetBot, input: committed.input,
-              timeout: budget.overallRemaining())
+          var located = committed.input
+          located.location = await LocationSharing.shared.locationForSend()
+          let input = located
+          if input.voiceNote != nil {
+            // The server transcribes the note before it accepts the message, which sends
+            // nothing back for a while. The indicator sweeps instead of sitting full.
+            budget.allowWait(VoiceNoteUpload.submitTimeout)
+            voiceNoteSubmittedAt = .now
+            if sendUploadPlan?.id == pending.id { sendUploadPlan = nil }
+            refreshSendProgress()
+          }
+          let message: Message
+          do {
+            message = try await sendOperation(id: pending.id, epoch: epoch, budget: budget) {
+              try await api.send(
+                channel: channel, bot: targetBot, input: input,
+                timeout: budget.overallRemaining())
+            }
+          } catch {
+            budget.endWait()
+            // The server no longer has the recording: it prunes uploads no message uses after
+            // a day. Upload the copy kept on this iPhone again and resubmit.
+            if !restagedRecording, input.voiceNote != nil, let failure = error as? APIError,
+              failure.status == 404, ["asset_not_found", "voice_note_missing"].contains(failure.code),
+              let index = state.outbox.firstIndex(where: { $0.id == pending.id }),
+              let kept = state.outbox[index].voiceNote?.uploadedRecording, let disk,
+              let url = try? disk.fileURL(kept), FileManager.default.fileExists(atPath: url.path)
+            {
+              restagedRecording = true
+              var next = savedSnapshot
+              _ = next.outbox[index].restageVoiceRecording()
+              // A 404 proves this submission was not accepted.
+              if !uncertainBeforeSubmission { next.outbox[index].deliveryUnconfirmed = false }
+              try commit(next)
+              submitting = false
+              finishedUploads.remove(kept.id)
+              continue sendAttempt
+            }
+            throw error
           }
           submitting = false
           #if canImport(UIKit)
@@ -1668,8 +2628,13 @@ final class AppStore {
               checkingSendID = pending.id
             }
           }
-          if Self.canRetrySend(error), !(error is SendPollingError) {
-            sendRetryCounts[pending.id, default: 0] += 1
+          // A first try that finds no network means the message was written offline.
+          if firstRound, tries == 1, Self.isOffline(error),
+            let i = state.outbox.firstIndex(where: { $0.id == pending.id }),
+            state.outbox[i].composedOfflineAt == nil, state.outbox[i].deliveryUnconfirmed != true
+          {
+            state.outbox[i].composedOfflineAt = state.outbox[i].createdAt
+            persist()
           }
           if Self.canRetrySend(error), budget.remaining > .zero {
             let pause = min(backoff, budget.remaining)
@@ -1683,16 +2648,38 @@ final class AppStore {
             return
           }
           if let i = state.outbox.firstIndex(where: { $0.id == pending.id }) {
+            // A message with files that failed for a passing reason is sent again by itself;
+            // the same nonce is reconciled first, exactly as a tapped Retry does. A reply that
+            // could not be read is such a reason: it says nothing about the message.
+            let again =
+              (Self.canRetrySend(error) || Self.unreadableReply(error))
+              && AutomaticSendRetry.applies(to: state.outbox[i])
             // A potentially accepted message is not a delivery failure. Leave it parked
-            // for explicit Retry (same nonce) or removal by incoming acceptance/history.
+            // for Retry (same nonce) or removal by incoming acceptance/history.
             if state.outbox[i].deliveryUnconfirmed != true {
               #if canImport(UIKit)
-                NativeHaptics.failure(error, source: "message.send")
+                if !again { NativeHaptics.failure(error, source: "message.send") }
               #endif
               state.outbox[i].failure = UserFacingError.message(
                 error is SendPollingError ? URLError(.timedOut) : error)
             }
+            state.outbox[i].retriesAutomatically = again ? true : nil
             persist()
+            if again {
+              let files = state.outbox[i].stagedFiles ?? []
+              let uploading = files.contains { uploads[$0.id] != nil && uploads[$0.id]?.result == nil }
+              if !uploading, !files.isEmpty, files.allSatisfy({ uploads[$0.id]?.asset != nil }),
+                promptRetries.insert(pending.id).inserted
+              {
+                // Its files finished as the attempt gave up on them: send it now.
+                state.outbox[i].failure = nil
+                requestedSendIDs.insert(pending.id)
+                flushRequested = true
+              } else if !uploading {
+                // A message still waiting on an upload is sent when that upload finishes.
+                scheduleAutomaticRetry()
+              }
+            }
           }
           if !(error is SendPollingError) { handle(error, quiet: true) }
         }
@@ -1755,6 +2742,30 @@ final class AppStore {
     switch error.code {
     case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet,
       .internationalRoamingOff, .callIsActive, .dataNotAllowed:
+      return true
+    default: return false
+    }
+  }
+  private static func isOffline(_ error: Error) -> Bool {
+    guard let error = error as? URLError else { return false }
+    switch error.code {
+    case .notConnectedToInternet, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost,
+      .dnsLookupFailed, .internationalRoamingOff, .dataNotAllowed:
+      return true
+    default: return false
+    }
+  }
+  /// The reply was not the server's: a hotspot's sign-in page, a proxy's error page, or one
+  /// cut short. Asking again may get a real answer.
+  private static func unreadableReply(_ error: Error) -> Bool {
+    if error is DecodingError { return true }
+    if let error = error as? APIError {
+      return error.status == 0 && error.message == "The server returned an invalid response."
+    }
+    guard let error = error as? URLError else { return false }
+    switch error.code {
+    case .badServerResponse, .cannotParseResponse, .cannotDecodeContentData,
+      .cannotDecodeRawData, .zeroByteResource:
       return true
     default: return false
     }
@@ -1869,6 +2880,10 @@ final class AppStore {
     }
   }
   /// Reads and native form writes share account-generation and session-expiry handling.
+  /// Forgets the shared location when Location is turned off on this iPhone.
+  func clearUserLocation() async {
+    _ = try? await request("/api/v0/location", method: "DELETE")
+  }
   func request(
     _ path: String, method: String = "GET", body: JSON? = nil, query: [String: String] = [:],
     timeout: TimeInterval? = nil
@@ -1914,6 +2929,8 @@ final class AppStore {
   }
   func open(_ channelID: String, messageID: String? = nil) async {
     focusedNotification = nil
+    cancelNotificationOpening()
+    notificationRetry = nil
     let epoch = generation
     let opening = UUID()
     navigationGeneration = opening
@@ -1927,18 +2944,68 @@ final class AppStore {
   /// A notification opens its message even when this chat is already showing
   /// an older search window. Cached visible messages need no network round trip.
   func openNotification(_ channelID: String, messageID: String?, sequence: String?) async {
+    cancelNotificationOpening()
     let epoch = generation
     let opening = UUID()
     navigationGeneration = opening
     openingNotification = opening
-    defer { if openingNotification == opening { openingNotification = nil } }
+    openingNotificationChannel = channelID
+    notificationRetry = nil
+    focusedMessage = nil
+    focusedNotification = nil
+    let lookup = Task {
+      defer {
+        if openingNotification == opening {
+          notificationLookup = nil
+          openingNotification = nil
+          openingNotificationChannel = nil
+        }
+      }
+      await resolveNotification(channelID, messageID: messageID, sequence: sequence,
+        epoch: epoch, opening: opening)
+    }
+    notificationLookup = lookup
+    await withTaskCancellationHandler { await lookup.value } onCancel: { lookup.cancel() }
+  }
+  private func resolveNotification(_ channelID: String, messageID: String?, sequence: String?,
+    epoch: UUID, opening: UUID) async {
+    guard epoch == generation, navigationGeneration == opening, !Task.isCancelled else { return }
+    func failed(_ error: Error) {
+      handle(error)
+      let status = (error as? APIError)?.status
+      if let urlError = error as? URLError, urlError.code != .cancelled {
+        notificationRetry = (channelID, messageID, sequence)
+      } else if let status, status >= 500 || status == 429 {
+        notificationRetry = (channelID, messageID, sequence)
+      }
+    }
+    if channel(channelID) == nil {
+      guard let api else { return }
+      do {
+        // A new conversation only needs the directory. Settings and queued
+        // sends can continue through regular foreground sync.
+        let bootstrap = try await reactionMutations.read {
+          try await api.getChatView("/api/v0/client-bootstrap", as: Bootstrap.self)
+        }
+        guard epoch == generation, navigationGeneration == opening, !Task.isCancelled else { return }
+        apply(bootstrap)
+        persist()
+        guard channel(channelID) != nil else {
+          throw APIError("This conversation is no longer available.", status: 404)
+        }
+      } catch {
+        if epoch == generation, navigationGeneration == opening, !Task.isCancelled { failed(error) }
+        return
+      }
+    }
     noteNotified(channelID, sequence: sequence)
-    let cached = messages(channelID).first {
+    let channelMessages = messages(channelID)
+    let cached = channelMessages.first {
       messageID == nil ? $0.sequence == sequence : $0.id == messageID
     }
     let cachedVisible = cached.map {
       hasCachedHistory(channelID) && historyWindows[channelID]?.contains($0) == true
-        && !$0.metadata["branched"].bool
+        && (!$0.metadata["branched"].bool || ThreadProjection.root(for: $0, in: channelMessages) != nil)
     } == true
     var resolvedID = messageID ?? cached?.id
     if resolvedID == nil, let preview = latestMessage(channelID), preview.sequence == sequence {
@@ -1947,9 +3014,11 @@ final class AppStore {
     // Own the whole opening, including a legacy lookup and its follow-on fetch.
     // Cached targets keep the current ownership so its adjacent pages can finish.
     let request = cachedVisible ? historyOpenings[channelID] : UUID()
+    let sequenceAnchor = NotificationReads.sequence(sequence ?? "")
     if !cachedVisible {
       historyOpenings[channelID] = request
-      if resolvedID == nil, let value = NotificationReads.sequence(sequence ?? ""),
+      showNotificationDestination(channelID, fetched: false)
+      if resolvedID == nil, let value = sequenceAnchor,
         let number = UInt64(value), number < UInt64.max, let api {
         do {
           // Legacy pushes carry a sequence instead of an ID. Resolve that row
@@ -1966,27 +3035,37 @@ final class AppStore {
           resolvedID = target.id
         } catch {
           if epoch == generation, navigationGeneration == opening, !Task.isCancelled,
-            historyOpenings[channelID] == request { handle(error) }
+            historyOpenings[channelID] == request { failed(error) }
           return
         }
       }
       if let resolvedID {
         guard await loadContext(channelID, messageID: resolvedID, opening: opening,
-          historyOpening: request) else { return }
+          historyOpening: request, nearbyMessages: 20, onFailure: failed) else { return }
       } else {
         // An alert without a usable message identity still opens the chat.
-        guard await loadLatest(channelID, opening: opening, historyOpening: request) else { return }
+        guard await loadLatest(channelID, opening: opening, historyOpening: request,
+          onFailure: failed) else { return }
       }
     }
     guard epoch == generation, navigationGeneration == opening, !Task.isCancelled,
       historyOpenings[channelID] == request else { return }
     let target = messages(channelID).first {
-      resolvedID == nil ? $0.sequence == sequence : $0.id == resolvedID
+      resolvedID == nil ? $0.sequence == sequenceAnchor : $0.id == resolvedID
     }
     focusedNotification = target?.id
     focusedMessage = target?.id
     // A cached target fetched nothing; that transcript's first read is still a catch-up.
-    show(channelID, fetched: !cachedVisible)
+    showNotificationDestination(channelID, fetched: !cachedVisible)
+  }
+  func dismissError() {
+    error = nil
+    notificationRetry = nil
+  }
+  func retryNotification() async {
+    guard let target = notificationRetry else { return }
+    dismissError()
+    await openNotification(target.channelID, messageID: target.messageID, sequence: target.sequence)
   }
   func deepLink(_ url: URL) async {
     let parts = url.pathComponents.filter { $0 != "/" }
@@ -2002,9 +3081,24 @@ final class AppStore {
     await open(id, messageID: message)
   }
   private func routePendingDeepLink() async {
+    if phase == .ready, let botID = pendingCall {
+      pendingCall = nil
+      await call(botID: botID)
+    }
     guard phase == .ready, let url = pendingDeepLink else { return }
     pendingDeepLink = nil
     await deepLink(url)
+  }
+  /// Calls a Bot, as the phone asks when one of its calls is picked from Recents: opens its chat and starts the
+  /// call. Only the phone can ask (it isn't a link), so nothing outside can start a call.
+  func call(botID: String) async {
+    guard phase == .ready else {
+      pendingCall = botID
+      return
+    }
+    guard let bot = bots.first(where: { $0.id == botID }), let api else { return }
+    await open(bot.dmChannelId)
+    LiveCallEngine.shared.start(bot, api: api)
   }
   func setSystemDiscoveryEnabled(_ enabled: Bool) {
     guard let record, !testing else { return }
@@ -2152,6 +3246,8 @@ final class AppStore {
         }
       }
       if !testing { try SecureSession.clear() }
+      // A call is this account's: it ends here, not left running with nothing on screen to hang it up.
+      LiveCallEngine.shared.signedOut()
       clearSystemContent()
       #if canImport(UIKit)
         NativeNotifications.shared.reset()
@@ -2159,6 +3255,7 @@ final class AppStore {
       #endif
       lifecycle?.cancel()
       generation = UUID()
+      resetAvatarActivity()
       reactionMutations.cancelAll()
       activeSendID = nil
       checkingSendID = nil
@@ -2197,10 +3294,12 @@ final class AppStore {
   func beginReauthentication() {
     let defaults = UserDefaults.standard
     defaults.set(true, forKey: LocalDataReset.pendingKey)
+    LiveCallEngine.shared.signedOut()
     clearSystemContent()
     lifecycle?.cancel()
     lifecycle = nil
     generation = UUID()
+    resetAvatarActivity()
     reactionMutations.cancelAll()
     activeSendID = nil
     checkingSendID = nil
@@ -2226,6 +3325,7 @@ final class AppStore {
     focusedMessage = nil
     focusedRoutine = nil
     pendingDeepLink = nil
+    pendingCall = nil
     busy = []
     sending = false
     online = false
@@ -2285,6 +3385,7 @@ final class AppStore {
       cancelConnectionCheck()
       connectionUnavailable = false
       generation = UUID()
+      resetAvatarActivity()
       reactionMutations.cancelAll()
       activeSendID = nil
       checkingSendID = nil
@@ -2330,8 +3431,10 @@ final class AppStore {
   private func recordReachable(epoch: UUID) {
     guard epoch == generation, phase == .ready, !Task.isCancelled else { return }
     cancelConnectionCheck()
+    let returned = connectionUnavailable || !online
     online = true
     connectionUnavailable = false
+    if returned { connectionReturned() }
   }
 
   func retryConnection() {
@@ -2400,46 +3503,53 @@ final class AppStore {
   }
 }
 
-private enum SendPollingError: Error { case awaitingDelivery, deadlineReached }
-
-/// Shared with URLSession's delegate queue. Only increasing bytes per staged file
-/// refresh the stall deadline, so retrying the same upload prefix cannot keep it alive.
-private final class SendProgressBudget: @unchecked Sendable {
-  private let lock = NSLock()
-  private let clock = ContinuousClock()
-  private let stall: Duration
-  private let overallDeadline: ContinuousClock.Instant
-  private var lastProgress: ContinuousClock.Instant
-  private var uploaded: [String: Int64] = [:]
-  init(stall: Duration, overall: Duration) {
-    self.stall = stall
-    self.lastProgress = clock.now
-    self.overallDeadline = clock.now.advanced(by: overall)
+/// One staged file's upload, from the moment it is attached (or its message is sent) until
+/// the server has all of it. Never saved: the server keeps what it has received, and the next
+/// launch asks it.
+@MainActor private final class FileUpload {
+  let file: StagedFile
+  let voiceNote: Bool
+  let epoch: UUID
+  let progress = UploadProgress()
+  /// Runs the upload in this app. Nil while the system runs it, and once it has ended.
+  var task: Task<Void, Never>?
+  var result: Result<Asset, Error>?
+  var finishedAt: Date?
+  /// It has left the queue of uploads begun at attach time.
+  var started = false
+  /// The system is uploading the rest while the app is away.
+  var inBackground: Bool { backgroundAttempt != nil }
+  /// Names the system's task for this file; an answer from an earlier task is ignored.
+  var backgroundAttempt: String?
+  /// Times the system returned it unfinished and got it back, this trip to the background.
+  var handOffs = 0
+  var waiters: [UUID: CheckedContinuation<Asset, Error>] = [:]
+  init(file: StagedFile, voiceNote: Bool, epoch: UUID) {
+    self.file = file
+    self.voiceNote = voiceNote
+    self.epoch = epoch
   }
-  var remaining: Duration {
-    lock.withLock {
-      clock.now.duration(to: min(overallDeadline, lastProgress.advanced(by: stall)))
-    }
+  var asset: Asset? { try? result?.get() }
+  var failed: Bool {
+    if case .failure = result { return true }
+    return false
   }
-  func check() throws {
-    guard remaining > .zero else { throw SendPollingError.deadlineReached }
-  }
-  func overallRemaining() throws -> TimeInterval {
-    try check()
-    let parts = clock.now.duration(to: overallDeadline).components
-    return max(0.001, Double(parts.seconds) + Double(parts.attoseconds) / 1e18)
-  }
-  func progress() {
-    lock.withLock {
-      // A late callback cannot resurrect an already stalled attempt.
-      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
-    }
-  }
-  func uploadProgress(file: String, bytes: Int64) {
-    lock.withLock {
-      guard bytes > (uploaded[file] ?? 0) else { return }
-      uploaded[file] = bytes
-      if clock.now < lastProgress.advanced(by: stall) { lastProgress = clock.now }
+  /// The uploaded asset, once there is one. Cancelling the wait leaves the upload running.
+  func value() async throws -> Asset {
+    if let result { return try result.get() }
+    let id = UUID()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        if Task.isCancelled {
+          continuation.resume(throwing: CancellationError())
+        } else if let result {
+          continuation.resume(with: result)
+        } else {
+          waiters[id] = continuation
+        }
+      }
+    } onCancel: {
+      Task { @MainActor in self.waiters.removeValue(forKey: id)?.resume(throwing: CancellationError()) }
     }
   }
 }

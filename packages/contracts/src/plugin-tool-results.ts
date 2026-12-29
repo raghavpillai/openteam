@@ -123,6 +123,12 @@ export function renderPluginResult(name: string, r: Row, args: Row): string | un
       listing(),
     ].join("\n");
   }
+  if (name === "AuthenticateMcpServer" && outcome.status !== "ready" && typeof outcome.setupUrl === "string")
+    return [
+      `Sign-in started for account ${JSON.stringify(outcome.accountLabel)} on MCP server ${args.server_id}. The user finishes it in OpenTeam.`,
+      `Share this link with the user: [Open connection settings](${outcome.setupUrl}). There they continue the sign-in and approve access.`,
+      listing(),
+    ].join("\n");
   if (name === "AuthenticateMcpServer")
     return `${outcome.status === "ready" ? "Authenticated" : "Authentication requested for"} MCP server ${args.server_id}.\n${listing()}`;
   return `${name} completed.\n${listing()}`;

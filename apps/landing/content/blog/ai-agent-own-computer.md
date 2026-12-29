@@ -1,13 +1,13 @@
 ---
 title: "Giving every AI agent its own computer: desktops, takeover and sign-ins"
-seoTitle: "Giving AI agents their own computer: desktops, sign-ins and takeover"
+seoTitle: "Giving AI agents their own computer: sign-ins, takeover"
 description: How OpenTeam gives each self-hosted AI agent its own Linux desktop in one container, with live takeover, shared sign-ins, root access and memory limits.
 date: 2026-10-20
-updated: 2026-11-10
+updated: 2026-12-14
 category: Engineering
-image: /blog/images/bot-computer-steps.png
+image: /blog/images/bot-computer-design-steps.png
 imageAlt: A ladder of eight steps for an AI agent's computer, from a shell on your own machine to the design OpenTeam runs today, above a table comparing the first step with the final design
-related: how-ai-agents-talk-to-each-other, ai-agent-memory, introducing-openteam
+related: human-ai-shared-desktop-control, ai-agents-with-their-own-computer, how-ai-agents-talk-to-each-other
 ---
 
 **An AI agent's computer is a place where it can run commands and use a screen, a browser and a terminal without touching yours. OpenTeam, a self-hosted AI agent team, gives each bot its own Linux desktop inside one shared Docker container: up to 100 screens, with sign-ins shared across bots and a 10 GiB memory ceiling per desktop. You can watch any bot's screen live and take control.**
@@ -126,11 +126,13 @@ In v4, you can watch any bot's screen live and take the mouse.
 
 In the code's words: "Neither the owner bearer token nor the VNC password appears in a socket URL."
 
-Taking control is a lease. Opening the full-size screen on desktop takes a 45-second input lease and renews it every 20 seconds; on iPhone you choose **Take control**. While you hold it, the bot's input is refused. Every input you make also bumps a revision counter, so an action the bot queued before you touched the screen fails with "Graphical control changed; inspect the screen before retrying input". The bot looks again instead of clicking where a button used to be.
+Opening the screen only lets you watch. **Take control** makes you the driver: the bot's input stops, then your viewer's ID is saved to disk as the owner. Control has no timer. It lasts through a dropped connection or a restart until you choose **Stop** or close the viewer. If that device is gone, another one can choose **Take control here** or **Resume bot**.
 
-Bots ask for help with a card, through `request_box_help`: **Take over**, then **I'm done, continue** or **Skip this step**. They try sign-in steps themselves first, including CAPTCHAs on your own accounts, so the card is for what tools can't do, such as a passkey. When the bot needs a value from you, like a password or a code, a form card asks for it. The computer types it straight into the page, and the bot learns only whether each field was filled, never the value.
+Every change of driver also bumps a revision counter, so an action the bot queued before you took over fails with "Graphical control changed; inspect the screen before retrying input". The bot looks again instead of clicking where a button used to be. [How people and agents share a desktop](/blog/human-ai-shared-desktop-control) builds that gate up step by step.
 
-![Frame v4: you, in the desktop or iPhone app, get a one-use ticket from the server's VNC proxy to watch a bot's desktop, and taking control holds a 45-second lease that refuses the bot's input](/blog/images/bot-computer-step-v4.png "v4. Live viewing through one-use tickets, and a lease when you take control. Diagram: OpenTeam.")
+Bots ask for help with a card, through `request_box_help`: **Take over** opens the screen, then **I'm done** resumes the bot, or you choose **Skip**. They try sign-in steps themselves first, including CAPTCHAs on your own accounts, so the card is for what tools can't do, such as a passkey. When the bot needs a value from you, like a password or a code, a form card asks for it. The computer types it straight into the page, and the bot learns only whether each field was filled, never the value.
+
+![Frame v4: you, in the desktop or iPhone app, get a one-use ticket from the server's VNC proxy to watch a bot's desktop, and taking control refuses the bot's input until you give it back](/blog/images/bot-computer-takeover-v4.png "v4. Live viewing through one-use tickets, and control that lasts until you give it back. Diagram: OpenTeam.")
 
 **Pros.**
 
@@ -156,7 +158,7 @@ Files Chromium can't share while running, such as saved logins, history, bookmar
 
 The idea of a saved browser identity isn't new. Browserbase's [Contexts](https://docs.browserbase.com/features/contexts) "persist user data across multiple browser sessions". What's different here is sharing it among browsers that run at the same time.
 
-![Frame v5: a sign-in broker joins the three desktops, syncing cookies every 1.5 seconds and site data for open tabs, with encrypted saved state](/blog/images/bot-computer-step-v5.png "v5. Sign in once on any screen; every bot is signed in. Diagram: OpenTeam.")
+![Frame v5: a sign-in broker joins the three desktops, syncing cookies every 1.5 seconds and site data for open tabs, with encrypted saved state](/blog/images/bot-computer-takeover-v5.png "v5. Sign in once on any screen; every bot is signed in. Diagram: OpenTeam.")
 
 **Pros.**
 
@@ -173,7 +175,7 @@ In v6, a bot can become root on its own computer.
 
 **How it works.** Commands still start as the ordinary `box` user, and passwordless `sudo` is there when a task needs it. The container gets all Linux capabilities, an executable `/tmp`, and `/dev/net/tun` for VPN clients.
 
-![Frame v6: the container's rules change from read-only with capabilities dropped to passwordless sudo with all capabilities, while the desktops and sign-in broker carry over](/blog/images/bot-computer-step-v6.png "v6. Bots can install packages and run VPN clients as root. Diagram: OpenTeam.")
+![Frame v6: the container's rules change from read-only with capabilities dropped to passwordless sudo with all capabilities, while the desktops and sign-in broker carry over](/blog/images/bot-computer-takeover-v6.png "v6. Bots can install packages and run VPN clients as root. Diagram: OpenTeam.")
 
 **Pros.**
 
@@ -198,7 +200,7 @@ A small helper run by the supervisor joins the group before starting each comman
 
 The apps show live CPU, RAM and disk gauges for the server, refreshed every 5 seconds while the panel is open.
 
-![Frame v7: each of the three desktops now carries a 10 GiB memory ceiling, and the container has a combined ceiling of 12 GiB or 75% of host RAM, whichever is smaller](/blog/images/bot-computer-step-v7.png "v7. A runaway process hits its own desktop's ceiling first. Diagram: OpenTeam.")
+![Frame v7: each of the three desktops now carries a 10 GiB memory ceiling, and the container has a combined ceiling of 12 GiB or 75% of host RAM, whichever is smaller](/blog/images/bot-computer-takeover-v7.png "v7. A runaway process hits its own desktop's ceiling first. Diagram: OpenTeam.")
 
 **Pros.**
 
@@ -210,7 +212,7 @@ The apps show live CPU, RAM and disk gauges for the server, refreshed every 5 se
 
 The computer is v7. Around it sit the parts the steps skipped: how a bot divides its work, and the opt-in path back to your own machine.
 
-![Anatomy of OpenTeam's computer: one Docker container with up to 100 desktops, each with a display, XFCE, Chromium and DevTools port, VNC and noVNC ports and a 10 GiB ceiling, plus the shared sign-in broker, /workspace and home volumes, and the server's ticketed VNC proxy for the apps](/blog/images/bot-computer-container.png "Where we ended up. Everything a bot touches lives in one container, and the server sits between it and your apps. Diagram: OpenTeam.")
+![Anatomy of OpenTeam's computer: one Docker container with up to 100 desktops, each with a display, XFCE, Chromium and DevTools port, VNC and noVNC ports and a 10 GiB ceiling, plus the shared sign-in broker, /workspace and home volumes, and the server's ticketed VNC proxy for the apps](/blog/images/bot-computer-design-container.png "Where we ended up. Everything a bot touches lives in one container, and the server sits between it and your apps. Diagram: OpenTeam.")
 
 ### How a bot uses its computer
 
@@ -236,7 +238,7 @@ v0 comes back by choice. The desktop app can connect your Mac or Linux machine, 
 | Ports per desktop | Display `:100+n`, VNC `5900+n` on loopback, noVNC `6200+n`, DevTools `9300+n` on loopback |
 | Viewer ticket | 32 random bytes, 30 seconds, one use |
 | Viewers per bot | 3 |
-| Takeover lease | 45 seconds, renewed every 20 |
+| Control after you take over | Yours until you give it back, saved to disk, no timer |
 | Cookie sync | Every 1.5 seconds |
 | Site data per origin | Up to 64 MiB |
 | Memory per desktop | 10 GiB, no swap |
@@ -247,7 +249,7 @@ v0 comes back by choice. The desktop app can connect your Mac or Linux machine, 
 ### Pros
 
 - **Every bot has a real desktop that persists.** Files, browser profiles and installed tools carry from task to task.
-- **You can see and take over everything,** from the desktop app or your iPhone, and a lease plus a revision counter keep you and the bot from acting at once.
+- **You can see and take over everything,** from the desktop app or your iPhone, and one gate plus a revision counter keep you and the bot from acting at once.
 - **One sign-in covers every bot,** without two browsers ever writing the same profile.
 - **Bots can install what a task needs.** Passwordless `sudo` works inside the container, and the packages bots install come back after restarts and updates.
 - **It's one container on your hardware.** One image to update, no VM per bot, and a memory ceiling per desktop.
@@ -278,7 +280,7 @@ What a task needs. Commands run as an ordinary user with passwordless `sudo`, so
 
 ### Can I watch and control what the agent is doing?
 
-Yes. Open a bot and choose the computer button to see its screen live, on desktop or iPhone. Opening the full-size view on desktop, or choosing Take control on iPhone, holds a lease that refuses the bot's input until you close the view or hand control back.
+Yes. Open a bot and choose the computer button to see its screen live, on desktop or iPhone. Choose **Take control** to click and type. The bot's input is then refused until you choose **Stop** or close the viewer, even if your connection drops.
 
 ### How many bots can have a desktop at once?
 

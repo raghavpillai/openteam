@@ -28,7 +28,7 @@ const ATTACHED_MEDIA_LINE_SUFFIX: Readonly<Record<AttachedKind, string>> = {
 };
 
 /** The reference's attachment sizes: "658 B", "9.5 KB", "74 KB", "1.2 MB". */
-export function formatAttachedFileSize(bytes: number): string {
+function formatAttachedFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
@@ -36,7 +36,7 @@ export function formatAttachedFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
-export interface AttachedFilesContext {
+interface AttachedFilesContext {
   /** Follows the user's text inside <user_query>; empty when nothing was saved. */
   note: string;
   /** Precedes the turn's text when videos came with it; empty otherwise. */
@@ -71,7 +71,7 @@ export function attachedFilesContext(paths: readonly string[], attachments: read
   const noun = ordered.length === 1 ? "a file" : "these files";
   const videos = ordered.filter((entry) => entry.kind === "video").map((entry) => `- ${entry.path}`);
   return {
-    note: `The user attached ${noun}. They're stored off your box at the paths below, where Shell and the browser can't see them; open them with Read.${list}`,
+    note: `The user attached ${noun}. They're stored off your box at the paths below, where Shell can't see them; open them with Read. To put one on a website, give its path to the browser subagent: a browser upload takes these paths as they are.${list}`,
     videos: videos.length
       ? `<attached_videos>\nThe following videos have been attached by the user and saved to your filesystem. You can watch them using your WatchVideo subagent.\n${videos.join("\n")}\n</attached_videos>`
       : "",

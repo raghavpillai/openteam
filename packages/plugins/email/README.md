@@ -1,6 +1,6 @@
 # Email
 
-Gives Bots a mailbox over standard IMAP and SMTP, and lets routines run when new mail arrives. It needs no OpenTeam-hosted service: the Bot computer signs in to the mailbox provider directly.
+Gives Bots a mailbox over standard IMAP and SMTP. A routine can watch the connected inbox for new mail. It needs no OpenTeam-hosted service: the Bot computer signs in to the mailbox provider directly.
 
 ## Accounts
 
@@ -17,19 +17,9 @@ Each account is one mailbox: an email address and an app password. Servers are d
 
 A dedicated mailbox for the Bot keeps personal mail out of its reach.
 
-## Routines
-
-The connector declares an event poll (`poll_new_mail`, every 60 seconds). OpenTeam calls it for each connected account and runs every routine whose trigger matches:
-
-```json
-{ "type": "email", "inbox": "bot@example.com", "from": ["me@example.com"], "requireAuthPass": true }
-```
-
-Only mail that arrives after the account is connected fires. The routine wake contains the headers, the `message_id` and the `thread_id`; the Bot reads the conversation with ReadEmailThread. `requireAuthPass` (default true) requires the receiving server's DMARC pass, or an aligned DKIM signature when the domain publishes no DMARC policy.
-
 ## Tools
 
-Bots get ListEmailInboxes, SearchEmailThreads, ReadEmailThread and ReadEmailAttachment. They return plain text; `connector/test/tools.test.ts` pins their inputs.
+Bots get ListEmailInboxes, SearchEmailThreads, ReadEmailThread and ReadEmailAttachment. They return plain text; `connector/test/email.test.ts` pins them.
 
 - Thread ids are the server's thread ID (Gmail and RFC 8474 servers) or the first message's `message_id`. Message ids are `INBOX:<uid>`, `SENT:<uid>` or `ALL:<uid>`; attachment ids add the attachment's index.
 - SearchEmailThreads covers the inbox and Sent (All Mail on Gmail). `keyword` matches the exact phrase; `hybrid` and `semantic` rank messages with every word above those with some, because a mailbox has no meaning index.

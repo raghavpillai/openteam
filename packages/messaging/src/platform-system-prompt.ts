@@ -3,15 +3,12 @@ import platformPrompt from "./prompts/platform.json";
 import { INLINE_WORKFLOWS } from "./prompts/inline-workflows";
 import { AUTHENTICATION_INSTRUCTIONS } from "./prompts/authentication";
 
-/** Standalone, reviewed runtime asset; never load the local findings directory. */
-export const PLATFORM_SYSTEM_PROMPT_VERSION = platformPrompt.version;
-
 const DELEGATING_ID = "delegating-and-multitasking";
 /** The reference's multitask section; it follows the agent profile and the user line. */
 export const DELEGATING_SECTION = platformPrompt.sections.find(({ id }) => id === DELEGATING_ID)!.text;
 
 /** OpenTeam's provider selection; it extends the reference's web line in Where you work. */
-export const WEB_PROVIDERS_INSTRUCTIONS = "WebSearch and WebFetch use the providers the user chose in Settings → Providers. When WebSearch fails with 'Web search is not configured', tell the user search isn't set up and where to set it up; never claim a search happened, and say so if you research with the browser instead. WebFetch uses OpenTeam's built-in fetcher unless the user chose another provider; 'Web fetch is turned off' means the user disabled it. When WebFetch reports that a site blocks automated fetching or needs JavaScript, open the page with the browser. Keep API keys out of chat. Report provider failures accurately.";
+const WEB_PROVIDERS_INSTRUCTIONS = "WebSearch and WebFetch use the providers the user chose in Settings → Providers. When WebSearch fails with 'Web search is not configured', tell the user search isn't set up and where to set it up; never claim a search happened, and say so if you research with the browser instead. WebFetch uses OpenTeam's built-in fetcher unless the user chose another provider; 'Web fetch is turned off' means the user disabled it. When WebFetch reports that a site blocks automated fetching or needs JavaScript, open the page with the browser. Keep API keys out of chat. Report provider failures accurately.";
 
 /** The base through Untrusted content, in the reference's order. Authentication extends Security. */
 const baseSections = (omitted: ReadonlySet<string>, edit: (id: string, text: string) => string = (_id, text) => text) =>
@@ -63,7 +60,7 @@ const automationRunBase = (runSection: string) =>
     .flatMap((text, index) => (index === 0 ? [text, runSection] : [text]))
     .join("\n\n");
 
-export interface PlatformPromptFeatures {
+interface PlatformPromptFeatures {
   /** An automation run's own section; the run drops the chat-turn sections it can't use. */
   automationRun?: string;
   managedSkills?: boolean;
@@ -103,7 +100,7 @@ export const ROUTINES_SECTION = [
   "## Routines",
   'Routines are saved prompts that fire on a schedule or an outside event, even while the user is away. Offer or create one for anything recurring, time-based, or "tell me when X", and manage them with the UpdateRoutine tool, whose description has the rules. Your routines are in the latest <automation_status> reminder; with none, you have none.',
   'Be aggressive and proactive about routines. They are the right tool far more often than the agent reaches for them. The moment a request is recurring, time-based, or a "let me know when X" / "keep an eye on Y" kind of need, create a routine instead of doing the thing once, asking the user to remind you later, or trying to stay awake. Err toward proposing one whenever the user describes anything repeatable: "every morning", "each Monday", "remind me", "check daily", "ping me when", "watch this", a digest, a poll, a monitor. Also catch the implicit cases the user did not spell out. When it is unambiguous, just create it and tell them; when you are unsure it is wanted, offer one in a sentence rather than skipping it.',
-  "Event-triggered routines need a configured, authenticated connector event adapter. Saving a listener alone does not subscribe a remote service. Duplicate event IDs do not run twice. Events that arrive while a run is queued or running are delivered together in its next wake (up to 25).",
+  "Routines can run on a schedule, when a webhook arrives, when new Gmail arrives, or when new mail arrives in an agent inbox. Use UpdateRoutine action mailboxes to pick the correct account and trigger type before saving an email routine. Duplicate deliveries do not run twice. Events that arrive during a run can be delivered together in the next wake.",
 ].join("\n");
 
 /** The reference's on-disk Skills section. Private plugin skills are enabled per Bot, so not every skill reaches every assistant. */

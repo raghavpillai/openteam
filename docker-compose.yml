@@ -92,11 +92,13 @@ services:
     cgroup: private
     # Shutdown closes bot browsers and saves their profiles before exiting.
     stop_grace_period: 30s
-    mem_limit: ${OPENTEAM_COMPUTER_MEMORY_LIMIT:-12g}
-    memswap_limit: ${OPENTEAM_COMPUTER_MEMORY_LIMIT:-12g}
+    # Memory follows the host and Settings → Computers → Advanced: computer-memory-init sets the
+    # ceiling. 0 is no Docker limit. The two variables only bound installs that already set them.
+    mem_limit: ${OPENTEAM_COMPUTER_MEMORY_LIMIT:-0}
+    memswap_limit: ${OPENTEAM_COMPUTER_MEMORY_LIMIT:-0}
     hostname: openteam
     environment:
-      OPENTEAM_DESKTOP_MEMORY_LIMIT: ${OPENTEAM_DESKTOP_MEMORY_LIMIT:-10g}
+      OPENTEAM_DESKTOP_MEMORY_LIMIT: ${OPENTEAM_DESKTOP_MEMORY_LIMIT:-auto}
       OPENTEAM_COMPUTER_PORT: 8790
       OPENTEAM_CONTROL_TOKEN: ${OPENTEAM_CONTROL_TOKEN:-local-compose-only-change-me}
       OPENTEAM_WORKSPACE_ROOT: /workspace
@@ -152,6 +154,10 @@ services:
     depends_on:
       computer:
         condition: service_started
+        # The helper lives in the computer's PID namespace and dies with it. Docker's own
+        # restart policy cannot bring it back (it tries while the computer is still down),
+        # so a computer restarted through Compose restarts the helper with it.
+        restart: true
     cap_drop: ["ALL"]
     cap_add: ["SYS_ADMIN", "SYS_CHROOT", "SYS_PTRACE"]
     security_opt:

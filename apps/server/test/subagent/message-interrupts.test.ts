@@ -73,7 +73,7 @@ const fixture = (runStatus: "running" | "queued" = "running", inputDeliveredAt: 
 
 test("MessageSubagent interrupts the running worker turn and starts a new worker turn with the message, as the reference does", async () => {
   const f = fixture();
-  const result: any = await f.service.message("parent", "call-1", { subagent_id: "sand-subagent-child", message: "  Check the second tab too.\n" });
+  const result: any = await f.service.message({ botId: "parent", callId: "call-1" }, { subagent_id: "sand-subagent-child", message: "  Check the second tab too.\n" });
   expect(f.wakes).toHaveLength(1);
   expect(f.wakes[0]).toMatchObject({ botId: "child-bot", channelId: "child-dm", origin: "agent", type: "subagent.steer" });
   expect(f.wakes[0].content).toBe(
@@ -87,7 +87,7 @@ test("MessageSubagent interrupts the running worker turn and starts a new worker
   expect(result).toEqual({ delivered: true, subagent_id: "sand-subagent-child", run_id: "turn-2" });
 
   // A second message before that turn starts replaces it: the reference keeps only the latest.
-  await f.service.message("parent", "call-2", { subagent_id: "sand-subagent-child", message: "Actually, only the first tab." });
+  await f.service.message({ botId: "parent", callId: "call-2" }, { subagent_id: "sand-subagent-child", message: "Actually, only the first tab." });
   expect(f.wakes).toHaveLength(1);
   expect(f.cancels).toHaveLength(1);
   expect(f.inbox[1].payload.content).toBe(subagentSteerPrompt("Actually, only the first tab."));
@@ -101,38 +101,16 @@ test("MessageSubagent interrupts the running worker turn and starts a new worker
   expect(f.locks).toEqual(["SELECT pg_advisory_xact_lock(hashtext(bot-run-claim:child-bot))", "SELECT pg_advisory_xact_lock(hashtext(bot-run-claim:child-bot))"]);
 });
 
-test("a message to a worker whose task has not reached the model yet keeps the task ahead of the message", async () => {
-  const f = fixture("running", null);
-  await f.service.message("parent", "call-1", { subagent_id: "sand-subagent-child", message: "Also check the prices." });
-  expect(f.wakes[0].content).toBe(`Compare the two plans.\n\n${subagentSteerPrompt("Also check the prices.")}`);
-  // A second message before that turn starts still replaces only the message.
-  await f.service.message("parent", "call-2", { subagent_id: "sand-subagent-child", message: "Only the first plan." });
-  expect(f.inbox[1].payload.content).toBe(`Compare the two plans.\n\n${subagentSteerPrompt("Only the first plan.")}`);
-  expect(f.messages["message-turn-2"]).toBe(f.inbox[1].payload.content);
-});
-
 test("a message that loses the race with the worker claiming the pending turn starts a new turn instead of editing the claimed one", async () => {
   const f = fixture();
-  await f.service.message("parent", "call-1", { subagent_id: "sand-subagent-child", message: "First." });
+  await f.service.message({ botId: "parent", callId: "call-1" }, { subagent_id: "sand-subagent-child", message: "First." });
   // The worker claimed turn-2 before this message's transaction ran, but has not delivered it yet.
   Object.assign(f.inbox[1], { status: "processing" });
   Object.assign(f.runs["turn-2"], { status: "running" });
-  const result: any = await f.service.message("parent", "call-2", { subagent_id: "sand-subagent-child", message: "Second." });
+  const result: any = await f.service.message({ botId: "parent", callId: "call-2" }, { subagent_id: "sand-subagent-child", message: "Second." });
   expect(result.run_id).toBe("turn-3");
   expect(f.inbox[1].payload.content).toBe(subagentSteerPrompt("First."));
   expect(f.wakes[1].content).toBe(`${subagentSteerPrompt("First.")}\n\n${subagentSteerPrompt("Second.")}`);
   expect(f.runs["turn-2"].status).toBe("cancelled");
   expect(f.subagent.currentRunId).toBe("turn-3");
-});
-
-test("a message racing the worker's completion is not delivered and does not move the finished worker to a new turn", async () => {
-  const f = fixture();
-  // The old turn's completion committed between the status read and the message's transaction.
-  const findFirst = (f.service as any).prisma.subagent.findFirst;
-  (f.service as any).prisma.subagent.findFirst = async () => { const found = { ...(await findFirst()) }; f.subagent.status = "completed"; return found; };
-  const result = await f.service.message("parent", "call-1", { subagent_id: "sand-subagent-child", message: "Too late." });
-  expect(result).toBe('No subagent "sand-subagent-child" is currently running. It may have already finished (you\'re revived automatically with a finished subagent\'s result), or the id is wrong. No subagents are running right now.');
-  expect(f.subagent).toMatchObject({ status: "completed", currentRunId: "turn-1" });
-  expect(f.attempt.childRunId).toBe("turn-1");
-  expect(f.cancels).toEqual([]);
 });

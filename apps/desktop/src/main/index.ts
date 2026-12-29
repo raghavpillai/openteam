@@ -34,11 +34,11 @@ import {
 } from "electron";
 import type { AppUpdater } from "electron-updater";
 import { applicationMenuTemplate } from "./application-menu";
+import { LiveCallPill } from "./live-call-pill";
 import { DesktopScreenBot } from "./screenbot";
 import { ScreenBotShortcutController, requestInputMonitoring } from "./screenbot-shortcut";
 import { desktopSignIn, desktopSignOut } from "./auth-client";
 import { downloadAssetRequests } from "./asset-downloads";
-import { createOpenTeamClient } from "@openteam/client-core";
 import { DesktopPluginOAuth } from "./plugin-oauth";
 import { ProviderSignInCallback } from "./provider-sign-in";
 import { DesktopAuthTokenStore } from "./auth-token-store";
@@ -61,6 +61,7 @@ import {
   type DesktopNotificationSnapshot,
   parseNotificationChannels,
   parseNotificationTarget,
+  parseNotificationReadState,
 } from "./notifications";
 import {
   createComputerSettingsStore,
@@ -70,11 +71,14 @@ import {
 import { readManagedInstallation } from "./local-installation";
 import { bindWindowActivity, windowIsActive, windowIsVisible } from "./window-activity";
 import {
+  assertDesktopUpdateTarget,
   classifyDesktopUpdateError,
   type DesktopUpdateSnapshot,
   hasDesktopUpdateFeed,
   parseDesktopReleaseManifest,
 } from "./update-status";
+import { DesktopDownloadGate } from "./update-download";
+import { readNativePosition } from "./location";
 
 let mainWindow: BrowserWindow | null = null;
 const isMainWindowVisible = () => Boolean(mainWindow && windowIsVisible(mainWindow));
@@ -144,7 +148,9 @@ const configureDesktopUpdater = async (): Promise<AppUpdater | null> => {
   if (desktopUpdaterConfigured) return autoUpdater;
   desktopUpdaterConfigured = true;
   autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = true;
+  // Quitting during a server-first queue must not install a predownloaded desktop early.
+  // Installation belongs to the explicit "Restart to update" action.
+  autoUpdater.autoInstallOnAppQuit = false;
   autoUpdater.disableWebInstaller = true;
   autoUpdater.on("checking-for-update", () =>
     publishDesktopUpdate({ status: "checking", progress: null, message: null, failureKind: null })
@@ -595,8 +601,8 @@ ipcMain.handle("openteam:auth-token:clear", async (event) => {
   pluginOAuth.closeAll();
   providerSignIn.cancel();
   enrollmentServerUrl = null;
-  await machineEnrollment?.stop();
-  return store.clear();
+  const [result] = await Promise.all([store.clear(), machineEnrollment?.stop()]);
+  return result;
 });
 
 const requireAuthSender = (event: Electron.IpcMainInvokeEvent) => {
@@ -619,6 +625,7 @@ ipcMain.handle("openteam:plugin-oauth:start", async (event, connectionId: unknow
   if (!serverUrl) throw new Error("Connect to your OpenTeam server before authorizing a plugin.");
   const generation = pluginOAuth.sessionGeneration;
   const token = (await requireAuthTokenStore(event).read()).token;
+  const { createOpenTeamClient } = await import("@openteam/client-core/client");
   if (enrollmentServerUrl !== serverUrl || generation !== pluginOAuth.sessionGeneration) throw new Error("The server or sign-in session changed. Try again.");
   const client = createOpenTeamClient({ baseUrl: serverUrl, getAuthToken: () => token,
     fetch: (input, init) => net.fetch(input instanceof Request ? input.url : String(input), {
@@ -705,26 +712,35 @@ ipcMain.handle("openteam:updates:check", async (event) => {
   return checkForDesktopUpdate();
 });
 
-ipcMain.handle("openteam:updates:open-download", async (event) => {
+const desktopDownloadGate = new DesktopDownloadGate();
+ipcMain.handle("openteam:updates:open-download", async (event, expectedVersion: unknown) => {
   if (!mainWindow || event.sender !== mainWindow.webContents) {
     throw new Error("Update status is unavailable");
   }
-  if (desktopSelfUpdates) {
-    const autoUpdater = await configureDesktopUpdater();
-    if (!autoUpdater) throw new Error("The desktop update service is unavailable");
-    if (desktopUpdateSnapshot.status !== "available") {
-      throw new Error("Check for a desktop update before downloading it");
+  return desktopDownloadGate.run(
+    expectedVersion,
+    desktopUpdateSnapshot.latestVersion,
+    async () => {
+      if (desktopSelfUpdates) {
+        const autoUpdater = await configureDesktopUpdater();
+        if (!autoUpdater) throw new Error("The desktop update service is unavailable");
+        if (desktopUpdateSnapshot.status !== "available") {
+          throw new Error("Check for a desktop update before downloading it");
+        }
+        assertDesktopUpdateTarget(desktopUpdateSnapshot.latestVersion, expectedVersion);
+        publishDesktopUpdate({
+          status: "downloading",
+          progress: 0,
+          message: "Starting download",
+          failureKind: null,
+        });
+        await autoUpdater.downloadUpdate();
+        return;
+      }
+      assertDesktopUpdateTarget(desktopUpdateSnapshot.latestVersion, expectedVersion);
+      await shell.openExternal(desktopUpdateSnapshot.downloadUrl || releasePage);
     }
-    publishDesktopUpdate({
-      status: "downloading",
-      progress: 0,
-      message: "Starting download",
-      failureKind: null,
-    });
-    await autoUpdater.downloadUpdate();
-    return;
-  }
-  await shell.openExternal(desktopUpdateSnapshot.downloadUrl || releasePage);
+  );
 });
 
 ipcMain.handle("openteam:updates:install-client", async (event) => {
@@ -776,6 +792,12 @@ ipcMain.on("openteam:notifications:sync", (event, request: unknown) => {
 
 ipcMain.on("openteam:notifications:clear", (event) => {
   if (mainWindow && event.sender === mainWindow.webContents) desktopNotifications?.clear();
+});
+
+ipcMain.on("openteam:notifications:read", (event, request: unknown) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents) return;
+  const state = parseNotificationReadState(request);
+  if (state) desktopNotifications?.markRead(state);
 });
 
 ipcMain.on("openteam:notifications:visible-channel", (event, channelId: unknown) => {
@@ -867,6 +889,29 @@ ipcMain.handle("openteam:microphone:open-settings", async (event) => {
     await shell.openExternal("ms-settings:privacy-microphone");
   } else {
     throw new Error("Open your system's microphone settings to manage access.");
+  }
+});
+
+const requireLocationWindow = (event: Electron.IpcMainInvokeEvent) => {
+  if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
+    throw new Error("Location settings are unavailable");
+  }
+};
+
+ipcMain.handle("openteam:location:read-position", (event) => {
+  requireLocationWindow(event);
+  if (process.platform !== "darwin") throw new Error("Native location is only available on macOS.");
+  return readNativePosition(join(app.getAppPath(), "dist-electron", "location.node"));
+});
+
+ipcMain.handle("openteam:location:open-settings", async (event) => {
+  requireLocationWindow(event);
+  if (process.platform === "darwin") {
+    await shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices");
+  } else if (process.platform === "win32") {
+    await shell.openExternal("ms-settings:privacy-location");
+  } else {
+    throw new Error("Open your system's location settings to manage access.");
   }
 });
 
@@ -994,6 +1039,7 @@ const createWindow = async () => {
 
   mainWindow.once("ready-to-show", () => mainWindow?.show());
   const disposeWindowActivity = bindWindowActivity(mainWindow);
+  const disposeLiveCallPill = liveCallPill.bind(mainWindow);
   mainWindow.on("close", (event) => {
     if (process.platform === "darwin" && !isQuitting) {
       event.preventDefault();
@@ -1016,6 +1062,7 @@ const createWindow = async () => {
   });
   mainWindow.once("closed", () => {
     disposeWindowActivity();
+    disposeLiveCallPill();
     screenBotShortcut.setRecording(false);
     screenbot.closeOverlay();
     pluginOAuth.closeAll();
@@ -1031,14 +1078,21 @@ const createWindow = async () => {
     if (current && url !== current) event.preventDefault();
   });
   mainWindow.webContents.on("context-menu", (_event, params) => {
-    if (params.mediaType !== "image" || !params.hasImageContents || !params.srcURL) return;
-    showImageContextMenu(mainWindow as BrowserWindow, {
-      altText: params.altText,
-      sourceUrl: params.srcURL,
-      x: params.x,
-      y: params.y,
-      suggestedFilename: params.suggestedFilename,
-    });
+    const window = mainWindow;
+    if (!window) return;
+    if (params.mediaType === "image" && params.hasImageContents && params.srcURL) {
+      showImageContextMenu(window, {
+        altText: params.altText,
+        sourceUrl: params.srcURL,
+        x: params.x,
+        y: params.y,
+        suggestedFilename: params.suggestedFilename,
+      });
+      return;
+    }
+    if (params.selectionText && params.editFlags.canCopy) {
+      Menu.buildFromTemplate([{ role: "copy" }]).popup({ window });
+    }
   });
   mainWindow.webContents.on("unresponsive", () =>
     console.warn("OpenTeam renderer became unresponsive")
@@ -1066,6 +1120,17 @@ const screenbot = new DesktopScreenBot({
   focusMainWindow: () => focusMainWindow(),
   stageDelivery: (stagingId, bytes) => stageDeliveryFile(deliveryStageDirectory(), { stagingId, bytes }),
   discardDelivery: (stagingId) => discardDeliveryFiles(deliveryStageDirectory(), [stagingId]),
+});
+const liveCallPill = new LiveCallPill({
+  preloadPath: join(import.meta.dirname, "call-pill-preload.cjs"),
+  loadPage: async (window) => {
+    const rendererUrl = devRendererUrl();
+    if (rendererUrl) await window.loadURL(new URL("call-pill.html", rendererUrl.endsWith("/") ? rendererUrl : `${rendererUrl}/`).href);
+    else await window.loadFile(join(import.meta.dirname, "..", "dist", "call-pill.html"));
+  },
+  mainWindow: () => mainWindow,
+  focusMainWindow: () => focusMainWindow(),
+  spotPath: join(app.getPath("userData"), "live-call-pill.json"),
 });
 
 const installApplicationMenu = (screenBotAccelerator: string | null, settingsAccelerator = keyboardShortcuts.get("settings")) => {
@@ -1394,6 +1459,7 @@ app.on("before-quit", () => {
   pluginOAuth.closeAll();
   screenBotShortcut.dispose();
   screenbot.dispose();
+  liveCallPill.dispose();
   isQuitting = true;
   mainWindow?.webContents.send("openteam:notifications:activity-changed");
   if (desktopUpdateTimer) clearInterval(desktopUpdateTimer);

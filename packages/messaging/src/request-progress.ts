@@ -13,6 +13,17 @@ export { requestIsStopped } from "./request-state";
 
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 const openWorkers = ["provisioning", "queued", "running", "waiting"] as const;
+/** Workers that will report back by themselves: a turn in progress, or a recorded next check. */
+const progressingWorkers = {
+  OR: [
+    { status: { in: ["provisioning", "queued", "running"] } },
+    { status: "waiting", nextCheckAt: { not: null } },
+  ],
+} satisfies Prisma.SubagentWhereInput;
+/** Blocked workers. Nothing resumes them but their parent's decision. */
+export const parkedWorkers = { status: "waiting", nextCheckAt: null } satisfies Prisma.SubagentWhereInput;
+/** Work parked longer than this is not raised again unasked; the parent still sees its request. */
+const PARKED_REMINDER_MS = 24 * 60 * 60_000;
 const lock = (tx: Prisma.TransactionClient, botId: string) =>
   tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${botId}`}))`;
 
@@ -73,7 +84,13 @@ async function requestForRun(
       "request_channel_missing",
       "The request's agent and original delivery channel must still be active"
     );
-  return root;
+  // Naming another open request is allowed: one turn may resume or close earlier work.
+  // Say so, because a stale ID otherwise looks like an update to this continuation's request.
+  const mismatch =
+    context && root.id !== context
+      ? ` This is about request ${root.id}, but this continuation belongs to request ${context}. Omit request_run_id to update that one.`
+      : "";
+  return { root, mismatch };
 }
 
 export async function ensureRequestForTask(
@@ -83,7 +100,7 @@ export async function ensureRequestForTask(
   requestedId?: string
 ) {
   await lock(tx, botId);
-  const root = await requestForRun(tx, botId, runId, requestedId);
+  const root = (await requestForRun(tx, botId, runId, requestedId))?.root;
   if (!root) return null;
   const prior = taskProgress(root.requestProgress);
   if (prior?.state === "complete")
@@ -172,13 +189,16 @@ export async function reportRequestProgress(
         "request_context_inactive",
         "Only the active parent turn may update request progress"
       );
-    const root = await requestForRun(tx, context.botId, context.runId, input.request_run_id);
-    if (!root)
+    const target = await requestForRun(tx, context.botId, context.runId, input.request_run_id);
+    if (!target)
       throw new ApiError(
         403,
         "request_progress_unavailable",
         "Saved automations use their own durable task context"
       );
+    const { root, mismatch } = target;
+    const noted = (response: unknown) =>
+      mismatch ? { ...(response as Record<string, unknown>), note: mismatch.trim() } : response;
     const { request_run_id: _, ...milestone } = input;
     const scope = `request-progress:${root.id}`;
     const requestHash = createHash("sha256")
@@ -188,16 +208,14 @@ export async function reportRequestProgress(
         )
       )
       .digest("hex");
-    const receipt = await tx.idempotencyRecord.findUnique({
-      where: { scope_key: { scope, key: input.key } },
-    });
+    // As for a task: a key reused for the next milestone is new progress, not a conflict.
+    let key = input.key;
+    let receipt = await tx.idempotencyRecord.findUnique({ where: { scope_key: { scope, key } } });
+    if (receipt && receipt.requestHash !== requestHash) {
+      key = `${input.key}~${requestHash.slice(0, 16)}`;
+      receipt = await tx.idempotencyRecord.findUnique({ where: { scope_key: { scope, key } } });
+    }
     if (receipt) {
-      if (receipt.requestHash !== requestHash)
-        throw new ApiError(
-          409,
-          "request_progress_key_conflict",
-          "A milestone key cannot be reused for different progress"
-        );
       if (
         (receipt.response as { progress?: { revision?: number } } | null)?.progress?.revision !==
         root.requestRevision
@@ -207,7 +225,7 @@ export async function reportRequestProgress(
           "request_progress_superseded",
           "This milestone was superseded. Preserve the current request state instead of replaying an old wait or approval block."
         );
-      return receipt.response;
+      return noted(receipt.response);
     }
     validateTaskProgress(milestone);
     if (input.state === "working" && !input.remaining.length)
@@ -217,17 +235,17 @@ export async function reportRequestProgress(
         "A working request must name its unfinished obligation; verified and delivered work is complete"
       );
     if (taskProgress(root.requestProgress)?.state === "complete")
-      throw new ApiError(409, "request_finished", "This request is already complete");
+      throw new ApiError(409, "request_finished", `This request is already complete.${mismatch}`);
     if (
       ["complete", "waiting"].includes(input.state) &&
       (await tx.subagent.count({
-        where: { requestRunId: root.id, status: { in: [...openWorkers] } },
+        where: { requestRunId: root.id, ...progressingWorkers },
       }))
     )
       throw new ApiError(
         409,
         "request_has_unfinished_workers",
-        "This request has unfinished workers. Keep their existing ownership, or reconcile/stop them before completing or scheduling a separate parent check."
+        `This request has unfinished workers. Keep their existing ownership, or reconcile/stop them before completing or scheduling a separate parent check.${mismatch}`
       );
     const progress: TaskProgress = {
       ...milestone,
@@ -253,7 +271,7 @@ export async function reportRequestProgress(
     await tx.idempotencyRecord.create({
       data: {
         scope,
-        key: input.key,
+        key,
         requestHash,
         status: "completed",
         response,
@@ -264,7 +282,7 @@ export async function reportRequestProgress(
       data: { topic: "request.progress", entityId: root.id,
         payload: { botId: context.botId, requestRunId: root.id, revision: progress.revision, state: input.state } },
     });
-    return response;
+    return noted(response);
   });
 }
 
@@ -272,7 +290,8 @@ async function enqueueCheck(
   tx: Prisma.TransactionClient,
   messaging: AgentMessaging,
   root: { id: string; botId: string; channelId: string | null; requestRevision: number; userMessageId: string; createdAt: Date },
-  progress: TaskProgress
+  progress: TaskProgress,
+  parked: readonly string[] = []
 ) {
   if (!root.channelId) throw new Error("A tracked request lost its delivery channel");
   await messaging.enqueueWake(tx, {
@@ -283,7 +302,7 @@ async function enqueueCheck(
     clientId: `request-check:${root.id}:${progress.revision}`,
     priority: 250,
     taskContextRunId: root.id,
-    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress with this request_run_id.`,
+    content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress without request_run_id to update this request.${parked.length ? ` Blocked tasks waiting for your decision: ${parked.map((id) => `sand-subagent-${id}`).join(", ")}. MessageSubagent resumes one with your instruction; completing the request stops them. If the user has not been told about the blocker, tell them.` : ""}`,
   });
 }
 
@@ -333,7 +352,18 @@ export async function settleRequestProgress(
       await cancelQueuedChecks(tx, id);
       continue;
     }
-    if (await tx.subagent.count({ where: { requestRunId: id, status: { in: [...openWorkers] } } }))
+    if (await tx.subagent.count({ where: { requestRunId: id, ...progressingWorkers } })) continue;
+    const parked = await tx.subagent.findMany({
+      where: { requestRunId: id, ...parkedWorkers },
+      orderBy: { updatedAt: "desc" },
+      select: { id: true, updatedAt: true },
+    });
+    if (parked[0] && parked[0].updatedAt.getTime() < Date.now() - PARKED_REMINDER_MS) continue;
+    // A result or blocker for this request is already on its way to the parent.
+    // That turn settles the request again when it ends.
+    if (parked.length && await tx.inboxEvent.count({
+      where: { botId, status: "pending", payload: { path: ["taskContextRunId"], equals: id } },
+    }))
       continue;
     if (
       await tx.inboxEvent.count({
@@ -365,7 +395,7 @@ export async function settleRequestProgress(
         requestReconciliations: attempts,
       },
     });
-    await enqueueCheck(tx, messaging, root, progress);
+    await enqueueCheck(tx, messaging, root, progress, parked.map((worker) => worker.id));
   }
 }
 

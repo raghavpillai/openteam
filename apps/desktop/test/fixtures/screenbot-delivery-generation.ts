@@ -37,7 +37,7 @@ let uploadCalls = 0,
   disposeCalls = 0;
 mock.module("../../src/renderer/client/openteam-api", () => ({
   api: {
-    uploadAsset: async () => {
+    uploadAttachment: async () => {
       uploadCalls++;
       return upload();
     },
@@ -46,12 +46,14 @@ mock.module("../../src/renderer/client/openteam-api", () => ({
 let runtime: any;
 mock.module("@openteam/product-core/durable-delivery", () => ({
   classifyDurableSendError: () => "offline",
+  durableSendResendsAtMs: () => null,
   messageDeliveryAcceptance: () => ({}),
   createDurableSendController: (_scope: string, _storage: unknown, options: unknown) => {
     runtime = options;
     return {
       restore: async () => {},
       flush: async () => {},
+      retryUnsent: async () => {},
       getSnapshot: () => [],
       subscribe: () => () => {},
       dispose: () => {
@@ -68,13 +70,17 @@ const deferred = <T>() => {
   });
   return { promise, resolve };
 };
-const record = {
+let nonce = 0;
+const record = () => ({
+  nonce: `owned-send-${++nonce}`,
   payload: {
     stagedAttachments: [
-      { stagingId: "owned-stage", fileName: "Owned.png", mimeType: "image/png", position: 0 },
+      { stagingId: `owned-stage-${nonce}`, fileName: "Owned.png", mimeType: "image/png", byteSize: 1, position: 0 },
     ],
   },
-};
+});
+/** What the controller hands the commit step with every attempt. */
+const attempt = () => ({ signal: new AbortController().signal, onProgress() {} });
 const replaceCredentials = () => {
   generation++;
   windowFixture.dispatchEvent(new Event("owned-credentials"));
@@ -96,7 +102,7 @@ afterAll(() => {
 });
 
 test("current-generation staged image uploads normally", async () => {
-  expect(await runtime.commitStagedAttachments(record)).toEqual([{ assetId: "owned-asset" }]);
+  expect(await runtime.commitStagedAttachments(record(), attempt())).toEqual([{ assetId: "owned-asset" }]);
   expect(uploadCalls).toBe(1);
 });
 
@@ -104,7 +110,7 @@ test("relogin while stage read awaits prevents upload under replacement credenti
   const pending = deferred<Uint8Array>();
   readStage = () => pending.promise;
   const oldRuntime = runtime;
-  const result = oldRuntime.commitStagedAttachments(record);
+  const result = oldRuntime.commitStagedAttachments(record(), attempt());
   replaceCredentials();
   desktopDurableSendController();
   expect(runtime).not.toBe(oldRuntime);
@@ -121,7 +127,7 @@ test("late upload result is fenced after credential replacement", async () => {
     entered.resolve();
     return pending.promise;
   };
-  const result = runtime.commitStagedAttachments(record);
+  const result = runtime.commitStagedAttachments(record(), attempt());
   await entered.promise;
   replaceCredentials();
   pending.resolve({ assetId: "old-account-asset" });

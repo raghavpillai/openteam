@@ -96,6 +96,78 @@ struct ComposerThumbnail: View {
   }
 }
 
+/// How far an attached file has uploaded, on its thumbnail or chip. An uploaded file shows
+/// nothing: that is the normal state, and the message can be sent in any of them.
+struct AttachmentUploadBadge: View {
+  @Environment(AppStore.self) private var store
+  let file: StagedFile
+  /// On a thumbnail the badge sits on the picture, so it brings its own dark backing.
+  var onMedia = true
+  var body: some View {
+    if let state = store.uploadState(file), state != .done {
+      UploadStateBadge(state: state, onMedia: onMedia).transition(.opacity)
+    }
+  }
+}
+
+struct UploadStateBadge: View {
+  let state: AttachmentUploadState
+  var onMedia = true
+  private var tint: Color { onMedia ? .white : NativePalette.text }
+  var body: some View {
+    Group {
+      switch state {
+      case .failed:
+        Image(systemName: "exclamationmark").font(.system(size: onMedia ? 11 : 8, weight: .bold))
+          .foregroundStyle(.white).frame(width: onMedia ? 22 : 14, height: onMedia ? 22 : 14)
+          .background(DraftPalette.danger, in: Circle())
+      case .retrying(let fraction):
+        // The ring keeps what was uploaded; the arrow says it is being tried again.
+        ring(fraction, dimmed: true)
+          .overlay {
+            Image(systemName: "arrow.clockwise").font(.system(size: 7, weight: .heavy))
+              .foregroundStyle(tint)
+          }
+      default:
+        ring(state.fraction, dimmed: false)
+      }
+    }
+    .accessibilityElement()
+    .accessibilityLabel(state.accessibilityValue ?? "")
+    .accessibilityIdentifier("composer-upload-badge")
+  }
+  private func ring(_ fraction: Double, dimmed: Bool) -> some View {
+    UploadRing(progress: fraction, tint: tint.opacity(dimmed ? 0.6 : 1), turns: !dimmed)
+      .frame(width: 14, height: 14)
+      .frame(width: onMedia ? 22 : 14, height: onMedia ? 22 : 14)
+      .background(onMedia ? Color.black.opacity(0.62) : .clear, in: Circle())
+  }
+}
+
+private struct UploadRing: View {
+  let progress: Double
+  let tint: Color
+  /// Before the first bytes are through, the short arc turns so the ring still reads as busy.
+  var turns = true
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var spin = false
+  private var waiting: Bool { turns && progress < 0.02 && !reduceMotion }
+  var body: some View {
+    ZStack {
+      Circle().stroke(tint.opacity(0.28), lineWidth: 2)
+      Circle()
+        .trim(from: 0, to: max(0.08, min(1, progress)))
+        .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        .rotationEffect(.degrees(-90))
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: progress)
+    }
+    .rotationEffect(.degrees(waiting && spin ? 360 : 0))
+    .animation(
+      waiting ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default, value: spin)
+    .onAppear { spin = true }
+  }
+}
+
 /// A picked item still copying out of the library, with its progress.
 struct ComposerPendingThumbnail: View {
   let progress: Double

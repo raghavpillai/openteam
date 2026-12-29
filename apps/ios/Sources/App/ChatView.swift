@@ -19,6 +19,7 @@ struct ChatView: View {
   private var usesNativeInboxChrome: Bool { leadingControl == nil && sideChrome == nil }
   @State private var details = false
   @State private var replyFocusRequest = UUID()
+  @State private var focusRoutineDraftOnReturn = false
   @State private var computerBot: Bot?
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -40,8 +41,14 @@ struct ChatView: View {
   @State private var didPositionHistory = false
   @State private var historyAvailable = false
   @State private var savedTranscriptAtOpen = false
+  /// Decided as the chat opens: without a saved transcript it shows skeleton bubbles while the
+  /// first page loads; a saved one keeps the brief spinner while its rows settle.
+  @State private var transcriptMissingAtOpen: Bool?
   @State private var awaitingNewerPage = false
-  @State private var requestedInitialHistory = false
+  // SwiftUI reuses this view when a link or notification replaces the open chat.
+  @State private var initialHistoryChannel: String?
+  private var requestedInitialHistory: Bool { initialHistoryChannel == channel.id }
+  private var positioningNotification: Bool { store.notificationNeedsPositioning(channel.id) }
   private var hasLater: Bool { store.historyWindows[channel.id]?.hasLater == true }
   private var showsLoadError: Bool {
     store.historyLoadFailures.contains(channel.id) && !store.hasCachedHistory(channel.id)
@@ -52,7 +59,8 @@ struct ChatView: View {
   }
   private var readTarget: NotificationReadMarker? {
     guard scenePhase == .active, didPositionHistory, bottomVisible, followsLatest, !hasLater,
-      store.activeChannel == channel.id, thread == nil, exchange == nil,
+      store.activeChannel == channel.id, store.navigation.last == channel.id,
+      thread == nil, exchange == nil, !positioningNotification, !store.transcriptBehind(channel.id),
       store.focusedMessage == nil else { return nil }
     return NotificationReadMarker(json: .object([
       "channelId": .string(channel.id),
@@ -108,11 +116,18 @@ struct ChatView: View {
         .accessibilityHidden(!didPositionHistory)
         .overlay(alignment: .bottomTrailing) { latestButton }
       }
-      if !didPositionHistory && !showsLoadError {
-        LoadingOrb(label: "Loading messages")
-          .accessibilityIdentifier("chat-loading").frame(maxWidth: .infinity, maxHeight: .infinity)
-          .offset(y: -20)
+      if !didPositionHistory && !showsLoadError && !positioningNotification {
+        if transcriptMissingAtOpen == true {
+          ChatSkeletonBubbles().accessibilityIdentifier("chat-skeleton")
+        } else if transcriptMissingAtOpen == false {
+          LoadingOrb(label: "Loading messages")
+            .accessibilityIdentifier("chat-loading").frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(y: -20)
+        }
       }
+    }
+    .onAppear {
+      if transcriptMissingAtOpen == nil { transcriptMissingAtOpen = !store.hasCachedHistory(channel.id) }
     }
     .modifier(SystemConversationContext(channel: channel))
     .task(id: readTarget) {
@@ -141,15 +156,18 @@ struct ChatView: View {
       ChatOpenTrace.mark("list-shown", channel.id + " last=" + (store.messages(channel.id).last?.id ?? ""))
     }
     .onChange(of: store.focusedMessage) { _, id in
-      if didPositionHistory, let id, thread == nil { focus(id) }
+      if let id { focusIfVisible(id) }
+    }
+    .onAppear {
+      if let id = store.focusedMessage { focusIfVisible(id) }
     }
     .onChange(of: store.online) { _, online in
       if online && showsLoadError { Task { await store.loadHistory(channel.id) } }
     }
-    .onChange(of: store.state.outbox.count) { old, new in
-      if new > old { Task { await jumpToLatest() } }
+    .onChange(of: pendingMessages.map(\.id)) { old, new in
+      if let last = new.last, !old.contains(last) { Task { await jumpToLatest() } }
     }
-    .task(id: channel.id) {
+    .task(id: "\(channel.id):\(positioningNotification)") {
       store.activeChannel = channel.id
       if !didCaptureBoundary {
         // Freeze the entry cursor before viewing marks the channel read. The
@@ -160,6 +178,8 @@ struct ChatView: View {
       ChatOpenTrace.mark("chat-open", channel.id + " saved=\(store.hasCachedHistory(channel.id))"
         + " behind=\(store.transcriptBehind(channel.id)) catchingUp=\(store.catchingUp)"
         + " busy=\(store.busy.contains("history-" + channel.id))")
+      // A reused list is already positioned and won't report it again.
+      if let id = store.focusedMessage { focusIfVisible(id) }
       if store.hasCachedHistory(channel.id) {
         savedTranscriptAtOpen = true
         resolveOpeningBoundary()
@@ -167,21 +187,29 @@ struct ChatView: View {
         // to open with the reply in place. One that is only unverified (the app
         // is still catching up after the background) shows at once: most have
         // nothing new, and a reply its page does bring is placed without an entrance.
-        if store.focusedMessage == nil && store.transcriptBehind(channel.id) {
+        if store.focusedMessage == nil, !positioningNotification, !historyAvailable,
+          store.transcriptBehind(channel.id) {
           awaitingNewerPage = true
         } else {
           historyAvailable = true
         }
       }
+      guard !positioningNotification, !requestedInitialHistory else { return }
       // open(_:messageID:) already fetched an authoritative context page.
       // Showing that result must not wait for an unrelated latest-page request.
-      if store.focusedMessage == nil { await store.loadHistory(channel.id) }
+      if store.focusedMessage == nil { await store.loadHistory(channel.id, firstViewport: true) }
       guard !Task.isCancelled else { return }
-      requestedInitialHistory = true
+      initialHistoryChannel = channel.id
       resolveOpeningBoundary()
       if !store.busy.contains("history-" + channel.id) { historyAvailable = true }
       if store.focusedRoutine != nil { details = true }
     }
+    .background(ComposerFocusLifecycle {
+      if focusRoutineDraftOnReturn {
+        focusRoutineDraftOnReturn = false
+        replyFocusRequest = UUID()
+      }
+    }.frame(width: 0, height: 0))
     .onDisappear {
       store.flushPersistence()
       // Both destinations continue reading this channel. Clearing it on an
@@ -191,6 +219,8 @@ struct ChatView: View {
       }
     }
     .nativeCanvas()
+    // A call's bar stands on the composer; the messages make room for it.
+    .safeAreaInset(edge: .bottom, spacing: 0) { LiveCallAnchor(botId: store.bot(for: channel)?.id) }
     .chatFloatingBars(top: {
       VStack(spacing: 0) {
         if !usesNativeInboxChrome {
@@ -213,17 +243,21 @@ struct ChatView: View {
     .toolbar {
       if usesNativeInboxChrome {
         ToolbarItem(id: InboxChrome.title, placement: .principal) { titleButton }.inboxHorizontalTitle()
+        if let bot = store.bot(for: channel) {
+          ToolbarItem(id: "live-call", placement: .topBarTrailing) { LiveCallButton(bot: bot) }
+        }
         ToolbarItem(id: InboxChrome.secondaryAction, placement: .topBarTrailing) { moreMenu }
       }
     }
     .navigationDestination(isPresented: $details) {
-      ConversationDetails(channelID: channel.id)
+      ConversationDetails(channelID: channel.id, onRoutinePrompt: draftRoutinePrompt)
     }
     .navigationDestination(item: $exchange) { peer in BotExchangeView(channel: channel, peer: peer) }
     .messageModalHost(modals)
     .fullScreenCover(item: $computerBot) { bot in ComputerView(bot: bot) }
     .navigationDestination(item: $thread) { message in
-      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies)
+      ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies,
+        onRoutinePrompt: draftRoutinePrompt)
         .onDisappear { threadFocus = nil }
     }
   }
@@ -254,7 +288,7 @@ struct ChatView: View {
       hash.combine(unreadBoundary == row.scrollID)
       switch row.content {
       case .confirmed(let entry):
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
         hash.combine(entry.message)
         hash.combine(entry.showsReplyContext)
       case .pending(let pending):
@@ -262,10 +296,13 @@ struct ChatView: View {
         hash.combine(pending.deliveryUnconfirmed)
         hash.combine(store.activeSendID == pending.id)
         hash.combine(store.checkingSendID == pending.id)
-        hash.combine(store.sendRetryCounts[pending.id, default: 0])
+        hash.combine(store.sendIndicatorID == pending.id)
+        hash.combine(pending.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
         hash.combine(pending.input.content)
         hash.combine(pending.input.attachments)
         hash.combine(pending.stagedFiles?.count)
+        hash.combine(pending.voiceNote)
         hash.combine(store.online)
       }
       // Delivery captions grow and collapse with the same native row animation
@@ -316,6 +353,9 @@ struct ChatView: View {
         if message.metadata["event"]["type"].string == "name-changed" {
           Label("Renamed to " + message.metadata["event"]["to"].string, systemImage: "pencil")
             .font(.system(size: 12)).foregroundStyle(NativePalette.muted).frame(maxWidth: .infinity)
+        } else if let lines = message.liveCallLines {
+          LiveCallRecordRow(lines: lines, length: message.liveCallLength)
+            .accessibilityIdentifier("live-call-record-" + message.id)
         } else if message.isInterruptedNotice {
           Text(message.content).font(.system(size: 12)).foregroundStyle(NativePalette.muted)
             .multilineTextAlignment(.center).frame(maxWidth: .infinity).padding(.horizontal, 24)
@@ -386,11 +426,17 @@ struct ChatView: View {
   /// page's offsets but starts the glide a screen above the end of the new one.
   private func jumpToLatest() async {
     if hasLater, !(await store.loadLatest(channel.id)) { return }
-    followsLatest = true
+    // A drag can cancel the request. Only onScroll knows if the list resumed following.
     scrollRequest = HistoryScrollRequest(id: "bottom")
   }
+  private func focusIfVisible(_ id: String) {
+    guard didPositionHistory, store.navigation.last == channel.id, thread == nil else { return }
+    focus(id)
+  }
   private func focus(_ id: String) {
+    guard store.navigation.last == channel.id else { return }
     let fromNotification = store.focusedNotification == id
+    if fromNotification { initialHistoryChannel = channel.id }
     store.focusedNotification = nil
     followsLatest = false
     let message = store.messages(channel.id).first(where: { $0.id == id })
@@ -448,6 +494,9 @@ struct ChatView: View {
   private var moreMenu: some View {
     Menu {
       Button("Conversation details", systemImage: "info.circle") { details = true }
+      if let bot = store.bot(for: channel), let api = store.api {
+        Button("Call", systemImage: "waveform") { LiveCallEngine.shared.start(bot, api: api) }
+      }
       if let bot = store.computerBot(for: channel) {
         Button("Computer", systemImage: "display") { computerBot = bot }
       }
@@ -467,7 +516,8 @@ struct ChatView: View {
       details = true
     } label: {
       HStack(spacing: 9) {
-        ChannelAvatar(channel: channel, size: 27, groupStyle: .inline)
+        // A still portrait: the live robot is the one in the conversation.
+        ChannelAvatar(channel: channel, size: 27, groupStyle: .inline, isPortrait: true)
         Text(store.channel(channel.id)?.name ?? channel.name).font(.body.weight(.medium))
           .lineLimit(1)
       }.padding(.leading, 10).padding(.trailing, 14).padding(.vertical, 8)
@@ -477,11 +527,11 @@ struct ChatView: View {
   @ViewBuilder var header: some View {
     if leadingChatTitle {
       HStack(spacing: 8) {
-        Group {
-          if !conversationListVisible { leadingButton }
-          else { Color.clear.accessibilityHidden(true) }
-        }.frame(width: 44, height: 44)
+        if !conversationListVisible {
+          leadingButton.frame(width: 44, height: 44)
+        }
         titleButton.frame(maxWidth: .infinity)
+        if let bot = store.bot(for: channel) { LiveCallButton(bot: bot) }
         moreMenu.frame(width: 44, height: 44)
       }.padding(.horizontal, 14).padding(.trailing, topBarTrailingInset)
         .modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
@@ -493,10 +543,15 @@ struct ChatView: View {
         } else {
           Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
         }
+        // A call button on the right gets an empty twin on the left, so the title stays centered.
+        if store.bot(for: channel) != nil, sideChrome == nil {
+          Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+        }
         titleButton.frame(maxWidth: .infinity)
         // Equal side slots keep the pill on the screen's center, including groups
         // without a Computer action. Long names truncate within the middle slot.
         // Beside a side region, Computer sits in it, below the status bar.
+        if let bot = store.bot(for: channel), sideChrome == nil { LiveCallButton(bot: bot) }
         Group {
           if sideChrome == nil {
             moreMenu
@@ -518,6 +573,15 @@ struct ChatView: View {
         ? "Yesterday" : date.formatted(.dateTime.month(.abbreviated).day())
     return day + " " + formatter.string(from: date)
   }
+  private func draftRoutinePrompt(_ prompt: String) {
+    var draft = store.draft(channel.id)
+    draft.text = [draft.text, prompt].filter { !$0.isEmpty }.joined(separator: "\n")
+    store.saveDraft(draft, channel: channel.id)
+    focusRoutineDraftOnReturn = true
+    details = false
+    thread = nil
+  }
+
   func reply(_ message: Message) {
     var draft = store.draft(channel.id)
     draft.replyTo = message.id
@@ -617,14 +681,12 @@ struct MessageArrival<Content: View>: View {
       .environment(\.messageArrivesLive, arrivesLive)
       .opacity(visible ? 1 : 0)
       .animation(.easeOut(duration: reduceMotion ? 0.12 : isUser ? 0.20 : 0.132), value: visible)
-      .offset(y: visible || reduceMotion ? 0 : isUser ? 8 : 12)
+      .offset(y: visible || reduceMotion || isUser ? 0 : 12)
       .scaleEffect(visible || reduceMotion || isUser ? 1 : 0.94, anchor: .bottomLeading)
       .animation(
         reduceMotion
           ? nil
-          : isUser
-            ? .easeInOut(duration: 0.35)
-            : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
+          : .timingCurve(0.23, 1, 0.32, 1, duration: 0.24), value: visible
       )
       .onAppear { visible = true }
       // The arrival owns its fade; SwiftUI's implicit insertion fade otherwise
@@ -724,8 +786,8 @@ struct MessageRow: View {
             MessageReplyQuote(replyID: reply, channelID: channel.id, ownerID: message.id,
               onOpen: onReplyContext.map { action in { action(reply) } })
           }
-          // Draft and approval cards show their own title; their text is only the chat-list preview.
-          if !message.displayContent.isEmpty, !["external-draft", "imessage-send"].contains(message.metadata["type"].string),
+          // Draft, approval and form cards show their own title; their text is only the chat-list preview.
+          if !message.displayContent.isEmpty, !["external-draft", "imessage-send", "user-form"].contains(message.metadata["type"].string),
             !(message.metadata["type"].string == "presentation" && PresentationPayload.parse(message.metadata["presentation"]) != nil) {
             Group {
               if RichMarkdownView.required(message.displayContent) {
@@ -766,7 +828,7 @@ struct MessageRow: View {
           }
           Button("Start a thread", systemImage: "bubble.left.and.bubble.right", action: onThread)
           Button("Copy", systemImage: "square.on.square") {
-            UIPasteboard.general.string = message.content
+            UIPasteboard.general.string = message.displayContent
             NativeHaptics.play(.light, source: "message.copy")
           }
           Button("Mark as unread", systemImage: "bubble.left") { Task { await markUnread() } }
@@ -859,7 +921,7 @@ struct MessageRow: View {
         modals.dismissSheet()
       },
       onCopy: {
-        UIPasteboard.general.string = message.content
+        UIPasteboard.general.string = message.displayContent
         NativeHaptics.play(.light, source: "message.copy")
         modals.dismissSheet()
       },
@@ -1026,8 +1088,11 @@ struct MarkdownText: View {
         RichMarkdownView(source: source)
       } else if IdentifierMessageText.requiresNativeWrapping(source) {
         IdentifierMessageText(source: source, color: textColor)
-      } else {
+      } else if source.contains("```") {
         blocks.tint(textColor)
+      } else {
+        // The common single-block case needs no split, ForEach or code layout.
+        LinkedText(text: inline(source)).tint(textColor)
       }
     }.environment(\.openURL, InAppBrowser.action)
   }
@@ -1191,7 +1256,10 @@ struct PendingMessageView: View {
               outgoingColors.background,
               in: RoundedRectangle(cornerRadius: 24))
           }
-          if !(pending.stagedFiles ?? []).isEmpty || !pending.input.attachments.isEmpty {
+          if let note = pending.voiceNote {
+            PendingVoiceNotePill(duration: note.duration, colors: outgoingColors)
+          }
+          if !pending.attachmentFiles.isEmpty || !pending.input.attachments.isEmpty {
             PendingAttachments(pending: pending)
           }
         }.contextMenu { Button("Discard", role: .destructive) { store.discard(pending.id) } }
@@ -1199,6 +1267,25 @@ struct PendingMessageView: View {
       }
     }.id(pending.id)
 
+  }
+}
+
+/// A voice note still being sent. Its transcript replaces it once the server accepts it.
+struct PendingVoiceNotePill: View {
+  let duration: TimeInterval
+  var colors = OutgoingMessageColors(botColor: nil, enabled: false)
+  var body: some View {
+    HStack(spacing: 6) {
+      Image(systemName: "mic.fill").font(.system(size: 13, weight: .semibold))
+      Text("Voice note").font(.body)
+      Text(VoiceMemoText.duration(duration)).font(.body.monospacedDigit()).opacity(0.75)
+    }
+    .padding(.horizontal, 14).padding(.vertical, 9)
+    .foregroundStyle(colors.foreground)
+    .background(colors.background, in: RoundedRectangle(cornerRadius: 24))
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Voice note, " + VoiceMemoText.duration(duration))
+    .accessibilityIdentifier("pending-voice-note")
   }
 }
 
@@ -1216,25 +1303,41 @@ struct MessageDeliveryRow<Content: View>: View {
     else { return nil }
     return pending
   }
+  /// The store reveals the indicator two seconds into a send, so a quick send shows nothing
+  /// and a rebuilt row does not restart the wait.
   private var isSending: Bool {
-    if case .pending(let pending) = row.content {
-      return status == nil && store.sendRetryCounts[pending.id, default: 0] >= 2
-    }
-    return false
+    guard case .pending(let pending) = row.content else { return false }
+    return store.sendIndicatorID == pending.id && store.activeSendID == pending.id
+      && !store.connectionUnavailable
+  }
+  private var offlineCaption: String? {
+    guard case .pending(let pending) = row.content, let composed = pending.composedOfflineAt
+    else { return nil }
+    return OfflineSendCaption.text(composedAt: composed)
   }
   var body: some View {
+    // Each is read once per update: the caption formats a date.
+    let status = self.status
+    let isSending = status == nil && self.isSending
+    let offlineCaption = status == nil ? self.offlineCaption : nil
     VStack(alignment: .trailing, spacing: 0) {
       content
       if let status {
         PendingSendStatus(pending: status, showsSending: false)
           .padding(.top, 2)
           .transition(.opacity)
-      } else if isSending {
-        SendingRetryBar().padding(.top, 2).padding(.trailing, 6).transition(.opacity)
+      } else if isSending || offlineCaption != nil {
+        HStack(spacing: 6) {
+          if let offlineCaption {
+            Text(offlineCaption).font(.caption).foregroundStyle(NativePalette.muted)
+              .accessibilityIdentifier("sent-while-offline")
+          }
+          if isSending { SendingProgressBar(fraction: store.activeSendProgress) }
+        }.padding(.top, 2).padding(.trailing, isSending ? 6 : 0).transition(.opacity)
       }
     }
     .animation(reduceMotion ? nil : .timingCurve(0.22, 1, 0.36, 1, duration: 0.24),
-      value: status != nil ? 2 : isSending ? 1 : 0)
+      value: status != nil ? 3 : isSending ? 2 : offlineCaption != nil ? 1 : 0)
   }
 }
 
@@ -1243,16 +1346,18 @@ struct ThreadView: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   @State private var child: Message?
   @State private var childBranches = true
   var body: some View {
     ThreadPage(
-      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies
+      root: root, channel: channel, initialFocus: initialFocus, branchesReplies: branchesReplies,
+      onRoutinePrompt: onRoutinePrompt
     ) {
       message, branches in
       childBranches = branches; child = message
     }.navigationDestination(item: $child) { message in
-      ThreadView(root: message, channel: channel, branchesReplies: childBranches)
+      ThreadView(root: message, channel: channel, branchesReplies: childBranches, onRoutinePrompt: onRoutinePrompt)
     }
   }
 }
@@ -1265,6 +1370,7 @@ struct ThreadPage: View {
   let channel: Channel
   var initialFocus: String?
   var branchesReplies = true
+  let onRoutinePrompt: (String) -> Void
   let onThread: (Message, Bool) -> Void
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
@@ -1273,6 +1379,7 @@ struct ThreadPage: View {
   @State private var exchange: BotExchangePeer?
   @State private var details = false
   @State private var ready = false
+  @State private var visible = false
   @State private var showsLoading = false
   @State private var focusRequest = UUID()
   @State private var dismissFocusRequest: UUID?
@@ -1311,6 +1418,7 @@ struct ThreadPage: View {
         if !Task.isCancelled { showsLoading = true }
       }
       .messageModalHost(modals).nativeCanvas().toolbar(.hidden, for: .navigationBar)
+      .safeAreaInset(edge: .bottom, spacing: 0) { LiveCallAnchor() }
       .chatFloatingBars(top: {
         VStack(spacing: 0) {
           HStack {
@@ -1330,35 +1438,52 @@ struct ThreadPage: View {
       .modifier(SideChromeBar(top: EmptyView?.none, side: sideControls))
       .preference(key: ContextualSideControlsKey.self, value: sideChrome != nil)
       .navigationDestination(item: $exchange) { BotExchangeView(channel: channel, peer: $0) }
-      .navigationDestination(isPresented: $details) { ConversationDetails(channelID: channel.id) }
+      .navigationDestination(isPresented: $details) {
+        ConversationDetails(channelID: channel.id, onRoutinePrompt: onRoutinePrompt)
+      }
       .background(NativeBackGesture().frame(width: 0, height: 0))
       .onAppear {
+        visible = true
         store.activeChannel = channel.id
         var draft = store.draft(draftKey)
         draft.replyTo = root.id
         draft.isFork = branchesReplies
         store.saveDraft(draft, channel: draftKey)
       }
-      .onDisappear { store.flushPersistence() }
+      .onDisappear {
+        visible = false
+        store.flushPersistence()
+      }
       // As in the main chat, sending a reply glides to it from any position.
-      .onChange(of: pendingCount) { old, new in
-        if new > old { scrollRequest = HistoryScrollRequest(id: "bottom") }
+      .onChange(of: pending.map(\.id)) { old, new in
+        if let last = new.last, !old.contains(last) { scrollRequest = HistoryScrollRequest(id: "bottom") }
       }
       .onChange(of: store.focusedMessage) { _, id in
-        guard let id else { return }
-        if messages.contains(where: { $0.id == id }) {
-          scrollRequest = HistoryScrollRequest(id: id)
-        } else if let message = store.messages(channel.id).first(where: { $0.id == id }),
-          let target = ThreadProjection.root(for: message, in: store.messages(channel.id)) {
-          onThread(target, true)
-        }
-        store.focusedMessage = nil
+        if let id { focus(id) }
       }
+      .onAppear {
+        if let id = store.focusedMessage { focus(id) }
+      }
+  }
+  private func focus(_ id: String) {
+    guard visible, store.navigation.last == channel.id else { return }
+    let fromNotification = store.focusedNotification == id
+    if messages.contains(where: { $0.id == id }) {
+      scrollRequest = HistoryScrollRequest(id: id, animated: !fromNotification)
+    } else if fromNotification {
+      // Preserve the target until its parent can route it.
+      dismiss()
+      return
+    } else if let message = store.messages(channel.id).first(where: { $0.id == id }),
+      let target = ThreadProjection.root(for: message, in: store.messages(channel.id)) {
+      onThread(target, true)
+    }
+    if fromNotification { store.focusedNotification = nil }
+    store.focusedMessage = nil
   }
   private var pending: [PendingSend] {
     store.state.outbox.filter { $0.channelId == channel.id && $0.draftKey == draftKey }
   }
-  private var pendingCount: Int { pending.count }
   private var rows: [NativeHistoryItem] {
     let projected = timelineCache.project(messages, includeBranched: true)
     let presented = timelineCache.present(projected, pending: pending, animateNew: ready)
@@ -1382,13 +1507,16 @@ struct ThreadPage: View {
       switch row.content {
       case .confirmed(let entry):
         hash.combine(entry.message)
-        animatesResize = entry.message.metadata["type"].string == "widget"
+        animatesResize = ["widget", "user-form"].contains(entry.message.metadata["type"].string)
       case .pending(let send):
         hash.combine(send.input.content); hash.combine(send.failure)
+        hash.combine(send.voiceNote)
         hash.combine(send.deliveryUnconfirmed)
         hash.combine(store.activeSendID == send.id)
         hash.combine(store.checkingSendID == send.id)
-        hash.combine(store.sendRetryCounts[send.id, default: 0])
+        hash.combine(store.sendIndicatorID == send.id)
+        hash.combine(send.composedOfflineAt)
+        hash.combine(store.connectionUnavailable)
       }
       animatesResize = animatesResize || row.isUser
       result.append(NativeHistoryItem(id: row.id, scrollID: row.scrollID, version: hash.finalize(),

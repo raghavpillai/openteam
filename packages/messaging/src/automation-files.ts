@@ -15,7 +15,7 @@ import { nextRoutineTriggerRun, normalizeRoutineSchedule } from "./routines";
 
 const MAX_AUTOMATION_NAME = 80;
 
-export interface AutomationRun {
+interface AutomationRun {
   id: string;
   trigger: "schedule" | "manual" | "event";
   startedAt: number;
@@ -24,7 +24,7 @@ export interface AutomationRun {
   [key: string]: unknown;
 }
 
-export interface ParsedAutomation {
+interface ParsedAutomation {
   name: string;
   prompt: string;
   trigger: Record<string, unknown>;
@@ -133,7 +133,7 @@ export const parseAutomationFile = async (
   // malformed trigger must never silently become just its first cron listener.
   let trigger = parseStoredTrigger(value.trigger !== undefined ? value.trigger : {
     type: "cron", schedule: required(value.schedule, "schedule", Number.MAX_SAFE_INTEGER),
-  });
+  }, true);
   const schedules = cronSchedules(trigger).map((candidate) => normalizeRoutineSchedule(candidate, userZone, {
     enforceMinimum: process.env.OPENTEAM_ENFORCE_AUTOMATION_MINIMUM !== "false",
   }));
@@ -158,7 +158,7 @@ export const parseAutomationFile = async (
       ) {
         triggerPresentation = presentation;
       } else {
-        const presentedTrigger = parseStoredTrigger(presentation.trigger);
+        const presentedTrigger = parseStoredTrigger(presentation.trigger, true);
         if (
           presentation.version === 1 &&
           triggerIdentity(presentedTrigger) === triggerIdentity(trigger)
@@ -315,7 +315,7 @@ export const renderAutomationFile = (routine: {
   });
 };
 
-export const renderRunsFile = (runs: unknown): string =>
+const renderRunsFile = (runs: unknown): string =>
   jsonFile(parseAutomationRuns(JSON.stringify(Array.isArray(runs) ? runs : [])));
 
 export const writeAutomationFiles = async (

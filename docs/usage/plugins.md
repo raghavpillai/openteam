@@ -19,18 +19,22 @@ Plugins connect your bots to services such as Gmail, GitHub, Slack, and Notion. 
 | Linear | Find, create, and update issues, projects, and comments |
 | Notion | Work with pages for documents, research, meetings, and tasks |
 | Granola | Use meeting notes, decisions, and action items |
+| Home Assistant | Check and control your smart home, and look into sensor history, logs and automations through Home Assistant's built-in MCP server |
 | OpenStreetMap | Find places and nearby spots with opening hours, plan routes, and show them on maps. Free, with no account |
 | Google Maps | Find places with Google ratings, reviews, photos and live opening hours, plan routes, and show them on maps. Uses your own Google Maps Platform API key |
 | Plaid | Connect banks with your own Plaid keys and query balances, transactions, investments, and loans |
 | Signal | Read collected messages and contacts, and send text through a linked Signal account |
 | WhatsApp | Search messages, send messages and files, and manage chats through a linked WhatsApp account |
 | Ramp | Analyze spend, manage expenses and approvals, and run Ramp finance workflows |
-| 1Password | Sign in to websites with saved logins and one-time codes from vaults shared with a service account |
+| 1Password | Sign in with saved logins and one-time codes, or pay with saved cards after approving the total. Only share vaults the bots need |
 | T3 Code | Start coding work on a connected T3 environment, follow progress, and continue or stop threads |
+| X | Search posts, read your timeline and mentions, look up accounts, follow news and trends, and manage bookmarks and lists. Uses your own X app; X bills calls to its API credits |
 
 Several plugins also include skills; see [the included skills](skills.md#skills-from-plugins).
 
-For T3 Code, paste the full MCP URL copied from your T3 environment, then choose **Validate URL and connect**. Authorize on T3's page; enter its current one-time code there if asked. **Auto** is T3's provider review mode and can still ask for approval. The plugin includes its coding, thread-management and setup skills. If authorization expires, sign in again and reconnect to the existing work instead of starting a duplicate task. T3 must stay online, and execution approvals remain in T3 through the returned thread link. See the [T3 Code guide](../../packages/plugins/t3-code/README.md).
+For T3 Code, paste the full MCP URL copied from your T3 environment, then choose **Validate URL and connect**. Authorize on T3's page; enter its current one-time code there if asked. **Auto** is T3's provider review mode and can still ask for approval. The plugin includes its coding, thread-management and setup skills. If authorization expires, sign in again and reconnect to the existing work instead of starting a duplicate task. T3 must stay online, and execution approvals remain in T3 through the returned thread link. For several computers, connect one T3 environment and link the others to it in T3 (turn on Linked environments in T3's Labs settings on each), so the bot reaches all of them through one account. See the [T3 Code guide](../../packages/plugins/t3-code/README.md).
+
+For Home Assistant, add its **Model Context Protocol Server** integration, copy a URL from **Settings → System → AI**, and paste it with a long-lived access token. The URL must be reachable from your OpenTeam server. Use HTTPS for public addresses, such as Home Assistant Cloud. Plain HTTP sends the token unencrypted, so use it only on a trusted network such as a tailnet. See the [Home Assistant guide](../../packages/plugins/home-assistant/README.md).
 
 For place search and routes, see [Maps and places](../integrations/maps.md) for setup, billing, service limits, and privacy. The map display and the place-data service are separate.
 
@@ -41,6 +45,8 @@ Plaid adds skills only. After adding it, ask a bot to set up Plaid on the comput
 1. Open **Marketplace** and choose **Add** on the plugin. The plugin's page opens.
 2. Under **Accounts**, follow the setup steps. Depending on the plugin, you sign in through your browser, paste a token, or enter the details of an app you registered with the service. See [connecting accounts](../integrations/accounts.md) for what each plugin needs, and the [Slack](../integrations/slack.md), [Google](../integrations/google.md) and [Email](../integrations/email.md) guides.
 3. Once the account connects, its tools and bundled instructions are available to all bots.
+
+On desktop, a plugin with only optional connection settings can connect with its defaults; you do not need to fill in optional fields first. Required credentials or provider setup still need to be completed. For optional settings that are not secrets, open the account's gear button (**Account settings**), expand **Preferences**, make your changes, and choose **Save preferences**. Saving reconnects an account that is already connected.
 
 On iPhone and iPad, plugins are under **Settings → Plugins**.
 
@@ -88,7 +94,10 @@ More actions are on the same page under **Settings → Advanced settings**:
 | **Reauthorize** | Signs in again, for accounts that sign in through the browser |
 | **Disconnect** | Stops the connection. The sign-in is kept. |
 | **Remove account** | Deletes the account. If it's the plugin's only account, it's reset instead. |
-| **Apply reviewed update** | Installs a new version after you review the changes. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect. |
+| **Export** | Downloads the plugin's files as a ZIP |
+| **Restore** | Goes back to the version installed before the last update, when there is one |
+
+When a newer version of a plugin you added yourself is available, the top of its page shows **Update available**. Choose **Review update** to see what changes, then **Update plugin**. Plugins that ship with OpenTeam update on their own when OpenTeam updates, and their connected accounts reconnect.
 
 **Uninstall**, at the top of the plugin's page, removes the plugin and all its accounts.
 

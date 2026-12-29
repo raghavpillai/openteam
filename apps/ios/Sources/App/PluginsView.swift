@@ -17,6 +17,10 @@ struct PluginListView: View {
   ]
   @State private var failure: String?
   @State private var loading = true
+  /// The catalog as it last loaded here, drawn redacted until this load arrives.
+  @State private var remembered: PluginCatalogShape?
+  private var showsSkeleton: Bool { loading && settings == .null && failure == nil }
+  private var rememberedShape: PluginCatalogShape? { remembered ?? PluginCatalogShape.read(server: store.server) }
   private func key(_ plugin: JSON) -> String {
     plugin["pluginKey"].string.isEmpty ? plugin["key"].string : plugin["pluginKey"].string
   }
@@ -55,12 +59,6 @@ struct PluginListView: View {
       catalogContent
     }.nativeCanvas().scrollDismissesKeyboard(.interactively)
       .floatingBar(edge: .top) { searchBar }
-      .overlay {
-        if loading && settings == .null {
-          LoadingOrb(label: "Loading plugins…")
-            .accessibilityIdentifier("plugins-loading")
-        }
-      }
       .navigationTitle("Plugins").navigationBarTitleDisplayMode(.inline)
       .navigationBarBackButtonHidden()
       .navigationDestination(item: $selected) { plugin in
@@ -99,7 +97,9 @@ struct PluginListView: View {
               if let first = settings["installs"].array.first {
                 PluginCatalogMark(plugin: first, fallback: settings["catalog"].array.first { key($0) == key(first) }, size: 20)
               }
-              Text("\(settings["installs"].array.count) installed").font(.system(size: 17))
+              Text("\(showsSkeleton ? rememberedShape?.installed ?? 0 : settings["installs"].array.count) installed")
+                .font(.system(size: 17))
+                .redacted(reason: showsSkeleton ? .placeholder : [])
             }
           }.accessibilityIdentifier("installed-plugins")
         }
@@ -118,6 +118,7 @@ struct PluginListView: View {
   }
   private var catalogContent: some View {
       LazyVStack(alignment: .leading, spacing: 0) {
+        if showsSkeleton { catalogSkeleton }
         if let failure {
           VStack(alignment: .leading, spacing: 10) {
             InlineFailure(message: failure)
@@ -127,14 +128,7 @@ struct PluginListView: View {
         ForEach(groups.indices, id: \.self) { index in
           let group = groups[index]
           if !group.plugins.isEmpty {
-            HStack {
-              Text(group.name).font(.system(size: 13)).foregroundStyle(NativePalette.faint)
-              Spacer()
-              if !installedOnly, query.isEmpty, category == "All" {
-                Button("View all") { category = group.name }
-                  .font(.system(size: 13)).foregroundStyle(NativePalette.muted)
-              }
-            }.padding(.horizontal, 4).padding(.top, 24).padding(.bottom, 8)
+            groupHeading(group.name, viewAll: !installedOnly && query.isEmpty && category == "All")
             ForEach(group.plugins, id: \.self) { plugin in
               pluginButton(plugin)
             }
@@ -152,6 +146,35 @@ struct PluginListView: View {
             .foregroundStyle(NativePalette.link).padding(.vertical, 24)
         }
       }.padding(.horizontal, 20).padding(.bottom, 20)
+  }
+  /// The sections and rows the catalog showed last time, in the real row layout, redacted.
+  @ViewBuilder private var catalogSkeleton: some View {
+    let shape = rememberedShape ?? .placeholder
+    ForEach(shape.groups.indices, id: \.self) { index in
+      let group = shape.groups[index]
+      VStack(alignment: .leading, spacing: 0) {
+        groupHeading(group.name, viewAll: true)
+        ForEach(group.rows.indices, id: \.self) { row in
+          let item = group.rows[row]
+          pluginRow(.object(["name": .string(item.name), "description": .string(item.description)]),
+            label: item.action, placeholder: true)
+        }
+      }
+    }
+    .redacted(reason: .placeholder).skeletonPulse()
+    .allowsHitTesting(false)
+    .accessibilityElement().accessibilityLabel("Loading plugins…")
+    .accessibilityIdentifier("plugins-loading")
+  }
+  private func groupHeading(_ name: String, viewAll: Bool) -> some View {
+    HStack {
+      Text(name).font(.system(size: 13)).foregroundStyle(NativePalette.faint)
+      Spacer()
+      if viewAll {
+        Button("View all") { category = name }
+          .font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+      }
+    }.padding(.horizontal, 4).padding(.top, 24).padding(.bottom, 8)
   }
   private func pluginButton(_ plugin: JSON) -> some View {
     Button { selected = installed(plugin) ?? plugin } label: { pluginRow(plugin) }
@@ -209,15 +232,21 @@ struct PluginListView: View {
     }) { return "Authorize" }
     return "Added"
   }
-  private func pluginRow(_ plugin: JSON) -> some View {
+  private func pluginRow(_ plugin: JSON, label: String? = nil, placeholder: Bool = false) -> some View {
     HStack(spacing: 16) {
-      PluginCatalogMark(plugin: plugin, fallback: nil, size: 40)
+      if placeholder {
+        // A plain tile: a remembered name must not bring back its brand artwork.
+        RoundedRectangle(cornerRadius: 10, style: .continuous).fill(NativePalette.selection)
+          .frame(width: 40, height: 40)
+      } else {
+        PluginCatalogMark(plugin: plugin, fallback: nil, size: 40)
+      }
       VStack(alignment: .leading, spacing: 3) {
         Text(plugin["name"].string).font(.system(size: 17)).foregroundStyle(NativePalette.text)
         Text(plugin["description"].string).font(.system(size: 14))
           .foregroundStyle(NativePalette.muted).lineLimit(2)
       }.frame(maxWidth: .infinity, alignment: .leading)
-      let label = actionLabel(plugin)
+      let label = label ?? actionLabel(plugin)
       Text(label).font(.system(size: 14, weight: label == "Authorize" ? .medium : .regular))
         .foregroundStyle(label == "Authorize" ? Color.white : NativePalette.text)
         .padding(.horizontal, 13).frame(height: 32)
@@ -227,45 +256,48 @@ struct PluginListView: View {
   }
   func load() async {
     loading = true
-    do { settings = try await store.request("/api/v0/plugins"); failure = nil }
+    do {
+      settings = try await store.request("/api/v0/plugins"); failure = nil
+      rememberShape()
+    }
     catch { failure = UserFacingError.message(error) }
     loading = false
+  }
+  /// Remembers the plain browse view (every section, no search or filter) for the next opening.
+  private func rememberShape() {
+    guard !installedOnly, query.isEmpty, category == "All" else { return }
+    var budget = 40
+    let shape = PluginCatalogShape(
+      groups: groups.filter { !$0.plugins.isEmpty }.compactMap { group in
+        guard budget > 0 else { return nil }
+        let rows = group.plugins.prefix(budget).map { plugin in
+          PluginCatalogShape.Row(name: plugin["name"].string, description: plugin["description"].string,
+            action: actionLabel(plugin))
+        }
+        budget -= rows.count
+        return PluginCatalogShape.Group(name: group.name, rows: Array(rows))
+      },
+      installed: settings["installs"].array.count)
+    shape.save(server: store.server)
+    remembered = shape
   }
 }
 
 /// Shared app-icon treatment for catalog rows, installed counts, and the sidebar.
-/// Preserve each provider's artwork, with optical padding inside a continuous tile.
+/// App-icon artwork fills the mark. Glyphs sit on a lit tile that follows the appearance,
+/// sized by visual weight rather than canvas size, and black glyphs invert in dark mode.
+/// See PluginArtwork for how the artwork is read.
 struct PluginCatalogMark: View {
   let plugin: JSON
   let fallback: JSON?
   let size: CGFloat
   var allowsRemoteArtwork = true
+  /// Reading artwork draws it once at 64 px; keep that out of every body pass.
+  @MainActor private static var analyses: [String: (artwork: PluginArtwork, glyph: UIImage?)] = [:]
   private var key: String {
     [plugin["pluginKey"].string, plugin["key"].string, fallback?["key"].string ?? "", plugin["name"].string]
       .first { !$0.isEmpty }?.lowercased().replacingOccurrences(of: " (managed)", with: "")
       .replacingOccurrences(of: " ", with: "-") ?? ""
-  }
-  private var logoScale: CGFloat {
-    switch key {
-    case "1password": 0.56
-    case "granola": 1
-    case "slack", "slack-stealth": 0.66
-    case "notion", "google-calendar": 0.9
-    case "google-docs", "google-sheets", "google-slides": 0.86
-    default: 0.8
-    }
-  }
-  private var tileColor: Color {
-    switch key {
-    case "1password": Color(hex: "303136")
-    case "granola": Color(hex: "B2C248")
-    case "slack", "slack-stealth": Color(white: 0.965)
-    default: .white
-    }
-  }
-  private func artwork(_ image: Image) -> some View {
-    image.renderingMode(key == "1password" ? .template : .original)
-      .resizable().interpolation(.high).scaledToFit().foregroundStyle(.white)
   }
   private var source: String {
     [plugin["logoUrl"].string, plugin["catalog"]["logoUrl"].string, fallback?["logoUrl"].string ?? ""]
@@ -281,37 +313,102 @@ struct PluginCatalogMark: View {
     }
     return nil
   }
+  private var decoded: UIImage? {
+    guard source.hasPrefix("data:image/"), source.contains(";base64,"),
+      let encoded = source.components(separatedBy: ";base64,").last, encoded.count <= 350_000,
+      let data = Data(base64Encoded: encoded) else { return nil }
+    return UIImage(data: data)
+  }
+  /// The artwork's reading, and for glyphs the artwork cropped to its visible bounds.
+  private func analysis(_ image: UIImage?) -> (artwork: PluginArtwork, glyph: UIImage?) {
+    guard let image, let cgImage = image.cgImage else { return (PluginArtwork(style: .glyph), nil) }
+    let id = key + ":" + String(source.count)
+    if let known = Self.analyses[id] { return known }
+    let artwork = PluginArtwork(cgImage)
+    var glyph = image
+    if artwork.style != .tile {
+      let width = CGFloat(cgImage.width), height = CGFloat(cgImage.height)
+      let crop = CGRect(
+        x: artwork.bounds.minX * width, y: artwork.bounds.minY * height,
+        width: artwork.bounds.width * width, height: artwork.bounds.height * height
+      ).integral
+      if let cropped = cgImage.cropping(to: crop) {
+        glyph = UIImage(cgImage: cropped, scale: image.scale, orientation: image.imageOrientation)
+      }
+    }
+    Self.analyses[id] = (artwork, glyph)
+    return (artwork, glyph)
+  }
   var body: some View {
+    // Standard provider artwork ships in Assets.car. Never wait for an image URL (or
+    // decode a duplicate server payload) when the app already has it.
+    let (artwork, glyph) = analysis(bundled ?? decoded)
     let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
     ZStack {
-      shape.fill(tileColor)
-      providerArtwork.frame(width: size * logoScale, height: size * logoScale)
+      if artwork.style != .tile { PluginTileSurface() }
+      if let glyph {
+        drawn(Image(uiImage: glyph), artwork: artwork)
+      } else if allowsRemoteArtwork, let url = URL(string: source), ["https", "http"].contains(url.scheme ?? "") {
+        AsyncImage(url: url) { image in
+          drawn(image, artwork: PluginArtwork(style: .glyph))
+        } placeholder: { placeholder }
+      } else { placeholder }
     }.frame(width: size, height: size).clipShape(shape)
-      .overlay(shape.strokeBorder(.black.opacity(0.08), lineWidth: size < 24 ? 0.3 : 0.5))
+      .overlay(PluginTileRim(size: size, onArtwork: artwork.style == .tile))
       .accessibilityHidden(true)
   }
-  private var providerArtwork: some View {
-    Group {
-      // Standard provider artwork ships in Assets.car. Never wait for an image
-      // URL (or decode a duplicate server payload) when the app already has it.
-      if let bundled {
-        artwork(Image(uiImage: bundled))
-      } else if source.hasPrefix("data:image/"), source.contains(";base64,"),
-        let encoded = source.components(separatedBy: ";base64,").last, encoded.count <= 350_000,
-        let data = Data(base64Encoded: encoded), let image = UIImage(data: data) {
-        artwork(Image(uiImage: image))
-      } else if allowsRemoteArtwork, let url = URL(string: source), ["https", "http"].contains(url.scheme ?? "") {
-        AsyncImage(url: url) { image in artwork(image) } placeholder: { placeholder }
-      } else { placeholder }
+  @ViewBuilder private func drawn(_ image: Image, artwork: PluginArtwork) -> some View {
+    let resized = image.resizable().interpolation(.high)
+    if artwork.style == .tile {
+      resized.scaledToFill()
+    } else {
+      resized.scaledToFit()
+        .modifier(DarkInversion(active: artwork.style == .monochromeGlyph))
+        .frame(width: size * artwork.glyphSize.width, height: size * artwork.glyphSize.height)
     }
   }
-  @ViewBuilder private var placeholder: some View {
-    if let bundled {
-      artwork(Image(uiImage: bundled))
+  private var placeholder: some View {
+    Image(systemName: "puzzlepiece.extension.fill")
+      .font(.system(size: size * 0.46)).foregroundStyle(Color(white: 0.56))
+  }
+}
+
+/// The lit tile behind plugin glyphs, matching the sidebar capsule's own gradient.
+struct PluginTileSurface: View {
+  @Environment(\.colorScheme) private var colorScheme
+  var body: some View {
+    LinearGradient(
+      colors: colorScheme == .dark
+        ? [Color(hex: "3A3A3C"), Color(hex: "2A2A2C")] : [.white, Color(hex: "F3F3F5")],
+      startPoint: .top, endPoint: .bottom)
+  }
+}
+
+/// A hairline that defines the tile's edge: a top-lit rim in dark mode, a faint outline in light.
+struct PluginTileRim: View {
+  @Environment(\.colorScheme) private var colorScheme
+  let size: CGFloat
+  var onArtwork = false
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+    let width: CGFloat = size < 24 ? 0.5 : 0.75
+    if colorScheme == .dark {
+      shape.strokeBorder(
+        LinearGradient(
+          colors: [.white.opacity(onArtwork ? 0.2 : 0.16), .white.opacity(onArtwork ? 0.06 : 0.04)],
+          startPoint: .top, endPoint: .bottom), lineWidth: width)
     } else {
-      Image(systemName: "puzzlepiece.extension.fill")
-        .font(.system(size: size * 0.5)).foregroundStyle(Color(white: 0.43))
+      shape.strokeBorder(.black.opacity(onArtwork ? 0.06 : 0.1), lineWidth: width)
     }
+  }
+}
+
+/// Black glyphs (GitHub, Notion) turn light on dark tiles.
+private struct DarkInversion: ViewModifier {
+  @Environment(\.colorScheme) private var colorScheme
+  let active: Bool
+  func body(content: Content) -> some View {
+    if active && colorScheme == .dark { content.colorInvert() } else { content }
   }
 }
 
@@ -337,7 +434,7 @@ struct PluginDetailView: View {
   }
   var body: some View {
     NativeForm {
-      if !isInstalled { FormStatus(operation: operation) }
+      if !isInstalled { FormStatus(operation: operation, progress: false) }
       Section {
         Text(plugin["description"].string)
         LabeledContent("Publisher", value: plugin["publisher"].string)
@@ -382,8 +479,10 @@ struct PluginDetailView: View {
           }
         }
         Section {
-          FormStatus(operation: operation)
-          Button("Uninstall plugin", role: .destructive) { Task { await uninstall() } }.disabled(operation.busy)
+          FormStatus(operation: operation, progress: false)
+          Button(role: .destructive) { Task { await uninstall() } } label: {
+            ProgressButtonLabel(title: "Uninstall plugin", busyTitle: "Uninstalling…", busy: operation.busy)
+          }.busyLocked(operation.busy)
         }
       } else {
         if !plugin["setupFields"].array.isEmpty {
@@ -396,7 +495,9 @@ struct PluginDetailView: View {
             }
           }
         }
-        Button("Install plugin") { Task { await install() } }.disabled(operation.busy)
+        Button { Task { await install() } } label: {
+          ProgressButtonLabel(title: "Install plugin", busyTitle: "Installing…", busy: operation.busy)
+        }.busyLocked(operation.busy)
       }
     }.scrollDismissesKeyboard(.interactively).navigationTitle(plugin["name"].string)
       .navigationBarTitleDisplayMode(.inline)

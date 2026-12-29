@@ -26,7 +26,7 @@ interface Window {
       setComputerActive(active: boolean): void;
       onComputerAction(callback: (action: "copy" | "cut" | "paste") => void): () => void;
     };
-    onMenuAction?: (listener: (action: "about" | "updates" | "settings") => void) => () => void;
+    onMenuAction?: (listener: (action: "about" | "updates" | "settings" | "force-logout") => void) => () => void;
     visibility?: {
       subscribe: (callback: (visible: boolean) => void) => () => void;
       subscribeActivity?: (callback: (active: boolean) => void) => () => void;
@@ -38,6 +38,23 @@ interface Window {
       recordFn(recording: boolean): Promise<void>;
       onChange(callback: (view: KeyboardShortcutsView) => void): () => void;
       onShortcut(callback: (action: string) => void): () => void;
+    };
+    /** The call's floating pill, shown while this window isn't in use (src/renderer/hooks/use-live-call-pill.ts). */
+    livePill?: {
+      publish(state: {
+        status: "connecting" | "live" | "reconnecting";
+        botName: string;
+        color: string;
+        icon: string;
+        avatarDataUrl?: string;
+        startedAt: number | null;
+        muted: boolean;
+        working: number;
+        landed: boolean;
+      } | null): void;
+      levels(voice: number, mic: number): void;
+      onAction(callback: (action: "mute" | "end" | "open") => void): () => void;
+      onVisible(callback: (visible: unknown) => void): () => void;
     };
     screenbot?: {
       publishRoster(roster: {
@@ -121,16 +138,18 @@ interface Window {
       read: (scope: string) => Promise<unknown>;
       write: (scope: string, journal: unknown) => Promise<void>;
     };
-    tailscale: {
-      request: (request: { serverUrl: string; action: "status" | "enable" | "disable"; httpsPort?: string }) => Promise<import("@openteam/contracts/tailscale").DesktopTailscaleStatus>;
-    };
+    tailscale: import("@openteam/contracts/tailscale").DesktopRemoteAccessBridge;
     updates: {
       status: () => Promise<OpenTeamUpdateStatus>;
       check: () => Promise<OpenTeamUpdateStatus>;
-      openDownload: () => Promise<void>;
+      openDownload: (expectedVersion?: string) => Promise<void>;
       installClient: () => Promise<void>;
       onClientProgress: (listener: (status: OpenTeamUpdateStatus) => void) => () => void;
 
+    };
+    location?: {
+      readPosition?: () => Promise<import("./lib/location-types").NativeLocationResult>;
+      openSettings: () => Promise<void>;
     };
     microphone: {
       status: () => Promise<{
@@ -143,6 +162,7 @@ interface Window {
     };
     notifications: {
       clear: () => void;
+      read: (state: import("@openteam/contracts/notification-content").NotificationReadState) => void;
       activity: () => Promise<{ active: boolean; idleSeconds: number }>;
       onActivityChange: (callback: () => void) => () => void;
       sync: (snapshot: {

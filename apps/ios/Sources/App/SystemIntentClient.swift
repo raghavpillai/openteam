@@ -151,7 +151,16 @@ struct SystemIntentClient {
       try validateSession()
       let mime = file.type?.preferredMIMEType ?? "application/octet-stream"
       let response: Asset
-      if let url = file.fileURL {
+      // Photos shrink like the composer's photo picker; HEIC becomes JPEG.
+      if let type = file.type ?? UTType(filenameExtension: (file.filename as NSString).pathExtension),
+        type.conforms(to: .image), let data = await Self.contents(of: file)
+      {
+        let photo = await PhotoUpload.prepared(data, type: type)
+        try AttachmentLimits.validate(byteCount: photo.data.count, mimeType: photo.mimeType)
+        // A photo sent as it is keeps its name: "small.jpg" is not renamed "small.jpeg".
+        let name = photo.data == data ? file.filename : PhotoUpload.fileName(file.filename, for: photo)
+        response = try await api.requestAsset(photo.data, fileName: name, mimeType: photo.mimeType)
+      } else if let url = file.fileURL {
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -168,14 +177,24 @@ struct SystemIntentClient {
     return assets
   }
 
+  /// Off the main actor: a photo can be tens of megabytes.
+  nonisolated private static func contents(of file: IntentFile) async -> Data? {
+    guard let url = file.fileURL else { return file.data }
+    let accessing = url.startAccessingSecurityScopedResource()
+    defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+    return try? Data(contentsOf: url, options: .mappedIfSafe)
+  }
+
   func send(to target: ShareDestination, text: String, files: [IntentFile] = []) async throws -> Message {
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty else {
       throw APIError("Add instructions or an attachment to send to your Bot.")
     }
     let assets = try await upload(files)
     try validateSession()
-    let message = try await api.send(channel: target.channel, bot: target.bot,
-      input: SendInput(content: text, attachments: assets))
+    var input = SendInput(content: text, attachments: assets)
+    input.location = await LocationSharing.shared.locationForSend()
+    try validateSession()
+    let message = try await api.send(channel: target.channel, bot: target.bot, input: input)
     try validateSession()
     return message
   }

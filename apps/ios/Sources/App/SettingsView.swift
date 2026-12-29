@@ -26,13 +26,15 @@ struct SettingsView: View {
           NavigationLink {
             AccountConnectionView()
           } label: {
+            // The same server mark the inbox button shows, so pressing it lands on a match.
             HStack(spacing: 10) {
-              AccountMark(name: store.accountDisplayName, size: 40, initialsScale: 0.42)
+              ServerMark(connection: store.serverConnection, size: 40)
               VStack(alignment: .leading, spacing: 3) {
-                Text(store.accountDisplayName).font(.body)
-                Text(store.server).font(.system(size: 13)).foregroundStyle(NativePalette.muted)
-                  .lineLimit(1)
-                Text("Self-hosted").font(.system(size: 13)).foregroundStyle(NativePalette.muted)
+                Text(ServerConnection.serverLabel).font(.body)
+                Text("\(store.serverConnection.label) · \(store.server)").font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted).lineLimit(1)
+                Text("Signed in as \(store.accountDisplayName)").font(.system(size: 13))
+                  .foregroundStyle(NativePalette.muted).lineLimit(1)
               }
             }.padding(.vertical, 4).frame(maxWidth: .infinity, alignment: .leading)
               .contentShape(Rectangle())
@@ -83,6 +85,7 @@ struct SettingsView: View {
           Text("Bot").font(.system(size: 13)).foregroundStyle(NativePalette.faint)
         }
         Section { PushNotificationSettings() }
+        Section { LocationSharingSettings() }
         SystemDiscoverySettings()
         Section {
           Menu {
@@ -356,6 +359,7 @@ struct ConversationDetails: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.sideChrome) private var sideChrome
   let channelID: String
+  let onRoutinePrompt: (String) -> Void
   @State private var name = ""
   @State private var description = ""
   @State private var members: Set<String> = []
@@ -366,8 +370,8 @@ struct ConversationDetails: View {
   @State private var icon = "chip"
   @State private var initialized = false
   @State private var failure: String?
-  @State private var addingRoutine = false
   @State private var editingRoutine: Routine?
+  @State private var pendingRoutinePrompt: String?
   @State private var routineRefreshID = 0
   @State private var templateFile: URL?
   @State private var exportingTemplate = false
@@ -404,6 +408,10 @@ struct ConversationDetails: View {
                   $focusedProfile, equals: .description)
             }
           }.listRowBackground(NativePalette.assistant)
+          ProfileRoutinesView(
+            ownerID: bot?.id ?? channel.id, isGroup: channel.isGroup,
+            refreshID: routineRefreshID, onRoutinePrompt: onRoutinePrompt,
+            onOpen: { editingRoutine = $0 })
           if bot != nil {
             Section {
               RobotIdentityPicker(icon: $icon, color: $color, showsPreview: false)
@@ -457,10 +465,6 @@ struct ConversationDetails: View {
               }
             }
           }
-          ProfileRoutinesView(
-            ownerID: bot?.id ?? channel.id, isGroup: channel.isGroup,
-            refreshID: routineRefreshID, onAdd: { addingRoutine = true },
-            onEdit: { editingRoutine = $0 })
           if bot != nil {
             Section {
               Button {
@@ -527,11 +531,17 @@ struct ConversationDetails: View {
             NativeFileShare(url: templateFile) { failure = UserFacingError.message($0) }
           }
         }
-        .sheet(isPresented: $addingRoutine, onDismiss: { routineRefreshID += 1 }) {
-          RoutineEditor(ownerPath: routinePath, routine: nil)
-        }
-        .sheet(item: $editingRoutine, onDismiss: { routineRefreshID += 1 }) { routine in
-          RoutineEditor(ownerPath: routinePath, routine: routine)
+        .sheet(item: $editingRoutine, onDismiss: {
+          routineRefreshID += 1
+          if let prompt = pendingRoutinePrompt {
+            pendingRoutinePrompt = nil
+            onRoutinePrompt(prompt)
+          }
+        }) { routine in
+          RoutineDetails(routine: routine) { prompt in
+            pendingRoutinePrompt = prompt
+            editingRoutine = nil
+          }
         }
         .task(id: store.focusedRoutine) {
           guard let id = store.focusedRoutine else { return }

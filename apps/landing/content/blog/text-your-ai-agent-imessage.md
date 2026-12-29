@@ -6,7 +6,7 @@ date: 2026-10-29
 category: Comparisons
 image: /blog/images/text-ai-agent-imessage-paths.png
 imageAlt: A diagram of two message paths. A text to an OpenAI dot goes from your phone through Linq to OpenAI's cloud. An OpenTeam bot on your server sends texts through the desktop app and Messages on your Mac to the other person
-related: ai-imessage-assistant, grok-bot-vs-meta-muse-vs-openai-dots, tailscale-https-self-hosted-ai-agents
+related: ai-imessage-assistant, instinct-whatsapp-alternative, signal-ai-agent-self-hosted
 ---
 
 **Since October 28, ChatGPT Pro users in the US can text their OpenAI dot over iMessage or RCS, and the dot texts them first when something comes up. OpenTeam, an open-source, self-hosted AI agent team, works the other way round. Its bots read and send texts through Messages on your own Mac, from your own number, and you talk to them in the OpenTeam app.**

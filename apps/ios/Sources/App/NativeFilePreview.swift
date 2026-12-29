@@ -1,3 +1,4 @@
+import PDFKit
 import QuickLook
 import SwiftUI
 
@@ -58,8 +59,9 @@ struct NativeFilePreview: View {
         if isSpreadsheet {
           SpreadsheetPreview(url: url) { rowCount = $0.totalRows }
             .padding(.top, 8)
-        } else if canPreview {
-          QuickLookDocument(url: url)
+        } else if isPDF || canPreview {
+          FileDocumentView(url: url, isPDF: isPDF)
+            .id(url)
         } else {
           VStack(spacing: 12) {
             Image(systemName: "doc").font(.system(size: 24)).foregroundStyle(NativePalette.faint)
@@ -99,6 +101,9 @@ struct NativeFilePreview: View {
   }
   private var isSpreadsheet: Bool {
     SpreadsheetTable.canPreview(fileName: url.lastPathComponent, mimeType: mimeType)
+  }
+  private var isPDF: Bool {
+    mimeType == "application/pdf" || url.pathExtension.lowercased() == "pdf"
   }
   private var canPreview: Bool {
     let archive = ["zip", "tar", "gz", "7z", "rar"].contains(url.pathExtension.lowercased())
@@ -174,15 +179,27 @@ private struct FloatingDocumentCard<Content: View>: View {
   }
 }
 
-private struct QuickLookDocument: UIViewControllerRepresentable {
+private struct FileDocumentView: UIViewControllerRepresentable {
   let url: URL
+  let isPDF: Bool
   func makeCoordinator() -> Coordinator { Coordinator(url: url) }
-  func makeUIViewController(context: Context) -> QLPreviewController {
+  func makeUIViewController(context: Context) -> UIViewController {
+    if isPDF, let document = PDFDocument(url: url), !document.isLocked, document.pageCount > 0 {
+      let view = PinchablePDFView()
+      view.displayMode = .singlePageContinuous
+      view.displayDirection = .vertical
+      view.backgroundColor = UIColor(NativePalette.background)
+      view.document = document
+      view.accessibilityIdentifier = "file-preview-pdf"
+      let controller = UIViewController()
+      controller.view = view
+      return controller
+    }
     let view = QLPreviewController()
     view.dataSource = context.coordinator
     return view
   }
-  func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+  func updateUIViewController(_ controller: UIViewController, context: Context) {}
   final class Coordinator: NSObject, QLPreviewControllerDataSource {
     let url: URL
     init(url: URL) { self.url = url }
@@ -190,6 +207,25 @@ private struct QuickLookDocument: UIViewControllerRepresentable {
     func previewController(_ controller: QLPreviewController, previewItemAt index: Int)
       -> any QLPreviewItem
     { url as NSURL }
+  }
+}
+
+private final class PinchablePDFView: PDFView {
+  private var lastSize = CGSize.zero
+  private var lastFit: CGFloat = 0
+
+  override func layoutSubviews() {
+    let previousScale = scaleFactor
+    super.layoutSubviews()
+    guard bounds.width > 0, bounds.height > 0, bounds.size != lastSize else { return }
+    let fit = scaleFactorForSizeToFit
+    guard fit.isFinite, fit > 0 else { return }
+    lastSize = bounds.size
+    let wasFitted = lastFit == 0 || abs(previousScale - lastFit) < 0.01
+    lastFit = fit
+    minScaleFactor = fit * 0.5
+    maxScaleFactor = fit * 4
+    scaleFactor = wasFitted ? fit : min(maxScaleFactor, max(minScaleFactor, previousScale))
   }
 }
 

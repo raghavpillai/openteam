@@ -9,6 +9,14 @@ if [[ $# -gt 1 || ( "$mode" != "--check" && "$mode" != "--install" ) ]]; then
   exit 2
 fi
 
+matches_version() {
+  local output latest_notice
+  output="$("$1" --version)" || return 1
+  # The CLI can append a release notice to stdout after the installed version.
+  latest_notice="^$version"$'\n'"latest: [0-9]{8}-[0-9a-f]{8}$"
+  [[ "$output" == "$version" || "$output" =~ $latest_notice ]]
+}
+
 writable_parent() {
   local candidate="$1"
   while [[ ! -d "$candidate" && "$candidate" != / ]]; do
@@ -28,7 +36,7 @@ if [[ "$install_dir" != /* ]]; then
 fi
 executable="$install_dir/plaid"
 if [[ -x "$executable" ]]; then
-  if [[ "$("$executable" --version)" != "$version" ]]; then
+  if ! matches_version "$executable"; then
     echo "Unexpected CLI version at $executable; inspect it before replacing." >&2
     exit 1
   fi
@@ -75,7 +83,7 @@ if [[ "${actual_checksum%% *}" != "$checksum" ]]; then
 fi
 tar -xzf "$archive" -C "$temporary" plaid
 chmod 755 "$temporary/plaid"
-if [[ "$("$temporary/plaid" --version)" != "$version" ]]; then
+if ! matches_version "$temporary/plaid"; then
   echo "Plaid release version mismatch; nothing installed." >&2
   exit 1
 fi

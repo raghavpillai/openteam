@@ -33,6 +33,7 @@ export async function pluginManagementRoutes(context: RouteContext): Promise<Res
 const routes = [
   effectRoute("GET", "/api/plugin-management", ({ app }) => app.plugins.management.overview()),
   bodyRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/test$/, PluginTestInput, ({ app }, id, input) => app.plugins.testTool(id, input)),
+  effectRoute("POST", /^\/api\/plugin-connections\/([^/]+)\/check-account$/, ({ app }, id) => app.plugins.checkAccount(id)),
   bodyRoute("POST", "/api/plugin-drafts/import", PluginPackageInput, ({ app }, _, input) => app.plugins.management.importFiles(input.files, input.sourceUrl), 201),
   bodyRoute("POST", "/api/plugin-drafts/url", PluginUrlInput, ({ app }, _, input) => app.plugins.management.importUrl(input.url), 201),
   bodyRoute("PUT", /^\/api\/plugin-drafts\/([^/]+)$/, PluginDraftInput, ({ app }, id, input) => app.plugins.management.saveDraft(id, input.definition)),
@@ -42,9 +43,22 @@ const routes = [
   bodyRoute("PUT", /^\/api\/plugin-sources\/([^/]+)$/, PluginUrlInput, ({ app }, id, input) => app.plugins.management.updateSource(id, input.url, input.name)),
   effectRoute("POST", /^\/api\/plugin-sources\/([^/]+)\/refresh$/, ({ app }, id) => app.plugins.management.refreshSource(id)),
   effectRoute("DELETE", /^\/api\/plugin-sources\/([^/]+)$/, ({ app }, id) => app.plugins.management.deleteSource(id)),
-  effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app }, id) => app.plugins.management.package(decodeURIComponent(id))),
-  bodyRoute("POST", /^\/api\/plugins\/([^/]+)\/update$/, PluginUpdateInput, ({ app }, id, input) => app.plugins.management.update(decodeURIComponent(id), input.digest)),
-  effectRoute("POST", /^\/api\/plugins\/([^/]+)\/rollback$/, ({ app }, id) => app.plugins.management.update(decodeURIComponent(id), "", true)),
+  effectRoute("GET", "/api/plugins/updates", ({ app }) => app.plugins.management.packageUpdates()),
+  effectRoute("GET", /^\/api\/plugins\/([^/]+)\/package$/, ({ app, url }, id) => {
+    const key = decodeURIComponent(id);
+    return url.searchParams.get("view") === "summary"
+      ? app.plugins.management.packageSummary(key)
+      : app.plugins.management.package(key);
+  }),
+  bodyRoute("POST", /^\/api\/plugins\/([^/]+)\/update$/, PluginUpdateInput, ({ app }, id, input) =>
+    app.plugins.management.update(decodeURIComponent(id), input.digest, { installedDigest: input.installedDigest })
+  ),
+  effectRoute("POST", /^\/api\/plugins\/([^/]+)\/rollback$/, ({ app, url }, id) =>
+    app.plugins.management.update(decodeURIComponent(id), "", {
+      rollback: true,
+      installedDigest: url.searchParams.get("installedDigest") ?? undefined,
+    })
+  ),
   effectRoute("POST", "/api/plugins/sync", ({ app }) => app.plugins.management.retrySync()),
   effectRoute("GET", /^\/api\/plugin-connections\/([^/]+)\/configuration$/, ({ app }, id) => app.plugins.configuration.get(id)),
   bodyRoute("PUT", /^\/api\/plugin-connections\/([^/]+)\/configuration$/, PluginConfigurationInput, ({ app }, id, input) => app.plugins.configuration.save(id, input)),

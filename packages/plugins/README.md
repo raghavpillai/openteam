@@ -2,7 +2,7 @@
 
 This directory holds the plugins that ship with OpenTeam. See [Build a plugin](../../docs/development/plugins.md) to create, test and export a plugin in the app, and [Plugins](../../docs/usage/plugins.md) to install one and connect accounts. This page covers the package format and how to contribute a package to this repository.
 
-Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure applies to every author. Most contributions change one directory. `scripts/generate.ts` discovers the directories, runs the shared validator, and builds `_generated/registry.json` automatically during the server build. The generated registry is ignored by Git. Run `bun run prepare:plugins` from the repository root before invoking individual test files directly; normal build, dev, typecheck, and test scripts generate it automatically. Do not edit the registry or add provider imports to the server.
+Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure applies to every author. Most contributions change one directory. `scripts/generate.ts` discovers the directories, runs the shared validator, and builds `_generated/` automatically during the server build: a listing of every plugin without its package files, which the server keeps in memory, and one complete package file per plugin, which it reads from disk only to install a plugin or to review or apply an update. The generated files are ignored by Git. Run `bun run prepare:plugins` from the repository root before invoking individual test files directly; normal build, dev, typecheck, and test scripts generate it automatically. Do not edit the registry or add provider imports to the server.
 
 ## Bundled plugins
 
@@ -19,6 +19,7 @@ Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure ap
 | [Google Sheets](google-sheets/README.md) | Packaged MCP, Google OAuth | Read, write, and format spreadsheets |
 | [Google Slides](google-slides/README.md) | Packaged MCP, Google OAuth | Create, edit, and render presentations |
 | [Granola](granola/README.md) | Remote MCP, OAuth | Use meeting notes, decisions, and action items |
+| [Home Assistant](home-assistant/README.md) | Remote MCP, long-lived access token, bundled skill | Check and control your home, look into sensor history, logs and automations, and organize areas and devices |
 | [Linear](linear/README.md) | Remote MCP, OAuth | Find, create, and update issues, projects, and comments |
 | [Notion](notion/README.md) | Remote MCP, OAuth | Work with documents, research, meetings, and tasks |
 | [OpenStreetMap](openstreetmap/README.md) | Packaged MCP, no account | Find places and nearby spots with hours, plan walking, cycling and driving routes, and show them on maps |
@@ -27,6 +28,7 @@ Every plugin belongs in `packages/plugins/<plugin-name>/`. The same structure ap
 | [T3 Code](t3-code/README.md) | Remote MCP, OAuth and bundled skills | Start coding work in T3 worktrees, follow results, and continue existing threads |
 | [Slack (managed)](slack/README.md) | Remote MCP, your Slack app's OAuth | Search channels, read threads, send messages, and work with canvases |
 | [Slack (stealth)](slack-stealth/README.md) | Packaged MCP, browser session | Search, read channels and threads, send messages, and add reactions |
+| [X](x/README.md) | Remote MCP, your X app's OAuth | Search posts, read timelines and mentions, look up accounts, follow news and trends, and manage bookmarks and lists |
 
 ## Create and test through the app
 
@@ -62,7 +64,7 @@ A package may declare `connector/server.ts`. Catalog generation bundles it as `c
 
 Provider behavior tests live in that package's `connector/test/`; shared contract and installation tests live in `test/`. The Google reference snapshots in `_shared/reference/` pin public interfaces for deliberate compatibility review. Check behavior beyond tool names: field defaults, reply MIME, binary integrity, pagination, error handling, account routing and notifications. Calendar's local model includes its license, pinned revision and checksums in `models/`. Installed package exports contain bundled JavaScript dependencies. A connector that declares managed native prerequisites downloads their pinned, verified archives on first connection; see the managed-runtime contract in [development documentation](../../docs/development/plugins.md). Registry exports of source-fetched plugins resolve their pinned source at installation.
 
-The Google connectors return large results in lossless pages through `read_result`; see [what bots can do](../../docs/integrations/google.md#what-bots-can-do). GitHub, Granola, Linear, Notion, Ramp and Slack (managed) connect to their provider's official MCP service with your own authorization.
+The Google connectors return large results in lossless pages through `read_result`; see [what bots can do](../../docs/integrations/google.md#what-bots-can-do). GitHub, Granola, Linear, Notion, Ramp, Slack (managed) and X connect to their provider's official MCP service with your own authorization.
 
 For packaged browser OAuth, declare `oauth.authorizationServer` (`issuer`, `authorizationUrl`, `tokenUrl`), `oauth.registration: "manual"`, and `oauth.accessTokenEnv`. The server performs PKCE authorization and refresh, stores credentials in the user's database, and sends only the access token to the named environment variable. The computer needs no OAuth callback listener, client secret, or refresh token.
 

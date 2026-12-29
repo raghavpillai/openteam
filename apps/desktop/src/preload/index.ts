@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { parseNotificationTarget } from "../main/notifications";
 import type { DesktopNotificationTarget } from "@openteam/contracts/notification-content";
+import type { RemoteAccessRequest } from "@openteam/contracts/tailscale";
 import type { ApplicationMenuAction } from "../main/application-menu";
 
 
@@ -147,7 +148,7 @@ contextBridge.exposeInMainWorld("openteam", {
   },
   onMenuAction: (callback: (action: ApplicationMenuAction) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, action: unknown) => {
-      if (action === "about" || action === "updates" || action === "settings") callback(action);
+      if (action === "about" || action === "updates" || action === "settings" || action === "force-logout") callback(action);
     };
     ipcRenderer.on("openteam:app-menu", listener);
     return () => ipcRenderer.removeListener("openteam:app-menu", listener);
@@ -252,12 +253,12 @@ contextBridge.exposeInMainWorld("openteam", {
       }),
   },
   tailscale: {
-    request: (request: { serverUrl: string; action: "status" | "enable" | "disable"; httpsPort?: string }) => ipcRenderer.invoke("openteam:tailscale", request),
+    request: (request: RemoteAccessRequest) => ipcRenderer.invoke("openteam:tailscale", request),
   },
   updates: {
     status: () => ipcRenderer.invoke("openteam:updates:status"),
     check: () => ipcRenderer.invoke("openteam:updates:check"),
-    openDownload: () => ipcRenderer.invoke("openteam:updates:open-download"),
+    openDownload: (expectedVersion?: string) => ipcRenderer.invoke("openteam:updates:open-download", expectedVersion),
     installClient: () => ipcRenderer.invoke("openteam:updates:install-client"),
     onClientProgress: (listener: (status: unknown) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, status: unknown) => listener(status);
@@ -266,6 +267,12 @@ contextBridge.exposeInMainWorld("openteam", {
     },
 
   },
+  location: {
+    ...(process.platform === "darwin" ? {
+      readPosition: () => ipcRenderer.invoke("openteam:location:read-position"),
+    } : {}),
+    openSettings: () => ipcRenderer.invoke("openteam:location:open-settings"),
+  },
   microphone: {
     status: () => ipcRenderer.invoke("openteam:microphone:status"),
     requestPermission: () => ipcRenderer.invoke("openteam:microphone:request-permission"),
@@ -273,6 +280,7 @@ contextBridge.exposeInMainWorld("openteam", {
   },
   notifications: {
     clear: () => ipcRenderer.send("openteam:notifications:clear"),
+    read: (state: unknown) => ipcRenderer.send("openteam:notifications:read", state),
     activity: () => ipcRenderer.invoke("openteam:notifications:activity"),
     onActivityChange: (callback: () => void) => {
       ipcRenderer.on("openteam:notifications:activity-changed", callback);
@@ -299,6 +307,15 @@ contextBridge.exposeInMainWorld("openteam", {
     recordFn: (recording: boolean) => ipcRenderer.invoke("openteam:shortcuts:record-fn", recording === true),
     onChange: (callback: (view: unknown) => void) => listen("openteam:shortcuts-changed", callback),
     onShortcut: (callback: (action: string) => void) => listen("openteam:shortcut", (action) => { if (typeof action === "string") callback(action); }),
+  },
+  /** The call's floating pill (src/main/live-call-pill.ts): this window holds the call and reports it. Main checks
+   * everything sent, and only sends "mute", "end" or "open". */
+  livePill: {
+    publish: (state: unknown) => ipcRenderer.send("openteam:live-pill:state", state),
+    levels: (voice: number, mic: number) => ipcRenderer.send("openteam:live-pill:levels", voice, mic),
+    onAction: (callback: (action: unknown) => void) => listen("openteam:live-pill:action", callback),
+    /** The pill came into view or left it: levels are only worth sending while it is up. */
+    onVisible: (callback: (visible: unknown) => void) => listen("openteam:live-pill:visible", callback),
   },
   screenbot: {
     /** Bots the floating screenbot composer can send to, most recent first. */

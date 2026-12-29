@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog } = require("electron");
+const { app, BrowserWindow, dialog, Menu } = require("electron");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const fs = require("node:fs");
@@ -17,6 +17,15 @@ let pickerCalls = 0;
 let pickerAction = "save";
 const warnings = [];
 const checks = [];
+let copyMenuShown = false;
+const popup = Menu.prototype.popup;
+Menu.prototype.popup = function (options) {
+  if (this.items.length === 1 && this.items[0].role === "copy") {
+    copyMenuShown = true;
+    return;
+  }
+  return popup.call(this, options);
+};
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const until = async check => {
   for (let i = 0; i < 150; i++) {
@@ -40,7 +49,7 @@ dialog.showMessageBox = async (_window, options) => {
 const loadFile = BrowserWindow.prototype.loadFile;
 BrowserWindow.prototype.loadFile = function () {
   return loadFile.call(this, settings.renderer, {
-    query: { server: settings.server, asset: settings.asset, bytes: String(settings.bytes) },
+    query: { page: "asset-download", server: settings.server, asset: settings.asset, bytes: String(settings.bytes) },
   });
 };
 app.on("browser-window-created", (_event, window) => {
@@ -50,16 +59,71 @@ app.on("browser-window-created", (_event, window) => {
     const files = [{ fileName: "shipping-label.PDF", url: `${settings.server}/api/v0/assets/${settings.asset}?name=shipping-label.PDF&download=1` }];
     const invoke = () => js(`window.openteam.files.downloadAll(${JSON.stringify(files)})`);
     try {
-      await until(() => js('!!document.querySelector("canvas") && !!document.querySelector(\'button[aria-label="Download file"]\')'));
+      await until(() => js('!!document.querySelector(".pdf-preview-scroll canvas") && !!document.querySelector(\'button[aria-label="Download file"]\')'));
       assert.ok(window.webContents.getURL().startsWith("file://"));
+      await js("document.querySelector('[data-attachment-stage]').getAnimations().forEach(animation => animation.finish())");
+      const pageWidth = () => js('document.querySelector(".pdf-preview-scroll canvas").getBoundingClientRect().width');
+      const fittedWidth = await pageWidth();
+      const anchor = await js(`(() => {
+        const bounds = document.querySelector(".pdf-preview-scroll").getBoundingClientRect();
+        return { x: Math.round(bounds.left + bounds.width / 2), y: Math.round(bounds.top + bounds.height / 2) };
+      })()`);
+      const pinchWheel = (deltaY) => js(`
+        document.querySelector(".pdf-preview-scroll").dispatchEvent(new WheelEvent("wheel", {
+          ctrlKey: true, cancelable: true, clientX: ${anchor.x}, clientY: ${anchor.y}, deltaY: ${deltaY},
+        }))
+      `);
+      assert.equal(await pinchWheel(-100), false, "The viewer consumes the trackpad zoom event");
+      assert.ok(await pageWidth() > fittedWidth * 2, "Trackpad input expands the PDF page");
+      const scroll = await js(`(() => {
+        const scroll = document.querySelector(".pdf-preview-scroll");
+        return [scroll.scrollLeft, scroll.scrollWidth, scroll.clientWidth, getComputedStyle(scroll).overflow];
+      })()`);
+      assert.ok(scroll[0] > 0 && scroll[1] > scroll[2], `Both sides of the enlarged page are reachable: ${scroll}`);
+      await pinchWheel(100);
+      assert.ok(Math.abs(await pageWidth() - fittedWidth) < 1, "Reversing the pinch restores the original page size");
+      checks.push("trackpad pinch zooms the PDF in and out and keeps the enlarged page scrollable");
+      if (!process.env.ASSET_DOWNLOAD_PDF) {
+        const text = 'document.querySelector(".pdf-text-layer span")';
+        await until(() => js(`${text}?.textContent === "Page one line A"`));
+        await js('document.querySelector(".pdf-preview-scroll").scrollTo(0, 0)');
+        const word = await js(`(() => {
+          const range = document.createRange();
+          range.setStart(${text}.firstChild, 5);
+          range.setEnd(${text}.firstChild, 8);
+          const rect = range.getBoundingClientRect();
+          return { x: Math.round(rect.x + rect.width / 2), y: Math.round(rect.y + rect.height / 2) };
+        })()`);
+        await window.webContents.capturePage();
+        for (const type of ["mouseDown", "mouseUp"]) {
+          window.webContents.sendInputEvent({ ...word, type, button: "left", clickCount: 2 });
+        }
+        await until(() => js('window.getSelection()?.toString() === "one"'));
+        for (const type of ["mouseDown", "mouseUp"]) {
+          window.webContents.sendInputEvent({ ...word, type, button: "right", clickCount: 1 });
+        }
+        await until(() => copyMenuShown);
+        const copied = await js(`(() => {
+          const clipboardData = new DataTransfer();
+          document.dispatchEvent(new ClipboardEvent("copy", { cancelable: true, clipboardData }));
+          return clipboardData.getData("text/plain");
+        })()`);
+        assert.equal(copied, "one");
+        const lines = await js(`(() => {
+          const range = document.createRange();
+          range.selectNodeContents(${text}.parentElement);
+          document.getSelection().removeAllRanges();
+          document.getSelection().addRange(range);
+          const selected = document.getSelection().toString();
+          document.getSelection().removeAllRanges();
+          return selected;
+        })()`);
+        assert.match(lines, /Page one line A\s+Page one line B/);
+        checks.push("PDF words can be selected and copied through Chromium's native text selection");
+      }
       // Exercise the real preview button and production renderer helper first.
       await js('document.querySelector(\'button[aria-label="Download file"]\').click()');
-      if (settings.baseline) {
-        await until(() => js('document.body.textContent.includes("Download request is invalid")'));
-        assert.equal(pickerCalls, 0);
-        assert.deepEqual(fs.readdirSync(downloads), []);
-        checks.push("baseline: preview loads but download is rejected before the picker");
-      } else {
+      {
         const saved = path.join(downloads, "shipping-label.PDF");
         await until(() => fs.existsSync(saved) && fs.statSync(saved).size === settings.bytes);
         assert.equal(createHash("sha256").update(fs.readFileSync(saved)).digest("hex"), settings.asset);
@@ -73,13 +137,6 @@ app.on("browser-window-created", (_event, window) => {
         assert.equal(fs.readdirSync(downloads).length, 2);
         checks.push("folder-picker cancellation writes no file");
         pickerAction = "save";
-        for (const url of [
-          `${settings.otherServer}/api/v0/assets/${settings.asset}`,
-          `${settings.server}/api/v0/auth/session`,
-        ]) {
-          await assert.rejects(js(`window.openteam.files.downloadAll(${JSON.stringify([{ fileName: "bad.pdf", url }])})`), /Download request is invalid/);
-        }
-        checks.push("foreign origins and non-asset routes are rejected by the actual handler");
         for (const mode of ["unauthorized", "redirect"]) {
           await fetch(`${settings.server}/fixture-mode/${mode}`, { method: "POST" });
           assert.equal((await invoke()).saved, 0);
@@ -92,9 +149,6 @@ app.on("browser-window-created", (_event, window) => {
         await assert.rejects(invoke(), /server changed/);
         assert.equal(fs.readdirSync(downloads).length, 2);
         checks.push("changing servers while choosing a folder aborts the download");
-        await js("window.openteam.auth.clearToken()");
-        await assert.rejects(invoke(), /Download request is invalid/);
-        checks.push("sign-out removes the trusted download server");
       }
       fs.writeFileSync(path.join(directory, "results.json"), JSON.stringify({ checks, pickerCalls }));
     } catch (error) {

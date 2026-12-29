@@ -15,8 +15,11 @@ struct LaunchContentView: View {
     store.phase == .signedOut || (store.phase == .ready && store.onboarding == .showing)
   }
   private enum Screen: Equatable { case none, signIn, onboarding, home }
+  private var showsContent: Bool {
+    !showingLaunch || dismissing || (store.phase == .ready && !wizard)
+  }
   private var screen: Screen {
-    guard !showingLaunch || dismissing else { return .none }
+    guard showsContent else { return .none }
     switch store.phase {
     case .starting: return .none
     case .signedOut: return .signIn
@@ -27,9 +30,9 @@ struct LaunchContentView: View {
   var body: some View {
     ZStack {
       Group {
-        // Do not expose the underlying NavigationStack to accessibility while
-        // the launch screen is waiting. Insert it as the launch fade begins.
-        if !showingLaunch || dismissing {
+        // Lay out the inbox and its native toolbar behind the opaque launch cover.
+        // The wizard keeps its existing handoff with the shared backdrop.
+        if showsContent {
           // Screens leave under a dissolving snapshot (ScreenHandoff): navigation
           // stacks can't run SwiftUI removal transitions.
           if wizard { WizardBackdropView() }
@@ -40,7 +43,9 @@ struct LaunchContentView: View {
             if store.onboarding == .showing {
               OnboardingView()
             } else {
-              HomeView().transition(reduceMotion ? .identity : .wizardArrival)
+              // Keep the navigation stack at the window's edges during launch
+              // so iOS can place Duo's vertical toolbar before the cover fades.
+              HomeView().transition(showingLaunch || reduceMotion ? .identity : .wizardArrival)
             }
           }
         }
@@ -67,11 +72,14 @@ struct LaunchContentView: View {
           .opacity(launchOpacity).zIndex(1)
       }
     }
-    .statusBarHidden(showingLaunch)
-    .persistentSystemOverlays(showingLaunch ? .hidden : .automatic)
+    .statusBarHidden(showingLaunch && screen != .home)
+    .persistentSystemOverlays(showingLaunch && screen != .home ? .hidden : .automatic)
     .background(
       NativeErrorPresenter(
-        message: Binding(get: { showingLaunch ? nil : store.error }, set: { store.error = $0 }))
+        message: Binding(get: { showingLaunch ? nil : store.error }, set: { _ in store.dismissError() }),
+        retry: store.notificationRetry == nil ? nil : {
+          Task { await store.retryNotification() }
+        })
         .frame(width: 0, height: 0))
     .task {
       let clock = ContinuousClock()
@@ -161,7 +169,7 @@ struct LaunchRobotView: View {
         Ellipse()
           .fill(colorScheme == .dark ? robotColor.opacity(0.16) : Color.black.opacity(0.16))
           .frame(width: 76, height: 12).blur(radius: 8).offset(y: 65)
-        BotGlyph(color: robotColor, kind: "chip", size: 120, mode: .thinking)
+        BotGlyph(color: robotColor, kind: "chip", size: 120, mode: .working)
       }.frame(width: 160, height: 170)
     }
     .ignoresSafeArea()

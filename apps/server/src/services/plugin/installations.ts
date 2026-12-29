@@ -10,6 +10,7 @@ import {
 import type { PrismaClient } from "@openteam/db";
 import { appendEvent, serviceEffect, toJson } from "../service-utils";
 import { definitionFromManifest, hasPlaceholder, jsonObject, manifestJson } from "./values";
+import { manifestDigestValue } from "./manifests";
 import { resolveUpstreamPlugin } from "../../plugins/upstream-package";
 import { clearPluginEnvironment, storePluginEnvironment } from "../process-secrets";
 
@@ -71,6 +72,7 @@ export class PluginInstallations {
         if (conflict)
           throw new ApiError(409, "plugin_environment_conflict", `${conflict.name} already provides one of this plugin's environment variables`);
       }
+      const manifest = manifestJson(plugin);
       const installation = await this.prisma.$transaction(async (tx) => {
         const created = await tx.pluginInstallation.create({
           data: {
@@ -79,7 +81,8 @@ export class PluginInstallations {
             name: plugin.name,
             description: plugin.description,
             publisher: plugin.publisher,
-            manifest: manifestJson(plugin),
+            manifest,
+            sourceDigest: manifestDigestValue(manifest),
           },
         });
         for (const connector of plugin.connections) {
@@ -219,6 +222,28 @@ export class PluginInstallations {
           : {}),
       };
       const pluginKey = `custom-mcp-${input.installationRequestId ?? crypto.randomUUID()}`;
+      const manifest = toJson({
+        description: "Custom MCP server",
+        category: "MCP",
+        featured: false,
+        key: pluginKey,
+        version: "0.0.0",
+        name,
+        publisher: "Local",
+        components: ["mcp"],
+        connections: [
+          {
+            key: "custom",
+            name,
+            transport,
+            auth: authType,
+            endpoint: endpoint?.toString() ?? "",
+            tools: [],
+            configuration,
+          },
+        ],
+        skills: [],
+      });
       const installation = await this.prisma.$transaction(async (tx) => {
         if (input.installationRequestId) {
           const prior = await tx.pluginInstallation.findUnique({
@@ -245,28 +270,8 @@ export class PluginInstallations {
               ? `Local MCP server launched with ${command}`
               : `Custom MCP server at ${endpoint?.origin ?? "remote endpoint"}`,
             publisher: "Local",
-            manifest: toJson({
-              description: "Custom MCP server",
-              category: "MCP",
-              featured: false,
-              key: pluginKey,
-              version: "0.0.0",
-              name,
-              publisher: "Local",
-              components: ["mcp"],
-              connections: [
-                {
-                  key: "custom",
-                  name,
-                  transport,
-                  auth: authType,
-                  endpoint: endpoint?.toString() ?? "",
-                  tools: [],
-                  configuration,
-                },
-              ],
-              skills: [],
-            }),
+            manifest,
+            sourceDigest: manifestDigestValue(manifest),
           },
         });
         const connection = await tx.pluginConnection.create({

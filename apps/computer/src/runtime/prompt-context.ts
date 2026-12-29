@@ -124,11 +124,14 @@ export function promptFingerprint(system: string, userInfo: string, tools: unkno
 }
 
 export const ACK_REMINDER =
-  "<system_reminder>\nYou opened this turn by calling tools without first sending to the user, so they are watching silence and may think the app froze. Acknowledge them RIGHT NOW by actually invoking the SendToUser tool. Make a real tool/function call, not text you write. Plain assistant text is NEVER shown to the user; only a real SendToUser tool invocation reaches them, so if you don't call the tool they just keep seeing silence. Make that first SendToUser a one-line text acknowledgement, before any further tool call, then continue the work. A widget or attachment does not count as this acknowledgement.\n</system_reminder>";
-export const PROGRESS_REMINDER =
+  "<system_reminder>\nYou opened this turn by calling tools without first sending to the user, so they are watching silence and may think the app froze. Acknowledge them RIGHT NOW by actually invoking the SendToUser tool. Make a real tool/function call, not text you write. Plain assistant text is NEVER shown to the user; only a real SendToUser tool invocation reaches them, so if you don't call the tool they just keep seeing silence. Make that first SendToUser a one-line text acknowledgement, before any further tool call, then continue the work. If the work you already did gives you what they asked for, send that answer instead; an acknowledgement alone would leave them without it. A widget or attachment does not count as this acknowledgement.\n</system_reminder>";
+const PROGRESS_REMINDER =
   "<system_reminder>\nYou have made several tool calls without a SendToUser, so the user is currently watching silence. Actually invoke the SendToUser tool now. Make a real tool/function call, not text you write. Plain assistant text is NEVER shown to the user; only a real SendToUser tool invocation reaches them, so if you don't call the tool they just keep seeing silence. Send one brief update in a complete sentence, saying what you found or what happens next, not a play-by-play of each step, before continuing.\n</system_reminder>";
 export const END_TURN_HOLD_REMINDER =
   "<system_reminder>\nYour turn did not end. This end_turn call succeeded, but a call alongside it failed; see that call's result. If the failure matters to the user, fix it without resending what already went out. Otherwise, stop.\n</system_reminder>";
+/** The closing message told the user more work was coming, and nothing will bring the agent back to it. */
+export const PROMISE_HOLD_REMINDER =
+  "<system_reminder>\nYour turn did not end. The message you just sent was delivered, and it tells the user you are going to do more work. Nothing is running that will bring you back to that work: no helper, background command, scheduled check or routine. If you stop now, the user waits until they write to you again. Do that work now, in this turn, and send the result when you have it. If it can only happen later, schedule what will bring you back to it before you stop. If the work is in fact already done, or it truly cannot go on until the user does something, end your turn again without sending another message.\n</system_reminder>";
 
 /** Sent once per turn after a response is cut off at the output limit, as in the reference. */
 export const OUTPUT_LIMIT_REMINDER =
@@ -230,4 +233,59 @@ export function communicationReminder(
   if (calls > ACK_THRESHOLD && !acknowledged) return { kind: "ack", content: ACK_REMINDER };
   if (calls > PROGRESS_THRESHOLD) return { kind: "progress", content: PROGRESS_REMINDER };
   return null;
+}
+
+/** Calls that close out work: what came before them decides whether a result is owed. */
+export const BOOKKEEPING_TOOLS: ReadonlySet<string> = new Set(["TodoWrite", "RecallMemory", "UpdateMemory", "ReportRequestProgress", "ReactToMessage"]);
+/** Calls after which a quiet finish is correct: the user was told, or the work moved elsewhere. */
+export const HANDOFF_TOOLS: ReadonlySet<string> = new Set([
+  "SendToUser", "Task", "MessageSubagent", "StopSubagent", "SendToAgent", "WakeParent",
+  "RequestUserForm", "DraftExternalMessage", "request_box_help",
+]);
+
+const effectiveToolName = (call: ReturnType<typeof toolCalls>[number]) =>
+  call.name === "CallDynamicTool" && typeof call.args.toolName === "string" ? call.args.toolName : String(call.name);
+
+/** Host context injected mid-turn (task records, reminders, notices); it never starts a turn. */
+const isHostContext = (message: BotMessage) => message.role === "custom" || isInjectedReminder(message);
+
+type TurnStep = { name: string; args: Record<string, unknown>; failed: boolean; answered: boolean };
+
+/** The current turn's tool calls in order, with their outcomes. */
+function currentTurnSteps(messages: readonly BotMessage[]): TurnStep[] {
+  let start = messages.length;
+  while (start > 0 && (isHostContext(messages[start - 1]!) || !isUserRole(messages[start - 1]!))) start--;
+  const turn = messages.slice(start);
+  const failed = new Set<unknown>();
+  const answered = new Set<unknown>();
+  for (const message of turn) {
+    if (message.role !== "toolResult") continue;
+    answered.add(message.toolCallId);
+    if (message.isError === true) failed.add(message.toolCallId);
+  }
+  return turn.flatMap((message) => toolCalls(message).map((call) => ({
+    name: effectiveToolName(call), args: call.args, failed: failed.has(call.id), answered: answered.has(call.id),
+  })));
+}
+
+/**
+ * The turn did real work (fetched, read or ran something) after its last delivered send,
+ * then stopped without telling the user what came of it. Bookkeeping does not settle the
+ * work; a send or a hand-off (to background work, or the screen to the user) does.
+ */
+export function endsOnUndeliveredWork(messages: readonly BotMessage[]): boolean {
+  let owed = false;
+  for (const step of currentTurnSteps(messages)) {
+    if (BOOKKEEPING_TOOLS.has(step.name)) continue;
+    if (!HANDOFF_TOOLS.has(step.name)) owed = true;
+    else if (!step.failed) owed = false;
+  }
+  return owed;
+}
+
+/** This turn recorded a request as complete, which stops later wakes for it from running. */
+export function reportedRequestComplete(messages: readonly BotMessage[]): boolean {
+  return currentTurnSteps(messages).some((step) =>
+    step.name === "ReportRequestProgress" && step.args.state === "complete" &&
+    step.answered && !step.failed);
 }

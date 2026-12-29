@@ -1,8 +1,6 @@
 import type { PluginDynamicNamespace } from "@openteam/contracts";
 import {
   connectionNamespaces,
-  parsePluginRuntimeComponents,
-  pluginWorkflowRoot,
   type PluginRuntimePackage,
   type PluginSkillAgent,
 } from "@openteam/plugin-sdk";
@@ -13,8 +11,10 @@ import { join } from "node:path";
 import type { PrismaClient } from "@openteam/db";
 import {
   cachedPluginPackage,
-  pluginPackageRevision,
   pluginSkillsForAgent,
+  withPluginManifests,
+  withPluginPackages,
+  WITHOUT_PLUGIN_PACKAGE,
   type PluginSkillCache,
 } from "@openteam/messaging";
 
@@ -23,7 +23,13 @@ type JsonObject = Record<string, unknown>;
 const objectValue = (value: unknown): JsonObject =>
   value && typeof value === "object" && !Array.isArray(value) ? (value as JsonObject) : {};
 
-type Installation = Awaited<ReturnType<PrismaClient["pluginInstallation"]["findMany"]>>[number];
+type Installation = Awaited<ReturnType<typeof installedPlugins>>[number];
+
+const installedPlugins = async (prisma: PrismaClient) =>
+  withPluginPackages(
+    prisma,
+    await prisma.pluginInstallation.findMany({ where: { status: "installed" }, ...WITHOUT_PLUGIN_PACKAGE })
+  );
 
 const agentDataRoot = (): string => process.env.OPENTEAM_AGENT_DATA_ROOT ?? "/agent-data";
 
@@ -81,7 +87,7 @@ export const pluginSkillInstructions = async (
   renderSkillInstructions(
     prisma,
     botId,
-    await prisma.pluginInstallation.findMany({ where: { status: "installed" } }),
+    await installedPlugins(prisma),
     agent
   );
 
@@ -98,9 +104,9 @@ export const pluginRuntimeContext = async (
     prisma.pluginConnection.findMany({
       where: { status: { in: ["ready", "needs_auth", "error"] },
         installation: { status: "installed" } },
-      include: { installation: true }, orderBy: { createdAt: "asc" },
-    }),
-    prisma.pluginInstallation.findMany({where:{status:"installed"}}),
+      include: { installation: WITHOUT_PLUGIN_PACKAGE }, orderBy: { createdAt: "asc" },
+    }).then((rows) => withPluginManifests(prisma, rows)),
+    installedPlugins(prisma),
     // Named from every connection, as the server names them.
     prisma.pluginConnection.findMany({ select: { id: true, name: true, alias: true, createdAt: true } }),
   ]);
@@ -113,9 +119,9 @@ export const pluginRuntimeContext = async (
   const cache = await readSkillCache();
   const pluginRuntimePackages: PluginRuntimePackage[] = [];
   for (const installation of installations) {
-    const manifest = objectValue(installation.manifest);
-    const files = objectValue(manifest.files) as Record<string, string>;
-    const components = parsePluginRuntimeComponents(files);
+    const { manifest, revision, runtime } = installation;
+    if (!runtime) throw new Error(`Plugin package ${installation.pluginKey} is invalid; reinstall or refresh the plugin`);
+    const { components, root } = runtime;
     if (
       ![components.hooks, components.rules, components.commands, components.agents].some(
         (items) => items.length
@@ -126,7 +132,7 @@ export const pluginRuntimeContext = async (
       cache,
       installation.pluginKey,
       installation.version,
-      pluginPackageRevision(manifest)
+      revision
     );
     if (!installed)
       throw new Error(
@@ -141,7 +147,7 @@ export const pluginRuntimeContext = async (
     pluginRuntimePackages.push({
       ...components,
       key: installation.pluginKey,
-      installPath: join(installed.installPath, pluginWorkflowRoot(files)),
+      installPath: join(installed.installPath, root),
       ...(desktopOnly && components.hooks.length
         ? {
             hooksUnavailableReason:

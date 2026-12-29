@@ -8,7 +8,7 @@ import type { RuntimeImage } from "./types";
 
 export const MAX_IMAGE_BYTES = MAX_INLINE_IMAGE_BYTES;
 
-export const INLINE_IMAGE_PREFIX = /^data:(image\/(?:gif|jpeg|png|webp));base64,/i;
+const INLINE_IMAGE_PREFIX = /^data:(image\/(?:gif|jpeg|png|webp));base64,/i;
 
 export const decodeInlineImages = (inputs: readonly RuntimeInlineImage[]): RuntimeImage[] =>
   inputs.map((input, index) => {
@@ -34,18 +34,18 @@ export const decodeInlineImages = (inputs: readonly RuntimeInlineImage[]): Runti
     };
   });
 
-export const IMAGE_MIME_TYPES = TASK_IMAGE_MIME_TYPES;
-export const VIDEO_EXTENSIONS = TASK_VIDEO_EXTENSIONS;
+const IMAGE_MIME_TYPES = TASK_IMAGE_MIME_TYPES;
+const VIDEO_EXTENSIONS = TASK_VIDEO_EXTENSIONS;
 
 const within = (root: string, path: string) => path === root || path.startsWith(root + sep);
 
-export const attachmentRoots = (ownerBotId?: string): string[] => {
-  const roots = ["/workspace"];
-  if (ownerBotId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ownerBotId)) {
-    roots.push(join(process.env.OPENTEAM_AGENT_DATA_ROOT ?? "/home/box/agent-data", "agents", ownerBotId, "attachments"));
-  }
-  return roots;
-};
+/** Where the server saves the files that came with messages in a bot's conversations; the rest of agent data stays out of reach. */
+export const uploadedAttachmentRoots = (ownerBotId?: string): string[] =>
+  ownerBotId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ownerBotId)
+    ? [join(process.env.OPENTEAM_AGENT_DATA_ROOT ?? "/home/box/agent-data", "agents", ownerBotId, "attachments")]
+    : [];
+
+export const attachmentRoots = (ownerBotId?: string): string[] => ["/workspace", ...uploadedAttachmentRoots(ownerBotId)];
 
 export const attachmentPath = async (cwd: string, value: string, roots = attachmentRoots(), trustedBase?: string): Promise<string> => {
   const path = resolve(isAbsolute(value) ? value : join(cwd, value));

@@ -9,15 +9,15 @@ import type {
   BotSummaryRetryDirective,
 } from "./types";
 
-export const BOT_CONTEXT_COMPACTION_RATIO = 0.9;
+const BOT_CONTEXT_COMPACTION_RATIO = 0.9;
 
 export const BOT_IMAGE_TRIGGER = 85;
 
-export const BOT_CONVERSATION_SOFT_BYTES = 256 * 1024 * 1024;
+const BOT_CONVERSATION_SOFT_BYTES = 256 * 1024 * 1024;
 
-export const BOT_CONVERSATION_HARD_BYTES = 1024 * 1024 * 1024;
+const BOT_CONVERSATION_HARD_BYTES = 1024 * 1024 * 1024;
 
-export const positiveByteLimit = (value: string | undefined, fallback: number): number => {
+const positiveByteLimit = (value: string | undefined, fallback: number): number => {
   if (!value || !/^\d+$/.test(value)) return fallback;
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
@@ -58,7 +58,7 @@ export const compactionEvent = (
   ...(blob.metrics ? { metrics: blob.metrics } : {}),
 });
 
-export const canonical = (value: unknown): unknown => {
+const canonical = (value: unknown): unknown => {
   if (Array.isArray(value)) return value.map(canonical);
   if (!value || typeof value !== "object") return value;
   return Object.fromEntries(
@@ -77,7 +77,7 @@ export const sha256 = (value: string | Uint8Array): string =>
 export const botMessageDigest = (messages: readonly BotMessage[]): string =>
   sha256(canonicalJson(messages));
 
-export const cursorOptions = (message: BotMessage): Record<string, unknown> => {
+const cursorOptions = (message: BotMessage): Record<string, unknown> => {
   const provider = message.providerOptions;
   if (!provider || typeof provider !== "object") return {};
   const cursor = provider.cursor;
@@ -147,7 +147,7 @@ export const replaceBotUserInfo = (
   ];
 };
 
-export const hasModelVisibleContent = (message: BotMessage): boolean => {
+const hasModelVisibleContent = (message: BotMessage): boolean => {
   if (typeof message.content === "string") return message.content.trim().length > 0;
   if (!Array.isArray(message.content)) return false;
   return message.content.some((part) => {
@@ -291,15 +291,13 @@ export const partitionForBotSummary = (messages: readonly BotMessage[]): BotPart
   };
 };
 
-export const imageParts = (content: unknown): number => {
-  if (!Array.isArray(content)) return 0;
-  return content.filter(
-    (part) =>
-      Boolean(part) &&
-      typeof part === "object" &&
-      ["image", "image_url"].includes(String((part as Record<string, unknown>).type ?? ""))
-  ).length;
-};
+const isImagePart = (part: unknown): boolean =>
+  Boolean(part) &&
+  typeof part === "object" &&
+  ["image", "image_url"].includes(String((part as Record<string, unknown>).type ?? ""));
+
+export const imageParts = (content: unknown): number =>
+  Array.isArray(content) ? content.filter(isImagePart).length : 0;
 
 export const countBotImages = (messages: readonly BotMessage[]): number =>
   messages.reduce((total, message) => total + imageParts(message.content), 0);
@@ -324,7 +322,7 @@ export const isValidBotEarlyThreshold = (
   threshold < maxTokens;
 
 // The reference starts once fewer than 10,000 tokens or 10% of the window remain.
-export const BOT_CONTEXT_UNUSED_TOKENS = 10_000;
+const BOT_CONTEXT_UNUSED_TOKENS = 10_000;
 
 export const botBackgroundThreshold = (maxTokens: number, earlyThreshold?: number): number =>
   Math.min(
@@ -377,7 +375,7 @@ export const estimateBotContextTokens = (
   (tools.length ? estimateBotTextTokens(canonicalJson(tools)) : 0) +
   messages.reduce((total, message) => total + estimateBotMessageTokens(message), 0);
 
-export const estimateBotMessageTokens = (message: BotMessage): number => {
+const estimateBotMessageTokens = (message: BotMessage): number => {
   const content = message.content ?? message.summary ?? message.output ?? "";
   const parts = Array.isArray(content) ? content : [content];
   return (
@@ -434,8 +432,34 @@ export function estimateBotMeasuredContextTokens(messages: readonly BotMessage[]
   return null;
 }
 
-export const redactBotArchiveMessages = (messages: readonly BotMessage[]): BotMessage[] =>
-  structuredClone([...messages]);
+export const STORED_IMAGE_NOTE =
+  "[image no longer stored: it was covered by a conversation summary]";
+
+/** The same tool result with each image replaced by a note; other messages are returned as they are.
+ * Only tool results: what a user attached is theirs and stays. */
+export const withoutToolImages = (message: BotMessage): BotMessage => {
+  if (message.role !== "toolResult" && message.role !== "tool") return message;
+  if (!Array.isArray(message.content) || !message.content.some(isImagePart)) return message;
+  return {
+    ...message,
+    content: message.content.map((part) =>
+      isImagePart(part) ? { type: "text", text: STORED_IMAGE_NOTE } : part
+    ),
+  };
+};
+
+/** Summarized messages as an archive stores them. Their screenshots are never sent to the
+ * model again, except in the few messages the preserved tail pulls back in to keep a tool
+ * exchange whole, so only those keep their images. */
+export const redactBotArchiveMessages = (
+  summarized: readonly BotMessage[],
+  preservedTail: readonly BotMessage[] = []
+): BotMessage[] => {
+  const resent = closedTailIndices(summarized.length, [...summarized, ...preservedTail]);
+  return summarized.map((message, index) =>
+    resent.has(index) ? message : withoutToolImages(message)
+  );
+};
 
 // Reference self-summary request (generalized variant), verbatim.
 const SELF_SUMMARIZATION_PROMPT = `<user_query>
@@ -515,7 +539,7 @@ export const messagesHavePrefixByValue = (
     return candidate !== undefined && botMessageDigest([message]) === botMessageDigest([candidate]);
   });
 
-export const toolCallIds = (message: BotMessage): string[] => {
+const toolCallIds = (message: BotMessage): string[] => {
   if (!Array.isArray(message.content)) return [];
   return message.content.flatMap((part) => {
     if (!part || typeof part !== "object") return [];
@@ -526,7 +550,7 @@ export const toolCallIds = (message: BotMessage): string[] => {
   });
 };
 
-export const toolResultIds = (message: BotMessage): string[] => {
+const toolResultIds = (message: BotMessage): string[] => {
   if (message.role !== "toolResult" && message.role !== "tool") return [];
   const direct = message.toolCallId ?? message.tool_call_id;
   if (typeof direct === "string" && direct) return [direct];
@@ -566,14 +590,14 @@ export const reduceBotSummaryInputMessages = (messages: readonly BotMessage[]): 
   return structuredClone(messages.slice(start));
 };
 
-export const noSummaryRetry = (): BotSummaryRetryDirective => ({
+const noSummaryRetry = (): BotSummaryRetryDirective => ({
   retry: false,
   delay: false,
   reduceInputs: false,
   shorter: false,
 });
 
-export const summaryRetry = (
+const summaryRetry = (
   options: Partial<Omit<BotSummaryRetryDirective, "retry">> = {}
 ): BotSummaryRetryDirective => ({
   retry: true,
@@ -679,11 +703,21 @@ export const closeBotPreservedTail = (
   capturedMessageCount: number,
   messages: readonly BotMessage[]
 ): BotMessage[] => {
+  const selected = closedTailIndices(capturedMessageCount, messages);
+  return messages.flatMap((message, index) =>
+    selected.has(index) ? [structuredClone(message)] : []
+  );
+};
+
+function closedTailIndices(
+  capturedMessageCount: number,
+  messages: readonly BotMessage[]
+): Set<number> {
   const selected = new Set<number>();
   for (let index = Math.max(0, capturedMessageCount); index < messages.length; index += 1) {
     selected.add(index);
   }
-  if (selected.size === 0) return [];
+  if (selected.size === 0) return selected;
 
   const callIndex = new Map<string, number>();
   const resultIndices = new Map<string, number[]>();
@@ -718,7 +752,5 @@ export const closeBotPreservedTail = (
     }
   }
 
-  return messages.flatMap((message, index) =>
-    selected.has(index) ? [structuredClone(message)] : []
-  );
-};
+  return selected;
+}

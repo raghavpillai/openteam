@@ -32,11 +32,14 @@ There are three ways to sign a bot in:
 
 - **Type it yourself.** Take over the bot's screen and sign in to the site directly. Never paste a password into the chat.
 - **Fill in a secure form.** When a page needs something you have to type, such as a login or a one-time code, the bot can show a form in the chat. Passwords and codes you enter there go straight into the page in the bot's browser; the bot never sees them.
+- **Pay with a saved card.** Share only the cards you want bots to use through the 1Password plugin. For a purchase you request, the bot asks you to approve the exact total before paying. Card details the bot reads can appear in the conversation and model context.
 - **Use saved logins.** Add the **1Password** plugin with a read-only service account token. The bot looks up the matching login with the 1Password CLI and types it into the site. Values it reads appear in the conversation.
 
 On a Mac, a bot can also import your Chrome sign-ins; see [use your own computer](#use-your-own-computer).
 
 Some sites block automated browsers or ask for extra verification. If that happens, take over to finish the step, or ask the bot to find another way.
+
+Bots' browsers block ads and trackers with [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home), so pages load faster and use less memory. Ads and sponsored results are hidden from bots. Links through tracking or affiliate redirects, such as links in emails, open as they would without it.
 
 ## Administrator commands
 
@@ -59,7 +62,7 @@ A bot can:
 
 Bots don't get a view of your screen or control of your mouse and keyboard. They work through commands and files, and they run commands, file transfers and Chrome sign-in imports without asking first. Your computer may ask you to grant OpenTeam permissions, such as access to Contacts.
 
-To stop access, quit the desktop app, or disable the computer from another device: open **Settings → Server → Manage devices** and choose **Disable** from the computer's **…** menu on desktop, or swipe its row on iPhone.
+To stop access, quit the desktop app or disable the computer from another device. On desktop, open **Settings → Server → Connected computers** and choose **Disable** from the computer's **…** menu. On iPhone, open **Settings → Server → Manage devices** and swipe the computer's row.
 
 ### Messages on a Mac
 
@@ -72,7 +75,7 @@ Before a bot sends a text, a **Send this message?** card shows the recipient, th
 
 Bots can also send photos and files through Messages: ask for the files by their paths on the bot computer. The approval card shows the attachments on desktop and iPhone before sending, with a limit of ten files and 25 MiB combined. OpenTeam keeps a copy for review so later file changes do not change what you approved. File delivery still depends on the selected Mac and the messaging service.
 
-With Messages on for more than one Mac, a bot uses the Mac you last wrote from, or the only one that's online. A Mac goes offline when it sleeps or its app closes, so closing a MacBook moves Messages to another Mac that's awake. **Settings → Server → Manage devices** shows each computer as online now or when it was last opened, and whether Messages is on there. The iPhone app has the same list under **Settings → Server → Manage devices**.
+With Messages on for more than one Mac, a bot uses the Mac you last wrote from, or the only one that's online. A Mac goes offline when it sleeps or its app closes, so closing a MacBook moves Messages to another Mac that's awake. **Settings → Server → Connected computers** shows each computer as online now or when it was last opened, and whether Messages is on there. The iPhone app has the same list under **Settings → Server → Manage devices**.
 
 Keep the desktop app open while a bot works on your computer. When you give a task, say which computer you mean, because the bot's Linux computer and your own computer have different files.
 

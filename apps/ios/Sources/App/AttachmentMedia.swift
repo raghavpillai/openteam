@@ -48,6 +48,61 @@ extension LoadedAttachment {
   }
 }
 
+@MainActor enum AssetImagePreview {
+  private static let images: NSCache<NSString, UIImage> = {
+    let cache = NSCache<NSString, UIImage>()
+    cache.totalCostLimit = 24 * 1024 * 1024
+    return cache
+  }()
+  static func clear() { images.removeAllObjects() }
+  /// The server's downscaled copy of a photo for a frame of `points`, as desktop
+  /// requests it. Nil lets callers use the original when a preview is unavailable.
+  static func load(_ asset: Asset, store: AppStore, points: CGSize, scale: CGFloat, fit: String)
+    async throws -> UIImage?
+  {
+    try Task.checkCancellation()
+    // Round up to reuse nearby sizes while covering the device pixels.
+    let width = Int((points.width * scale / 32).rounded(.up)) * 32
+    let height = Int((points.height * scale / 32).rounded(.up)) * 32
+    guard ["image/jpeg", "image/png", "image/webp"].contains(asset.mimeType),
+      (1...2048).contains(width), (1...2048).contains(height), let api = store.api else { return nil }
+    func checkSession() throws {
+      try Task.checkCancellation()
+      guard store.api?.resourceGeneration == api.resourceGeneration else { throw CancellationError() }
+    }
+    let key = "\(api.resourceGeneration):\(asset.assetId):\(width)x\(height):\(fit)" as NSString
+    if let image = images.object(forKey: key) { return image }
+    let data: Data
+    do {
+      (data, _) = try await api.raw("/api/v0/assets/\(API.segment(asset.assetId))/preview",
+        query: ["width": String(width), "height": String(height), "fit": fit])
+    } catch {
+      try checkSession()
+      // This endpoint uses 404 when it cannot produce a preview for the asset.
+      if (error as? APIError)?.status == 404 { return nil }
+      throw error
+    }
+    try checkSession()
+    guard let image = UIImage(data: data), let frame = image.cgImage else { return nil }
+    images.setObject(image, forKey: key, cost: frame.width * frame.height * 4)
+    return image
+  }
+
+  static func canRetry(_ error: Error) -> Bool {
+    if let error = error as? APIError {
+      return [408, 429, 500, 502, 503, 504].contains(error.status)
+    }
+    guard let error = error as? URLError else { return false }
+    switch error.code {
+    case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost,
+      .dnsLookupFailed, .notConnectedToInternet, .resourceUnavailable:
+      return true
+    default:
+      return false
+    }
+  }
+}
+
 /// A sent video's first frame, read in byte ranges: AVFoundation asks only for the
 /// parts it needs (the index, wherever the file keeps it, and the first frames), so a
 /// row no longer downloads the whole video before anyone taps it.
@@ -157,6 +212,7 @@ final class RangedAssetLoader: NSObject, AVAssetResourceLoaderDelegate, Sendable
   static func clear() {
     values.removeAllObjects()
     localValues.removeAllObjects()
+    AssetImagePreview.clear()
   }
 }
 
@@ -247,6 +303,7 @@ struct AttachmentPreview: View {
 }
 
 struct AttachmentView: View {
+  @Environment(\.displayScale) private var displayScale
   @Environment(MessageModalPresenter.self) private var modals
   @Environment(AppStore.self) private var store
   let asset: Asset
@@ -255,6 +312,7 @@ struct AttachmentView: View {
   @State private var loaded: LoadedAttachment?
   private let localPreview: LocalAttachmentPreview?
   @State private var poster: UIImage?
+  @State private var thumbnail: UIImage?
   @State private var loading = false
   @State private var failure: String?
   init(asset: Asset, channelID: String, messageID: String, localPreview: LocalAttachmentPreview? = nil) {
@@ -291,22 +349,53 @@ struct AttachmentView: View {
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         if isImage {
           modals.fullScreen = .init(content: AnyView(NativePhotoGallery(
-            items: gallery, initialID: galleryID, initialFile: loaded ?? currentLocalPreview?.file)))
+            items: gallery, initialID: galleryID, initialFile: loaded ?? currentLocalPreview?.file,
+            initialPreview: thumbnail)))
         } else { Task { await load(open: true) } }
       } label: {
-        AttachmentPreview(asset: asset, image: poster ?? loaded?.image ?? currentLocalPreview?.image,
+        AttachmentPreview(asset: asset, image: poster ?? loaded?.image ?? currentLocalPreview?.image ?? thumbnail,
           loading: loading, failure: failure)
       }.buttonStyle(.plain).disabled(loading && !isImage)
         .accessibilityLabel((isVideo ? "Play " : "Open ") + asset.fileName)
-        .accessibilityValue(failure != nil ? "Failed" : loaded != nil || poster != nil || currentLocalPreview?.image != nil ? "Loaded" : "Loading")
+        .accessibilityValue(failure != nil ? "Failed" : thumbnail != nil || loaded != nil || poster != nil || currentLocalPreview?.image != nil ? "Loaded" : loading ? "Loading" : "")
         .accessibilityIdentifier("attachment-" + asset.id)
       if let failure, !isImage { InlineFailure(message: failure) { Task { await load(open: true) } } }
     }
-    .task(id: asset.id) {
-      let api = store.api
+    // Reconnecting retries a failed photo at once.
+    .task(id: modals.fullScreen == nil ? "\(asset.id):\(store.online)" : nil) {
+      guard modals.fullScreen == nil else { return }
+      let generation = store.api?.resourceGeneration
       if let preview = currentLocalPreview { await preview.load() }
-      guard store.api?.baseURL == api?.baseURL, store.api?.token == api?.token else { return }
-      if isImage, currentLocalPreview?.image == nil { await load(open: false) }
+      guard !Task.isCancelled, store.api?.resourceGeneration == generation else { return }
+      if isImage, currentLocalPreview?.image == nil, loaded == nil, thumbnail == nil {
+        if asset.byteSize > 32 * 1024 {
+          // A brief outage may never mark the app offline. Retry within this
+          // visible row's task with a bounded backoff.
+          var retryDelays = [2, 4, 8, 16, 30].makeIterator()
+          while true {
+            loading = true
+            do {
+              let preview = try await AssetImagePreview.load(asset, store: store, points: previewSize,
+                scale: displayScale, fit: "cover")
+              loading = false
+              guard !Task.isCancelled, store.api?.resourceGeneration == generation else { return }
+              thumbnail = preview
+              failure = nil
+              break
+            } catch {
+              loading = false
+              guard !Task.isCancelled, store.api?.resourceGeneration == generation,
+                !UserFacingError.isCancelled(error) else { return }
+              if (error as? APIError)?.unauthorized == true { store.handle(error); return }
+              failure = UserFacingError.message(error)
+              guard AssetImagePreview.canRetry(error), let delay = retryDelays.next() else { return }
+              do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+              guard store.api?.resourceGeneration == generation else { return }
+            }
+          }
+        }
+        if thumbnail == nil, !Task.isCancelled { await load(open: false) }
+      }
       else if isVideo, poster == nil, currentLocalPreview?.image == nil {
         poster = await VideoPoster.load(asset, store: store, side: max(previewSize.width, previewSize.height) * 3)
       }
@@ -356,6 +445,7 @@ struct AttachmentView: View {
 }
 
 struct NativePhotoGallery: View {
+  @Environment(\.displayScale) private var displayScale
   @Environment(AppStore.self) private var store
   @Environment(\.dismiss) private var dismiss
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -363,10 +453,8 @@ struct NativePhotoGallery: View {
   @State private var selected: String
   @State private var files: [String: LoadedAttachment]
   @State private var sourceURLs: [String: URL]
-  @State private var sourceTasks: [String: Task<URL, Error>] = [:]
-  @State private var thumbnails: [String: UIImage] = [:]
-  @State private var thumbnailLoading = Set<String>()
-  @State private var loading = Set<String>()
+  @State private var thumbnails: [String: UIImage]
+  @State private var retry = 0
   @State private var failures: [String: String] = [:]
   @State private var sharing = false
   @State private var forwarding = false
@@ -377,11 +465,12 @@ struct NativePhotoGallery: View {
   @State private var dismissalOffset: CGSize = .zero
   @State private var dismissing = false
   @State private var viewportMemory = PhotoViewportMemory()
-  init(items: [GalleryItem], initialID: String, initialFile: LoadedAttachment?) {
+  init(items: [GalleryItem], initialID: String, initialFile: LoadedAttachment?, initialPreview: UIImage? = nil) {
     self.items = items
     _selected = State(initialValue: initialID)
     _files = State(initialValue: initialFile.map { [initialID: $0] } ?? [:])
     _sourceURLs = State(initialValue: initialFile.map { [initialID: $0.url] } ?? [:])
+    _thumbnails = State(initialValue: initialPreview.map { [initialID: $0] } ?? [:])
   }
   private var current: GalleryItem? { items.first { $0.id == selected } }
   var body: some View {
@@ -420,15 +509,22 @@ struct NativePhotoGallery: View {
                 .padding(.horizontal, controlsVisible ? 16 : 0)
                 .accessibilityLabel(item.caption.isEmpty ? item.asset.fileName : item.caption)
                 .accessibilityIdentifier("photo-image-" + item.asset.id)
+            } else if let image = thumbnails[item.id] {
+              // A full photo that fails to load leaves its preview in place.
+              Image(uiImage: image).resizable().scaledToFit().padding(.horizontal, 16)
+                .accessibilityLabel(item.caption.isEmpty ? item.asset.fileName : item.caption)
+                .overlay(alignment: .bottom) {
+                  if let failure = failures[item.id] {
+                    photoFailure(failure, compact: true)
+                      .background(.black.opacity(0.75), in: RoundedRectangle(cornerRadius: 18)).padding(12)
+                  }
+                }
             } else if let failure = failures[item.id] {
-              VStack(spacing: 14) {
-                Text(failure).multilineTextAlignment(.center).foregroundStyle(NativePalette.muted)
-                Button("Retry") { Task { await load(item) } }.accessibilityIdentifier("photo-retry")
-              }.padding(24)
+              photoFailure(failure).padding(24)
             } else { LoadingOrb(theme: .dark, label: "Loading photo") }
           }.padding(.bottom, controlsVisible ? 18 : 0)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .containerRelativeFrame(.horizontal).id(item.id).task { await load(item) }
+            .containerRelativeFrame(.horizontal).id(item.id)
         }
         }.scrollTargetLayout()
       }.scrollIndicators(.hidden).scrollTargetBehavior(.paging)
@@ -475,10 +571,9 @@ struct NativePhotoGallery: View {
       .accessibilityAction(named: controlsVisible ? "Hide controls" : "Show controls", toggleControls)
       .accessibilityAction(.escape) { dismiss() }
       .onAppear { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
-      .onChange(of: selected) { _, id in
-        if let item = items.first(where: { $0.id == id }) { Task { await load(item) } }
+      .task(id: "\(selected):\(retry)") {
+        if let current { await load(current) }
       }
-      .onDisappear { for task in sourceTasks.values { task.cancel() } }
       .foregroundStyle(.white)
       .sheet(isPresented: $sharing) {
         if let file = files[selected] { NativeFileShare(url: file.url) { actionError = UserFacingError.message($0) } }
@@ -491,6 +586,14 @@ struct NativePhotoGallery: View {
         Button("OK", role: .cancel) { saved = false; actionError = nil }
       } message: { Text(actionError ?? "") }
   }
+  private func photoFailure(_ message: String, compact: Bool = false) -> some View {
+    VStack(spacing: compact ? 6 : 14) {
+      Text(message).multilineTextAlignment(.center).foregroundStyle(NativePalette.muted)
+        .font(compact ? .footnote : .body)
+      Button("Retry") { retry += 1 }.accessibilityIdentifier("photo-retry")
+        .font(compact ? .subheadline.weight(.semibold) : .body)
+    }.padding(compact ? 10 : 16)
+  }
   private func thumbnailButton(for item: GalleryItem) -> some View {
     Button {
       NativeHaptics.play(.selection, source: "attachment.photo-selection")
@@ -498,7 +601,9 @@ struct NativePhotoGallery: View {
     } label: {
       ZStack {
         Color(white: 0.15)
-        if let image = thumbnails[item.id] { Image(uiImage: image).resizable().scaledToFill() }
+        if let image = thumbnails[item.id] ?? files[item.id]?.image {
+          Image(uiImage: image).resizable().scaledToFill()
+        }
         if item.id != selected { Color.black.opacity(0.48) }
       }.frame(width: 48, height: 48).clipShape(RoundedRectangle(cornerRadius: 9))
         .overlay { if item.id == selected { RoundedRectangle(cornerRadius: 9).stroke(.white, lineWidth: 2) } }
@@ -506,7 +611,10 @@ struct NativePhotoGallery: View {
       .accessibilityLabel("Photo \((items.firstIndex { $0.id == item.id } ?? 0) + 1)")
       .accessibilityIdentifier("photo-thumbnail-" + item.asset.id)
       .accessibilityAddTraits(item.id == selected ? .isSelected : [])
-      .task { await loadThumbnail(item) }
+      // The selected photo downloads first; the strip follows once it loads or fails.
+      .task(id: files[selected]?.image != nil || failures[selected] != nil) {
+        if files[selected]?.image != nil || failures[selected] != nil { await loadThumbnail(item) }
+      }
   }
   private func toggleControls() {
     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) { controlsVisible.toggle() }
@@ -531,16 +639,18 @@ struct NativePhotoGallery: View {
   private func load(_ item: GalleryItem) async {
     // The inline preview opens immediately, then upgrades from the same local
     // original. Previously that 960-pixel preview prevented a gallery decode.
-    guard (files[item.id]?.maximumPixels ?? 0) < 2048, loading.insert(item.id).inserted else { return }
-    defer { loading.remove(item.id) }
+    guard (files[item.id]?.maximumPixels ?? 0) < 2048 else { return }
+    failures[item.id] = nil
     do {
       let url = try await sourceURL(item)
       let file = try await LoadedAttachment.decode(url, maximumPixels: 2048)
+      try Task.checkCancellation()
       guard file.image != nil else {
         sourceURLs[item.id] = nil
         throw APIError("This image could not be loaded.")
       }
       files[item.id] = file
+      AttachmentPreviewCache.save(file, for: item.asset)
       failures[item.id] = nil
       // Keep long photo histories from retaining every decoded full-size image.
       let center = items.firstIndex { $0.id == selected } ?? 0
@@ -555,23 +665,25 @@ struct NativePhotoGallery: View {
   }
   private func sourceURL(_ item: GalleryItem) async throws -> URL {
     if let url = sourceURLs[item.id] { return url }
-    if let task = sourceTasks[item.id] { return try await task.value }
-    // Page and filmstrip requests share one download. Decoded page eviction
-    // keeps the original on disk so returning to an older photo works offline.
-    let task = Task { try await LoadedAttachment.fetch(item.asset, store: store, maximumPixels: 0).url }
-    sourceTasks[item.id] = task
-    defer { sourceTasks[item.id] = nil }
-    let url = try await task.value
+    let url: URL
+    if let cached = AttachmentPreviewCache.value(item.asset)?.url { url = cached }
+    else { url = try await LoadedAttachment.fetch(item.asset, store: store, maximumPixels: 0).url }
     sourceURLs[item.id] = url
     return url
   }
   private func loadThumbnail(_ item: GalleryItem) async {
-    guard thumbnails[item.id] == nil, thumbnailLoading.insert(item.id).inserted else { return }
-    defer { thumbnailLoading.remove(item.id) }
+    guard thumbnails[item.id] == nil, files[item.id] == nil else { return }
     do {
+      if let cached = AttachmentPreviewCache.value(item.asset)?.image { thumbnails[item.id] = cached; return }
+      if let image = try await AssetImagePreview.load(item.asset, store: store,
+        points: CGSize(width: 48, height: 48), scale: displayScale, fit: "cover") {
+        thumbnails[item.id] = image
+        return
+      }
+      try Task.checkCancellation()
+      // The server has no preview for this photo: decode the original.
       let url = try await sourceURL(item)
-      let thumbnail = try await LoadedAttachment.decode(url, maximumPixels: 144)
-      thumbnails[item.id] = thumbnail.image
+      thumbnails[item.id] = try await LoadedAttachment.decode(url, maximumPixels: 144).image
     } catch {
       if (error as? APIError)?.unauthorized == true { store.handle(error) }
     }

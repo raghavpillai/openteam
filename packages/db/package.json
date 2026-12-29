@@ -1,6 +1,6 @@
 {
   "name": "@openteam/db",
-  "version": "0.0.19",
+  "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
@@ -25,7 +25,6 @@
     "@prisma/adapter-pg": "7.10.0",
     "@prisma/client": "7.10.0",
     "dotenv": "17.2.3",
-    "effect": "3.22.1",
     "pg": "8.23.0",
     "prisma": "7.10.0"
   },

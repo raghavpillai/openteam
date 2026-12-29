@@ -12,10 +12,11 @@ import {
   WidgetDismissInput,
   WidgetResponseInput,
 } from "@openteam/contracts";
-import { corsHeaders, json, parseBody } from "../http";
+import { chatViewJson } from "../chat-view-delta";
+import { chatJson, corsHeaders, json, parseBody } from "../http";
 import { messageContextExtents } from "../message-context-query";
 import { type RouteContext, run } from "./context";
-import { bodyRoute, dispatchRoutes, effectRoute } from "./dispatch";
+import { bodyRoute, compressedRoute, dispatchRoutes, effectRoute } from "./dispatch";
 import { historyCursor } from "./input";
 
 export async function channelRoutes(context: RouteContext): Promise<Response | undefined> {
@@ -37,11 +38,18 @@ export async function channelRoutes(context: RouteContext): Promise<Response | u
   const channelHistoryMatch = path.match(/^\/api\/channels\/([^/]+)\/history$/);
   const libraryMatch = path.match(/^\/api\/channels\/([^/]+)\/library$/);
   if (request.method === "GET" && libraryMatch?.[1]) {
-    return json(await run(app.channelLibrary(decodeURIComponent(libraryMatch[1]), url.searchParams.get("before"))), 200, { "cache-control": "no-store" });
+    return json(
+      await run(
+        app.channelLibrary(decodeURIComponent(libraryMatch[1]), url.searchParams.get("before"))
+      ),
+      200,
+      { "cache-control": "no-store" }
+    );
   }
   if (request.method === "GET" && channelHistoryMatch?.[1]) {
     const requestedLimit = Number(url.searchParams.get("limit") ?? 100);
-    return json(
+    return chatViewJson(
+      context,
       await run(
         app.channelHistory(
           decodeURIComponent(channelHistoryMatch[1]),
@@ -55,7 +63,8 @@ export async function channelRoutes(context: RouteContext): Promise<Response | u
   const channelMessageContextMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/context$/);
   if (request.method === "GET" && channelMessageContextMatch?.[1]) {
     const extents = messageContextExtents(url.searchParams);
-    return json(
+    return chatJson(
+      request,
       await run(
         app.channelMessageContext(
           decodeURIComponent(channelMessageContextMatch[1]),
@@ -105,16 +114,31 @@ export async function channelRoutes(context: RouteContext): Promise<Response | u
     );
   }
   const secretSubmissionMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/secret$/);
-  const templateMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/bot-template(?:\/(recipe))?$/);
-  if (templateMatch?.[1] && request.method === "GET" && templateMatch[2]) return json(await app.sharedTemplateRecipe(decodeURIComponent(templateMatch[1])));
-  if (templateMatch?.[1] && request.method === "POST" && !templateMatch[2]) return json(await run(app.mutateSharedTemplate(decodeURIComponent(templateMatch[1]), await request.json())));
+  const templateMatch = path.match(
+    /^\/api\/channel-messages\/([^/]+)\/bot-template(?:\/(recipe))?$/
+  );
+  if (templateMatch?.[1] && request.method === "GET" && templateMatch[2])
+    return json(await app.sharedTemplateRecipe(decodeURIComponent(templateMatch[1])));
+  if (templateMatch?.[1] && request.method === "POST" && !templateMatch[2])
+    return json(
+      await run(
+        app.mutateSharedTemplate(decodeURIComponent(templateMatch[1]), await request.json())
+      )
+    );
   const draftMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/external-draft$/);
-  if (request.method === "POST" && draftMatch?.[1]) return json(await run(app.mutateExternalDraft(decodeURIComponent(draftMatch[1]), await request.json())));
+  if (request.method === "POST" && draftMatch?.[1])
+    return json(
+      await run(app.mutateExternalDraft(decodeURIComponent(draftMatch[1]), await request.json()))
+    );
   const textMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/imessage-send$/);
-  if (request.method === "POST" && textMatch?.[1]) return json(await run(app.mutateIMessageSend(decodeURIComponent(textMatch[1]), await request.json())));
+  if (request.method === "POST" && textMatch?.[1])
+    return json(
+      await run(app.mutateIMessageSend(decodeURIComponent(textMatch[1]), await request.json()))
+    );
   const formMatch = path.match(/^\/api\/channel-messages\/([^/]+)\/user-form(?:\/(prefill))?$/);
   if (request.method === "POST" && formMatch?.[1]) {
-    return formMatch[2] ? json(await run(app.userFormPrefill(decodeURIComponent(formMatch[1]))))
+    return formMatch[2]
+      ? json(await run(app.userFormPrefill(decodeURIComponent(formMatch[1]))))
       : json(await run(app.submitUserForm(decodeURIComponent(formMatch[1]), await request.json())));
   }
   if (request.method === "POST" && secretSubmissionMatch?.[1]) {
@@ -145,7 +169,7 @@ export async function channelRoutes(context: RouteContext): Promise<Response | u
 
 const routes = [
   effectRoute("DELETE", /^\/api\/channels\/([^/]+)$/, ({ app }, id) => app.deleteGroup(id)),
-  effectRoute("GET", /^\/api\/channels\/([^/]+)\/client-state$/, ({ app }, id) =>
+  compressedRoute("GET", /^\/api\/channels\/([^/]+)\/client-state$/, ({ app }, id) =>
     app.channelClientState(decodeURIComponent(id))
   ),
   effectRoute(

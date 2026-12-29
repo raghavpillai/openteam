@@ -9,18 +9,20 @@ import {
 import { createHash } from "node:crypto";
 import { equalOAuthState, validateDesktopCallback, parseManualCallback, oauthCallbackMode, MANUAL_OAUTH_REDIRECT, type PluginOAuthDesktopContext } from "../plugins/oauth-callback";
 import type { PluginOAuthCallbackInput } from "@openteam/contracts/plugin-management";
+import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { normalizeAccountLabel, pluginToolArguments } from "./plugin/tool-arguments";
 import { connectionNamespaces } from "@openteam/plugin-sdk";
 import type { ConfigurePluginConnectionInput, PluginTestInput, RunOrigin } from "@openteam/contracts";
-import { ApiError } from "@openteam/contracts";
+import { ApiError, routineEmailAddress, type RoutineEmailMailbox } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
-import type { AgentDataStore } from "@openteam/messaging";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifest, withPluginManifests, type AgentDataStore } from "@openteam/messaging";
 import { Effect, Either } from "effect";
 import { McpHttpClientManager } from "../plugins/mcp-client-manager";
 import { OAuthReauthorizationRequiredError } from "../plugins/packaged-oauth";
 import { OpenTeamMarketplaceSource } from "../plugins/openteam-marketplace";
 import { PluginManagement } from "./plugin/management";
 import { PluginConfiguration } from "./plugin/configuration";
+import { accountIdentityCheck, readAccountIdentity } from "./plugin/account-details";
 import {
   assertComputerMcpRuntime,
   fieldsForConnector,
@@ -30,7 +32,7 @@ import {
   type PluginToolDefinition,
 } from "@openteam/plugin-sdk";
 import { PluginConnectors } from "./plugin/connectors";
-import type { PollableConnection } from "./plugin/events";
+import { emailPluginKeys, type PollableConnection } from "./plugin/events";
 import { PluginInstallations } from "./plugin/installations";
 import { PluginInvocations } from "./plugin/invocations";
 import { PluginQueries } from "./plugin/queries";
@@ -60,6 +62,11 @@ import { parseAuthMode } from "../auth-mode";
 // connection whose process was missing after a restart.
 const STOPPED_RUNTIME_MESSAGE = "Local runtime unavailable: MCP process is not connected. Reconnect to try again.";
 const COMPUTER_UNREACHABLE_MESSAGE = "Local runtime unavailable: The computer is not reachable. This reconnects when it is back.";
+/** A bot that misses a tool may list a remote account again after this long. */
+const REMOTE_TOOL_REFRESH_INTERVAL_MS = 60_000;
+/** The background check lists each ready remote account at most this often. */
+const REMOTE_TOOL_BACKGROUND_INTERVAL_MS = 5 * 60_000;
+const REMOTE_TOOL_REFRESH_TIMEOUT_MS = 10_000;
 
 const runAuthentication = async <A>(effect: Effect.Effect<A, Error>): Promise<A> => {
   const result = await Effect.runPromise(Effect.either(effect));
@@ -70,7 +77,7 @@ const runAuthentication = async <A>(effect: Effect.Effect<A, Error>): Promise<A>
 /** Typed user turns; wakes from revivals, agents, events, routines and channels are not the user asking. */
 const USER_STARTED_RUN_ORIGINS: ReadonlySet<RunOrigin> = new Set(["user"]);
 
-export const describeInstallNotUserTurn = (displayName: string, origin?: RunOrigin) =>
+const describeInstallNotUserTurn = (displayName: string, origin?: RunOrigin) =>
   origin === "group"
     // Adapted: a user can start a room turn, so the reference's "did not start this turn" would be false there.
     ? `Nothing was installed: this is a group-room turn, and installing adds ${displayName} to your user's account, which happens only when they ask for it in their own 1:1 chat with you. If your user wants ${displayName}, ask them to continue in your 1:1 chat (pass "to":"dm" on SendToUser to reach it) or to add it themselves in OpenTeam.`
@@ -111,6 +118,7 @@ export class PluginService {
     this.management = new PluginManagement(
       prisma,
       () => this.marketplace.plugins(),
+      (key) => this.marketplace.plugin(key),
       (key) => Effect.runPromise(this.install(key)),
       () => this.syncFileCaches(),
       (id, transport) => this.stopRuntime(id, transport)
@@ -127,7 +135,7 @@ export class PluginService {
 
     this.installations = new PluginInstallations(
       prisma,
-      (key) => this.definition(key),
+      (key) => this.catalogPackage(key),
       () => this.syncFileCaches(),
       (id, transport) => this.stopRuntime(id, transport),
       (id) => this.removePersistentAccount(id)
@@ -155,6 +163,7 @@ export class PluginService {
     if (computerFetch) {
       this.healthTimer = setInterval(() => {
         void this.refreshLocalConnections();
+        void this.refreshRemoteToolsInBackground();
       }, 15_000);
       this.healthTimer.unref();
     }
@@ -229,8 +238,12 @@ export class PluginService {
     return this.management.catalog();
   };
 
+  /** A listing; installs read the complete package through `catalogPackage`. */
   private definition = async (pluginKey: string): Promise<PluginDefinition | undefined> =>
     (await this.catalog()).find((plugin) => plugin.key === pluginKey);
+
+  private catalogPackage = async (pluginKey: string): Promise<PluginDefinition | undefined> =>
+    this.management.catalogPackage(pluginKey);
 
   settings = forwardServiceMethod(() => this.queries.settings);
   composer = forwardServiceMethod(() => this.queries.composer);
@@ -407,7 +420,7 @@ export class PluginService {
     }
     if (!args.server_id) return args;
     if (typeof args.server_id !== "string") throw new ApiError(400, "server_id_invalid", "server_id must be a string");
-    const connections = await this.prisma.pluginConnection.findMany({ include: { installation: true } });
+    const connections = await this.prisma.pluginConnection.findMany({ include: { installation: WITHOUT_PLUGIN_PACKAGE } });
     const namespaces = connectionNamespaces(connections);
     const matches = connections.filter(c => c.id === args.server_id || namespaces.get(c.id) === args.server_id || c.installation.pluginKey === args.server_id);
     if (!matches.length) throw new ApiError(404, "connection_not_found", `No installed MCP server "${args.server_id}". Run GetMcpServerStatus to list every server with its identifier.`);
@@ -453,7 +466,11 @@ export class PluginService {
       );
       if (!tool) throw new ApiError(404, "plugin_tool_not_found", "Tool not found");
       validateJsonSchema(tool.inputSchema, input.arguments);
-      const result = await this.transport.testConnection(connection, tool.name, input.arguments);
+      const result = await this.transport.testConnection(connection, tool.name, input.arguments).catch((error: unknown) => {
+        // An expired provider grant should prompt plugin sign-in without expiring the OpenTeam session.
+        if (error instanceof OAuthReauthorizationRequiredError) throw new ApiError(409, error.code, error.message);
+        throw error;
+      });
       await this.prisma.pluginActivity.create({
         data: {
           installationId: connection.installationId,
@@ -463,6 +480,82 @@ export class PluginService {
         },
       });
       return { result };
+    });
+
+  listRoutineEmailMailboxes = async (): Promise<RoutineEmailMailbox[]> => {
+    const accounts = await this.prisma.pluginConnection.findMany({
+      where: {
+        status: "ready",
+        transport: "stdio",
+        installation: { status: "installed", pluginKey: { in: [...emailPluginKeys] } },
+      },
+      orderBy: [{ alias: "asc" }, { id: "asc" }],
+      select: {
+        id: true, alias: true, connectorKey: true, configuration: true, accountIdentity: true,
+        installation: { select: { pluginKey: true, manifest: true } },
+      },
+    });
+    const mailboxes = await Promise.all(accounts.map(async (account): Promise<RoutineEmailMailbox | null> => {
+      const provider = account.installation.pluginKey;
+      if (provider !== "gmail" && provider !== "email") return null;
+      const events = definitionFromManifest(account.installation.manifest)?.connections.find(
+        (connector) => connector.key === account.connectorKey
+      )?.events;
+      if (events?.source !== "email") return null;
+      let inbox = provider === "email"
+        ? routineEmailAddress(jsonObject(jsonObject(account.configuration).values).EMAIL_ADDRESS)
+        : routineEmailAddress(account.accountIdentity);
+      if (provider === "gmail" && !inbox) {
+        const checked = await runAuthentication(this.checkAccount(account.id)).catch(() => null);
+        inbox = routineEmailAddress(checked?.accountDetails?.verifiedIdentity);
+      }
+      return inbox ? { id: account.id, inbox, provider, label: account.alias } : null;
+    }));
+    return mailboxes.filter((mailbox) => mailbox !== null);
+  };
+
+  checkAccount = (connectionId: string) =>
+    serviceEffect(async () => {
+      const connection = await this.connectionOrThrow(connectionId);
+      if (connection.status !== "ready" || connection.installation.status !== "installed")
+        throw new ApiError(409, "plugin_connection_not_ready", "Connect this account before checking its identity.");
+
+      const { pluginKey, manifest } = connection.installation;
+      const check = accountIdentityCheck(pluginKey, connection, definitionFromManifest(manifest));
+      if (!check)
+        throw new ApiError(409, "plugin_account_check_unavailable", "This connection does not offer an account check.");
+
+      const args = check.args ?? {};
+      if (check.inputSchema) validateJsonSchema(check.inputSchema, args);
+      const currentConnection = {
+        id: connectionId,
+        status: "ready" as const,
+        connectedAt: connection.connectedAt,
+        runtimeGeneration: connection.runtimeGeneration,
+        installation: { status: "installed" as const },
+      };
+      const connectionChanged = () => new ApiError(409, "plugin_connection_changed", "The connection changed. Check the current account again.");
+      const result = await this.transport.testConnection(connection, check.name, args, AbortSignal.timeout(8_000)).catch(async (error: unknown) => {
+        // Configuration closes the local client before committing the replacement credentials.
+        if (error instanceof McpError && error.code === ErrorCode.ConnectionClosed) throw connectionChanged();
+        // An expired provider grant should prompt plugin sign-in without expiring the OpenTeam session.
+        if (error instanceof OAuthReauthorizationRequiredError) throw new ApiError(409, error.code, error.message);
+        const current = await this.prisma.pluginConnection.findFirst({ where: currentConnection, select: { id: true } });
+        if (!current) throw connectionChanged();
+        throw new ApiError(502, "plugin_account_check_failed", "Could not check this account. Try again.");
+      });
+      const identity = readAccountIdentity(pluginKey, result);
+      if (!identity)
+        throw new ApiError(502, "plugin_account_check_failed", "The provider did not return an account identity.");
+
+      const saved = await this.prisma.pluginConnection.updateMany({
+        where: currentConnection,
+        data: { accountIdentity: identity },
+      });
+      if (!saved.count) throw connectionChanged();
+      const { connections: [status] } = await runAuthentication(this.pollConnectionStatuses([connectionId]));
+      if (!status) throw new ApiError(404, "connection_not_found", "Connection not found");
+      return status;
     });
 
   configure = (connectionId: string, input: ConfigurePluginConnectionInput) =>
@@ -491,6 +584,7 @@ export class PluginService {
     const connection = await this.connectionOrThrow(connectionId);
     this.assertAvailable(connection);
     const mode = oauthCallbackMode(this.publicUrl, jsonObject(connection.configuration));
+    const setupUrl = `openteam://app/v1/plugin/add?id=${encodeURIComponent(connection.installation.pluginKey)}`;
     if (mode === "desktop" || (mode === "manual" && this.authMode === "required")) {
       return {
         connectionId,
@@ -498,11 +592,20 @@ export class PluginService {
         requiresUserAction: true,
         pluginId: connection.installation.pluginKey,
         accountLabel: connection.alias,
-        setupUrl: `openteam://app/v1/plugin/add?id=${encodeURIComponent(connection.installation.pluginKey)}`,
+        setupUrl,
         instructions: `Open this plugin in OpenTeam and start sign-in for account ${JSON.stringify(connection.alias)}${force ? " (use Reauthorize in account settings for an already connected account)" : ""}. If an older sign-in is pending, select Start again. Complete sign-in there; do not paste the callback into chat.`,
       };
     }
-    return runAuthentication(this.authenticate(connectionId, force));
+    const started = await runAuthentication(this.authenticate(connectionId, force));
+    if (started.status === "ready") return started;
+    // The provider's authorization URL stays out of agent results; the user opens it from account settings.
+    return {
+      connectionId,
+      status: started.status,
+      pluginId: connection.installation.pluginKey,
+      accountLabel: connection.alias,
+      setupUrl,
+    };
   });
 
   authenticate = (connectionId: string, force = false, desktop?: PluginOAuthDesktopContext, sessionId: string | null = null) => serviceEffect(async () => {
@@ -576,6 +679,7 @@ export class PluginService {
         data: {
           credentials: toJson(next),
           runtimeGeneration: { increment: 1 },
+          accountIdentity: null,
           status: "needs_auth",
           statusMessage: desktop?.mode === "manual" ? "Approve access in your browser, then paste the complete callback URL into OpenTeam." : "Waiting for authorization in your browser.",
           lastCheckedAt: new Date(),
@@ -856,8 +960,9 @@ export class PluginService {
           lastCheckedAt: new Date(),
         },
       });
+      // 409, not 401: apps treat a 401 as their own session ending and sign out.
       throw new ApiError(
-        authFailure ? 401 : 503,
+        authFailure ? 409 : 503,
         authFailure ? "plugin_auth_failed" : "plugin_runtime_failed",
         message
       );
@@ -944,6 +1049,7 @@ export class PluginService {
       data: {
         credentials: toJson({ ...clearDeviceLinkState(connection.credentials), deviceLink: stored }),
         status: "needs_auth",
+        accountIdentity: null,
         statusMessage: "Scan the code with your phone to link this account.",
         toolSnapshot: toJson(tools),
         lastCheckedAt: new Date(),
@@ -1072,6 +1178,7 @@ export class PluginService {
           credentials: toJson(credentials),
           status: "needs_auth",
           connectedAt: null,
+          accountIdentity: null,
           statusMessage: expired
             ? "The code expired. Connect again for a new code."
             : interrupted
@@ -1128,6 +1235,7 @@ export class PluginService {
           credentials: toJson(clearDeviceLinkState(current.credentials)),
           status: "disconnected",
             statusMessage: null,
+          accountIdentity: null,
             connectedAt: null,
             runtimeGeneration: { increment: 1 },
           },
@@ -1172,11 +1280,7 @@ export class PluginService {
           "Account alias must be 2–80 letters, numbers, spaces, dots, dashes, or underscores"
         );
       }
-      const source = await this.prisma.pluginConnection.findUnique({
-        where: { id: connectionId },
-        include: { installation: true },
-      });
-      if (!source) throw new ApiError(404, "connection_not_found", "Connection not found");
+      const source = await this.connectionOrThrow(connectionId);
       if (reviewedAccountId) {
         const prior = await this.prisma.pluginConnection.findUnique({ where: { id: reviewedAccountId } });
         if (prior) {
@@ -1296,7 +1400,7 @@ export class PluginService {
       const credentials = { ...clearDeviceLinkState(current.credentials), stateRemovalPending: true };
       return tx.pluginConnection.update({ where: { id: connectionId }, data: {
         runtimeGeneration: { increment: 1 }, credentials: toJson(credentials),
-        status: "disconnected", connectedAt: null,
+        status: "disconnected", connectedAt: null, accountIdentity: null,
       } });
     });
     await this.stopRuntime(connectionId, connection.transport, removing.runtimeGeneration);
@@ -1414,10 +1518,10 @@ export class PluginService {
   private connectionOrThrow = async (connectionId: string) => {
     const connection = await this.prisma.pluginConnection.findUnique({
       where: { id: connectionId },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     if (!connection) throw new ApiError(404, "connection_not_found", "Connection not found");
-    return connection;
+    return withPluginManifest(this.prisma, connection);
   };
 
   private httpOptions(connection: {
@@ -1448,7 +1552,7 @@ export class PluginService {
       await tx.$queryRaw`SELECT id FROM "PluginConnection" WHERE id = ${connection.id}::uuid FOR UPDATE`;
       const current = await tx.pluginConnection.findUnique({
         where: { id: connection.id },
-        include: { installation: true },
+        include: { installation: WITHOUT_PLUGIN_PACKAGE },
       });
       if (!current || current.runtimeGeneration !== connection.runtimeGeneration ||
         (expectedUpdatedAt && current.updatedAt.getTime() !== expectedUpdatedAt.getTime())
@@ -1537,6 +1641,61 @@ export class PluginService {
       );
   }
 
+  /**
+   * Remote MCP servers can change their tools without announcing it (a setting or an
+   * upgrade on their side). The health check lists ready remote accounts every few
+   * minutes, and a bot that misses a tool asks for a fresh catalog, which lists them
+   * again if their last check is over a minute old.
+   */
+  refreshRemoteTools = async (maxAgeMs = REMOTE_TOOL_REFRESH_INTERVAL_MS): Promise<void> => {
+    const checkedBefore = new Date(Date.now() - maxAgeMs);
+    const connections = await this.prisma.pluginConnection.findMany({
+      where: {
+        transport: "http",
+        status: "ready",
+        installation: { status: "installed" },
+        OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: checkedBefore } }],
+      },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
+    }).then((rows) => withPluginManifests(this.prisma, rows));
+    await Promise.all(connections.map(async (connection) => {
+      if (!connection.endpoint || deviceLinkDefinition(connection)) return;
+      // Claim this account's check first, so concurrent refreshes list it once.
+      const claimed = await this.prisma.pluginConnection.updateMany({
+        where: { id: connection.id, runtimeGeneration: connection.runtimeGeneration, status: "ready",
+          OR: [{ lastCheckedAt: null }, { lastCheckedAt: { lt: checkedBefore } }] },
+        // Keep updatedAt: account edits fence on it, and a check is not an edit.
+        data: { lastCheckedAt: new Date(), updatedAt: connection.updatedAt },
+      });
+      if (!claimed.count) return;
+      try {
+        const tools = await Promise.race([
+          this.http.discover(connection.id, this.httpOptions(connection)),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Tool refresh timed out")), REMOTE_TOOL_REFRESH_TIMEOUT_MS).unref()),
+        ]);
+        if (canonicalJson(tools) !== canonicalJson(connection.toolSnapshot))
+          await this.markReady(connection, tools, "connection.tools_changed");
+      } catch (error) {
+        // A rejected sign-in marks the account as needing sign-in. Anything else keeps
+        // the last known tools: the next call reports its own failure.
+        await this.transport.recoverHttpAuthorization(connection, error).catch(() => {});
+      }
+    }));
+  };
+
+  private remoteRefreshRunning = false;
+  private async refreshRemoteToolsInBackground(): Promise<void> {
+    if (this.remoteRefreshRunning) return;
+    this.remoteRefreshRunning = true;
+    try {
+      await this.refreshRemoteTools(REMOTE_TOOL_BACKGROUND_INTERVAL_MS);
+    } catch {
+      /* A transient database outage is retried on the next health check. */
+    } finally {
+      this.remoteRefreshRunning = false;
+    }
+  }
+
   private async refreshLocalConnections(): Promise<void> {
     if (this.healthCheckRunning) return;
     this.healthCheckRunning = true;
@@ -1556,8 +1715,8 @@ export class PluginService {
             },
           ],
         },
-        include: { installation: true },
-      });
+        include: { installation: WITHOUT_PLUGIN_PACKAGE },
+      }).then((rows) => withPluginManifests(this.prisma, rows));
       for (const connection of connections) {
         // Native discovery authenticates and may open a consent prompt. A background
         // health check must not request access after the user locks the provider.

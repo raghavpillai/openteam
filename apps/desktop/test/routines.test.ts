@@ -1,169 +1,63 @@
-import { describe, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import {
-  DEFAULT_ROUTINE_SCHEDULE,
-  describeRoutineSchedule,
-  describeRoutineSchedules,
-  parseRoutineSchedule,
+  describeRoutineNextRun,
+  describeRoutineTriggers,
+  routineEditPrompt,
+  routineSetupPrompt,
   type RoutineView,
-  routineDraftValid,
-  routinePresentationDrafts,
-  routinePresentationValue,
-  routineScheduleValue,
-  routineScheduleValues,
-  routineSummaryProjectionEqual,
-  routineTriggerValue,
 } from "../src/renderer/lib/routines";
 
-describe("OpenTeam-compatible routine schedule editor", () => {
-  test("round-trips every visible preset", () => {
-    expect(routineScheduleValue(parseRoutineSchedule("0 * * * *"))).toBe("0 * * * *");
-    expect(routineScheduleValue(parseRoutineSchedule("15 9 * * *"))).toBe("15 9 * * *");
-    expect(routineScheduleValue(parseRoutineSchedule("15 9 * * 1-5"))).toBe("15 9 * * 1-5");
-    expect(routineScheduleValue(parseRoutineSchedule("15 9 * * 2"))).toBe("15 9 * * 2");
-    expect(routineScheduleValue(parseRoutineSchedule("15 9 20 * *"))).toBe("15 9 20 * *");
-    expect(routineScheduleValue(parseRoutineSchedule("@every 30m"))).toBe("@every 30m");
-  });
+const email = {
+  type: "email",
+  mailboxId: "173f15c2-831c-4a6e-8bf0-17637ccedd5b",
+  inbox: "agent@example.org",
+};
+const routineWith = (trigger: unknown, schedules: string[] = []): RoutineView =>
+  ({
+    id: "routine",
+    revision: 1,
+    name: "Vendor replies",
+    folder: "vendor-replies",
+    prompt: "Summarize vendor replies.",
+    enabled: true,
+    schedule: schedules[0] ?? "Event: email",
+    scheduleKind: schedules.length ? "cron" : "event",
+    schedules,
+    trigger,
+    triggerPresentation: null,
+  }) as RoutineView;
 
-  test("builds one cron listener or an OpenTeam-style trigger group", () => {
-    const weekdays = parseRoutineSchedule("0 9 * * 1-5");
-    const daily = parseRoutineSchedule("0 17 * * *");
-    expect(routineTriggerValue([weekdays])).toEqual({ type: "cron", schedule: "0 9 * * 1-5" });
-    expect(routineTriggerValue([weekdays, daily])).toEqual({
-      type: "group",
-      listeners: [
-        { type: "cron", schedule: "0 9 * * 1-5" },
-        { type: "cron", schedule: "0 17 * * *" },
-      ],
-    });
-    expect(describeRoutineSchedules([weekdays, daily])).toBe(
-      "On weekdays at 9:00 AM or every day at 5:00 PM"
-    );
-    expect(
-      routineTriggerValue([weekdays, parseRoutineSchedule("@every 5m")], "America/New_York")
-    ).toEqual({
-      type: "group",
-      listeners: [
-        { type: "cron", schedule: "CRON_TZ=America/New_York 0 9 * * 1-5" },
-        { type: "cron", schedule: "@every 5m" },
-      ],
-    });
-  });
+test("create and edit open editable chat prompts", () => {
+  expect(routineSetupPrompt).toBe("What's a routine and how do I set one up?");
+  expect(routineEditPrompt(routineWith(email)))
+    .toBe('Change the routine "Vendor replies" (folder vendor-replies) so it ');
+});
 
-  test("uses the exact summary copy and blocks incomplete drafts", () => {
-    const weekdays = parseRoutineSchedule("0 9 * * 1-5");
-    expect(describeRoutineSchedule(weekdays)).toBe("On weekdays at 9:00 AM");
-    expect(
-      routineDraftValid({ name: "Audit", prompt: "Inspect the queue", schedule: weekdays })
-    ).toBe(true);
-    expect(routineDraftValid({ name: "", prompt: "Inspect the queue", schedule: weekdays })).toBe(
-      false
-    );
-    expect(routineDraftValid({ name: "Audit", prompt: "", schedule: weekdays })).toBe(false);
-  });
+test("the saved routine view describes email, schedule, and webhook listeners", () => {
+  expect(describeRoutineTriggers(routineWith(email))).toBe("Email to agent@example.org");
+  const schedule = "0 9 * * 1-5";
+  const mixed = routineWith(
+    { type: "group", listeners: [email, { type: "cron", schedule }, { type: "webhook" }] },
+    [schedule],
+  );
+  expect(describeRoutineTriggers(mixed)).toBe("On weekdays at 9:00 AM · Email to agent@example.org · On a webhook");
+});
 
-  test("uses Bot's defaults and summary wording", () => {
-    expect(describeRoutineSchedule({ ...DEFAULT_ROUTINE_SCHEDULE, preset: "weekly" })).toBe(
-      "Every Monday at 8:00 AM"
-    );
-    expect(describeRoutineSchedule({ ...DEFAULT_ROUTINE_SCHEDULE, preset: "monthly" })).toBe(
-      "Monthly on the 1st at 8:00 AM"
-    );
-    expect(describeRoutineSchedule({ ...DEFAULT_ROUTINE_SCHEDULE, preset: "interval" })).toBe(
-      "Every 30 minutes"
-    );
-    expect(describeRoutineSchedule({ ...DEFAULT_ROUTINE_SCHEDULE, preset: "custom" })).toBe(
-      "Every 30 minutes"
-    );
-    expect(
-      describeRoutineSchedule({
-        ...DEFAULT_ROUTINE_SCHEDULE,
-        preset: "advanced",
-        advancedDayMode: "weekdays",
-      })
-    ).toBe("Every 30 minutes on Monday");
-    expect(
-      describeRoutineSchedule({
-        ...DEFAULT_ROUTINE_SCHEDULE,
-        preset: "advanced",
-        advancedDayMode: "weekdays",
-        advancedTimeMode: "at-times",
-      })
-    ).toBe("Every Monday at 8:00 AM");
-  });
+test("the routine list describes fixed hourly ranges and lists without reinterpreting other cron fields", () => {
+  const describe = (schedule: string) =>
+    describeRoutineTriggers(routineWith({ type: "cron", schedule }, [schedule]));
+  expect(describe("6 8-19 * * *")).toBe("Every hour, 8:06 AM–7:06 PM");
+  expect(describe("0 9,12 * * *")).toBe("At 9:00 AM, 12:00 PM");
+  expect(describe("0 10,11,13,14 * * 1-5")).toBe("At 10:00 AM, 11:00 AM, 1:00 PM, 2:00 PM on weekdays");
+  expect(describe("0 9,12 15 * *")).toBe("Cron 0 9,12 15 * *");
+});
 
-  test("preserves exact Advanced times without creating a cron cross-product", () => {
-    const advanced = {
-      ...DEFAULT_ROUTINE_SCHEDULE,
-      preset: "advanced" as const,
-      advancedTimeMode: "at-times" as const,
-      advancedTimes: ["08:00", "09:15"],
-    };
-    expect(routineScheduleValues(advanced)).toEqual(["0 8 * * *", "15 9 * * *"]);
-    expect(routineTriggerValue([advanced])).toEqual({
-      type: "group",
-      listeners: [
-        { type: "cron", schedule: "0 8 * * *" },
-        { type: "cron", schedule: "15 9 * * *" },
-      ],
-    });
-  });
-
-  test("matches Bot's advanced evenly-spaced time summary", () => {
-    expect(
-      describeRoutineSchedule({
-        ...DEFAULT_ROUTINE_SCHEDULE,
-        preset: "advanced",
-        advancedDayMode: "weekdays",
-        advancedWeekDays: [1],
-        advancedTimeMode: "at-times",
-        advancedTimes: ["08:00", "09:00"],
-      })
-    ).toBe("Every hour on Monday, 8:00 AM – 9:00 AM");
-  });
-
-  test("round-trips the structured UI presentation independently of cron listeners", () => {
-    const schedules = [
-      {
-        ...DEFAULT_ROUTINE_SCHEDULE,
-        preset: "advanced" as const,
-        advancedTimeMode: "at-times" as const,
-        advancedTimes: ["08:00", "09:15"],
-      },
-    ];
-    const presentation = JSON.parse(JSON.stringify(routinePresentationValue(schedules)));
-    expect(routinePresentationDrafts(presentation)).toEqual(schedules);
-    expect(routinePresentationDrafts({ version: 2, kind: "bot-time-routines" })).toBeNull();
-    expect(
-      routinePresentationDrafts({
-        ...presentation,
-        schedules: [{ ...presentation.schedules[0], time: "99:99" }],
-      })
-    ).toBeNull();
-  });
-
-  test("does not rebuild a large routine summary when a poll is visibly unchanged", () => {
-    const routine = {
-      id: "routine-1",
-      revision: 2,
-      name: "Audit",
-      enabled: true,
-      schedule: "0 9 * * 1-5",
-      latestExecution: {
-        id: "execution-1",
-        status: "completed",
-      },
-    } as unknown as RoutineView;
-    expect(routineSummaryProjectionEqual([routine], [{ ...routine }])).toBe(true);
-    expect(
-      routineSummaryProjectionEqual(
-        [routine],
-        [
-          {
-            ...routine,
-            latestExecution: { ...routine.latestExecution, status: "running" },
-          },
-        ]
-      )
-    ).toBe(false);
-  });
+test("next run distinguishes known times, paused routines and event listeners", () => {
+  const routine = { ...routineWith(email), nextRunAt: null };
+  expect(describeRoutineNextRun(routine)).toBe("Waiting for an event");
+  expect(describeRoutineNextRun({ ...routine, enabled: false })).toBe("Paused");
+  expect(describeRoutineNextRun({ ...routine, validationError: "Invalid definition" })).toBe("Unavailable");
+  expect(describeRoutineNextRun({
+    ...routine, nextRunAt: "2026-12-09T14:00:00.000Z", timezone: "America/New_York",
+  }, "en-US")).toContain("9:00 AM EST");
 });

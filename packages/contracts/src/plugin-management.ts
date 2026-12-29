@@ -23,7 +23,10 @@ export const PluginUrlInput = Schema.Struct({
   name: Schema.optional(Schema.String.pipe(Schema.maxLength(200))),
 });
 export const PluginDraftInput = Schema.Struct({ definition: Schema.Unknown });
-export const PluginUpdateInput = Schema.Struct({ digest: Schema.String });
+export const PluginUpdateInput = Schema.Struct({
+  digest: Schema.String,
+  installedDigest: Schema.optional(Schema.String),
+});
 export const PluginConfigurationInput = Schema.Struct({
   values: Schema.optional(Values),
   secrets: Schema.optional(
@@ -142,6 +145,9 @@ export interface PluginManagementView {
   drafts: PluginDraftView[];
   skills: PluginPrivateSkillView[];
 }
+export interface PluginUpdatesView {
+  pluginKeys: string[];
+}
 export interface PluginPackageView {
   definition: PluginDefinition;
   digest: string;
@@ -149,6 +155,15 @@ export interface PluginPackageView {
   skillSyncError: string | null;
   hasRollback: boolean;
   update: { definition: PluginDefinition; digest: string; changes: string[] } | null;
+}
+/** A subset of the full package response so older servers can still serve this view. */
+export interface PluginPackageSummary extends Omit<PluginPackageView, "definition" | "update"> {
+  definition: { version: string; skills: { name: string }[] };
+  update: {
+    definition: { version: string; connections: { key: string }[] };
+    digest: string;
+    changes: string[];
+  } | null;
 }
 export interface PluginComposerView {
   items: Array<{

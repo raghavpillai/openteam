@@ -1,3 +1,5 @@
+import { isLiveNotes } from "@openteam/live/messages";
+import { LiveCallBadge } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { isShortcut } from "../../hooks/use-shortcut-bindings";
 import { PointerActivationConstraints } from "@dnd-kit/dom";
@@ -48,15 +50,23 @@ import type {
 } from "../../hooks/use-sidebar-preferences";
 import { PINNED_GROUP_ID, UNASSIGNED_GROUP_ID } from "../../hooks/use-sidebar-preferences";
 import { useVirtualWindow } from "../../hooks/use-virtual-window";
+import { a2aProjectionFor } from "../../lib/a2a-events";
 import { accountPresentation } from "../../lib/account";
 import { channelMessageSummary } from "../../lib/channel-events";
 import { cn } from "../../lib/cn";
 import { desktopUpdateProgress, requestDesktopUpdateRestart } from "../../lib/desktop-update";
 import { showsGroupLabel } from "../../lib/group-chat-presentation";
 import {
+  clampSidebarWidth,
   COMPACT_SIDEBAR_WIDTH,
+  DEFAULT_SIDEBAR_WIDTH,
+  MAX_SIDEBAR_WIDTH,
+  maxSidebarWidth,
   MIN_EXPANDED_SIDEBAR_WIDTH,
   moveSnappedSidebar,
+  normalizeSidebarWidth,
+  readSidebarWidth,
+  SIDEBAR_WIDTH_KEY,
   type SnappedSidebarResizeState,
 } from "../../lib/panel-resize";
 import {
@@ -100,7 +110,6 @@ import {
   ContextMenuSubTrigger,
   ContextMenuTrigger,
 } from "../ui/context-menu";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -111,8 +120,10 @@ import {
 import { Input } from "../ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { SERVER_LABEL, ServerIdentity, type ServerConnection, serverConnectionLabel } from "./server-identity";
 import { BotName, BotRenameContext } from "./bot-name";
 import { DesktopUpdateCard } from "./desktop-update-card";
+import { SidebarUpdateTray } from "./sidebar-update-tray";
 import { SidebarCollapseMotion, SidebarMotion } from "./sidebar-motion";
 import { SidebarActivityProvider, useSidebarComposing } from "./sidebar-activity";
 import { SidebarUnreadAvatar, SidebarUnreadDot } from "./sidebar-unread";
@@ -207,19 +218,27 @@ function sameUnreadJumpTargets(left: SidebarUnreadJumpTargets, right: SidebarUnr
 type SidebarVirtualJumpHandler = (id: string) => boolean;
 const VIRTUAL_SECTIONS_JUMP_KEY = "virtual-sections";
 
-export function AccountMenu({
-  children,
-  compact = false,
+export const SidebarAccountFooter = memo(function SidebarAccountFooter({
+  compact,
+  onOpenPlugins,
   onOpenSettings,
+  pluginUpdateCount,
+  serverConnection,
 }: {
-  children: React.ReactNode;
-  compact?: boolean;
+  compact: boolean;
+  onOpenPlugins: () => void;
   onOpenSettings: () => void;
+  pluginUpdateCount: number;
+  serverConnection: ServerConnection;
 }) {
+  const [trayOpen, setTrayOpen] = useState(false);
   const auth = useAuthSession();
+  // The footer shows the server, so the menu says who is signed in to it.
+  const account = accountPresentation(auth.user, auth.mode);
+  const signedIn = auth.user ? `Signed in as ${account.name}` : account.detail;
   const [signOutOpen, setSignOutOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const openingUpdateDialog = useRef(false);
+  const handoffFocus = useRef(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [update, setUpdate] = useState<OpenTeamUpdateStatus | null>(null);
   const [startingDownload, setStartingDownload] = useState(false);
@@ -228,20 +247,29 @@ export function AccountMenu({
   useEffect(() => {
     let active = true;
     let receivedProgress = false;
-    const unsubscribe = window.openteam?.updates.onClientProgress((next) => {
-      receivedProgress = true;
+    // Match DesktopUpdateDialog's once-per-release prompt. A repeated progress
+    // event after "Not now" must not dismiss a menu the user just reopened.
+    let readyVersion: string | null = null;
+    const receive = (next: OpenTeamUpdateStatus) => {
       if (!active) return;
       setUpdate(next);
-      if (next.status === "downloaded") {
-        openingUpdateDialog.current = true;
-        setMenuOpen(false);
-      }
+      if (next.status !== "downloaded") return;
+      const version = next.latestVersion ?? "downloaded";
+      if (readyVersion === version) return;
+      readyVersion = version;
+      handoffFocus.current = true;
+      setMenuOpen(false);
+      setTrayOpen(false);
+    };
+    const unsubscribe = window.openteam?.updates.onClientProgress((next) => {
+      receivedProgress = true;
+      receive(next);
     });
     // The badge must be visible before the account menu has ever been opened.
     void window.openteam?.updates
       .status()
       .then((next) => {
-        if (active && !receivedProgress) setUpdate(next);
+        if (!receivedProgress) receive(next);
       })
       .catch(() => undefined);
     return () => {
@@ -253,16 +281,8 @@ export function AccountMenu({
     update?.status ?? ""
   );
   const progress = update ? desktopUpdateProgress(update) : null;
-  const updateLabel =
-    update?.status === "downloaded"
-      ? "Restart"
-      : update?.status === "downloading"
-        ? progress === null
-          ? "Updating"
-          : `${progress}%`
-        : update?.status === "installing"
-          ? "Restarting"
-          : "Update";
+  const showTray = !compact && (hasUpdate || pluginUpdateCount > 0);
+  if (!showTray && trayOpen) setTrayOpen(false);
   const updateDescription =
     update?.status === "downloaded"
       ? "Update ready. Restart to update OpenTeam."
@@ -275,8 +295,9 @@ export function AccountMenu({
     if (!update || startingDownloadRef.current) return;
     setUpdateError(null);
     if (update.status === "downloaded") {
-      openingUpdateDialog.current = true;
+      handoffFocus.current = true;
       setMenuOpen(false);
+      setTrayOpen(false);
       requestDesktopUpdateRestart(update);
       return;
     }
@@ -296,13 +317,13 @@ export function AccountMenu({
   const openExternal = (url: string) => window.open(url, "_blank", "noopener,noreferrer");
 
   return (
-    <>
+    <div className="sidebar-account-footer" data-has-tray={showTray || undefined}>
       <DropdownMenu
         open={menuOpen}
         onOpenChange={(open) => {
           setMenuOpen(open);
           if (!open) return;
-          openingUpdateDialog.current = false;
+          handoffFocus.current = false;
           setUpdateError(null);
           void window.openteam?.updates
             .status()
@@ -315,27 +336,32 @@ export function AccountMenu({
       >
         <div className="relative min-w-0" data-account-update={hasUpdate || undefined}>
           <DropdownMenuTrigger aria-describedby={hasUpdate ? updateDescriptionId : undefined} asChild>
-            {children}
+            <ButtonPrimitive
+              aria-label={`${SERVER_LABEL}, ${serverConnectionLabel(serverConnection)}`}
+              data-server-connection={serverConnection}
+              data-sidebar-account-trigger=""
+              className="sidebar-account-button"
+              title={`${SERVER_LABEL} · ${serverConnectionLabel(serverConnection)}`}
+              type="button"
+            >
+              <ServerIdentity connection={serverConnection} />
+            </ButtonPrimitive>
           </DropdownMenuTrigger>
           {hasUpdate ? (
             <>
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "pointer-events-none absolute flex items-center justify-center gap-1 rounded-full bg-blue-600 font-medium text-white shadow-[0_0_0_2px_var(--sidebar)] dark:bg-blue-400 dark:text-[#10243a]",
-                  compact
-                    ? "right-1 top-1 size-4"
-                    : "right-2 top-1/2 h-5 -translate-y-1/2 px-1.5 text-[10px]"
-                )}
-                data-desktop-update-badge={update?.status}
-              >
-                {update?.status === "downloaded" ? (
-                  <RotateCw className="size-2.5" strokeWidth={2.5} />
-                ) : (
-                  <ArrowUp className="size-2.5" strokeWidth={2.5} />
-                )}
-                {!compact ? updateLabel : null}
-              </span>
+              {compact && (
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute right-1 top-1 flex size-4 items-center justify-center rounded-full bg-blue-600 text-white shadow-[0_0_0_2px_var(--sidebar)] dark:bg-blue-400 dark:text-[#10243a]"
+                  data-desktop-update-badge={update?.status}
+                >
+                  {update?.status === "downloaded" ? (
+                    <RotateCw className="size-2.5" strokeWidth={2.5} />
+                  ) : (
+                    <ArrowUp className="size-2.5" strokeWidth={2.5} />
+                  )}
+                </span>
+              )}
               <span className="sr-only" id={updateDescriptionId} role="status">
                 {updateDescription}
               </span>
@@ -346,14 +372,21 @@ export function AccountMenu({
           align={compact ? "end" : "start"}
           aria-label="Account"
           onCloseAutoFocus={(event) => {
-            if (!openingUpdateDialog.current) return;
+            if (!handoffFocus.current) return;
             event.preventDefault();
-            openingUpdateDialog.current = false;
+            handoffFocus.current = false;
           }}
           className="w-[264px] max-w-[calc(100vw-16px)] rounded-[16px] border-0 bg-[#fcfcfc] p-2 antialiased shadow-[inset_0_0_0_0.5px_#d9d9d9,0_8px_22px_rgba(0,0,0,0.10),0_2px_6px_rgba(0,0,0,0.04)] dark:bg-popover dark:shadow-[inset_0_0_0_0.5px_#3a3a3a,0_8px_22px_rgba(0,0,0,0.10),0_2px_6px_rgba(0,0,0,0.04)]"
           side={compact ? "right" : "top"}
           sideOffset={8}
         >
+          <p
+            className="truncate px-2.5 pb-1.5 pt-1 text-[12px] leading-4 text-foreground-tertiary"
+            data-account-signed-in=""
+            title={signedIn}
+          >
+            {signedIn}
+          </p>
           {hasUpdate && update ? (
             <DesktopUpdateCard
               onUpdate={() => void downloadUpdate()}
@@ -383,6 +416,68 @@ export function AccountMenu({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
+      {showTray && (
+        <SidebarUpdateTray
+          desktop={hasUpdate ? update : null}
+          error={updateError}
+          handoffFocus={handoffFocus}
+          onOpenChange={(open) => {
+            if (open) {
+              handoffFocus.current = false;
+              setUpdateError(null);
+            }
+            setTrayOpen(open);
+          }}
+          onOpenPlugins={onOpenPlugins}
+          onUpdate={downloadUpdate}
+          open={trayOpen}
+          pluginCount={pluginUpdateCount}
+          startingDownload={startingDownload}
+        />
+      )}
+      <ButtonPrimitive
+        aria-label="Connect apps"
+        className="sidebar-connect-apps"
+        data-marketplace-trigger=""
+        data-sidebar-connect-apps=""
+        onClick={onOpenPlugins}
+        title={showTray ? "Connect apps" : undefined}
+        type="button"
+      >
+        <span className="sidebar-connect-glyph" aria-hidden="true">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.7"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect x="3" y="3" width="7" height="7" rx="1" />
+            <rect x="14" y="3" width="7" height="7" rx="1" />
+            <rect x="3" y="14" width="7" height="7" rx="1" />
+            <path d="M17.5 14v7M14 17.5h7" />
+          </svg>
+        </span>
+        <span className="sidebar-connect-content" aria-hidden="true">
+          <span>Connect apps</span>
+          <span className="sidebar-connect-logos">
+            {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
+              <span
+                className="sidebar-connect-logo"
+                key={logo}
+                style={{ "--logo-index": index } as React.CSSProperties}
+              >
+                <span className="sidebar-connect-logo-face">
+                  <img alt="" draggable={false} height="16" src={logo} width="16" />
+                </span>
+              </span>
+            ))}
+          </span>
+        </span>
+      </ButtonPrimitive>
 
       <AlertDialog onOpenChange={setSignOutOpen} open={signOutOpen}>
         <AlertDialogContent className="max-w-[430px] rounded-[16px]">
@@ -409,9 +504,9 @@ export function AccountMenu({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </>
+    </div>
   );
-}
+});
 
 export type BotRowAction =
   | "togglePin"
@@ -422,7 +517,7 @@ export type BotRowAction =
   | "retry"
   | "delete";
 
-export type GroupRowAction =
+type GroupRowAction =
   | "togglePin"
   | "toggleUnread"
   | "editProfile"
@@ -454,6 +549,14 @@ const sidebarSensors = [
 function latestMessagePreview(row: ChannelRowData, botById: ReadonlyMap<string, BotView>) {
   const { channel, latest } = row;
   if (!latest) return "";
+  const exchange = channel.kind === "bot_dm" ? a2aProjectionFor(latest) : null;
+  if (exchange) {
+    const peer = (exchange.peerId && botById.get(exchange.peerId)?.name) ||
+      exchange.peerName || "another bot";
+    return exchange.direction === "incoming" ? `Message from ${peer}` : `Messaged ${peer}`;
+  }
+  // A call's notes read as the call, as the chat shows them, not as the notes written for the agent.
+  if (latest.sender === "user" && isLiveNotes(latest.content)) return "Call";
   const summary = channelMessageSummary(latest);
   const author = latest.senderBotId ? botById.get(latest.senderBotId)?.name : null;
   return summary && author && channel.kind !== "bot_dm" ? `${author}: ${summary}` : summary;
@@ -527,7 +630,7 @@ function SidebarDragPreview({
     >
       <WorkingAvatar channelId={row.channel.id} active={working} ringColor="var(--popover)" size="pin">
         {bot ? (
-          <BotAvatar bot={bot} channelId={channel.id} size="lg" />
+          <BotAvatar bot={bot} channelId={channel.id} gaze="hover" size="lg" />
         ) : (
           <div className="relative h-[68px] w-[86px] shrink-0">
             {groupBots.map((groupBot, index) => (
@@ -535,7 +638,7 @@ function SidebarDragPreview({
                 className={cn("absolute", index === 0 ? "left-0 top-0" : "bottom-0 right-0")}
                 key={groupBot?.id ?? index}
               >
-                <BotAvatar bot={groupBot} channelId={channel.id} size="lg" />
+                <BotAvatar bot={groupBot} channelId={channel.id} gaze="hover" size="lg" />
               </div>
             ))}
           </div>
@@ -860,6 +963,7 @@ const ChannelRow = memo(function ChannelRow({
             {pinned && (
               <Pin aria-label="Pinned" className="size-2.5 shrink-0 text-foreground-tertiary" />
             )}
+            {bot ? <LiveCallBadge botId={bot.id} /> : null}
           </span>
         </span>
         <span className="mt-px flex min-w-0 items-center gap-1.5">
@@ -1122,7 +1226,7 @@ function DraggablePinnedTile({
           size="pin"
         >
           {bot ? (
-            <BotAvatar bot={bot} channelId={channel.id} size="lg" />
+            <BotAvatar bot={bot} channelId={channel.id} gaze="hover" size="lg" />
           ) : (
             <ChannelAvatar botById={botById} channel={channel} size="lg" />
           )}
@@ -2068,6 +2172,7 @@ function CompactSidebarContent({
   onSelect,
   onNewBot,
   onOpenPlugins,
+  pluginUpdateLabel,
 }: {
   groups: Array<{ id: string; rows: ChannelRowData[] }>;
   botById: ReadonlyMap<string, BotView>;
@@ -2076,6 +2181,7 @@ function CompactSidebarContent({
   onSelect: (id: string, focusComposer?: boolean) => void;
   onNewBot: () => void;
   onOpenPlugins: () => void;
+  pluginUpdateLabel: string;
 }) {
   const scrollRef = useRef<HTMLElement>(null);
   const channelCount = groups.reduce((count, group) => count + group.rows.length, 0);
@@ -2214,36 +2320,27 @@ function CompactSidebarContent({
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button aria-label="Marketplace" data-marketplace-trigger="" className="size-7 rounded-[7px] p-0 text-foreground-tertiary hover:bg-hover" onClick={onOpenPlugins} variant="ghost">
+            <Button
+              aria-label={pluginUpdateLabel || "Marketplace"}
+              data-marketplace-trigger=""
+              className="relative size-7 rounded-[7px] p-0 text-foreground-tertiary hover:bg-hover"
+              onClick={onOpenPlugins}
+              variant="ghost"
+            >
               <MarketplaceIcon />
+              {pluginUpdateLabel && (
+                <span aria-hidden="true" className="absolute right-0.5 top-0.5 size-2 rounded-full bg-blue-500 ring-2 ring-background" />
+              )}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">Marketplace</TooltipContent>
+          <TooltipContent side="right">{pluginUpdateLabel || "Marketplace"}</TooltipContent>
         </Tooltip>
       </div>
     </>
   );
 }
 
-const SIDEBAR_WIDTH_KEY = "openteam:sidebar-width";
 const COMPACT_SIDEBAR_CONTENT_WIDTH = 130;
-const DEFAULT_SIDEBAR_WIDTH = 280;
-const MAX_SIDEBAR_WIDTH = 400;
-const maxSidebarWidth = () =>
-  Math.max(
-    DEFAULT_SIDEBAR_WIDTH,
-    Math.min(MAX_SIDEBAR_WIDTH, Math.round(window.innerWidth * 0.45))
-  );
-const clampSidebarWidth = (width: number) =>
-  Math.min(maxSidebarWidth(), Math.max(COMPACT_SIDEBAR_WIDTH, width));
-const normalizeSidebarWidth = (width: number) =>
-  width < MIN_EXPANDED_SIDEBAR_WIDTH ? COMPACT_SIDEBAR_WIDTH : clampSidebarWidth(width);
-const readSidebarWidth = () => {
-  const stored = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
-  return normalizeSidebarWidth(
-    Number.isFinite(stored) && stored > 0 ? stored : DEFAULT_SIDEBAR_WIDTH
-  );
-};
 
 export const Sidebar = memo(function Sidebar({
   channels,
@@ -2267,7 +2364,9 @@ export const Sidebar = memo(function Sidebar({
   maxExpandedWidth = MAX_SIDEBAR_WIDTH,
   onLayoutChange,
   pendingBot,
+  pluginUpdateCount,
   preferences,
+  serverConnection = "connected",
 }: {
   channels: ChannelView[];
   botById: ReadonlyMap<string, BotView>;
@@ -2290,10 +2389,13 @@ export const Sidebar = memo(function Sidebar({
   maxExpandedWidth?: number;
   onLayoutChange?: (layout: { compact: boolean; width: number }) => void;
   pendingBot?: { name: string } | null;
+  pluginUpdateCount: number;
   preferences: SidebarPreferencesController;
+  serverConnection?: ServerConnection;
 }) {
-  const auth = useAuthSession();
-  const account = accountPresentation(auth.user, auth.mode);
+  const pluginUpdateLabel = pluginUpdateCount === 0
+    ? ""
+    : `${pluginUpdateCount} plugin ${pluginUpdateCount === 1 ? "update" : "updates"} available`;
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null);
   const [sectionDraft, setSectionDraft] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<SidebarSection | null>(null);
@@ -2852,6 +2954,7 @@ export const Sidebar = memo(function Sidebar({
           onNewBot={onNewBot}
           onOpenPlugins={onOpenPlugins}
           onSelect={onSelect}
+          pluginUpdateLabel={pluginUpdateLabel}
           selectedId={selectedId}
           unreadIds={preferences.unreadIds}
         />
@@ -3197,68 +3300,13 @@ export const Sidebar = memo(function Sidebar({
       )}
 
       </SidebarCollapseMotion>
-      <div className="sidebar-account-footer">
-        <AccountMenu compact={compact} onOpenSettings={onOpenSettings}>
-          <ButtonPrimitive
-            aria-label={`Account: ${account.name}`}
-            data-sidebar-account-trigger=""
-            className="sidebar-account-button"
-            title={account.name}
-            type="button"
-          >
-            <span
-              className="sidebar-account-avatar"
-              data-sidebar-account-avatar=""
-              aria-hidden="true"
-            >
-              {account.initials}
-            </span>
-            <span className="sidebar-account-name">{account.name}</span>
-          </ButtonPrimitive>
-        </AccountMenu>
-        <ButtonPrimitive
-          aria-label="Connect apps"
-          className="sidebar-connect-apps"
-          data-marketplace-trigger=""
-          data-sidebar-connect-apps=""
-          onClick={onOpenPlugins}
-          type="button"
-        >
-          <span className="sidebar-connect-glyph" aria-hidden="true">
-            <svg
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.7"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <rect x="3" y="3" width="7" height="7" rx="1" />
-              <rect x="14" y="3" width="7" height="7" rx="1" />
-              <rect x="3" y="14" width="7" height="7" rx="1" />
-              <path d="M17.5 14v7M14 17.5h7" />
-            </svg>
-          </span>
-          <span className="sidebar-connect-content" aria-hidden="true">
-            <span>Connect apps</span>
-            <span className="sidebar-connect-logos">
-              {[calendarLogo, notionLogo, slackLogo].map((logo, index) => (
-                <span
-                  className="sidebar-connect-logo"
-                  key={logo}
-                  style={{ "--logo-index": index } as React.CSSProperties}
-                >
-                  <span className="sidebar-connect-logo-face">
-                    <img alt="" draggable={false} height="16" src={logo} width="16" />
-                  </span>
-                </span>
-              ))}
-            </span>
-          </span>
-        </ButtonPrimitive>
-      </div>
+      <SidebarAccountFooter
+        compact={compact}
+        onOpenPlugins={onOpenPlugins}
+        onOpenSettings={onOpenSettings}
+        pluginUpdateCount={pluginUpdateCount}
+        serverConnection={serverConnection}
+      />
 
       <div
         aria-label="Resize sidebar"

@@ -5,7 +5,7 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import { parseHTML } from "linkedom";
 import { Readability } from "@mozilla/readability";
 import TurndownService from "turndown";
-import { isPublicAddress, publicWebUrl } from "./public-web-url";
+import { publicAddresses, publicWebUrl } from "./public-web-url";
 import { agentProcessIdentity, sanitizedAgentEnvironment, spawnAgentProcess } from "./agent-process";
 
 /** Raw and decoded body bound. Large enough for long specs and PDFs, small enough for memory. */
@@ -40,6 +40,21 @@ interface RawResponse {
   contentType: string;
 }
 
+type HostAddress = { address: string; family: number };
+
+/** A client whose socket can only go to the one address that was checked. */
+const pinnedClient = (url: URL, hostname: string, address: HostAddress): Client =>
+  new Client(url.origin, {
+    maxHeaderSize: 64 * 1024,
+    connect: {
+      servername: hostname,
+      lookup: ((_hostname: string, options: { all?: boolean }, callback: Function) =>
+        options.all
+          ? callback(null, [address])
+          : callback(null, address.address, address.family)) as never,
+    },
+  });
+
 /** Resolve, validate, and pin the socket address on every redirect. No browser state,
  * credentials, proxy environment, scripts or subresources. Cookies set during this one
  * fetch are replayed only to the host that set them, which breaks cookie-check loops. */
@@ -47,7 +62,8 @@ export async function publicWebGet(
   value: string,
   signal?: AbortSignal,
   headers: Record<string, string> = HONEST_HEADERS,
-  resolveHost: (hostname: string, options: { all: true }) => Promise<Array<{ address: string; family: number }>> = lookup
+  resolveHost: (hostname: string, options: { all: true }) => Promise<HostAddress[]> = lookup,
+  openClient: typeof pinnedClient = pinnedClient
 ): Promise<RawResponse> {
   const cookies = new Map<string, Map<string, string>>();
   let target = value;
@@ -57,12 +73,12 @@ export async function publicWebGet(
     const hostname = url.hostname.replace(/^\[|\]$/g, "");
     const timeout = AbortSignal.timeout(HOP_TIMEOUT_MS);
     const hopSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    let addresses: Array<{ address: string; family: number }>;
+    let addresses: HostAddress[];
     let abortLookup: (() => void) | undefined;
     try {
       // Node's system resolver does not accept AbortSignal. Release the caller
       // promptly and discard a late result; it must never open a socket later.
-      addresses = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      addresses = await new Promise<HostAddress[]>((resolve, reject) => {
         abortLookup = () => reject(hopSignal.reason);
         hopSignal.addEventListener("abort", abortLookup, { once: true });
         if (hopSignal.aborted) { abortLookup(); return; }
@@ -75,19 +91,9 @@ export async function publicWebGet(
     } finally {
       if (abortLookup) hopSignal.removeEventListener("abort", abortLookup);
     }
-    if (!addresses.length || addresses.some((entry) => !isPublicAddress(entry.address)))
-      throw new Error("Private and local network destinations are not allowed");
-    const address = addresses.find((entry) => entry.family === 4) ?? addresses[0]!;
-    const client = new Client(url.origin, {
-      maxHeaderSize: 64 * 1024,
-      connect: {
-        servername: hostname,
-        lookup: ((_hostname: string, options: { all?: boolean }, callback: Function) =>
-          options.all
-            ? callback(null, [address])
-            : callback(null, address.address, address.family)) as never,
-      },
-    });
+    const reachable = publicAddresses(addresses);
+    const address = reachable.find((entry) => entry.family === 4) ?? reachable[0]!;
+    const client = openClient(url, hostname, address);
     const jar = cookies.get(url.host);
     let status: number, location: string | undefined, contentType: string, encoding: string | undefined;
     let raw: Buffer;
@@ -171,7 +177,7 @@ export function kindOf({ bytes, contentType }: RawResponse): "pdf" | "html" | "t
 }
 
 /** Decode with the declared charset (header, BOM, <meta>, XML declaration), else UTF-8. */
-export function decodeWebText(bytes: Buffer, contentType: string): string {
+function decodeWebText(bytes: Buffer, contentType: string): string {
   let charset = /charset\s*=\s*["']?([\w.:-]+)/i.exec(contentType)?.[1];
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) charset = "utf-8";
   else if (bytes[0] === 0xff && bytes[1] === 0xfe) charset = "utf-16le";
@@ -509,7 +515,7 @@ function pdfText(bytes: Buffer, signal?: AbortSignal): Promise<string> {
 const CHALLENGE =
   /just a moment\.\.\.|checking your browser|enable javascript and cookies|verify you are (a )?human|are you a robot|unusual traffic from your computer|press (&|and) hold|pardon our interruption|access denied|request blocked|captcha/i;
 
-export interface BuiltinPage {
+interface BuiltinPage {
   url: string;
   text: string;
   /** Guidance the agent should see before the content. */

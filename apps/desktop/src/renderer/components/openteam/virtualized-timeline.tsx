@@ -196,6 +196,9 @@ export function VirtualizedTimeline<T extends { id: string; type: string }>({
     scopeRef: contentRef,
     initialScroll,
     followEnd,
+    preserveReadingPosition:
+      !state.isAtBottom && !pendingScrollAnchor.current && !isConversationGliding(state) &&
+      (!focus || focusKey === dismissedFocusKey),
     measurementCache,
     getMeasurementVersion,
   });

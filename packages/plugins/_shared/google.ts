@@ -61,6 +61,12 @@ export const tool = (
   run,
 });
 
+export class GoogleApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 export class GoogleApi {
   constructor(
     private readonly base: string,
@@ -137,7 +143,8 @@ export class GoogleApi {
           : response.status === 403
             ? " Check the API is enabled, granted scopes, and this account's access to the resource."
             : "";
-      throw new Error(
+      throw new GoogleApiError(
+        response.status,
         `Google API ${response.status}: ${String(message).replaceAll(this.token, "[redacted]")}${help}`
       );
     }

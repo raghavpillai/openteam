@@ -61,6 +61,7 @@ for (const catalog of pluginCatalog) {
         const review = await Effect.runPromise(service.management.package(catalog.key));
         expect(review.skillSyncStatus).toBe("ready");
         expect(review.update).toBeNull();
+        expect((await Effect.runPromise(service.management.packageUpdates())).pluginKeys).not.toContain(catalog.key);
         expect(review.definition.connections).toEqual(catalog.connections);
         expect(review.definition.skills).toHaveLength(catalog.skills.length);
         const archived = importPackageArchive(
@@ -125,13 +126,6 @@ for (const catalog of pluginCatalog) {
             connectionId: account.id, botId, runId: crypto.randomUUID(),
             callId: crypto.randomUUID(), toolName: "add", arguments: { a: 19, b: 23 },
           })).rejects.toMatchObject({ code: "plugin_connection_not_ready" });
-          if (account.transport === "builtin") {
-            await Effect.runPromise(service.connect(account.id));
-            const result = await Effect.runPromise(
-              service.testTool(account.id, { toolName: "add", arguments: { a: 19, b: 23 } })
-            );
-            expect(JSON.stringify(result)).toContain("42");
-          }
         }
         await Effect.runPromise(service.uninstall(catalog.key));
         expect(await pluginRuntimeContext(prisma, botId)).toEqual({

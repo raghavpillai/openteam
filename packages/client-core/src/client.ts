@@ -1,7 +1,7 @@
 import type { ServerUpdateView } from "@openteam/contracts";
+import type { DeviceLocation } from "@openteam/contracts/user-location";
 import type { NotificationPresenceInput, NotificationRouting } from "@openteam/contracts/notification-presence";
 import type { BrowserNetworkView, NetworkSettingsUpdate, NetworkEgress, NetworkQuality } from "@openteam/contracts/browser-network";
-import type {AutomationWebhookInput,AutomationWebhookView} from "@openteam/contracts/automation-webhooks";
 import type { WebProviderCheckInput, WebProvidersInput, WebProvidersView } from "@openteam/contracts/web-search";
 import type {
   PluginComposerView,
@@ -10,6 +10,8 @@ import type {
   PluginConfigurationView,
   PluginManagementView,
   PluginPackageView,
+  PluginPackageSummary,
+  PluginUpdatesView,
   PluginSkillInput,
   PluginDraftView,
   PluginOAuthCallbackInput,
@@ -39,11 +41,11 @@ import type {
   ConfigurePluginConnectionInput,
   CreateBotInput,
   CreateGroupInput,
-  CreateRoutineInput,
   InferenceProviderAuthSessionView,
   InferenceTestResult,
   MessageDeliveryStatusView,
   PluginConnectionStatusesView,
+  PluginConnectionStatusView,
   PluginSettingsView,
   ReactToChannelMessageInput,
   ReactToChannelMessageView,
@@ -67,7 +69,6 @@ import type {
   SystemActivityView,
   UpdateBotInput,
   UpdateChannelProfileInput,
-  UpdateRoutineInput,
   UploadAssetInput,
 } from "@openteam/contracts";
 import { PLUGIN_CONNECTION_STATUS_MAX_IDS } from "@openteam/contracts/plugin-settings";
@@ -76,29 +77,45 @@ import type {
   TranscriptionSettingsView,
   TranscriptionCheck,
   TranscriptionResult,
+  LiveSessionInput,
+  LiveSessionView,
+  LiveSettingsInput,
+  LiveSettingsView,
 } from "@openteam/contracts/transcription";
+import type { RoutineWebhookAddress, RoutineWebhookMode, RoutineWebhookView } from "@openteam/contracts";
 import {
   consumeProductEventStream,
   type ProductEventHandlers,
   readProductEventBatch,
 } from "./events";
-import { createJsonTransport, type OpenTeamTransportOptions } from "./http";
+import { createJsonTransport, OpenTeamClientError, type OpenTeamTransportOptions } from "./http";
 
 /** A Mac's send settings: skip every approval card, or only for allowed recipients. */
 export interface MachineMessagesSettings { machineId: string; sendWithoutAsking: boolean; allowedRecipients: Array<{ recipient: string; recipientName: string | null }> }
-export interface OpenTeamClientOptions extends OpenTeamTransportOptions {
+/** Memory the bots' computer and each desktop may use, in whole GiB. null is Automatic. */
+export interface ComputerMemorySettings { computerMemoryGb: number | null; desktopMemoryGb: number | null }
+interface OpenTeamClientOptions extends OpenTeamTransportOptions {
   createId?: () => string;
   timeZone?: () => string;
   sourceMachineId?: () => string | undefined;
+  /** The device's location while Share location is on in the app's settings; undefined while it is off. */
+  location?: () => DeviceLocation | undefined | Promise<DeviceLocation | undefined>;
   /** Use long polling where fetch does not expose an incrementally readable SSE body. */
   eventTransport?: "stream" | "long-poll";
 }
 
-export interface SendMessageOptions {
+interface SendMessageOptions {
   richText?: string;
   isFork?: boolean;
   /** Stable idempotency nonce supplied by the durable client send journal. */
   clientId?: string;
+  /**
+   * An uploaded voice note the server transcribes into the message. Only for servers that
+   * advertise `capabilities.voiceNoteMessages`; acceptance waits for the transcript.
+   */
+  voiceNote?: AssetRef;
+  /** Aborts the request. The message may still have been taken. */
+  signal?: AbortSignal;
 }
 
 const fallbackId = (): string =>
@@ -111,6 +128,28 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
   const transport = createJsonTransport(options);
   const createId = options.createId ?? fallbackId;
   const timeZone = options.timeZone ?? fallbackTimeZone;
+  /** A location that cannot be read never holds up or fails a send. */
+  const deviceLocation = async () => {
+    try {
+      return await options.location?.();
+    } catch {
+      return undefined;
+    }
+  };
+
+  // Location can wait for a device fix. Keep the send owned by the credentials
+  // that started it, rather than picking up another account after that wait.
+  const ownedLocation = async () => {
+    const token = (await options.getAuthToken?.()) ?? null;
+    const location = await deviceLocation();
+    if (((await options.getAuthToken?.()) ?? null) !== token) {
+      throw new OpenTeamClientError("Account changed while preparing the message. Send it again from the current account.", "auth_changed");
+    }
+    return {
+      location,
+      sendTransport: createJsonTransport({ ...options, getAuthToken: () => token }),
+    };
+  };
 
   function uploadAsset(input: UploadAssetInput): Promise<AssetRef>;
   function uploadAsset(input: Blob, fileName?: string, mimeType?: string): Promise<AssetRef>;
@@ -163,6 +202,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     systemActivity: (signal?: AbortSignal) =>
       transport.request<SystemActivityView>("/api/v0/system/activity", { signal }),
     rootSettings: () => transport.request<RootSettingsView>("/api/v0/settings"),
+    transcriptionLanguages: (provider: TranscriptionSettingsInput["provider"], model: string, signal?: AbortSignal) =>
+      transport.request<{ languages: string[] }>(
+        `/api/v0/server-settings/transcription/languages?provider=${encodeURIComponent(provider)}&model=${encodeURIComponent(model)}`,
+        { signal }
+      ),
     transcriptionSettings: () =>
       transport.request<TranscriptionSettingsView>("/api/v0/server-settings/transcription"),
     updateTranscriptionSettings: (input: TranscriptionSettingsInput) =>
@@ -181,6 +225,19 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         body: audio,
         signal,
       }),
+    liveSettings: (signal?: AbortSignal) =>
+      transport.request<LiveSettingsView>("/api/v0/server-settings/live", { signal }),
+    updateLiveSettings: (input: LiveSettingsInput) =>
+      transport.request<LiveSettingsView>("/api/v0/server-settings/live", {
+        method: "PUT",
+        body: JSON.stringify(input),
+      }),
+    startLiveSession: (botId: string, input: LiveSessionInput, signal?: AbortSignal) =>
+      transport.request<LiveSessionView>(`/api/v0/bots/${encodeURIComponent(botId)}/live-session`, {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal,
+      }),
     machines: () => transport.request<Array<{machineId:string;label:string;bridgeUrl:string|null;transport?:string;connected:boolean;enabled:boolean;lastSeenAt:string|null;messages:"ready"|"needs_permission"|"off"|"unavailable";messagesPermissions:{fullDiskAccess:boolean;automation:string;contacts:string}|null}>>("/api/v0/server-settings/machines"),
     machineMessages: (machineId:string) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`),
     updateMachineMessages: (machineId:string, input:{sendWithoutAsking?:boolean;removeRecipient?:string}) => transport.request<MachineMessagesSettings>(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}/messages`,{method:"PATCH",body:JSON.stringify(input)}),
@@ -191,13 +248,18 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     retryBrowserNetwork: () => transport.request<BrowserNetworkView>("/api/v0/server-settings/browser-network/retry", {method: "POST", body: "{}"}),
     computerDisplay: () => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display"),
     saveComputerDisplay: (value:{width:number;height:number}) => transport.request<{width:number;height:number}>("/api/v0/server-settings/computer-display",{method:"PATCH",body:JSON.stringify(value)}),
+    computerBrowser: () => transport.request<{ idleCloseMinutes: number }>("/api/v0/server-settings/computer-browser"),
+    saveComputerBrowser: (value: { idleCloseMinutes: number }) => transport.request<{ idleCloseMinutes: number }>("/api/v0/server-settings/computer-browser", { method: "PATCH", body: JSON.stringify(value) }),
+    computerMemory: () => transport.request<ComputerMemorySettings>("/api/v0/server-settings/computer-memory"),
+    saveComputerMemory: (value: ComputerMemorySettings) => transport.request<ComputerMemorySettings>("/api/v0/server-settings/computer-memory", { method: "PATCH", body: JSON.stringify(value) }),
     registerMachine: (bridgeUrl:string) => transport.request("/api/v0/server-settings/machines",{method:"POST",body:JSON.stringify({bridgeUrl})}),
     setMachineEnabled: (machineId:string, enabled:boolean) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"PATCH",body:JSON.stringify({enabled})}),
     removeMachine: (machineId:string) => transport.request(`/api/v0/server-settings/machines/${encodeURIComponent(machineId)}`,{method:"DELETE"}),
-    automationWebhooks: () => transport.request<AutomationWebhookView[]>("/api/v0/server-settings/automation-webhooks"),
-    saveAutomationWebhook: (input: AutomationWebhookInput) => transport.request<AutomationWebhookView>("/api/v0/server-settings/automation-webhooks",{method:"POST",body:JSON.stringify(input)}),
-    removeAutomationWebhook: (id: string) => transport.request<{removed:boolean;notice:string|null}>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}`,{method:"DELETE"}),
-    connectAutomationWebhook: (id: string) => transport.request<AutomationWebhookView>(`/api/v0/server-settings/automation-webhooks/${encodeURIComponent(id)}/connect`,{method:"POST"}),
+    routineWebhookAddress: () => transport.request<RoutineWebhookAddress | null>("/api/v0/server-settings/routine-webhook-address"),
+    setRoutineWebhookAddress: (input: { origin: string | null; provider: RoutineWebhookAddress["provider"] }) =>
+      transport.request<RoutineWebhookAddress | null>("/api/v0/server-settings/routine-webhook-address", {
+        method: "PATCH", body: JSON.stringify(input),
+      }),
     webProviders: () => transport.request<WebProvidersView>("/api/v0/server-settings/web-providers"),
     updateWebProviders: (input: WebProvidersInput) =>
       transport.request<WebProvidersView>("/api/v0/server-settings/web-providers", {
@@ -275,6 +337,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         `/api/v0/plugin-connections/${encodeURIComponent(id)}/test`,
         { method: "POST", body: JSON.stringify(input) }
       ),
+    checkPluginAccount: (id: string) =>
+      transport.request<PluginConnectionStatusView>(
+        `/api/v0/plugin-connections/${encodeURIComponent(id)}/check-account`,
+        { method: "POST" }
+      ),
     pluginManagement: () => transport.request<PluginManagementView>("/api/v0/plugin-management"),
     pluginConfiguration: (id: string) =>
       transport.request<PluginConfigurationView>(
@@ -332,15 +399,21 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       }),
     removePluginSource: (id: string) =>
       transport.request(`/api/v0/plugin-sources/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    pluginPackage: (key: string) =>
-      transport.request<PluginPackageView>(`/api/v0/plugins/${encodeURIComponent(key)}/package`),
-    updatePlugin: (key: string, digest: string) =>
+    pluginPackageSummary: (key: string, signal?: AbortSignal) =>
+      transport.request<PluginPackageSummary>(`/api/v0/plugins/${encodeURIComponent(key)}/package?view=summary`, { signal }),
+    pluginPackage: (key: string, signal?: AbortSignal) =>
+      transport.request<PluginPackageView>(`/api/v0/plugins/${encodeURIComponent(key)}/package`, { signal }),
+    pluginUpdates: (signal?: AbortSignal) =>
+      transport.request<PluginUpdatesView>("/api/v0/plugins/updates", { signal }),
+    updatePlugin: (key: string, digest: string, installedDigest?: string) =>
       transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/update`, {
         method: "POST",
-        body: JSON.stringify({ digest }),
+        body: JSON.stringify({ digest, installedDigest }),
       }),
-    rollbackPlugin: (key: string) =>
-      transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/rollback`, { method: "POST" }),
+    rollbackPlugin: (key: string, installedDigest?: string) => {
+      const query = installedDigest ? `?installedDigest=${encodeURIComponent(installedDigest)}` : "";
+      return transport.request(`/api/v0/plugins/${encodeURIComponent(key)}/rollback${query}`, { method: "POST" });
+    },
     syncPluginSkills: () => transport.request("/api/v0/plugins/sync", { method: "POST" }),
     savePluginSkill: (id: string | null, input: PluginSkillInput) =>
       transport.request<{ id: string }>(
@@ -442,7 +515,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         { method: "PATCH", body: JSON.stringify({ instructions }) }
       ),
     bootstrap: (signal?: AbortSignal) =>
-      transport.request<ClientBootstrapView>("/api/v0/client-bootstrap", { signal }),
+      transport.project<ClientBootstrapView>("/api/v0/client-bootstrap", { signal }),
     listenForEvents: async (
       after: string,
       handlers: ProductEventHandlers,
@@ -482,21 +555,22 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       transport.request<ClientRuntimeView>("/api/v0/client-runtime", { signal }),
     channelHistory: (
       channelId: string,
-      options: { beforeSequence?: string; limit?: number } = {}
+      options: { beforeSequence?: string; limit?: number; signal?: AbortSignal } = {}
     ) => {
       const params = new URLSearchParams();
       if (options.beforeSequence) params.set("before", options.beforeSequence);
       if (options.limit !== undefined) params.set("limit", String(options.limit));
       const query = params.size > 0 ? `?${params}` : "";
-      return transport.request<ChannelHistoryPage>(
-        `/api/v0/channels/${encodeURIComponent(channelId)}/history${query}`
-      );
+      const path = `/api/v0/channels/${encodeURIComponent(channelId)}/history${query}`;
+      return options.beforeSequence
+        ? transport.request<ChannelHistoryPage>(path, { signal: options.signal })
+        : transport.project<ChannelHistoryPage>(path, { signal: options.signal });
     },
     channelState: (channelId: string) =>
       transport.request<ChannelClientState>(
         `/api/v0/channels/${encodeURIComponent(channelId)}/client-state`
       ),
-    messageContext: (messageId: string, options: ChannelMessageContextOptions = {}) => {
+    messageContext: (messageId: string, options: ChannelMessageContextOptions = {}, signal?: AbortSignal) => {
       const params = new URLSearchParams();
       if (options.direction) {
         params.set("direction", options.direction);
@@ -507,12 +581,13 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       }
       const query = params.size > 0 ? `?${params}` : "";
       return transport.request<ChannelMessageContextView>(
-        `/api/v0/channel-messages/${encodeURIComponent(messageId)}/context${query}`
+        `/api/v0/channel-messages/${encodeURIComponent(messageId)}/context${query}`, { signal }
       );
     },
-    messageDeliveryStatus: (channelId: string, clientId: string) =>
+    messageDeliveryStatus: (channelId: string, clientId: string, signal?: AbortSignal) =>
       transport.request<MessageDeliveryStatusView>(
-        `/api/v0/channels/${encodeURIComponent(channelId)}/message-deliveries/${encodeURIComponent(clientId)}`
+        `/api/v0/channels/${encodeURIComponent(channelId)}/message-deliveries/${encodeURIComponent(clientId)}`,
+        { signal }
       ),
     uploadAsset,
     assetUrl,
@@ -597,7 +672,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         `/api/v0/channels/${encodeURIComponent(channelId)}`,
         { method: "DELETE" }
       ),
-    sendDirectMessage: (
+    sendDirectMessage: async (
       conversationId: string,
       content: string,
       attachments: readonly AssetRef[] = [],
@@ -605,6 +680,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       messageOptions?: SendMessageOptions
     ) => {
       const sourceMachineId = options.sourceMachineId?.();
+      const { location, sendTransport } = await ownedLocation();
       const input: SendMessageInput = {
         content,
         ...(sourceMachineId ? { sourceMachineId } : {}),
@@ -612,18 +688,21 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
+        ...(location ? { location } : {}),
       };
-      return transport.request<{ message: ChannelMessageView }>(
+      return sendTransport.request<{ message: ChannelMessageView }>(
         `/api/v0/conversations/${encodeURIComponent(conversationId)}/messages`,
         {
           method: "POST",
           body: JSON.stringify(input),
+          signal: messageOptions?.signal,
         }
       );
     },
-    sendChannelMessage: (
+    sendChannelMessage: async (
       channelId: string,
       content: string,
       attachments: readonly AssetRef[] = [],
@@ -631,6 +710,7 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       messageOptions?: SendMessageOptions
     ) => {
       const sourceMachineId = options.sourceMachineId?.();
+      const { location, sendTransport } = await ownedLocation();
       const input: SendMessageInput = {
         content,
         ...(sourceMachineId ? { sourceMachineId } : {}),
@@ -638,14 +718,17 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
         replyToMessageId,
         ...(messageOptions?.richText ? { richText: messageOptions.richText } : {}),
         ...(messageOptions?.isFork !== undefined ? { isFork: messageOptions.isFork } : {}),
+        ...(messageOptions?.voiceNote ? { voiceNote: messageOptions.voiceNote } : {}),
         clientId: messageOptions?.clientId ?? createId(),
         timeZone: timeZone(),
+        ...(location ? { location } : {}),
       };
-      return transport.request<{ message: ChannelMessageView }>(
+      return sendTransport.request<{ message: ChannelMessageView }>(
         `/api/v0/channels/${encodeURIComponent(channelId)}/messages`,
         {
           method: "POST",
           body: JSON.stringify(input),
+          signal: messageOptions?.signal,
         }
       );
     },
@@ -733,6 +816,8 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
     /** Reports the zone this device detects, or sets/clears (null) the Settings override. */
     updateUserTimeZone: (input: UpdateUserTimeZoneInput) =>
       transport.request<UserTimeZoneView>("/api/v0/time-zone", { method: "PATCH", body: JSON.stringify(input) }),
+    /** Forgets the stored location; a device calls it when Location is turned off there. */
+    clearUserLocation: () => transport.request<{ cleared: true }>("/api/v0/location", { method: "DELETE" }),
     notificationPreferences: () => transport.request<NotificationRouting>("/api/v0/notification-preferences"),
     updateNotificationPreferences: (smartEnabled: boolean) => transport.request<NotificationRouting>("/api/v0/notification-preferences", { method: "PATCH", body: JSON.stringify({ smartEnabled }) }),
     updateNotificationPresence: (input: NotificationPresenceInput) => transport.request<NotificationRouting>("/api/v0/notification-presence", { method: "POST", body: JSON.stringify(input) }),
@@ -778,20 +863,11 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       ),
     routine: (routineId: string) =>
       transport.request<RoutineView>(`/api/v0/routines/${encodeURIComponent(routineId)}`),
-    createRoutine: (ownerId: string, ownerKind: "bot" | "group", input: CreateRoutineInput, clientId?: string) =>
-      transport.request<RoutineView>(
-        ownerKind === "bot"
-          ? `/api/v0/bots/${encodeURIComponent(ownerId)}/routines`
-          : `/api/v0/channels/${encodeURIComponent(ownerId)}/routines`,
-        {
-          method: "POST",
-          body: JSON.stringify({ ...input, clientId: clientId ?? createId() }),
-        }
-      ),
-    updateRoutine: (routineId: string, input: UpdateRoutineInput) =>
-      transport.request<RoutineView>(`/api/v0/routines/${encodeURIComponent(routineId)}`, {
-        method: "PATCH",
-        body: JSON.stringify({ ...input, clientId: createId() }),
+    routineWebhook: (routineId: string) =>
+      transport.request<RoutineWebhookView | null>(`/api/v0/routines/${encodeURIComponent(routineId)}/webhook`),
+    rotateRoutineWebhook: (routineId: string, mode: RoutineWebhookMode) =>
+      transport.request<RoutineWebhookView>(`/api/v0/routines/${encodeURIComponent(routineId)}/webhook`, {
+        method: "POST", body: JSON.stringify({ mode }),
       }),
     setRoutineEnabled: (routine: RoutineView, enabled: boolean) =>
       transport.request<RoutineView>(
@@ -830,5 +906,3 @@ export const createOpenTeamClient = (options: OpenTeamClientOptions) => {
       `${transport.baseUrl}/api/v0/bots/${encodeURIComponent(botId)}/screen/frame?v=${revision}`,
   };
 };
-
-export type OpenTeamClient = ReturnType<typeof createOpenTeamClient>;

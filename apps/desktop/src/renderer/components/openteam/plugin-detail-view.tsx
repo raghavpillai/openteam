@@ -1,19 +1,21 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { PluginSelect } from "./plugins/plugin-ui";
+import { PluginSelect } from "./plugins/plugin-select";
 import type {
 PluginCatalogItemView,
 PluginConnectionView,
 PluginInstallView,
 PluginSettingsView,
+PluginConfigurationView,
 } from "@openteam/contracts";
 import { GOOGLE_PLUGIN_KEYS, pluginAuthorization } from "@openteam/product-core/plugin-authorization";
 import { clientErrorMessage } from "@openteam/product-core/redaction";
-import { validateValues } from "@openteam/plugin-sdk/configuration";
+import type { ConfigValue } from "@openteam/plugin-sdk";
 import {
 Check,
 ChevronDown,
 ChevronLeft,
 ChevronRight,
+CircleArrowUp,
 Copy,
 ExternalLink,
 KeyRound,
@@ -22,8 +24,10 @@ Search
 } from "lucide-react";
 import { Accordion } from "radix-ui";
 import { lazy,Suspense,useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
+import { uniquePluginTools } from "../../lib/plugin-tools";
 import { api } from "../../client/openteam-api";
 import { cn } from "../../lib/cn";
+import { pluginSetupValues, tokenSetupValues } from "../../lib/plugin-setup-values";
 import { AnimatedCollapse } from "../ui/animated-collapse";
 const loadPluginSettingsDetail = () => import("./plugin-settings-detail");
 const PluginAuthSelect = lazy(() =>
@@ -31,6 +35,8 @@ const PluginAuthSelect = lazy(() =>
 );
 
 import { AddPluginAccount,PluginAccountRow } from "./plugins/plugin-accounts";
+import { PluginPreferences } from "./plugins/plugin-preferences";
+import { PluginSetupFields } from "./plugins/plugin-setup-fields";
 import { PluginMark } from "./plugins/plugin-mark";
 
 type MarketplacePage = "marketplace" | "installed" | "detail" | "custom" | "manage";
@@ -284,18 +290,80 @@ export function CustomMcpView({
   );
 }
 
+/** Numbered steps behind a quiet chevron disclosure, matching the page's other controls. */
+function StepsDisclosure({
+  summary,
+  steps,
+  intro,
+  link,
+  open = false,
+  className,
+}: {
+  summary: string;
+  steps: string[];
+  intro?: string;
+  link?: { href: string; label: string };
+  open?: boolean;
+  className?: string;
+}) {
+  return (
+    <details className={cn("animated-disclosure group/steps text-[12px]", className)} open={open}>
+      <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-md py-0.5 text-foreground-secondary outline-none transition-colors duration-120 ease-out hover:text-foreground focus-visible:ring-2 focus-visible:ring-blue-500 [&::-webkit-details-marker]:hidden">
+        <ChevronRight className="size-3.5 transition-transform duration-200 ease-out group-open/steps:rotate-90 motion-reduce:transition-none" />
+        {summary}
+      </summary>
+      <div className="mt-2 max-w-[720px] rounded-[14px] bg-[#77777717] px-3.5 py-3 leading-[18px]">
+        {intro ? <p className="mb-2.5 text-foreground-secondary">{intro}</p> : null}
+        <ol className="space-y-2">
+          {steps.map((step, index) => (
+            <li className="flex gap-2.5" key={step}>
+              <span className="grid size-[18px] shrink-0 place-items-center rounded-full bg-foreground/[0.07] text-[10.5px] tabular-nums text-foreground-secondary">
+                {index + 1}
+              </span>
+              <span className="min-w-0 pt-px">{step}</span>
+            </li>
+          ))}
+        </ol>
+        {link ? (
+          <a className="mt-2.5 inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400" href={link.href} rel="noreferrer" target="_blank">
+            {link.label} <ExternalLink className="size-3" />
+          </a>
+        ) : null}
+      </div>
+    </details>
+  );
+}
+
 function DetailAccordion({
   children,
   summary,
   onOpenChange,
   open = false,
+  revealOnOpen = false,
 }: {
   children: React.ReactNode;
   summary: React.ReactNode;
   onOpenChange?: (open: boolean) => void;
   open?: boolean;
+  /** Scroll the opened content into view when it would land below the fold. */
+  revealOnOpen?: boolean;
 }) {
   const [expanded, setExpanded] = useState(open);
+  const itemRef = useRef<HTMLDivElement>(null);
+  const reveal = () =>
+    window.setTimeout(() => {
+      const item = itemRef.current;
+      const scroller = item?.closest<HTMLElement>(".bot-scrollbar");
+      if (!item || !scroller) return;
+      const itemBox = item.getBoundingClientRect();
+      const viewport = scroller.getBoundingClientRect();
+      const below = itemBox.bottom + 16 - viewport.bottom;
+      if (below <= 0) return;
+      // Show as much as fits, but never push the header out of view.
+      const top = Math.min(below, itemBox.top - viewport.top - 12);
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      scroller.scrollBy({ top, behavior: reduce ? "auto" : "smooth" });
+    }, 220);
   return (
     <Accordion.Root
       type="single"
@@ -305,10 +373,11 @@ function DetailAccordion({
         const nextOpen = value === "content";
         setExpanded(nextOpen);
         onOpenChange?.(nextOpen);
+        if (nextOpen && revealOnOpen) reveal();
       }}
       className="plugin-management-card overflow-hidden"
     >
-      <Accordion.Item value="content">
+      <Accordion.Item ref={itemRef} value="content">
         <Accordion.Header>
           <Accordion.Trigger className="group flex min-h-[42px] w-full cursor-pointer items-center px-3.5 py-3 text-left text-[13px] font-normal leading-[18px] outline-none transition-colors duration-120 ease-out hover:bg-black/[0.08] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 motion-reduce:transition-none dark:hover:bg-white/[0.08]">
             <span className="flex-1">{summary}</span>
@@ -410,7 +479,7 @@ function PluginSetupCard({
   onAuthenticate: () => void;
   onConfigureOAuth: (input: { clientId: string; clientSecret: string; scope: string }) => void;
   onConfigureToken: (token: string) => void;
-  onConfigureValues: (values: Record<string, string>) => void;
+  onConfigureValues: (values: Record<string, ConfigValue>) => void;
   onDismiss: () => void;
 }) {
   const setup = plugin.setup;
@@ -436,7 +505,7 @@ function PluginSetupCard({
   const ready = connection.status === "ready";
   const requiresHttps = connection.oauthCallbackMode === "manual" && connection.manualCallbackSupported === false;
   const missingRequired = setup.fields.some(
-    (field) => field.required && !values[field.key]?.trim()
+    (field) => field.required && !values[field.key]?.trim() && field.default === undefined
   );
   const copy = async (label: string, value: string) => {
     await navigator.clipboard.writeText(value);
@@ -446,7 +515,17 @@ function PluginSetupCard({
   const submit = () => {
     if (setup.kind === "token") {
       if (connection.configured) onAuthenticate();
-      else onConfigureToken(values.token?.trim() ?? "");
+      else {
+        // Save the token with the account's other setup values, such as its MCP URL.
+        let submitted: Record<string, ConfigValue> | null;
+        try { submitted = tokenSetupValues(setup.fields, values); } catch (error) {
+          setValidationError(error instanceof Error ? error.message : "Check the connection details.");
+          return;
+        }
+        setValidationError(null);
+        if (submitted) onConfigureValues(submitted);
+        else onConfigureToken(values.token?.trim() ?? "");
+      }
       return;
     }
     if (setup.kind === "oauth_client" && (!connection.configured || Object.keys(values).length)) {
@@ -459,15 +538,8 @@ function PluginSetupCard({
     }
     // Save account setup (including a remote URL) before OAuth discovery.
     if ((setup.kind === "none" || setup.kind === "oauth") && !connection.configured && setup.fields.length) {
-      const submitted = Object.fromEntries(
-          setup.fields
-            .filter((field) => values[field.key]?.trim())
-            .map((field) => [
-              field.key,
-              field.secret ? values[field.key]! : values[field.key]!.trim(),
-            ])
-        );
-      try { validateValues(setup.fields, submitted); } catch (error) {
+      let submitted: Record<string, ConfigValue>;
+      try { submitted = pluginSetupValues(setup.fields, values); } catch (error) {
         setValidationError(error instanceof Error ? error.message : "Check the connection details.");
         return;
       }
@@ -617,32 +689,10 @@ function PluginSetupCard({
           ) : null}
 
           {setup.fields.length && !connection.configured ? (
-            <div className="mt-3 grid grid-cols-2 gap-2 max-sm:grid-cols-1">
-              {setup.fields.map((field) => (
-                <label className={cn("space-y-1", field.format === "mcp-url" && "col-span-2 max-sm:col-span-1")} key={field.key}>
-                  <span className="block text-[10px] font-medium text-foreground-secondary">
-                    {field.label}
-                  </span>
-                  <input
-                    aria-label={field.label}
-                    required={field.required}
-                    className="h-8 w-full rounded-[7px] border border-black/[0.08] bg-background px-2.5 text-[10.5px] outline-none placeholder:text-foreground-tertiary focus:border-black/20 dark:border-white/10 dark:bg-[#1d1d1d] dark:focus:border-white/20"
-                    onChange={(event) => {
-                      setValues((current) => ({ ...current, [field.key]: event.target.value }));
-                      setValidationError(null);
-                    }}
-                    placeholder={field.placeholder}
-                    type={field.secret ? "password" : field.format === "mcp-url" ? "url" : "text"}
-                    value={values[field.key] ?? ""}
-                  />
-                  {field.helpText ? (
-                    <span className="block text-[9.5px] leading-3.5 text-foreground-tertiary">
-                      {field.helpText}
-                    </span>
-                  ) : null}
-                </label>
-              ))}
-            </div>
+            <PluginSetupFields fields={setup.fields} values={values} onChange={(key, value) => {
+              setValues(current => ({ ...current, [key]: value }));
+              setValidationError(null);
+            }} />
           ) : connection.configured && setup.fields.length ? (
             <div className="mt-3 text-[10px] text-foreground-secondary">
               Settings saved. {connection.status === "ready" ? "Connection verified." : "A successful connection is required to verify access."}
@@ -655,17 +705,19 @@ function PluginSetupCard({
               {connection.statusMessage}
             </p>
           ) : null}
-          <ButtonPrimitive
-            data-setup-action
-            className={cn(primaryButton, "mt-3")}
-            disabled={busy || requiresHttps || (!connection.configured && missingRequired)}
-            onClick={submit}
-            type="button"
-            loading={busy}
-          >
-            {requiresHttps ? "HTTPS required" : actionLabel}
-          </ButtonPrimitive>
-          <ButtonPrimitive className={cn(secondaryButton, "ml-2")} type="button" disabled={busy} onClick={onDismiss}>Set up later</ButtonPrimitive>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <ButtonPrimitive
+              data-setup-action
+              className={primaryButton}
+              disabled={busy || requiresHttps || (!connection.configured && missingRequired)}
+              onClick={submit}
+              type="button"
+              loading={busy}
+            >
+              {requiresHttps ? "HTTPS required" : actionLabel}
+            </ButtonPrimitive>
+            <ButtonPrimitive className={secondaryButton} type="button" disabled={busy} onClick={onDismiss}>Set up later</ButtonPrimitive>
+          </div>
         </div>
       ) : null}
     </section>
@@ -683,6 +735,7 @@ function ConnectionSettingsRow({
   onRemove,
   onRename,
   onRestart,
+  onSavePreferences,
 }: {
   busy: boolean;
   connection: PluginConnectionView;
@@ -694,6 +747,7 @@ function ConnectionSettingsRow({
   onRemove: () => void;
   onRename: (alias: string) => void;
   onRestart: () => void;
+  onSavePreferences: (values: Record<string, ConfigValue>) => Promise<boolean>;
 }) {
   const [alias, setAlias] = useState(connection.alias);
   const [instructions, setInstructions] = useState(connection.instructions);
@@ -703,7 +757,8 @@ function ConnectionSettingsRow({
   const [oauthScope, setOauthScope] = useState("");
   const [callbackMode, setCallbackMode] = useState<OAuthCallbackSettings["oauthCallbackMode"]>("auto");
   const [manualSupported, setManualSupported] = useState(true);
-  useEffect(() => { let active = true; void api.pluginConfiguration(connection.id).then(config => { if (active) { setCallbackMode(config.oauthCallbackMode ?? "auto"); setManualSupported(config.manualCallbackSupported !== false); } }).catch(() => {}); return () => { active = false; }; }, [connection.id]);
+  const [configuration, setConfiguration] = useState<PluginConfigurationView | null>(null);
+  useEffect(() => { let active = true; void api.pluginConfiguration(connection.id).then(config => { if (active) { setConfiguration(config); setCallbackMode(config.oauthCallbackMode ?? "auto"); setManualSupported(config.manualCallbackSupported !== false); } }).catch(() => {}); return () => { active = false; }; }, [connection.id]);
   const [callbackPort, setCallbackPort] = useState(connection.oauthLoopbackPort ?? 0);
   const field =
     "h-8 rounded-[7px] border border-black/[0.08] bg-background px-2 text-[10.5px] outline-none dark:border-white/10 dark:bg-[#1d1d1d]";
@@ -860,6 +915,11 @@ function ConnectionSettingsRow({
           </ButtonPrimitive>
         </div>
       ) : null}
+      <PluginPreferences config={configuration} busy={busy} onSave={async values => {
+        const saved = await onSavePreferences(values);
+        if (saved) setConfiguration(current => current ? { ...current, values: { ...current.values, ...values } } : current);
+        return saved;
+      }} />
       <ButtonPrimitive
         className="mt-3 text-[10.5px] text-red-600 hover:underline dark:text-red-400"
         disabled={busy}
@@ -874,16 +934,19 @@ function ConnectionSettingsRow({
 
 export function PluginDetail({
   advancedSettings,
+  onReviewUpdate,
   busy,
   data,
   plugin,
   onAddAccount,
+  onCheckAccount,
   onAuthenticate,
   onCancelAuthentication,
   onConfigureToken,
   onConfigureOAuth,
   onConfigureCallback,
   onConfigureValues,
+  onSavePreferences,
   onInstructions,
   onInstall,
   onRemoveAccount,
@@ -892,11 +955,13 @@ export function PluginDetail({
   onRestart,
   onToggle,
   onUpdateEnvironment,
+  updateAvailable,
 }: {
   busy: string | null;
   data: PluginSettingsView;
   plugin: PluginCatalogItemView;
-  onAddAccount: (connection: PluginConnectionView, alias: string) => Promise<boolean>;
+  onAddAccount: (connection: PluginConnectionView, alias: string, onCreated: () => void) => void;
+  onCheckAccount: (connection: PluginConnectionView) => void;
   onAuthenticate: (connection: PluginConnectionView, force?: boolean) => void;
   onCancelAuthentication: (connection: PluginConnectionView) => void;
   onConfigureToken: (connection: PluginConnectionView, token: string) => void;
@@ -905,7 +970,8 @@ export function PluginDetail({
     input: { clientId: string; clientSecret: string; scope: string }
   ) => void;
   onConfigureCallback?: (connection: PluginConnectionView, input: OAuthCallbackSettings) => void;
-  onConfigureValues: (connection: PluginConnectionView, values: Record<string, string>) => void;
+  onConfigureValues: (connection: PluginConnectionView, values: Record<string, ConfigValue>) => void;
+  onSavePreferences: (connection: PluginConnectionView, values: Record<string, ConfigValue>) => Promise<boolean>;
   onInstructions: (connection: PluginConnectionView, instructions: string) => void;
   onInstall: (plugin: PluginCatalogItemView, values?: Record<string, string>) => void;
   onRemoveAccount: (connection: PluginConnectionView) => void;
@@ -915,16 +981,24 @@ export function PluginDetail({
   onToggle: (connection: PluginConnectionView) => void;
   onUpdateEnvironment?: (plugin: PluginCatalogItemView, values: Record<string, string>) => Promise<boolean>;
   advancedSettings?: React.ReactNode;
+  onReviewUpdate: () => void;
+  updateAvailable: boolean;
 }) {
   const [setupValues, setSetupValues] = useState<Record<string, string>>({});
   const [environmentValues, setEnvironmentValues] = useState<Record<string, string>>({});
   const [setupRequest, setSetupRequest] = useState<{ accountId: string; sequence: number } | null>(null);
   const [dismissedSetupIds, setDismissedSetupIds] = useState<string[]>([]);
+  // Install, uninstall and environment saves share one busy key; remember which
+  // control started the work so only that one shows progress.
+  const [pluginAction, setPluginAction] = useState<"install" | "uninstall" | "environment" | null>(null);
+  const pluginBusy = busy === plugin.key;
   const install = installFor(data, plugin.key);
   const connections = install?.connections ?? [];
+  const pluginTools = uniquePluginTools(connections);
+  const accountsWithTools = connections.filter(connection => connection.tools.length > 0).length;
   const setupConnection =
     connections.find((c) => c.id === setupRequest?.accountId && c.status !== "ready") ??
-    connections.find((c) => !dismissedSetupIds.includes(c.id) && c.status !== "ready" && (!c.configured || plugin.setup?.kind === "none"));
+    connections.find((c) => !dismissedSetupIds.includes(c.id) && c.status !== "ready" && !c.configured);
   const recentActivity = data.activity
     .filter((entry) => entry.pluginKey === plugin.key)
     .slice(0, 8);
@@ -952,21 +1026,30 @@ export function PluginDetail({
           <ButtonPrimitive
             className={cn(primaryButton, "h-9 px-4")}
             disabled={
-              busy === plugin.key ||
+              pluginBusy ||
               plugin.setupFields.some((field) => field.required && !setupValues[field.key]?.trim())
             }
-            onClick={() => onInstall(plugin, setupValues)}
+            onClick={() => {
+              setPluginAction("install");
+              onInstall(plugin, setupValues);
+            }}
             type="button"
-            loading={busy === plugin.key}
+            loading={pluginBusy && pluginAction === "install"}
+            loadingLabel="Adding…"
           >
             Add
           </ButtonPrimitive>
         ) : (
           <ButtonPrimitive
             className={cn(secondaryButton, "h-9 px-4")}
-            disabled={busy === plugin.key}
-            onClick={() => onRemove(plugin)}
+            disabled={pluginBusy}
+            onClick={() => {
+              setPluginAction("uninstall");
+              onRemove(plugin);
+            }}
             type="button"
+            loading={pluginBusy && pluginAction === "uninstall"}
+            loadingLabel="Uninstalling…"
           >
             Uninstall
           </ButtonPrimitive>
@@ -975,9 +1058,40 @@ export function PluginDetail({
       <p className="mt-4 max-w-[720px] text-[12px] leading-[18px] text-foreground-secondary">
         {plugin.description}
       </p>
+      {install && updateAvailable && (
+        <div className="mt-4 flex items-center gap-3 rounded-[14px] bg-blue-500/[0.08] px-3.5 py-3 dark:bg-blue-400/[0.12]">
+          <CircleArrowUp aria-hidden className="size-4 shrink-0 text-blue-600 dark:text-blue-400" strokeWidth={1.8} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-medium leading-[18px]">Update available</p>
+            <p className="mt-0.5 text-[12px] leading-4 text-foreground-secondary">See what changes before you update.</p>
+          </div>
+          <ButtonPrimitive
+            className={secondaryButton}
+            onClick={onReviewUpdate}
+            type="button"
+          >
+            Review update
+          </ButtonPrimitive>
+        </div>
+      )}
 
-      {plugin.installationSteps?.length ? <details className="animated-disclosure mt-4 text-[12px]" open={!install && plugin.setupFields.some((field) => field.required)}><summary className="cursor-pointer">Installation steps</summary><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.installationSteps.map(step => <li key={step}>{step}</li>)}</ol></details> : null}
-      {!install && plugin.setup ? <details className="animated-disclosure mt-3 text-[12px]"><summary className="cursor-pointer">Provider setup: {plugin.setup.title}</summary><p className="mt-2">{plugin.setup.description}</p><ol className="mt-2 list-decimal space-y-1 pl-5">{plugin.setup.steps.map(step => <li key={step}>{step}</li>)}</ol>{plugin.setup.documentationUrl && <a href={plugin.setup.documentationUrl} target="_blank" rel="noreferrer" className="underline">Provider setup guide</a>}</details> : null}
+      {plugin.installationSteps?.length ? (
+        <StepsDisclosure
+          className="mt-4"
+          open={!install && plugin.setupFields.some((field) => field.required)}
+          steps={plugin.installationSteps}
+          summary="Installation steps"
+        />
+      ) : null}
+      {!install && plugin.setup ? (
+        <StepsDisclosure
+          className="mt-2"
+          intro={plugin.setup.description}
+          link={plugin.setup.documentationUrl ? { href: plugin.setup.documentationUrl, label: "Provider setup guide" } : undefined}
+          steps={plugin.setup.steps}
+          summary={`Provider setup: ${plugin.setup.title}`}
+        />
+      ) : null}
       {!install && plugin.setupFields.length ? (
         <div className="mt-5 grid grid-cols-2 gap-2 rounded-[10px] bg-black/[0.035] p-3 dark:bg-white/[0.045] max-sm:grid-cols-1">
           {plugin.setupFields.map((field) => (
@@ -1007,6 +1121,7 @@ export function PluginDetail({
             const values = Object.fromEntries(
               Object.entries(environmentValues).filter(([, value]) => value.trim())
             );
+            setPluginAction("environment");
             void onUpdateEnvironment(plugin, values).then((saved) => {
               if (saved) setEnvironmentValues({});
             });
@@ -1035,8 +1150,10 @@ export function PluginDetail({
           </div>
           <ButtonPrimitive
             className={cn(secondaryButton, "mt-2 h-8 px-3")}
-            disabled={busy === plugin.key || !Object.values(environmentValues).some((value) => value.trim())}
+            disabled={pluginBusy || !Object.values(environmentValues).some((value) => value.trim())}
             type="submit"
+            loading={pluginBusy && pluginAction === "environment"}
+            loadingLabel="Saving…"
           >
             Save
           </ButtonPrimitive>
@@ -1053,6 +1170,7 @@ export function PluginDetail({
                 connection={connection}
                 busy={busy === connection.id}
                 onRename={(alias) => onRename(connection, alias)}
+                onCheckAccount={() => onCheckAccount(connection)}
                 onRemove={() => onRemoveAccount(connection)}
                 onCancelAuthentication={() => onCancelAuthentication(connection)}
                 onConnect={(force = false) => {
@@ -1075,6 +1193,7 @@ export function PluginDetail({
                   onRemove={() => onRemoveAccount(connection)}
                   onRename={(alias) => onRename(connection, alias)}
                   onRestart={() => onRestart(connection)}
+                  onSavePreferences={(values) => onSavePreferences(connection, values)}
                 />
                 {connection.status === "ready" && (
                   <ButtonPrimitive
@@ -1105,12 +1224,12 @@ export function PluginDetail({
           ) : null}
         </section>
       ) : null}
-      {connections.some(connection => connection.tools.length > 0) ? (
-        <DetailBlock count={connections.reduce((count, connection) => count + connection.tools.length, 0)} label="Tools" summary={`${connections.reduce((count, connection) => count + connection.tools.length, 0)} tools available`}>
-          {connections.flatMap(connection => connection.tools.map(tool => <div key={`${connection.id}:${tool.name}`} className="border-t border-foreground/[0.06] px-3.5 py-3">
-            <div className="flex items-center justify-between gap-3 text-[13px]"><span className="break-all">{tool.name}</span>{connections.length > 1 && <span className="shrink-0 text-[12px] text-foreground-secondary">{connection.alias}</span>}</div>
+      {pluginTools.length ? (
+        <DetailBlock count={pluginTools.length} label="Tools" summary={`${pluginTools.length} tools available`}>
+          {pluginTools.map(tool => <div key={tool.name} className="border-t border-foreground/[0.06] px-3.5 py-3">
+            <div className="flex items-center justify-between gap-3 text-[13px]"><span className="break-all">{tool.name}</span>{tool.aliases.length < accountsWithTools && <span className="shrink-0 text-[12px] text-foreground-secondary">{tool.aliases.join(", ")}</span>}</div>
             <p className="mt-1 text-[12px] leading-5 text-foreground-secondary">{tool.description}</p>
-          </div>))}
+          </div>)}
         </DetailBlock>
       ) : null}
       {plugin.connections.length ? (
@@ -1157,8 +1276,8 @@ export function PluginDetail({
       </section>
       {install && advancedSettings ? <section className="mt-6">
         <h3 className="mb-2 px-3.5 text-[13px] text-foreground-tertiary">Settings</h3>
-        <DetailAccordion summary="Advanced settings">
-          <div className="border-t border-foreground/10 p-4">{advancedSettings}</div>
+        <DetailAccordion revealOnOpen summary="Advanced settings">
+          <div className="border-t border-foreground/10">{advancedSettings}</div>
         </DetailAccordion>
       </section> : null}
       {recentActivity.length ? (

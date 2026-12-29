@@ -8,7 +8,10 @@ import {
   type SearchCategory,
   UploadAssetInput,
 } from "@openteam/contracts";
-import { json, parseBody } from "../http";
+import { VOICE_NOTE_UPLOAD_HEADER } from "@openteam/contracts/transcription";
+import type { AssetUploadResult } from "@openteam/messaging";
+import { chatJson, corsHeaders, json, parseBody } from "../http";
+import { chatViewJson } from "../chat-view-delta";
 import {
   assetUploadByteLimit,
   decodeFileNameHeader,
@@ -55,6 +58,9 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
     const input = await parseBody(request, UpdateNotificationPreferencesInput);
     return json(await run(app.notifications.updatePreferences(input.smartEnabled)));
   }
+  if (path === "/api/location" && request.method === "DELETE") {
+    return json(await app.clearUserLocation());
+  }
   if (path === "/api/time-zone" && request.method === "GET") {
     return json(await app.userTimeZone(), 200, { "cache-control": "no-store" });
   }
@@ -62,13 +68,13 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
     return json(await app.updateUserTimeZone(await parseBody(request, UpdateUserTimeZoneInput)));
   }
   if (request.method === "GET" && path === "/api/notification-state") {
-    return json(await run(app.notifications.snapshot()), 200, { "cache-control": "no-store" });
+    return chatJson(request, await run(app.notifications.snapshot()));
   }
 
   if (request.method === "GET" && path === "/api/client-bootstrap") {
     const startedAt = performance.now();
     const bootstrap = await run(app.clientBootstrap());
-    return json(bootstrap, 200, {
+    return chatViewJson(context, bootstrap, {
       "server-timing": `bootstrap;dur=${(performance.now() - startedAt).toFixed(2)}`,
     });
   }
@@ -86,10 +92,55 @@ export async function clientRoutes(context: RouteContext): Promise<Response | un
       throw new ApiError(413, "asset_too_large", `Attachment exceeds ${byteLimit} bytes`);
     }
     const stream = requireAssetBody(request.body);
-    return json(
-      await run(app.uploadBinaryAsset(stream, contentType, fileName, request.signal)),
-      201
-    );
+    const asset = await run(app.uploadBinaryAsset(stream, contentType, fileName, request.signal));
+    if (request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1") app.prefetchVoiceNote(asset);
+    return json(asset, 201);
+  }
+  const upload = path.match(/^\/api\/asset-uploads\/([^/]+)$/);
+  if (upload?.[1]) {
+    const id = decodeURIComponent(upload[1]);
+    const reply = (result: AssetUploadResult) => {
+      if (result.status === "mismatch") {
+        return json(
+          {
+            error: { code: "upload_offset_mismatch", message: "Continue this upload from its offset" },
+            offset: result.offset,
+          },
+          409
+        );
+      }
+      if (result.status === "partial") return json({ offset: result.offset });
+      return json({ offset: result.offset, asset: result.asset }, 201);
+    };
+    const voiceNote = request.headers.get(VOICE_NOTE_UPLOAD_HEADER) === "1";
+    if (request.method === "GET") {
+      const result = await app.assetUploads.status(id);
+      // The file can finish here, when the reply to its last piece was lost.
+      if (result.status === "complete" && voiceNote) app.prefetchVoiceNote(result.asset);
+      return reply(result);
+    }
+    if (request.method === "DELETE") {
+      await app.assetUploads.discard(id);
+      return new Response(null, { status: 204, headers: corsHeaders });
+    }
+    if (request.method === "POST") {
+      const whole = (name: string) => {
+        const value = url.searchParams.get(name);
+        return value !== null && /^\d{1,15}$/.test(value) ? Number(value) : Number.NaN;
+      };
+      const result = await app.assetUploads.append({
+        id,
+        offset: whole("offset"),
+        length: whole("length"),
+        fileName: decodeFileNameHeader(request.headers.get("x-file-name")) ?? "attachment",
+        mimeType: request.headers.get("content-type") ?? "application/octet-stream",
+        sha256: url.searchParams.get("sha256") ?? undefined,
+        body: request.body,
+        signal: request.signal,
+      });
+      if (result.status === "complete" && voiceNote) app.prefetchVoiceNote(result.asset);
+      return reply(result);
+    }
   }
   if (request.method === "GET" && path === "/api/search") {
     const startedAt = performance.now();

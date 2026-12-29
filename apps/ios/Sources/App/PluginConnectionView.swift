@@ -373,6 +373,9 @@ struct PluginConnectionView: View {
       clearHeaders = false
       clearEnvironment = false
       configuration = try await store.request(path + "/configuration")
+      // A URL setup field resolves the endpoint on save. Track the saved endpoint so the
+      // next save, such as the one Connect runs first, doesn't submit the stale template.
+      endpoint = configuration["endpoint"].string
       if connection["auth"].string == "oauth" {
         if !configuration["resolvedOAuthCallbackMode"].string.isEmpty {
           connection["oauthCallbackMode"] = configuration["resolvedOAuthCallbackMode"]

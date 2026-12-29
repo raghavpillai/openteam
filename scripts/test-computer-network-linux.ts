@@ -12,6 +12,7 @@ const prefix = `openteam-egress-${process.pid}`;
 const directory = await mkdtemp(join(tmpdir(), prefix));
 const containers: string[] = [];
 const network = `${prefix}-net`;
+const relayCapacity = 8;
 let networkCreated = false;
 const docker = (...args: string[]) => ["docker", "--context", context, ...args];
 async function run(args: string[], input?: string, required = true): Promise<string> {
@@ -61,7 +62,12 @@ try {
   // Export only the pinned binary. Exporting the entire Go build image makes
   // repeated local runs spend their deadline unpacking the compiler toolchain.
   const toolsDockerfile = join(directory, "network-tools.Dockerfile");
-  await writeFile(toolsDockerfile, (await readFile(resolve("docker/computer.Dockerfile"), "utf8")) + `
+  const computerDockerfile = await readFile(resolve("docker/computer.Dockerfile"), "utf8");
+  // The fixture runs on the computer image's own base, so it gets the same Node and DNS library.
+  // An older Debian's Node asked DNS again on every lookup and hid a ten-minute stale address.
+  const runtimeBase = /^FROM (\S+) AS runtime$/m.exec(computerDockerfile)?.[1];
+  if (!runtimeBase) throw new Error("docker/computer.Dockerfile has no runtime stage");
+  await writeFile(toolsDockerfile, computerDockerfile + `
 FROM scratch AS network-test-tools
 COPY --from=network-tools /tun2socks /tun2socks
 CMD ["/tun2socks"]
@@ -84,11 +90,11 @@ CMD ["/tun2socks"]
   await writeFile(
     join(directory, "Dockerfile"),
     `
-FROM debian:bookworm-slim@sha256:88200866dfff7ea7f5cbcb6ec7c8a701889efe6fe859fe64d6990e4b07ea4171
+FROM ${runtimeBase}
 RUN apt-get update && apt-get install -y --no-install-recommends nodejs python3 iproute2 nftables curl gcc libc6-dev sudo ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY . /fixture/
 RUN mkdir -p /usr/lib/openteam/bin && cp /fixture/openteam-computer-network.py /usr/lib/openteam/bin/
-RUN gcc -shared -fPIC -Wall -Wextra -Werror /fixture/openteam-network-mark.c -o /fixture/network-mark.so && useradd -m -u 1000 box && echo 'box ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/box
+RUN gcc -shared -fPIC -Wall -Wextra -Werror /fixture/openteam-network-mark.c -o /fixture/network-mark.so && groupmod --new-name box bun && usermod --login box --home /home/box --move-home bun && echo 'box ALL=(ALL:ALL) NOPASSWD: ALL' > /etc/sudoers.d/box
 CMD ["sleep", "600"]
 `
   );
@@ -246,6 +252,8 @@ for p in os.listdir('/proc'):
       "-d",
       "-e",
       "LD_PRELOAD=/fixture/network-mark.so",
+      "-e",
+      `RELAY_CAPACITY=${relayCapacity}`,
       `${prefix}-computer`,
       "node",
       "/fixture/fixture.mjs",
@@ -300,28 +308,46 @@ finally: s.close()`);
       event.side === "upstream" && event.code === "ECONNRESET" && event.address === targetIp && event.port === 8080));
     assert.equal(await exec(...curl, `http://${targetIp}:8080`), "target-via-selected-route");
   });
-  await check("local proxy capacity reproduces connection-reset-by-peer through the TUN and recovers", async () => {
-    const failure = await exec("python3", "-c", `import socket,select,errno
-sockets=[]
+  await check("a request waits for relay capacity and completes through the TUN", async () => {
+    const result = await exec("python3", "-c", `import http.client,select,socket
+held=[]
+waiting=None
 try:
- for _ in range(85):
-  s=socket.create_connection(('${targetIp}',8080),timeout=4);sockets.append(s)
-  try: s.sendall(b'GET / HTTP/1.1\\r\\nHost: fixture\\r\\n')
-  except ConnectionResetError: pass
- ready,_,_=select.select(sockets,[],[],4)
- resets=0
- for s in ready:
-  try: s.recv(1)
-  except ConnectionResetError as error:
-   assert error.errno==errno.ECONNRESET;resets+=1
- assert resets>0,'expected virtual TCP reset after local capacity rejection'
- print('connection-reset-by-peer')
+ for _ in range(${relayCapacity}):
+  connection=http.client.HTTPConnection('${targetIp}',8080,timeout=4)
+  held.append(connection)
+  connection.request('GET','/')
+  assert connection.getresponse().read()==b'target-via-selected-route'
+  assert connection.sock is not None
+ waiting=socket.create_connection(('${targetIp}',8080),timeout=4)
+ waiting.sendall(b'GET / HTTP/1.0\\r\\nHost: fixture\\r\\n\\r\\n')
+ ready,_,_=select.select([waiting],[],[],0.25)
+ assert not ready,'expected the request to wait for a free slot'
+ held.pop().close()
+ response=http.client.HTTPResponse(waiting)
+ response.begin()
+ assert response.status==200
+ assert response.read()==b'target-via-selected-route'
+ print('queued-request-completed')
 finally:
- for s in sockets: s.close()`);
-    assert.equal(failure, "connection-reset-by-peer");
-    const events = (await exec("cat", "/run/relay-events.jsonl")).split("\n").map((line) => JSON.parse(line));
-    assert.ok(events.some((event) => event.event === "computer_network.proxy_capacity" && event.limit === 80));
+ if waiting is not None: waiting.close()
+ for connection in held: connection.close()`);
+    assert.equal(result, "queued-request-completed");
     assert.equal(await exec(...curl, `http://${targetIp}:8080`), "target-via-selected-route");
+  });
+  await check("a connection that reuses a recently closed port completes", async () => {
+    // The target hangs up first, so only the tunnel still remembers the port.
+    assert.equal(await exec("python3", "-c", `import socket,time
+for family,ip in ((socket.AF_INET,'${targetIp}'),(socket.AF_INET6,'${targetV6}')):
+ for attempt in range(5):
+  s=socket.socket(family,socket.SOCK_STREAM);s.settimeout(3)
+  s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('',21000))
+  s.connect((ip,8080));s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n')
+  body=b''
+  while chunk:=s.recv(4096): body+=chunk
+  assert body.endswith(b'target-via-selected-route'),body
+  s.close();time.sleep(0.2)
+print('port-reused')`), "port-reused");
   });
   await check("ordinary desktop user and sudo descendants use the same route", async () => {
     for (const command of [curl, ["sudo", ...curl]])

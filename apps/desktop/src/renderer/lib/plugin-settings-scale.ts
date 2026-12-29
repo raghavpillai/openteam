@@ -4,6 +4,8 @@ import type {
   PluginSettingsView,
 } from "@openteam/contracts";
 
+export const PLUGIN_CATALOG_CHANGED = "openteam:plugin-catalog-changed";
+
 const mergeConnectionStatus = (
   connection: PluginConnectionView,
   status: PluginConnectionStatusesView["connections"][number] | undefined
@@ -14,6 +16,7 @@ const mergeConnectionStatus = (
     revision: status.revision,
     status: status.status,
     statusMessage: status.statusMessage,
+    accountDetails: status.accountDetails ?? connection.accountDetails,
     deviceLink: status.deviceLink ?? null,
     authorizationUrl: status.authorizationUrl,
     authorizationExpiresAt: status.authorizationExpiresAt,

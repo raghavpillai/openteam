@@ -319,8 +319,8 @@ export function packageChanges(previous: PluginDefinition, next: PluginDefinitio
   if (stableJson(previous.setupFields) !== stableJson(next.setupFields))
     changes.push("Change setup fields");
   if (
-    stableJson(previous.files) !== stableJson(next.files) ||
-    stableJson(previous.binaryFiles) !== stableJson(next.binaryFiles)
+    stableJson(previous.files ?? {}) !== stableJson(next.files ?? {}) ||
+    stableJson(previous.binaryFiles ?? {}) !== stableJson(next.binaryFiles ?? {})
   )
     changes.push("Change supporting package files");
   return changes;

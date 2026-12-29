@@ -2,7 +2,6 @@ import { ServerUpdates, serverUpdateRoute } from "./server-updates";
 import { internalNotificationsRoute } from "./routes/internal-notifications";
 import { machineChannelResponse } from "./machine-http";
 import { connectorTransferResponse, boundedRequest } from "./connector-transfer-http";
-import { automationWebhookBinding, receiveAutomationWebhook } from "./automation-webhooks";
 import { AdminBroadcastInput, DynamicToolCallRequest, ShellCompletionInput, ScreenControlIdentity } from "@openteam/contracts";
 import { Effect, Schema } from "effect";
 import { timingSafeEqual } from "node:crypto";
@@ -24,10 +23,15 @@ import { pluginMutationRoutes } from "./routes/plugin-mutation";
 import { pluginQueryRoutes } from "./routes/plugin-query";
 import { routineRoutes } from "./routes/routine";
 import { settingsRoutes } from "./routes/settings";
+import { liveRoutes } from "./routes/live";
 import { transcriptionRoutes } from "./routes/transcription";
 import { systemVersion } from "./system-version";
+import { missingPluginPackages } from "@openteam/plugins";
 import { ScreenVncProxy, type VncConnection } from "./screen-vnc";
 import { BrowserNetworkService, networkStore, type NetworkConnection } from "./services/browser-network-service";
+import { handleUnhandledRejections, noteClientDisconnects } from "./unhandled-rejections";
+
+handleUnhandledRejections();
 
 const port = Number(process.env.OPENTEAM_PORT ?? 8787);
 
@@ -49,6 +53,10 @@ if (process.argv[2] === "owner-credentials") {
   }
   process.exit(0);
 }
+
+// Installs read plugin packages from files beside the bundle; an image without them must not start.
+const missingPackages = missingPluginPackages();
+if (missingPackages.length) throw new Error(`Plugin package files are missing beside the server: ${missingPackages.join(", ")}`);
 
 const app = new AppService(authMode);
 const serverUpdates = new ServerUpdates(app.agentData.assetRoot, release.releaseVersion);
@@ -99,6 +107,7 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
     const url = new URL(request.url);
     const path = url.pathname.replace(/^\/api\/v0(?=\/|$)/, "/api");
     const networkRequest=request;
+    noteClientDisconnects(request, path);
     const requestIpServer={requestIP:()=>requestServer.requestIP(networkRequest)};
     try {
       if (request.method === "GET" && path === "/api/machines/channel/browser-network-identity") {
@@ -129,14 +138,10 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         if (request.method !== "POST") return json({ error: { code: "method_not_allowed" } }, 405);
         return json(serverUpdates.heartbeat(await request.json()));
       }
-      const automationHook = path.match(/^\/api\/automation-hooks\/([a-zA-Z0-9_-]{1,100})$/);
-      if (automationHook && request.method === "POST") {
-        const native=await app.automationWebhooks.receive(automationHook[1]!,request);
-        if(native)return native;
-        const binding = await automationWebhookBinding(automationHook[1]!);
-        if (!binding) return json({ error: "Webhook not found" }, 404);
-        return await receiveAutomationWebhook(request, binding, (binding.secretEnv ? process.env[binding.secretEnv] : "") ?? "", (owner, event) => app.routines.dispatchEvent(owner, event));
-      }
+      const webhookPath = "/api/automation-hooks/";
+      if (request.method === "POST" && path.startsWith(webhookPath))
+        return await app.routineWebhooks.receive(path.slice(webhookPath.length), request)
+          ?? json({ error: "Webhook not found" }, 404);
       const publicTemplate = path.match(/^\/api\/templates\/([a-f0-9-]{36})$/i);
       if (request.method === "GET" && publicTemplate?.[1]) return json(await app.sharedTemplateRecipe(publicTemplate[1], true));
       if (request.method === "GET" && path === "/api/auth/config") {
@@ -198,6 +203,14 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         if(!authorizedInternal(request))return json({error:"Unauthorized"},401);
         return json(await app.machines.display());
       }
+      if (request.method === "GET" && path === "/api/internal/computer-browser") {
+        if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
+        return json(await app.machines.browser());
+      }
+      if (request.method === "GET" && path === "/api/internal/computer-memory") {
+        if (!authorizedInternal(request)) return json({ error: "Unauthorized" }, 401);
+        return json(await app.machines.memory());
+      }
       if (request.method === "POST" && path === "/api/internal/tools/call") {
         if (!authorizedInternal(request)) {
           return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
@@ -206,12 +219,6 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         return json(
           await Effect.runPromise(app.handleDynamicTool(await parseBody(request, DynamicToolCallRequest)), {signal:request.signal})
         );
-      }
-      if (request.method === "POST" && path === "/api/internal/automation-events") {
-        if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
-        const input = await request.json() as { owner?: { kind: "bot" | "group"; id: string }; event?: unknown };
-        if (!input.owner || !["bot", "group"].includes(input.owner.kind) || typeof input.owner.id !== "string" || !/^[a-f0-9-]{36}$/i.test(input.owner.id)) return json({ error: { code: "invalid_owner", message: "A valid event owner is required" } }, 400);
-        return json({ executions: await app.routines.dispatchEvent(input.owner, input.event) });
       }
       if (request.method === "POST" && path === "/api/internal/shell-completions") {
         if (!authorizedInternal(request)) return json({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
@@ -316,9 +323,10 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
       // Knowing a content hash does not grant access to a private conversation.
       if (request.method === "GET" && path === "/api/presentation-image")
         return presentationImageResponse(request, authenticatedSessionId, authMode);
-      const assetMatch = path.match(/^\/api\/assets\/([a-f0-9]{64})$/i);
-      if (["GET", "HEAD"].includes(request.method) && assetMatch?.[1]) {
-        return assetResponse(app.assets, app.agentData, request, url, assetMatch[1]);
+      const assetMatch = path.match(/^\/api\/assets\/([a-f0-9]{64})(\/preview)?$/i);
+      const isPreview = Boolean(assetMatch?.[2]);
+      if (assetMatch?.[1] && (request.method === "GET" || (request.method === "HEAD" && !isPreview))) {
+        return assetResponse(app.assets, app.agentData, request, url, assetMatch[1], isPreview);
       }
       const context: RouteContext = { app, request, url, path, authMode, authenticatedSessionId };
       if (path === "/api/server-settings/browser-network") {
@@ -342,6 +350,7 @@ const server = Bun.serve<VncConnection | NetworkConnection>({
         pluginQueryRoutes,
         settingsRoutes,
         transcriptionRoutes,
+        liveRoutes,
         pluginMutationRoutes,
         botRoutes,
         routineRoutes,

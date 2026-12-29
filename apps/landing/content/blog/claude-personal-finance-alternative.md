@@ -3,10 +3,11 @@ title: Claude Personal Finance vs a self-hosted finance bot with Plaid
 seoTitle: "Claude Personal Finance vs a self-hosted bot with Plaid"
 description: Claude now reads US bank accounts through Plaid, read-only. How that compares with OpenTeam's Plaid plugin, which runs on your server with your own keys.
 date: 2026-11-07
+updated: 2026-12-14
 category: Comparisons
 image: /blog/images/claude-finance-bank-data-flow.png
 imageAlt: A diagram of two paths for bank data. In Claude Personal Finance, your bank connects through Plaid to Claude. In OpenTeam, your bank connects through your own Plaid keys to a bot's computer on your server, with the model provider or local model you choose
-related: ai-agent-own-computer, self-host-ai-agents, is-meta-muse-safe
+related: ramp-ai-agent-month-end, ai-agent-own-computer, is-meta-muse-safe
 ---
 
 **Claude Personal Finance, in beta since November 5, lets US Pro, Max and Ultra subscribers link up to 16 banks through Plaid and ask about two years of transactions. Access is read-only. OpenTeam, an open-source, self-hosted AI agent team, has a Plaid plugin that does similar reads on your own server. You bring your own Plaid developer keys, and the connection lives on a computer you control.**
@@ -17,7 +18,9 @@ We build OpenTeam, so weigh our view accordingly. Anthropic's side comes from it
 
 ## Claude Personal Finance vs OpenTeam with Plaid
 
-Claude facts from Anthropic's pages linked below, as of November 7, 2026. OpenTeam facts from the Plaid plugin in its code and from Plaid's docs.
+> **Updated December 14, 2026:** On December 3, Anthropic said Personal Finance had "rolled out in beta to 100% of Pro, Max, and Ultra users in the US" ([Claude on X](https://x.com/claudeai/status/2128554320027066723)). Claude can now also read card and loan details and investment holdings, not just balances. We've updated the comparison for both. It's still a US-only beta.
+
+Claude facts from Anthropic's pages linked below, as of December 14, 2026. OpenTeam facts from the Plaid plugin in its code and from Plaid's docs.
 
 | | Claude Personal Finance | OpenTeam with the Plaid plugin |
 |---|---|---|
@@ -26,8 +29,8 @@ Claude facts from Anthropic's pages linked below, as of November 7, 2026. OpenTe
 | Connecting a bank | Sign in through Plaid inside Claude | Open a Plaid link the bot sends, on any device |
 | Banks | Up to 16, US only | US institutions; Trial plans are for US and Canadian teams |
 | History | Up to 24 months | 180 days by default with the bundled link helper |
-| What it reads | Balances, credit limits, transactions | Balances, transactions, recurring charges, holdings, loans |
-| Investments and loans | Balances only | Holdings, investment activity and liabilities |
+| What it reads | Balances, credit limits, transactions, card and loan details, holdings | Balances, transactions, recurring charges, holdings, loans |
+| Scheduled work | Not with linked accounts | A bot can read them in a [routine](/docs/usage/routines) |
 | Can it move money? | No | No; no command does |
 | Where the connection lives | Anthropic's providers and Plaid | Your server and Plaid |
 | Training | Hub chats aren't used for training | Your model provider's terms, or none with a local model |
@@ -35,15 +38,15 @@ Claude facts from Anthropic's pages linked below, as of November 7, 2026. OpenTe
 
 ## What Claude Personal Finance does
 
-Anthropic announced it on November 5: "Personal Finance starts rolling out in beta this week, on the Pro, Max, and Ultra plans in the US" ([Anthropic](https://claude.com/resources/articles/introducing-personal-finance-in-claude)). It isn't on Free, Team or Enterprise plans, and it works on the web, the desktop apps and the iOS and Android apps ([help center](https://support.claude.com/en/articles/18185620-use-personal-finance-in-claude)). Pro costs $20 a month, or $17 a month billed yearly, Max $100 and Ultra $200 ([pricing](https://claude.com/pricing)).
+Anthropic announced it on November 5: "Personal Finance starts rolling out in beta this week, on the Pro, Max, and Ultra plans in the US" ([Anthropic](https://claude.com/resources/articles/introducing-personal-finance-in-claude)). By December 3 it had reached everyone on those plans in the US ([Claude on X](https://x.com/claudeai/status/2128554320027066723)). It isn't on Free, Team or Enterprise plans, and it works on the web, the desktop apps and the iOS and Android apps ([help center](https://support.claude.com/en/articles/18185620-use-personal-finance-in-claude)). Pro costs $20 a month, or $17 a month billed yearly, Max $100 and Ultra $200 ([pricing](https://claude.com/pricing)).
 
 **Connecting.** You choose to link accounts with Plaid, pick your bank, sign in to it and choose the accounts to share, within 10 minutes. "You can link up to 16 banks" and "You can link US banks only." Bank, credit card, loan and investment accounts all work, and "Claude doesn't ask for or see your bank password."
 
-**What Claude sees.** "Up to 24 months of transactions, including the amount, date, merchant, category, and your bank's description," plus account names, types and last four digits, balances and credit limits. For investment and loan accounts, "Claude reads balances and credit limits, not holdings, trades, rates, or terms." Balances "can be a day or two old."
+**What Claude sees.** "Up to 24 months of transactions, including the amount, date, merchant, category, and your bank's description," plus account names, types and last four digits, balances and credit limits. It can also read card and loan details, such as interest rates, due dates and payoff dates. For investment and retirement accounts it reads trades, dividends and contributions, and "what these accounts hold, including each holding's name, quantity, price, value, and cost" ([help center](https://support.claude.com/en/articles/18185620-use-personal-finance-in-claude)). Balances "can be a day or two old."
 
 **What it does with it.** It sorts spending by category and looks for "charges that hit twice, unexpected fees, or a bill that's crept up all year." You can ask for a weekly spending chart, a calendar of bills or a dashboard. The help center lists widgets for spending, cash flow, accounts, subscriptions and upcoming bills.
 
-**What it can't do.** "Access is read-only, and Claude can't move, manage, or invest your money" ([Claude on X](https://x.com/claudeai/status/2118403114890137895)). It "isn't designed to give investment advice," and it has "no ads or sponsored recommendations." Linked accounts can't be used in scheduled tasks, Cowork tasks or Claude Code.
+**What it can't do.** "Access is read-only, and Claude can't move, manage, or invest your money" ([Claude on X](https://x.com/claudeai/status/2118403114890137895)). It "isn't designed to give investment advice," and it has "no ads or sponsored recommendations." Linked accounts can't be used in scheduled tasks, Cowork tasks or Claude Code, and Personal Finance isn't available in Claude Duet.
 
 **Your data.** Chats in the Personal Finance hub "aren't used to train our models"; outside the hub, your privacy settings apply. Claude is designed not to save them to memory, and they stay in your history until you delete them. "The service providers that host Claude for us also handle bank data," and Plaid handles it under its own terms. You can unlink a bank in Claude or at [my.plaid.com](https://my.plaid.com).
 
@@ -87,14 +90,14 @@ Only the balances and transactions a task reads go to your model provider ([priv
 
 ## Which should you choose?
 
-- **Choose OpenTeam's Plaid plugin if** you want the connection on your own server, your own model provider or a local model, investment holdings and loan details, and bots that can use the same data in other work.
+- **Choose OpenTeam's Plaid plugin if** you want the connection on your own server, your own model provider or a local model, and bots that can use the same data in other work, such as a scheduled weekly check.
 - **Choose Claude Personal Finance if** you're on Pro, Max or Ultra in the US and want read-only money answers inside Claude.
 
 ## Frequently asked questions
 
 ### Can Claude connect to my bank account?
 
-Yes, in the US, on Pro, Max and Ultra plans, since the November 5, 2026 beta. You link up to 16 banks through Plaid, and access is read-only ([Anthropic](https://support.claude.com/en/articles/18185620-use-personal-finance-in-claude)).
+Yes, in the US, on Pro, Max and Ultra plans, as a beta that opened on November 5, 2026 and reached all of those users by December 3. You link up to 16 banks through Plaid, and access is read-only ([Anthropic](https://support.claude.com/en/articles/18185620-use-personal-finance-in-claude)).
 
 ### Can Claude Personal Finance move money or pay bills?
 
@@ -110,7 +113,7 @@ Yes. You need a Plaid developer account and keys. Sandbox is free with test bank
 
 ### Is Claude Personal Finance available outside the US?
 
-No. As of November 7, 2026, it's a US-only beta that links US banks only. OpenTeam runs on any machine with Docker, and its Plaid link helper targets US institutions.
+No. As of December 14, 2026, it's a US-only beta that links US banks only. OpenTeam runs on any machine with Docker, and its Plaid link helper targets US institutions.
 
 ### Can I self-host a budgeting AI assistant?
 

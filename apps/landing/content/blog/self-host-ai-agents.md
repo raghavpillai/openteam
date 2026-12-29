@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Guides
 image: /blog/images/openteam-install-server-check.png
 imageAlt: The OpenTeam desktop app's first-run server check reading All systems go, with the server, database, task queue and bot computer all ready on a home server at 192.168.1.20:8787
-related: tailscale-https-self-hosted-ai-agents, ai-agent-own-computer, best-self-hosted-ai-agents
+related: self-hosted-server-updates-rollback, tailscale-https-self-hosted-ai-agents, ai-agent-home-internet-connection
 ---
 
 **To self-host AI agents with OpenTeam, install Docker on a machine that stays on, run one command, and finish setup in the desktop or iPhone app. OpenTeam is an open-source (GPL-3.0), self-hosted AI agent team, and each bot gets its own Linux desktop and browser. Plan on 8 GB of RAM and a host that stays on.**

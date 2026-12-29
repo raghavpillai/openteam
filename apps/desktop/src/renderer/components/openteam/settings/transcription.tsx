@@ -4,12 +4,25 @@ import { Button } from "../../ui/button";
 import { SettingsSelectContent } from "./select-content";
 import {
   defaultTranscriptionSettings,
+  isTranscriptionLanguageCode,
   type TranscriptionSettings,
   type TranscriptionSettingsView,
 } from "@openteam/contracts/transcription";
 import { Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { LiveSettingsView } from "@openteam/contracts/transcription";
+import { LIVE_LANGUAGES, LIVE_SPEEDS, liveLanguageName, liveVoices } from "@openteam/live/config";
+import type { LiveProvider } from "@openteam/live/protocol";
 import { api } from "../../../client/openteam-api";
+import {
+  liveLanguage,
+  liveSpeed,
+  liveVoice,
+  setLiveLanguage,
+  setLiveSpeed,
+  setLiveVoice,
+  liveSettingsChanged,
+} from "../../../lib/live/live-call";
 import { requestRuntimeRefresh } from "../../../lib/runtime-refresh";
 import {
   MODEL_TEST_DEADLINE_MS,
@@ -21,7 +34,7 @@ import {
   HOSTED_TRANSCRIPTION_MODELS,
 } from "../../../lib/transcription-providers";
 import { Select, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
-import { ProviderMark } from "../setup/provider-marks";
+import { DeepgramMark, OpenAIMark } from "../setup/transcription-provider-marks";
 import {
   SectionLabel,
   SettingsGroup,
@@ -37,6 +50,16 @@ import {
   settingsSelect,
 } from "./ui";
 import "./transcription.css";
+
+const languageNames = new Intl.DisplayNames(undefined, { type: "language" });
+const languageLabel = (code: string) => {
+  if (code === "multi") return "Multilingual";
+  try {
+    return languageNames.of(code) ?? code;
+  } catch {
+    return code;
+  }
+};
 
 const inputClass = `${settingsInput} transcription-input`;
 
@@ -91,7 +114,7 @@ export default function VoiceNotesSettings() {
   return <TranscriptionSettingsPanel />;
 }
 
-export function TranscriptionSettingsPanel() {
+function TranscriptionSettingsPanel() {
   const [saved, setSaved] = useState<TranscriptionSettingsView | null>(null);
   const [draft, setDraft] = useState<TranscriptionSettings>(defaultTranscriptionSettings);
   const [apiKey, setApiKey] = useState("");
@@ -99,6 +122,40 @@ export function TranscriptionSettingsPanel() {
   const [busy, setBusy] = useState<"load" | "save" | "check" | null>("load");
   const [message, setMessage] = useState("");
   const [failed, setFailed] = useState(false);
+  const [customLanguage, setCustomLanguage] = useState(false);
+  const [languageCatalog, setLanguageCatalog] = useState<{ key: string; codes: string[] }>();
+  const { provider, baseUrl } = draft;
+  const model = draft.model.trim();
+  const canDiscover =
+    Boolean(model) &&
+    (provider !== "openai-compatible" ||
+      Boolean(baseUrl && saved?.provider === provider && saved.baseUrl === baseUrl));
+  const catalogKey = JSON.stringify([provider, baseUrl, model]);
+  useEffect(() => {
+    if (!canDiscover) return;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api
+        .transcriptionLanguages(provider, model, controller.signal)
+        .then(({ languages }) => {
+          if (!controller.signal.aborted) setLanguageCatalog({ key: catalogKey, codes: languages });
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setLanguageCatalog({ key: catalogKey, codes: [] });
+        });
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [canDiscover, catalogKey, provider, model, saved]);
+  const languageOptions = [
+    ...new Set([
+      ...(canDiscover && languageCatalog?.key === catalogKey ? languageCatalog.codes : []),
+      ...(draft.language && !customLanguage ? [draft.language] : []),
+    ]),
+  ].sort((a, b) => languageLabel(a).localeCompare(languageLabel(b)));
+
   const loadVersion = useRef(0);
   const load = useCallback(async () => {
     const version = ++loadVersion.current;
@@ -252,9 +309,13 @@ export function TranscriptionSettingsPanel() {
                     setDraft((current) => ({
                       ...current,
                       provider,
+                      language: isTranscriptionLanguageCode(current.language, provider)
+                        ? current.language
+                        : "",
                       baseUrl: HOSTED_TRANSCRIPTION_ENDPOINTS[provider] ?? "",
                       model: HOSTED_TRANSCRIPTION_MODELS[provider] ?? "",
                     }));
+                    setCustomLanguage(false);
                     setApiKey("");
                     setRemoveKey(false);
                     setMessage("");
@@ -269,12 +330,12 @@ export function TranscriptionSettingsPanel() {
                   <SettingsSelectContent>
                     <SelectItem value="openai">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="openai" /> OpenAI
+                        <OpenAIMark size={14} /> OpenAI
                       </span>
                     </SelectItem>
                     <SelectItem value="deepgram">
                       <span className="flex items-center gap-2">
-                        <ProviderMark id="deepgram" /> Deepgram
+                        <DeepgramMark size={14} /> Deepgram
                       </span>
                     </SelectItem>
                     <SelectItem value="openai-compatible">
@@ -381,19 +442,45 @@ export function TranscriptionSettingsPanel() {
             <SettingsRow
               title="Language"
               stackControl
-              description="Leave blank to detect automatically, or use a code such as en."
+              description="Choose Automatic to detect the language from the recording."
               control={
-                <Input
-                  className={inputClass}
-                  aria-label="Transcription language"
-                  spellCheck={false}
-                  value={draft.language}
-                  placeholder="Automatic"
-                  onChange={(e) => change("language", e.target.value)}
-                />
+                <div className="transcription-input flex flex-col gap-2">
+                  <Select
+                    value={customLanguage ? "custom" : draft.language || "automatic"}
+                    onValueChange={(value) => {
+                      setCustomLanguage(value === "custom");
+                      if (value !== "custom")
+                        change("language", value === "automatic" ? "" : value);
+                    }}
+                  >
+                    <SelectTrigger aria-label="Transcription language" className={settingsSelect}>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SettingsSelectContent>
+                      <SelectItem value="automatic">Automatic</SelectItem>
+                      {languageOptions.map((code) => (
+                        <SelectItem key={code} value={code}>
+                          {languageLabel(code)}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value="custom">Enter a language code</SelectItem>
+                    </SettingsSelectContent>
+                  </Select>
+                  {customLanguage && (
+                    <Input
+                      className={settingsInput}
+                      aria-label="Transcription language code"
+                      spellCheck={false}
+                      value={draft.language}
+                      placeholder="e.g. en"
+                      onChange={(e) => change("language", e.target.value)}
+                    />
+                  )}
+                </div>
               }
             />
           </SettingsGroup>
+          <LiveCallSettings />
           <div className="mt-4 flex flex-wrap items-center justify-end gap-2 px-2">
             <Button
               size="xs"
@@ -428,5 +515,224 @@ export function TranscriptionSettingsPanel() {
         </fieldset>
       )}
     </div>
+  );
+}
+
+/**
+ * Live calls: which full-duplex voice they run on (a server setting, with the Gemini key), and this device's voice,
+ * language and pace. A voice or pace picked during a call applies to it right away.
+ */
+function LiveCallSettings() {
+  const [settings, setSettings] = useState<LiveSettingsView | null>(null);
+  const [geminiKey, setGeminiKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ text: string; failed: boolean } | null>(null);
+  useEffect(() => {
+    void api.liveSettings().then(setSettings, () => setSettings(null));
+  }, []);
+  const provider: LiveProvider = settings?.provider ?? "openai";
+  const save = async (next: LiveProvider, key?: string) => {
+    setBusy(true);
+    setMessage(null);
+    try {
+      const saved = await api.updateLiveSettings({ provider: next, ...(key ? { geminiApiKey: key } : {}) });
+      setSettings(saved);
+      liveSettingsChanged();
+      setGeminiKey("");
+      setMessage({ text: key ? "Saved the Gemini key." : `Live calls now run on ${next === "gemini" ? "Gemini" : "OpenAI"}.`, failed: false });
+    } catch (error) {
+      setMessage({ text: requestErrorMessage(error, "Couldn't save the Live calls settings."), failed: true });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <SectionLabel>Live calls</SectionLabel>
+      <SettingsGroup>
+        <SettingsRow
+          title="Voice model"
+          stackControl
+          description={
+            provider === "gemini"
+              ? "Gemini Live duplex (gemini-live-duplex-1), with the Gemini key below. Experimental: English works best."
+              : settings && !settings.openaiReady
+                ? "OpenAI Live (gpt-live-1.2) uses the OpenAI key above: add one to make calls."
+                : "OpenAI Live (gpt-live-1.2), with the OpenAI key above."
+          }
+          control={
+            <Select
+              value={provider}
+              disabled={!settings || busy}
+              onValueChange={(value) => {
+                const next = value as LiveProvider;
+                if (next === "gemini" && !settings?.hasGeminiKey) {
+                  setSettings((current) => (current ? { ...current, provider: next } : current));
+                  setMessage({ text: "Add a Gemini API key to switch Live calls to Gemini.", failed: false });
+                  return;
+                }
+                void save(next);
+              }}
+            >
+              <SelectTrigger aria-label="Live call voice model" className={settingsSelect}>
+                <SelectValue />
+              </SelectTrigger>
+              <SettingsSelectContent>
+                <SelectItem value="openai">
+                  <span className="flex items-center gap-2">
+                    <OpenAIMark size={14} /> OpenAI Live
+                  </span>
+                </SelectItem>
+                <SelectItem value="gemini">Gemini Live</SelectItem>
+              </SettingsSelectContent>
+            </Select>
+          }
+        />
+        {provider === "gemini" ? (
+          <SettingsRow
+            title="Gemini API key"
+            stackControl
+            description={
+              settings?.hasGeminiKey
+                ? `Saved${settings.geminiKeySuffix ? ` (ends in ${settings.geminiKeySuffix})` : ""}. Enter a new key to replace it.`
+                : "From Google AI Studio. It stays on your server."
+            }
+            control={
+              <div className="flex items-center gap-2">
+                <Input
+                  className={settingsInput}
+                  aria-label="Gemini API key"
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  value={geminiKey}
+                  placeholder={settings?.hasGeminiKey ? "••••••••" : "AIza…"}
+                  onChange={(e) => setGeminiKey(e.target.value)}
+                />
+                <Button
+                  size="xs"
+                  type="button"
+                  className={settingsSecondaryButton}
+                  disabled={busy || !geminiKey.trim()}
+                  onClick={() => void save("gemini", geminiKey.trim())}
+                >
+                  Save key
+                </Button>
+              </div>
+            }
+          />
+        ) : null}
+        <LiveVoiceRow provider={provider} key={provider} />
+        <LiveLanguageRow />
+        <LiveSpeedRow />
+      </SettingsGroup>
+      {message ? (
+        <p
+          role={message.failed ? "alert" : "status"}
+          className={`mt-2 px-2 text-[12px] leading-5 ${message.failed ? "text-red-600 dark:text-red-400" : "text-foreground-secondary"}`}
+        >
+          {message.text}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** The voice Live calls speak with. Saved on this device; a call in progress switches to it right away. */
+function LiveVoiceRow({ provider }: { provider: LiveProvider }) {
+  const [voice, setVoice] = useState(() => liveVoice(provider));
+  return (
+    <SettingsRow
+      title="Voice"
+      stackControl
+      description="A call in progress switches to the new voice right away."
+      control={
+        <Select
+          value={voice}
+          onValueChange={(value) => {
+            setLiveVoice(value, provider);
+            setVoice(liveVoice(provider));
+          }}
+        >
+          <SelectTrigger aria-label="Live call voice" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {liveVoices(provider).map((name) => (
+              <SelectItem key={name} value={name}>
+                {name[0]!.toUpperCase() + name.slice(1)}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
+}
+
+/** The language Live calls speak and listen in. Saved on this device and used from the next call. */
+function LiveLanguageRow() {
+  const [language, setLanguage] = useState(() => liveLanguage() || "auto");
+  return (
+    <SettingsRow
+      title="Language"
+      stackControl
+      description="Automatic follows whatever language you speak."
+      control={
+        <Select
+          value={language}
+          onValueChange={(value) => {
+            setLiveLanguage(value === "auto" ? "" : value);
+            setLanguage(liveLanguage() || "auto");
+          }}
+        >
+          <SelectTrigger aria-label="Live call language" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            <SelectItem value="auto">Automatic</SelectItem>
+            {[...LIVE_LANGUAGES]
+              .sort((a, b) => liveLanguageName(a).localeCompare(liveLanguageName(b)))
+              .map((code) => (
+                <SelectItem key={code} value={code}>
+                  {liveLanguageName(code)}
+                </SelectItem>
+              ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
+  );
+}
+
+/** How fast Live calls talk. Saved on this device; a call in progress changes pace right away. */
+function LiveSpeedRow() {
+  const [speed, setSpeed] = useState(liveSpeed);
+  return (
+    <SettingsRow
+      title="Speed"
+      stackControl
+      description="You can also ask on the call to talk faster or slower."
+      control={
+        <Select
+          value={String(speed)}
+          onValueChange={(value) => {
+            setLiveSpeed(Number(value));
+            setSpeed(liveSpeed());
+          }}
+        >
+          <SelectTrigger aria-label="Live call speed" className={settingsSelect}>
+            <SelectValue />
+          </SelectTrigger>
+          <SettingsSelectContent>
+            {LIVE_SPEEDS.map((option) => (
+              <SelectItem key={option.value} value={String(option.value)}>
+                {option.label}
+              </SelectItem>
+            ))}
+          </SettingsSelectContent>
+        </Select>
+      }
+    />
   );
 }

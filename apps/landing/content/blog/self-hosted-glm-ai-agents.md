@@ -6,7 +6,7 @@ date: 2026-11-03
 category: Guides
 image: /blog/images/glm-5-3-api-vs-self-hosted-monthly-cost.png
 imageAlt: Bar chart comparing a month of GLM-5.3 through an API at 1,000, 10,000 and 100,000 tasks with renting an eight-GPU H200 node, above a box working out what Revolut's 56 B200s cost at rental prices
-related: ai-agents-local-models, gpt-6-1-terra-vs-sol-ai-agents, self-host-ai-agents
+related: qwen4-local-ai-agents, ai-agents-local-models, gpt-6-1-terra-vs-sol-ai-agents
 ---
 
 **Copy the model choice, not the GPU cluster. Revolut serves about 2,000 engineers from 56 Nvidia B200s; the GLM-5.3 setups vLLM documents use eight data-center GPUs, about $23,000 a month to rent. Through an API, GLM-5.3 passed our six agent tasks in OpenTeam, an open-source app for self-hosted AI agents, for $0.10 each.**

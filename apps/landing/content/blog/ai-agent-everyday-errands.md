@@ -6,7 +6,7 @@ date: 2026-11-02
 category: Guides
 image: /blog/images/ai-agent-three-errands-results.png
 imageAlt: A results table for three errands run by OpenTeam bots, a child care shortlist, a monthly budget and a price watch, all correct, with the time, cost and the step kept for a person in each
-related: ai-agent-own-computer, n8n-vs-openteam, self-host-ai-agents
+related: ai-agent-price-tracker, ai-agent-maps-nearby-places, ai-agent-website-logins-2fa
 ---
 
 **Here are three errands from OpenAI's new LifeVal categories that we gave OpenTeam, our open-source, self-hosted AI agent team: a child care shortlist, a monthly budget and a price watch. All three came back correct, for $2.24 in model costs. We kept the steps that commit you, such as calling or cancelling, for ourselves.**

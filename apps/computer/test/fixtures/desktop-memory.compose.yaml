@@ -6,15 +6,15 @@ services:
       OPENTEAM_BOX_STORE_ROOT: /tmp/box-store
     network_mode: none
     cgroup: private
-    # Tests read back 10 GiB desktop limits and exercise OOM at scaled limits.
-    # The entire disposable fixture stays within a smaller host budget.
+    # Tests read back desktop limits and exercise OOM at scaled limits. An install's own
+    # limits still bound the computer: the entire disposable fixture stays within 3 GiB.
     mem_limit: 3g
     memswap_limit: 3g
     cap_add: [ALL]
     security_opt: [seccomp:unconfined, apparmor:unconfined, label:disable, systempaths=unconfined]
     devices: [/dev/net/tun:/dev/net/tun]
     tmpfs:
-      - /tmp:rw,noexec,nosuid,size=512m
+      # Like production, /tmp must survive restart to exercise stale readiness.
       - /home/box:rw,nosuid,size=256m
       - /workspace:rw,nosuid,size=128m
     volumes:
@@ -28,6 +28,7 @@ services:
     depends_on:
       computer:
         condition: service_started
+        restart: true
     cap_drop: [ALL]
     cap_add: [SYS_ADMIN, SYS_CHROOT, SYS_PTRACE]
     security_opt: [no-new-privileges:true, apparmor:unconfined]

@@ -24,6 +24,7 @@ import "./features.css";
 import "./live-scenes.css";
 import "./polish.css";
 import "./mobile-polish.css";
+import "./app-refresh.css";
 import { WorkerProfiles } from "@/components/worker-showcase";
 
 const GITHUB = "https://github.com/raghavpillai/openteam";
@@ -251,7 +252,7 @@ export default function Home() {
           <div className="ot-mobile-continuity">
             <div className="ot-desktop-receipt">
               <div>
-                <BotAvatar shape="helmet" color="#ff7a1a" size={23} mode="still" />
+                <BotAvatar shape="helmet" color="#ff7a1a" size={23} gaze="emphasis" />
                 <strong>Research</strong>
                 <span>Desktop</span>
               </div>

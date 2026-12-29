@@ -1,4 +1,4 @@
-export const IDLE_GAP_MS = 30 * 60 * 1_000;
+const IDLE_GAP_MS = 30 * 60 * 1_000;
 
 const rosterTimeFormatter = new Intl.DateTimeFormat(undefined, {
   hour: "numeric",
@@ -25,42 +25,36 @@ export const formatRosterTimestamp = (
   return date.toLocaleDateString([], { month: "numeric", day: "numeric" });
 };
 
-export const formatOfflineDeliveryTimestamp = (
-  timestampMs: number,
-  locale?: Intl.LocalesArgument
-): string => {
-  try {
-    return new Intl.DateTimeFormat(locale, {
+// Building a formatter costs over 100 µs and each offline row formats on every render.
+const offlineLabelFormats = new Map<string, Intl.DateTimeFormat>();
+const offlineLabelFormat = (locale?: Intl.LocalesArgument): Intl.DateTimeFormat => {
+  const key = locale === undefined ? "" : String(locale);
+  let format = offlineLabelFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, {
       month: "short",
       day: "numeric",
       hour: "numeric",
       minute: "2-digit",
-    }).format(new Date(timestampMs));
-  } catch {
-    return new Date(timestampMs).toISOString();
+    });
+    if (offlineLabelFormats.size >= 8) offlineLabelFormats.clear();
+    offlineLabelFormats.set(key, format);
   }
+  return format;
 };
 
+/** "Sent while offline · Dec 21, 3:42 PM" under a message written without a connection. */
 export const formatOfflineDeliveryLabel = (
   timestampMs: number,
   locale?: Intl.LocalesArgument
-): string => `Sent while offline · ${formatOfflineDeliveryTimestamp(timestampMs, locale)}`;
-
-const partsForDay = (value: Date, timeZone?: string) => {
-  const parts = new Intl.DateTimeFormat("en-US", {
-    ...(timeZone ? { timeZone } : {}),
-    year: "numeric",
-    month: "numeric",
-    day: "numeric",
-  }).formatToParts(value);
-  const number = (type: Intl.DateTimeFormatPartTypes) =>
-    Number(parts.find((part) => part.type === type)?.value);
-  return { year: number("year"), month: number("month"), day: number("day") };
-};
-
-const dayOrdinal = (value: Date, timeZone?: string) => {
-  const { year, month, day } = partsForDay(value, timeZone);
-  return Math.floor(Date.UTC(year, month - 1, day) / 86_400_000);
+): string => {
+  let time: string;
+  try {
+    time = offlineLabelFormat(locale).format(new Date(timestampMs));
+  } catch {
+    time = new Date(timestampMs).toISOString();
+  }
+  return `Sent while offline · ${time}`;
 };
 
 export const shouldShowIdleGapTimestamp = (
@@ -73,36 +67,4 @@ export const shouldShowIdleGapTimestamp = (
   const current = Date.parse(createdAt);
   if (!Number.isFinite(previous) || !Number.isFinite(current)) return false;
   return current - previous >= idleGapMs;
-};
-
-export const formatIdleGapTimestamp = (
-  createdAt: string,
-  now = new Date(),
-  timeZone?: string
-): string => {
-  const date = new Date(createdAt);
-  if (!Number.isFinite(date.getTime())) return "";
-  const formatOptions = timeZone ? { timeZone } : {};
-  const time = new Intl.DateTimeFormat("en-US", {
-    ...formatOptions,
-    hour: "numeric",
-    minute: "2-digit",
-  }).format(date);
-  const daysAgo = dayOrdinal(now, timeZone) - dayOrdinal(date, timeZone);
-  if (daysAgo === 0) return `Today ${time}`;
-  if (daysAgo === 1) return `Yesterday ${time}`;
-  if (daysAgo > 1 && daysAgo < 7) {
-    const weekday = new Intl.DateTimeFormat("en-US", {
-      ...formatOptions,
-      weekday: "long",
-    }).format(date);
-    return `${weekday} ${time}`;
-  }
-  const calendarDate = new Intl.DateTimeFormat("en-US", {
-    ...formatOptions,
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  }).format(date);
-  return `${calendarDate}, ${time}`;
 };

@@ -13,6 +13,9 @@ private func routineStatus(_ value: String) -> String {
   }
 }
 
+private let routineSetupPrompt = "What's a routine and how do I set one up?"
+private let routineSecondaryText = NativePalette.color("595960", "B6B6BE")
+
 struct ProfileRoutinesView: View {
   @Environment(AppStore.self) private var store
   let ownerID: String
@@ -21,8 +24,8 @@ struct ProfileRoutinesView: View {
   @State private var loading = true
   @State private var failure: String?
   var refreshID: Int
-  var onAdd: () -> Void
-  var onEdit: (Routine) -> Void
+  var onRoutinePrompt: (String) -> Void
+  var onOpen: (Routine) -> Void
   private var path: String {
     "/api/v0/\(isGroup ? "channels" : "bots")/\(API.segment(ownerID))/routines"
   }
@@ -33,34 +36,44 @@ struct ProfileRoutinesView: View {
       } else if let failure {
         InlineFailure(message: failure) { Task { await load() } }
       } else if routines.isEmpty {
-        Text("No routines yet").foregroundStyle(NativePalette.faint)
+        Text("No routines yet").foregroundStyle(routineSecondaryText)
       }
-      ForEach(routines) { routine in
+      ForEach(routines.prefix(3)) { routine in
         Button {
-          onEdit(routine)
+          onOpen(routine)
         } label: {
           HStack(spacing: 14) {
-            Image(systemName: "clock.arrow.circlepath").foregroundStyle(NativePalette.destructive)
-              .frame(width: 20)
+            Image(systemName: routine.enabled ? "clock.arrow.circlepath" : "pause.circle")
+              .foregroundStyle(routineSecondaryText).frame(width: 20).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-              Text(routine.name).foregroundStyle(NativePalette.text)
-              Text(routine.scheduleSummary + (routine.enabled ? "" : " · Paused"))
-                .font(.subheadline).foregroundStyle(NativePalette.muted)
+              Text(routine.name).font(.headline).foregroundStyle(NativePalette.text)
+              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
+              if !routine.enabled {
+                Text("Paused").font(.caption.weight(.medium)).foregroundStyle(routineSecondaryText)
+              }
             }
             Spacer(minLength: 4)
             Image(systemName: "chevron.right").font(.footnote).foregroundStyle(NativePalette.faint)
+              .accessibilityHidden(true)
           }
+        }.accessibilityIdentifier("routine-open-\(routine.id)")
+      }
+      Button("Create a routine", systemImage: "plus") { onRoutinePrompt(routineSetupPrompt) }
+        .foregroundStyle(NativePalette.link).accessibilityIdentifier("routine-create-in-chat")
+    } header: {
+      HStack {
+        Text("Routines").font(.footnote.weight(.semibold)).foregroundStyle(routineSecondaryText)
+        Spacer()
+        if !routines.isEmpty {
+          NavigationLink {
+            RoutinesView(ownerID: ownerID, isGroup: isGroup, onRoutinePrompt: onRoutinePrompt)
+          } label: {
+            Text("See all").font(.footnote.weight(.medium)).foregroundStyle(NativePalette.link)
+              .frame(minHeight: 44)
+          }.accessibilityLabel("See all routines").accessibilityIdentifier("routine-see-all")
         }
       }
-      Button("Add routine", systemImage: "plus", action: onAdd).foregroundStyle(NativePalette.link)
-    } header: {
-      NavigationLink {
-        RoutinesView(ownerID: ownerID, isGroup: isGroup)
-      } label: {
-        Text("Routines").font(.footnote).foregroundStyle(NativePalette.faint)
-      }
-      .accessibilityLabel("Routines")
-      .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
+        .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 6, trailing: 18))
     }.listRowBackground(NativePalette.assistant)
       .task(id: refreshID) { await load() }
   }
@@ -80,7 +93,8 @@ struct RoutinesView: View {
   let ownerID: String
   let isGroup: Bool
   @State private var routines: [Routine] = []
-  @State private var adding = false
+  let onRoutinePrompt: (String) -> Void
+  @State private var pendingRoutinePrompt: String?
   @State private var editing: Routine?
   @State private var failure: String?
   @State private var changing: Set<String> = []
@@ -98,14 +112,15 @@ struct RoutinesView: View {
             Image(systemName: routine.enabled ? "clock" : "pause.circle").font(.title2)
             VStack(alignment: .leading, spacing: 5) {
               Text(routine.name).font(.headline)
-              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(NativePalette.muted)
+              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
               if let next = routine.nextRunAt, let date = routineDate(next) {
                 Text("Next: \(date.formatted(date: .abbreviated, time: .shortened))")
-                  .font(.caption).foregroundStyle(NativePalette.muted)
+                  .font(.caption).foregroundStyle(routineSecondaryText)
               }
             }
           }
-        }.swipeActions(edge: .trailing, allowsFullSwipe: false) {
+        }.accessibilityIdentifier("routine-open-\(routine.id)")
+          .swipeActions(edge: .trailing, allowsFullSwipe: false) {
           Button(routine.enabled ? "Pause" : "Resume") {
             Task {
               guard !changing.contains(routine.id) else { return }
@@ -125,16 +140,26 @@ struct RoutinesView: View {
       if routines.isEmpty, failure == nil, !loading {
         ContentUnavailableView(
           "No routines yet", systemImage: "clock.arrow.circlepath",
-          description: Text("Schedule recurring work for this conversation."))
+          description: Text("Ask in chat to set up recurring work."))
       }
     }.navigationTitle("Routines")
-      .toolbar { Button("Add routine", systemImage: "plus") { adding = true } }
-      .task { await load() }.refreshable { await load() }
-      .sheet(isPresented: $adding, onDismiss: { Task { await load() } }) {
-        RoutineEditor(ownerPath: path, routine: nil)
+      .toolbar {
+        Button("Create a routine", systemImage: "plus") { onRoutinePrompt(routineSetupPrompt) }
+          .accessibilityIdentifier("routine-create-in-chat")
       }
-      .sheet(item: $editing, onDismiss: { Task { await load() } }) { routine in
-        RoutineEditor(ownerPath: path, routine: routine)
+      .task { await load() }.refreshable { await load() }
+      .sheet(item: $editing, onDismiss: {
+        if let prompt = pendingRoutinePrompt {
+          pendingRoutinePrompt = nil
+          onRoutinePrompt(prompt)
+        } else {
+          Task { await load() }
+        }
+      }) { routine in
+        RoutineDetails(routine: routine) { prompt in
+          pendingRoutinePrompt = prompt
+          editing = nil
+        }
       }
   }
   func load() async {
@@ -146,188 +171,126 @@ struct RoutinesView: View {
     } catch { if !UserFacingError.isCancelled(error) { failure = UserFacingError.message(error) } }
   }
 }
-struct RoutineEditor: View {
-  private enum TextFieldFocus: Hashable { case name, prompt }
+struct RoutineDetails: View {
   @Environment(AppStore.self) private var store
   @Environment(\.dismiss) private var dismiss
-  let ownerPath: String
-  let routine: Routine?
-  @FocusState private var focusedText: TextFieldFocus?
-  @State private var name = ""
-  @State private var prompt = ""
-  @State private var schedule = RoutineScheduleDraft()
-  @State private var scheduleTimeZone = TimeZone.current.identifier
-  @State private var preservedScheduleSummary = ""
-  @State private var preservedPresentation: JSON?
-  @State private var enabled = true
-  @State private var saving = false
+  @State var routine: Routine
+  let onRoutinePrompt: (String) -> Void
   @State private var deleting = false
+  @State private var changing = false
   @State private var executions: [JSON] = []
-  @State private var requestID = UUID().uuidString
   @State private var failure: String?
-  @State private var revision = 0
-  @State private var conflict = false
-  @State private var reload = false
   @State private var running = false
   @State private var runRequestID = UUID().uuidString
   @State private var runFailure: String?
   @State private var historyFailure: String?
   @State private var historyLoading = false
-  @State private var baselineSchedule = ""
-  @State private var scheduleEditable = true
-  @State private var initialized = false
+
+  private var runInProgress: Bool {
+    running || executions.contains { ["queued", "running"].contains($0["status"].string) }
+  }
+
   var body: some View {
     NavigationStack {
       NativeForm {
-        if let failure {
-          Section {
-            InlineFailure(message: failure)
-            if conflict { Button("Reload latest version") { reload = true } }
+        if let failure { Section { InlineFailure(message: failure) } }
+        Section {
+          VStack(alignment: .leading, spacing: 5) {
+            Text(routine.name).font(.headline)
+            Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
           }
         }
-        Section("Name") {
-          TextField("Routine name", text: $name).focused($focusedText, equals: .name)
-            .accessibilityIdentifier("routine-name")
+        if routine.hasWebhookTrigger {
+          RoutineWebhookRows(routineID: routine.id)
         }
-        Section("Instructions") {
-          TextEditor(text: $prompt).focused($focusedText, equals: .prompt).frame(minHeight: 130)
-            .accessibilityIdentifier("routine-prompt")
+        Section("Instructions") { Text(routine.prompt) }
+        Section {
+          Toggle("Active", isOn: Binding(
+            get: { routine.enabled }, set: { enabled in Task { await setEnabled(enabled) } }
+          )).disabled(changing)
+          Button("Run now", systemImage: "play") {
+            Task { await runNow() }
+          }.disabled(runInProgress || changing)
+          if let runFailure { InlineFailure(message: runFailure) { Task { await runNow() } } }
         }
-        Section("Schedule") {
-          if !scheduleEditable {
-            Text(preservedScheduleSummary).foregroundStyle(NativePalette.muted)
-            Text("This trigger will stay unchanged. Edit its schedule on desktop.")
-              .font(.caption).foregroundStyle(NativePalette.muted)
-          } else {
-            RoutineScheduleFields(draft: $schedule, timeZone: scheduleTimeZone)
-              .onChange(of: schedule.frequency) { _, _ in focusedText = nil }
+        Section("Recent runs") {
+          if historyLoading && executions.isEmpty { LoadingOrbLabel(title: "Loading recent runs…") }
+          if let historyFailure {
+            InlineFailure(message: historyFailure) { Task { await history() } }
           }
-          Toggle("Enabled", isOn: $enabled)
-        }
-        if routine != nil {
-          Section {
-            Button("Run now", systemImage: "play") {
-              Task { await runNow() }
-            }.disabled(running || saving)
-            if let runFailure { InlineFailure(message: runFailure) { Task { await runNow() } } }
-            Button("Delete routine", role: .destructive) { deleting = true }
-              .disabled(running || saving)
+          if !historyLoading && executions.isEmpty && historyFailure == nil {
+            Text("No runs yet").foregroundStyle(routineSecondaryText)
           }
-          Section("Recent runs") {
-            if historyLoading && executions.isEmpty { LoadingOrbLabel(title: "Loading recent runs…") }
-            if let historyFailure {
-              InlineFailure(message: historyFailure) { Task { await history() } }
-            }
-            if !historyLoading && executions.isEmpty && historyFailure == nil {
-              Text("No runs yet").foregroundStyle(NativePalette.muted)
-            }
-            ForEach(Array(executions.enumerated()), id: \.offset) { _, execution in
-              VStack(alignment: .leading, spacing: 4) {
-                Text(routineStatus(execution["status"].string)).font(.headline)
-                if let date = routineDate(execution["createdAt"].string) {
-                  Text(date.formatted(date: .abbreviated, time: .shortened))
-                    .font(.caption).foregroundStyle(NativePalette.muted)
-                }
+          ForEach(Array(executions.enumerated()), id: \.offset) { _, execution in
+            VStack(alignment: .leading, spacing: 4) {
+              Text(routineStatus(execution["status"].string)).font(.headline)
+              if let date = routineDate(execution["createdAt"].string) {
+                Text(date.formatted(date: .abbreviated, time: .shortened))
+                  .font(.caption).foregroundStyle(routineSecondaryText)
               }
             }
           }
         }
-      }.disabled(saving).scrollDismissesKeyboard(.interactively)
-        .interactiveDismissDisabled(saving)
-        .navigationTitle(routine == nil ? "New routine" : "Routine").navigationBarTitleDisplayMode(
-          .inline
-        )
-        .toolbar {
-          ToolbarItem(placement: .cancellationAction) {
-            Button("Cancel") { dismiss() }.disabled(saving)
-          }
-          ToolbarItem(placement: .confirmationAction) {
-            Button(saving ? "Saving…" : "Save") { Task { await save() } }.accessibilityIdentifier(
-              "routine-save"
-            ).disabled(
-              saving || running || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        Section {
+          Button("Delete routine", role: .destructive) { deleting = true }
+            .foregroundStyle(NativePalette.widgetDanger).disabled(changing)
+        }
+      }
+      .navigationTitle("Routine").navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") { dismiss() }.accessibilityIdentifier("routine-detail-done")
+        }
+        ToolbarItem(placement: .primaryAction) {
+          Button("Edit") {
+            let folder = routine.folder.map { " (folder \($0))" } ?? ""
+            onRoutinePrompt("Change the routine “\(routine.name)”\(folder) so it ")
+          }.accessibilityIdentifier("routine-edit-in-chat")
+        }
+      }
+      .task { await history() }
+      .task(id: runInProgress) {
+        while runInProgress, !Task.isCancelled {
+          do {
+            try await Task.sleep(for: .seconds(1.5))
+            await history()
+          } catch { return }
+        }
+      }
+      .confirmationDialog("Delete this routine?", isPresented: $deleting, titleVisibility: .visible) {
+        Button("Delete", role: .destructive) {
+          Task {
+            if await store.mutate(
+              "/api/v0/routines/\(API.segment(routine.id))", method: "DELETE",
+              body: .object(controlBody), successFeedback: .success, feedbackSource: "routine.delete"
+            ) != nil { dismiss() }
           }
         }
-        .task {
-          guard !initialized else { return }
-          initialized = true
-          baselineSchedule = routine?.schedule ?? ""
-          scheduleEditable = routine?.scheduleIsEditable ?? true
-          name = routine?.name ?? ""
-          prompt = routine?.prompt ?? ""
-          schedule =
-            routine.map { RoutineScheduleDraft(schedule: $0.schedule) } ?? RoutineScheduleDraft()
-          scheduleTimeZone = routine?.timezone ?? TimeZone.current.identifier
-          preservedScheduleSummary = routine?.scheduleSummary ?? ""
-          preservedPresentation = routine?.triggerPresentation
-          enabled = routine?.enabled ?? true
-          revision = routine?.revision ?? 0
-          await history()
-        }
-        .task(
-          id: executions.contains {
-            ["queued", "running"].contains($0["status"].string)
-          }
-        ) {
-          while executions.contains(where: {
-            ["queued", "running"].contains($0["status"].string)
-          }), !Task.isCancelled {
-            do {
-              try await Task.sleep(for: .seconds(1.5))
-              await history()
-            } catch { return }
-          }
-        }
-        .confirmationDialog(
-          "Replace your edits with the latest version?", isPresented: $reload,
-          titleVisibility: .visible
-        ) {
-          Button("Reload latest version", role: .destructive) {
-            Task {
-              do {
-                let latest = try await store.fetch(ownerPath, as: [Routine].self)
-                guard let next = latest.first(where: { $0.id == routine?.id }) else {
-                  throw APIError("This routine was deleted on another device.")
-                }
-                name = next.name
-                prompt = next.prompt
-                schedule = RoutineScheduleDraft(schedule: next.schedule)
-                scheduleTimeZone = next.timezone
-                preservedScheduleSummary = next.scheduleSummary
-                preservedPresentation = next.triggerPresentation
-                enabled = next.enabled
-                revision = next.revision
-                baselineSchedule = next.schedule
-                scheduleEditable = next.scheduleIsEditable
-                conflict = false
-                failure = nil
-              } catch { failure = UserFacingError.message(error) }
-            }
-          }
-        }
-        .confirmationDialog(
-          "Delete this routine?", isPresented: $deleting, titleVisibility: .visible
-        ) {
-          Button("Delete", role: .destructive) {
-            Task {
-              if let routine,
-                await store.mutate(
-                  "/api/v0/routines/\(API.segment(routine.id))", method: "DELETE",
-                  body: .object([
-                    "expectedRevision": .number(Double(revision)),
-                    "clientId": .string(UUID().uuidString),
-                  ]), successFeedback: .success, feedbackSource: "routine.delete") != nil
-              {
-                dismiss()
-              }
-            }
-          }
-        }
+      }
     }
   }
+
+  private var controlBody: [String: JSON] {
+    ["expectedRevision": .number(Double(routine.revision)), "clientId": .string(UUID().uuidString)]
+  }
+
+  private func setEnabled(_ enabled: Bool) async {
+    guard !changing, enabled != routine.enabled else { return }
+    changing = true
+    failure = nil
+    defer { changing = false }
+    let action = enabled ? "resume" : "pause"
+    do {
+      routine = try await store.request(
+        "/api/v0/routines/\(API.segment(routine.id))/\(action)", method: "POST",
+        body: .object(controlBody)).decode(Routine.self)
+    } catch {
+      if !UserFacingError.isCancelled(error) { failure = UserFacingError.message(error) }
+    }
+  }
+
   func history() async {
-    guard let routine, !historyLoading else { return }
+    guard !historyLoading else { return }
     historyLoading = true
     defer { historyLoading = false }
     do {
@@ -341,7 +304,7 @@ struct RoutineEditor: View {
     }
   }
   func runNow() async {
-    guard let routine, !running, !saving else { return }
+    guard !running, !changing else { return }
     running = true
     runFailure = nil
     defer { running = false }
@@ -363,38 +326,161 @@ struct RoutineEditor: View {
       }
     }
   }
-  func save() async {
-    guard !saving, !running else { return }
-    saving = true
-    failure = nil
-    defer { saving = false }
-    var body: [String: JSON] = [
-      "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
-      "prompt": .string(prompt.trimmingCharacters(in: .whitespacesAndNewlines)),
-      "enabled": .bool(enabled),
-      "clientId": .string(requestID),
-    ]
-    if routine != nil { body["expectedRevision"] = .number(Double(revision)) }
-    // Omit unchanged schedules so composite and event triggers survive profile edits.
-    if let updatedSchedule = schedule.scheduleUpdate(
-      original: routine == nil ? nil : baselineSchedule, editable: scheduleEditable,
-      newTimeZone: scheduleTimeZone)
-    {
-      body["schedule"] = .string(updatedSchedule)
-    } else if let preservedPresentation {
-      // Keep desktop's advanced editor state on name/prompt/enabled-only edits.
-      body["presentation"] = preservedPresentation
+}
+
+private struct RoutineWebhookRows: View {
+  @Environment(AppStore.self) private var store
+  let routineID: String
+  @State private var webhook: JSON?
+  @State private var error: String?
+  @State private var copied: String?
+  @State private var changing = false
+  @State private var rotate = false
+
+  private var path: String { "/api/v0/routines/\(API.segment(routineID))/webhook" }
+  private var mode: String { webhook?["mode"].string ?? "url" }
+
+  var body: some View {
+    Section("Webhook delivery") {
+      rows
+    }.task {
+      while !Task.isCancelled {
+        await refresh()
+        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+      }
     }
+  }
+
+  @ViewBuilder private var rows: some View {
+    if let webhook, !webhook["url"].string.isEmpty {
+      let urlCopied = copied == "Webhook URL copied"
+      Button(urlCopied ? "Webhook URL copied" : "Copy webhook URL", systemImage: urlCopied ? "checkmark" : "doc.on.doc") {
+        UIPasteboard.general.string = webhook["url"].string
+        copied = "Webhook URL copied"
+      }.accessibilityIdentifier("routine-copy-webhook-url")
+      if !webhook["signingKey"].string.isEmpty {
+        let keyCopied = copied == "Signing key copied"
+        Button(keyCopied ? "Signing key copied" : "Copy signing key", systemImage: keyCopied ? "checkmark" : "key") {
+          UIPasteboard.general.string = webhook["signingKey"].string
+          copied = "Signing key copied"
+        }
+      }
+      let delivery = webhook["lastDelivery"]
+      Text(delivery == .null ? "Waiting for first delivery" : "Last delivery · \(deliveryLabel(delivery))")
+        .font(.subheadline).foregroundStyle(routineSecondaryText)
+      if delivery == .null {
+        Text("Send a POST from your sending app to verify delivery.")
+          .font(.footnote).foregroundStyle(routineSecondaryText)
+      } else if let hint = deliveryHint(delivery) {
+        Text(hint).font(.footnote).foregroundStyle(routineSecondaryText)
+      }
+      Button(mode == "signed" ? "Rotate signing key" : "Rotate URL") { rotate = true }
+        .disabled(changing)
+        .confirmationDialog("Rotate webhook credentials?", isPresented: $rotate) {
+          Button("Rotate", role: .destructive) { Task { await refresh(rotating: true) } }
+        } message: {
+          Text("Update the sending service after rotating its credentials.")
+        }
+    } else if let error {
+      InlineFailure(message: error) { Task { await refresh() } }
+    } else if webhook == nil {
+      LoadingOrbLabel(title: "Loading webhook…")
+    } else {
+      Text("Connect webhook delivery in desktop Settings → Server.")
+        .foregroundStyle(routineSecondaryText)
+    }
+    if let webhook, !webhook["filterDescriptions"].array.isEmpty {
+      let filters = webhook["filterDescriptions"].array.map(\.string)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(filters.count == 1 ? "Run only when" : "Run when any of these rules match")
+          .font(.footnote).foregroundStyle(routineSecondaryText)
+        ForEach(filters.indices, id: \.self) { index in
+          Text(filters[index]).font(.subheadline)
+        }
+      }
+    }
+    if let webhook, !webhook["recentDeliveries"].array.isEmpty {
+      let history = webhook["recentDeliveries"].array
+      DisclosureGroup("Delivery history") {
+        ForEach(history.indices, id: \.self) { index in
+          let delivery = history[index]
+          VStack(alignment: .leading, spacing: 3) {
+            Text(deliveryLabel(delivery)).font(.subheadline)
+            if let date = routineDate(delivery["at"].string) {
+              Text(date.formatted(date: .abbreviated, time: .shortened))
+                .font(.footnote).foregroundStyle(routineSecondaryText)
+            }
+            if delivery["previousCredentials"].bool {
+              Text("Previous credentials").font(.footnote).foregroundStyle(routineSecondaryText)
+            }
+            if let hint = deliveryHint(delivery) {
+              Text(hint).font(.footnote).foregroundStyle(routineSecondaryText)
+            }
+          }.padding(.vertical, 2)
+        }
+      }.accessibilityIdentifier("routine-webhook-delivery-history")
+    }
+    if webhook != nil, !((webhook?["url"].string ?? "").isEmpty), let error {
+      InlineFailure(message: error) { Task { await refresh() } }
+    }
+  }
+
+  private func refresh(rotating: Bool = false) async {
+    guard !changing else { return }
+    if rotating { changing = true }
+    defer { if rotating { changing = false } }
     do {
-      _ = try await store.request(
-        routine.map { "/api/v0/routines/\(API.segment($0.id))" } ?? ownerPath,
-        method: routine == nil ? "POST" : "PATCH", body: .object(body))
-      NativeHaptics.play(.success, source: "routine.save")
-      dismiss()
+      let response = if rotating {
+        try await store.request(path, method: "POST", body: .object(["mode": .string(mode)]))
+      } else {
+        try await store.request(path)
+      }
+      if rotating || !changing {
+        webhook = response
+        if rotating { copied = nil }
+        error = nil
+      }
     } catch {
-      NativeHaptics.failure(error, source: "routine.save")
-      failure = UserFacingError.message(error)
-      conflict = (error as? APIError)?.status == 409
+      if !UserFacingError.isCancelled(error) { self.error = UserFacingError.message(error) }
+    }
+  }
+
+  private func deliveryLabel(_ delivery: JSON) -> String {
+    switch (delivery["status"].string, delivery["runStatus"].string) {
+    case ("filtered", _): "Filtered out"
+    case ("paused", _): "Skipped while paused"
+    case ("duplicate", _): "Duplicate retry"
+    case ("failed", _):
+      switch delivery["failure"].string {
+      case "invalid_json": "Invalid JSON"
+      case "body_too_large": "Body too large"
+      case "routine_unavailable": "Routine unavailable"
+      default: "Delivery failed"
+      }
+    case (_, "failed"): "Run failed"
+    case (_, "completed"): "Completed"
+    case (_, "running"): "Running"
+    case (_, "cancelled"), (_, "skipped"): "Stopped"
+    default: "Queued"
+    }
+  }
+
+  private func deliveryHint(_ delivery: JSON) -> String? {
+    switch (delivery["status"].string, delivery["failure"].string, delivery["runStatus"].string) {
+    case ("filtered", _, _):
+      switch delivery["filterReason"].string {
+      case "field_missing": "The JSON was missing a field required by the trigger."
+      case "value_mismatch": "A JSON field didn’t match the trigger’s expected value."
+      default: "The JSON didn’t match this routine’s trigger."
+      }
+    case ("duplicate", _, _): "OpenTeam already accepted this event."
+    case ("paused", _, _): "Resume the routine before resending."
+    case ("failed", "invalid_json", _): "Send a valid JSON body or leave it empty."
+    case ("failed", "body_too_large", _): "Send at most 32,000 bytes."
+    case ("failed", "routine_unavailable", _): "Check the routine and its chat before resending."
+    case ("failed", _, _): "Retry from the sending app with the same event ID."
+    case (_, _, "failed"): "See Recent runs for details."
+    default: nil
     }
   }
 }

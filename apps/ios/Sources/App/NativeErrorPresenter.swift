@@ -4,10 +4,11 @@ import UIKit
 /// Present over the current sheet, rather than asking the root SwiftUI view to replace its sheet.
 struct NativeErrorPresenter: UIViewControllerRepresentable {
   @Binding var message: String?
+  var retry: (() -> Void)? = nil
   func makeCoordinator() -> Coordinator { Coordinator() }
   func makeUIViewController(context: Context) -> UIViewController { UIViewController() }
   func updateUIViewController(_ controller: UIViewController, context: Context) {
-    context.coordinator.update(message: $message, controller: controller)
+    context.coordinator.update(message: $message, retry: retry, controller: controller)
   }
   static func dismantleUIViewController(_ controller: UIViewController, coordinator: Coordinator) {
     coordinator.task?.cancel()
@@ -17,12 +18,18 @@ struct NativeErrorPresenter: UIViewControllerRepresentable {
     var task: Task<Void, Never>?
     weak var alert: UIAlertController?
     private var current: String?
-    func update(message: Binding<String?>, controller: UIViewController) {
-      guard message.wrappedValue != current else { return }
+    private var canRetry = false
+    func update(message: Binding<String?>, retry: (() -> Void)?, controller: UIViewController) {
+      let retryChanged = canRetry != (retry != nil)
+      guard message.wrappedValue != current || retryChanged else { return }
       current = message.wrappedValue
+      canRetry = retry != nil
       task?.cancel()
       guard let text = current else { alert?.dismiss(animated: true); return }
-      if let alert { alert.message = text; return }
+      if let alert {
+        if !retryChanged { alert.message = text; return }
+        alert.dismiss(animated: true)
+      }
       task = Task { @MainActor [weak self, weak controller] in
         while !Task.isCancelled, message.wrappedValue != nil {
           guard let self, let controller else { return }
@@ -31,7 +38,11 @@ struct NativeErrorPresenter: UIViewControllerRepresentable {
             while let presented = top.presentedViewController, !presented.isBeingDismissed { top = presented }
             if !(top is UIAlertController), !top.isBeingPresented, !top.isBeingDismissed {
               let alert = UIAlertController(title: "OpenTeam", message: message.wrappedValue, preferredStyle: .alert)
-              alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in message.wrappedValue = nil })
+              alert.addAction(UIAlertAction(title: retry == nil ? "OK" : "Cancel",
+                style: retry == nil ? .default : .cancel) { _ in message.wrappedValue = nil })
+              if let retry {
+                alert.addAction(UIAlertAction(title: "Retry", style: .default) { _ in retry() })
+              }
               self.alert = alert
               top.present(alert, animated: true)
               return

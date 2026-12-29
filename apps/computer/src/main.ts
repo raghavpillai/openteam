@@ -1,6 +1,8 @@
 import { FormPreparationError } from "./user-form-host";
 import { startBrowserNetwork } from "./browser-network";
 import { ComputerDisplaySettings } from "./display-settings";
+import { startMemoryLimits } from "./desktop-memory";
+import { desktopIdleCloseMs } from "./screen/idle";
 import { FORM_PREPARATION_FAILURE_MESSAGES } from "@openteam/contracts";
 import { timingSafeEqual } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
@@ -30,6 +32,7 @@ import { StdioMcpManager } from "./mcp-manager";
 import { McpRuntimeRouter } from "./mcp-runtime-router";
 import { resolveWorkspacePath } from "./paths";
 import { ComputerRuntime } from "./runtime";
+import { turnStartStatus } from "./turn-start-errors";
 import { checkWebProvider, parseWebProviderCheck } from "./web-provider-check";
 import { inferenceFailure } from "./inference-error";
 import { boundToolImage } from "./runtime/image-input";
@@ -67,6 +70,30 @@ const runtime = new ComputerRuntime(screens, agentStores, ({ botId, screenBotId 
     pi: true,
     ...(profile ? { chromeProfiles: [profile] } : {}),
   });
+});
+screens.startTabUnload((botId) => runtime.screenBusy(botId), (botId) => runtime.formTabs(botId));
+// Settings > Computers > Advanced can set how much memory the computer and each desktop may use.
+startMemoryLimits(async () => {
+  const response = await fetch(
+    `${process.env.OPENTEAM_SERVER_URL ?? "http://127.0.0.1:8787"}/api/v0/internal/computer-memory`,
+    { headers: { authorization: `Bearer ${controlToken}` }, signal: AbortSignal.timeout(5_000) }
+  );
+  if (!response.ok) throw new Error("Computer memory settings are unavailable");
+  return response.json();
+});
+// Settings > Computers can ask for browsers and desktops nobody has used for a while to be closed.
+// It is off unless set there, and a server that cannot be asked changes nothing.
+let idleCloseMs = 0;
+screens.startIdleClose((botId) => runtime.screenBusy(botId), async () => {
+  try {
+    const response = await fetch(
+      `${process.env.OPENTEAM_SERVER_URL ?? "http://127.0.0.1:8787"}/api/v0/internal/computer-browser`,
+      { headers: { authorization: `Bearer ${controlToken}` }, signal: AbortSignal.timeout(5_000) }
+    );
+    if (response.ok) idleCloseMs = desktopIdleCloseMs(((await response.json()) as { idleCloseMinutes?: unknown }).idleCloseMinutes);
+    else await response.body?.cancel();
+  } catch { /* keep the last answer */ }
+  return idleCloseMs;
 });
 const stdioMcp = new McpRuntimeRouter(new StdioMcpManager());
 
@@ -181,9 +208,22 @@ const server = Bun.serve({
       if (url.pathname === "/health/authenticated" && !authorized(request))
         return json({ error: "unauthorized" }, 401);
       try {
+        const timed = async <T,>(step: string, run: () => Promise<T>): Promise<T> => {
+          const started = performance.now();
+          try {
+            return await run();
+          } finally {
+            const elapsed = performance.now() - started;
+            if (elapsed >= 1_000) {
+              console.warn(`Computer health: ${step} took ${Math.round(elapsed)}ms`);
+            }
+          }
+        };
         const [inference, agentReady] = await Promise.all([
-          runtime.inferenceDiagnostics(url.searchParams.get("model") ?? undefined),
-          readiness.check(),
+          timed("inference diagnostics", () =>
+            runtime.inferenceDiagnostics(url.searchParams.get("model") ?? undefined)
+          ),
+          timed("agent workspace readiness", () => readiness.check()),
         ]);
         return json(
           {
@@ -498,7 +538,7 @@ const server = Bun.serve({
       const screenMatch = url.pathname.match(/^\/v1\/screens\/([^/]+)$/);
       if (request.method === "GET" && screenMatch?.[1]) {
         const cwd = safePath(url.searchParams.get("cwd") ?? workspaceRoot);
-        return json(await screens.status(screenMatch[1], cwd));
+        return json(await screens.status(screenMatch[1], cwd, url.searchParams.get("viewer") === "1"));
       }
       if (request.method === "DELETE" && screenMatch?.[1]) {
         await screens.destroy(screenMatch[1]);
@@ -628,7 +668,12 @@ const server = Bun.serve({
         const input = Schema.decodeUnknownSync(ComputerTurnRequest)(await request.json());
         safePath(input.cwd);
         await setBoxClock(input.timeZone);
-        const events = await runtime.run(input, request.signal);
+        let events;
+        try {
+          events = await runtime.run(input, request.signal);
+        } catch (error) {
+          return json({ error: error instanceof Error ? error.message : String(error) }, turnStartStatus(error));
+        }
         const body = computerEventStream(events, undefined, {
           onCancel: async () => {
             // A disconnected worker must not leave tools or child tasks

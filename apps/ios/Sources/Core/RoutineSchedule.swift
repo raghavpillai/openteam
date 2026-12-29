@@ -182,13 +182,28 @@ public struct RoutineScheduleDraft: Equatable, Sendable {
 }
 
 extension Routine {
+  private var triggerListeners: [JSON] {
+    trigger?["type"].string == "group" ? trigger?["listeners"].array ?? [] : [trigger].compactMap { $0 }
+  }
+
+  public var hasWebhookTrigger: Bool {
+    triggerListeners.contains { $0["type"].string == "webhook" }
+  }
+
   public var scheduleSummary: String {
-    if scheduleKind == "event" { return "On an event" }
-    if let schedules, schedules.count > 1 {
-      return schedules.map { RoutineScheduleDraft(schedule: $0).summary() }.joined(
-        separator: " or ")
+    let calendar = schedules?.isEmpty == false ? schedules ?? [] : scheduleKind == "event" ? [] : [schedule]
+    let scheduled = calendar.map { RoutineScheduleDraft(schedule: $0).summary() }
+    let events = triggerListeners.compactMap { listener -> String? in
+      let inbox = listener["inbox"].string
+      switch listener["type"].string {
+      case "webhook": return "On a webhook"
+      case "gmail": return inbox.isEmpty ? "Gmail" : "Gmail · \(inbox)"
+      case "agent-email": return inbox.isEmpty ? "Agent inbox" : "Agent inbox · \(inbox)"
+      case "email": return inbox.isEmpty ? "On email" : "Email to \(inbox)"
+      default: return nil
+      }
     }
-    if trigger?["type"].string == "group" { return "Multiple triggers" }
-    return RoutineScheduleDraft(schedule: schedule).summary()
+    let labels = scheduled + events
+    return labels.isEmpty ? "On an event" : labels.joined(separator: " · ")
   }
 }

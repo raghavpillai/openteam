@@ -139,9 +139,35 @@ private struct NativeGroupedStyle: ViewModifier {
   @Environment(\.settingsStyle) private var settingsStyle
   func body(content: Content) -> some View {
     if settingsStyle {
-      content.listStyle(.grouped).safeAreaPadding(.horizontal, 16).listSectionSpacing(28)
+      content.listStyle(.grouped).modifier(SettingsSideInsets()).listSectionSpacing(28)
         .environment(\.defaultMinListRowHeight, 51)
     } else { content }
+  }
+}
+
+/// Cards keep 16 points from a screen edge. Beside a vertical bar, as on iPhone Duo's outer
+/// display, they run up to the bar, and the list itself ends there so a row lifted for
+/// reordering never slides underneath it.
+private struct SettingsSideInsets: ViewModifier {
+  func body(content: Content) -> some View {
+    if #available(iOS 27.1, *) {
+      content.modifier(SettingsBarAwareInsets())
+    } else {
+      content.safeAreaPadding(.horizontal, 16)
+    }
+  }
+}
+
+@available(iOS 27.1, *)
+private struct SettingsBarAwareInsets: ViewModifier {
+  @Environment(\.toolbarVerticalEdge) private var edge
+  func body(content: Content) -> some View {
+    content
+      .safeAreaPadding(.leading, edge == .leading ? 0 : 16)
+      .safeAreaPadding(.trailing, edge == .trailing ? 0 : 16)
+      // Any padding on an edge keeps a list from extending into that edge's safe area.
+      .padding(.leading, edge == .leading ? 1 : 0)
+      .padding(.trailing, edge == .trailing ? 1 : 0)
   }
 }
 
@@ -374,33 +400,41 @@ private struct ChatFloatingBars<Top: View, Bottom: View>: ViewModifier {
           // during the first keyboard transition.
           .safeAreaInset(edge: .bottom, spacing: 0) {
             bottom.environment(\.composerBottomSafeArea, bottomSafeArea)
-              .background(alignment: .bottom) {
-                // Fade the transcript before it passes under the composer.
-                // Sizing this to the short bar leaves bright scrolling glyphs
-                // behind the glass; the reference fade begins above the bar.
-                GeometryReader { composer in
-                  ChromeFade(edge: .bottom)
-                    .frame(width: composer.size.width, height: max(100, composer.size.height + 56))
-                    .background(alignment: .bottom) {
-                      // Continue the opaque endpoint through the home-indicator
-                      // area so content cannot reappear below the gradient.
-                      NativePalette.background
-                        .frame(height: bottomSafeArea)
-                        .offset(y: bottomSafeArea)
-                    }
-                    .frame(width: composer.size.width, height: composer.size.height, alignment: .bottom)
-                    .offset(y: min(24, bottomSafeArea))
-                }.allowsHitTesting(false)
-              }
+              .background(alignment: .bottom) { ComposerUnderlay(bottomSafeArea: bottomSafeArea) }
           }
           .scrollEdgeEffectHidden()
       } else {
         content.safeAreaInset(edge: .top, spacing: 0) { top }
           .safeAreaInset(edge: .bottom, spacing: 0) {
             bottom.environment(\.composerBottomSafeArea, bottomSafeArea)
+              .background(alignment: .bottom) { ComposerUnderlay(bottomSafeArea: bottomSafeArea) }
           }
       }
     }
+  }
+}
+
+/// The transcript continues beneath the composer and the keyboard, so rows
+/// already laid out there are uncovered rather than built when the keyboard
+/// leaves. Fade it before it passes under the composer, and hide it below.
+private struct ComposerUnderlay: View {
+  var bottomSafeArea: CGFloat
+  var body: some View {
+    // Sizing this to the short bar leaves bright scrolling glyphs behind the
+    // glass; the reference fade begins above the bar.
+    GeometryReader { composer in
+      ChromeFade(edge: .bottom)
+        .frame(width: composer.size.width, height: max(100, composer.size.height + 56))
+        .background(alignment: .bottom) {
+          // Continue the opaque endpoint through the keyboard and the
+          // home-indicator area so content cannot reappear below the gradient.
+          NativePalette.background
+            .frame(height: bottomSafeArea)
+            .offset(y: bottomSafeArea)
+        }
+        .frame(width: composer.size.width, height: composer.size.height, alignment: .bottom)
+        .offset(y: min(24, bottomSafeArea))
+    }.allowsHitTesting(false)
   }
 }
 #endif
@@ -551,19 +585,6 @@ private struct ChatButtonGlass: ViewModifier {
   func body(content: Content) -> some View {
     if isRail { content.modifier(RailControlGlass()) }
     else { content.nativeChatGlass(regularInLightMode: regularInLightMode) }
-  }
-}
-struct AccountMark: View {
-  var name: String
-  var size: CGFloat = 38
-  var initialsScale: CGFloat = 0.35
-  var initials: String {
-    String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased()
-  }
-  var body: some View {
-    Text(initials.isEmpty ? "OT" : initials).font(.system(size: size * initialsScale, weight: .medium))
-      .foregroundStyle(NativePalette.muted).frame(width: size, height: size)
-      .background(NativePalette.muted.opacity(0.13), in: Circle())
   }
 }
 struct SheetHeading: View {

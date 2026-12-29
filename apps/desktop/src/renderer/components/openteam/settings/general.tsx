@@ -4,6 +4,7 @@ import { SettingsSelectContent } from "./select-content";
 import { PrivateSettingValue } from "./private-value";
 import { SmartNotificationSettings } from "./smart-notifications";
 import { TimeZoneSettings } from "./time-zone";
+import { LocationSettings } from "./location";
 import { Copy } from "lucide-react";
 import { type ComponentProps, Suspense, useState, useSyncExternalStore } from "react";
 import { signOut } from "../../../client/auth";
@@ -44,7 +45,7 @@ void microphone.preload();
 const MicrophoneSettings = microphone.Component;
 
 // Reuse the selector already loaded for Theme; device discovery stays lazy.
-export const renderMicrophoneControl = ({ options, ...props }: MicrophoneControlProps) => (
+const renderMicrophoneControl = ({ options, ...props }: MicrophoneControlProps) => (
   <Select {...props}>
     <SelectTrigger
       aria-label="Microphone"
@@ -153,6 +154,8 @@ export default function GeneralSettings() {
       </SettingsGroup>
 
       <TimeZoneSettings />
+
+      <LocationSettings />
 
       <SmartNotificationSettings />
 

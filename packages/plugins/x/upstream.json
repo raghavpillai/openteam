@@ -1,0 +1,4 @@
+{
+  "origin": "openteam",
+  "description": "OpenTeam package for X's official hosted MCP server. The x-api skill is adapted from, and references/pricing.md is copied unchanged from, the X plugin in cursor/plugins under the MIT license in LICENSE."
+}

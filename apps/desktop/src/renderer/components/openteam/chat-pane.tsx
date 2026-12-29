@@ -1,13 +1,19 @@
 import { projectQuestionLifecycle, currentQuestion } from "@openteam/product-core/questions";
+import { liveCallNotesLength, parseLiveCallNotes, withoutCallerWords } from "@openteam/live/messages";
+import { LiveCallButton, LiveCaptions, LiveExpander, liveCallRecordTitle } from "./live-call";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { useDayClock } from "../../hooks/use-day-clock";
 import { AttachmentComposerSource } from "./attachment-composer";
+import { rememberedBubbles as readRememberedBubbles, SkeletonBubbles } from "./workspace-skeleton";
 import { ResourceActivityProvider } from "../../hooks/resource-activity";
 import { ThinkingCaption } from "./thinking-caption";
 import { thinkingActivity } from "../../lib/thinking-activity";
+import { activityAvatarMode, botActivityKind } from "@openteam/product-core/bot-avatar";
+import type { BotAvatarMode } from "@openteam/contracts/robot-avatar";
 import { EXECUTING_ASYNC_TASK_STATUSES } from "../../lib/async-tasks";
 import { firstUnreadMessageId, groupChatActivity, type GroupActivity } from "../../lib/group-chat-presentation";
 import { GroupActivityContent } from "./group-activity";
+import { RoutineWebhook } from "./routine-webhook";
 import { TranscriptSenderAvatar, TranscriptSenderName } from "./transcript-sender";
 import "./group-chat.css";
 import { ConversationTimestampPeek, TimestampedEntry } from "../ai-elements/timestamp-peek";
@@ -43,9 +49,9 @@ import {
   replyTargetFor,
 } from "@openteam/product-core";
 import {
+  AudioLines,
   Check,
   ChevronDown,
-  ChevronRight,
   CircleAlert,
   Clock3,
   Copy,
@@ -83,7 +89,9 @@ import {
   routineChangedEventFor,
   turnInterruptedEventFor,
 } from "../../lib/channel-events";
+import { channelSendSnapshot } from "../../lib/channel-send-snapshot";
 import { cn } from "../../lib/cn";
+import { messageSelectionCopyAction, trimTrailingMessageBlankLines } from "../../lib/message-clipboard";
 import { botMessageColorStyle, readBotMessageColors, subscribeBotMessageColors } from "../../lib/message-colors";
 import {
   desktopDurableSendController,
@@ -114,6 +122,7 @@ import {
   MessageRendererBoundary,
 } from "../ai-elements/message";
 import { PromptInput } from "../ai-elements/prompt-input";
+import { VoiceNotePill } from "./voice-note-pill";
 import { Button } from "../ui/button";
 import {
   ContextMenu,
@@ -168,6 +177,8 @@ interface ChatPaneProps {
   botById: ReadonlyMap<string, BotView>;
   activeRun?: RunView;
   runtime: ClientSnapshot["runtime"];
+  /** Calls can be made (the voice they run on has its key): the composer offers one in a bot's chat. */
+  liveCallAvailable?: boolean;
   mutate: Mutate;
   threadContextMessageIds?: ReadonlySet<string>;
   searchContextMessageIds?: ReadonlySet<string>;
@@ -194,7 +205,7 @@ interface ChatPaneProps {
   ) => void;
   onCloseViewOnly?: () => void;
   onOpenA2A?: (sourceBotId: string, peerId: string, trigger: HTMLButtonElement) => void;
-  onOpenRoutine?: (routineId: string) => void;
+  onOpenRoutine?: (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => void;
   onOpenBotChat?: (botId: string) => void;
   onOpenBotProfile?: (botId: string) => void;
 }
@@ -338,6 +349,7 @@ const messageImages = (message: ChannelMessageView) =>
     .filter((attachment) => attachment.kind === "image")
     .map((attachment) => ({
       url: api.assetUrl(attachment),
+      mimeType: attachment.mimeType,
       fileName: attachment.fileName,
       alt: attachment.alt ?? attachment.fileName,
       width: attachment.width,
@@ -346,7 +358,7 @@ const messageImages = (message: ChannelMessageView) =>
 
 const copyMessage = (message: ChannelMessageView) => {
   if (!navigator.clipboard) return;
-  void navigator.clipboard.writeText(message.content).catch(() => undefined);
+  void navigator.clipboard.writeText(trimTrailingMessageBlankLines(message.content)).catch(() => undefined);
 };
 
 const copyRequestId = (message: ChannelMessageView) => {
@@ -354,6 +366,63 @@ const copyRequestId = (message: ChannelMessageView) => {
   void navigator.clipboard.writeText(message.id).catch(() => undefined);
 };
 
+
+/**
+ * A finished call in the chat (the notes it posted for the agent), as one quiet line: what the call produced and how
+ * long it ran. It opens to what was said.
+ */
+function LiveCallRecord({
+  lines,
+  length,
+  messageId,
+  spaced,
+}: {
+  lines: { who: string; text: string }[];
+  length: string | null;
+  messageId: string;
+  spaced: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const title = liveCallRecordTitle(lines);
+  return (
+    <div
+      className={`live-call-record flex flex-col items-center px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${spaced ? " mt-3" : ""}`}
+      data-channel-event="live-call"
+      data-message-id={messageId}
+      data-open={open}
+    >
+      <ButtonPrimitive
+        aria-expanded={open}
+        aria-label={`Call: ${title}${length ? `, ${length}` : ""}. ${open ? "Hide" : "Show"} what was said`}
+        className="inline-flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-full px-2 outline-none transition-colors hover:bg-[#f1f1f1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 dark:hover:bg-[#252525]"
+        onClick={() => setOpen(!open)}
+        title={title}
+        type="button"
+      >
+        <AudioLines className="size-3 shrink-0" strokeWidth={2} />
+        <span className="max-w-[360px] truncate" data-live-call-title="">
+          {title}
+        </span>
+        {length ? (
+          <>
+            <span aria-hidden>·</span>
+            <span className="shrink-0 tabular-nums">{length}</span>
+          </>
+        ) : null}
+      </ButtonPrimitive>
+      <LiveExpander className="w-full max-w-[420px]" open={open}>
+        <div className="pt-1.5">
+          <div
+            className="overflow-hidden rounded-[20px] border-[0.5px] border-border bg-[var(--conversation-surface)] text-left"
+            data-live-call-transcript=""
+          >
+            <LiveCaptions botName="Bot" lines={lines} />
+          </div>
+        </div>
+      </LiveExpander>
+    </div>
+  );
+}
 
 const MessageRow = memo(function MessageRow({
   message,
@@ -392,7 +461,7 @@ const MessageRow = memo(function MessageRow({
   onReply: (message: ChannelMessageView) => void;
   onReact: (message: ChannelMessageView, emoji: string) => void;
   onOpenThread: (message: ChannelMessageView) => void;
-  onOpenRoutine?: (routineId: string) => void;
+  onOpenRoutine?: (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => void;
   onOpenBotChat?: (botId: string) => void;
   onOpenBotProfile?: (botId: string) => void;
   threadReplyCount: number;
@@ -407,6 +476,7 @@ const MessageRow = memo(function MessageRow({
   onResendSend: (nonce: string) => Promise<void>;
 }) {
   const [entranceActive, setEntranceActive] = useState(animateEntrance);
+  const [copySelection, setCopySelection] = useState<(() => void) | null>(null);
   useLayoutEffect(() => {
     if (entranceActive) onConsumeEntrance(entranceKey);
   }, [entranceActive, entranceKey, onConsumeEntrance]);
@@ -442,7 +512,10 @@ const MessageRow = memo(function MessageRow({
     })),
   ];
   const hasAttachmentStack =
-    images.length > 0 || fileAttachments.length > 0 || stagedFileAttachments.length > 0;
+    images.length > 0 ||
+    fileAttachments.length > 0 ||
+    stagedFileAttachments.length > 0 ||
+    display.voiceNote !== null;
   // Beside attachments, hover actions belong next to the caption bubble, not the wider stack.
   const actionsBesideCaption = !display.richMessage && hasAttachmentStack && Boolean(displayContent);
   const reactionPills = messageReactionPills(message);
@@ -470,6 +543,17 @@ const MessageRow = memo(function MessageRow({
       </div>
     );
   }
+  const liveCallLines = message.sender === "user" ? parseLiveCallNotes(message.content) : null;
+  if (liveCallLines) {
+    return (
+      <LiveCallRecord
+        length={liveCallNotesLength(message.content)}
+        lines={liveCallLines}
+        messageId={message.id}
+        spaced={separatedFromPrevious}
+      />
+    );
+  }
   if (interruptedEvent) {
     return (
       <div
@@ -486,7 +570,7 @@ const MessageRow = memo(function MessageRow({
   if (routineEvent) {
     return (
       <div
-        className={`flex min-h-8 items-center justify-center gap-1 px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${
+        className={`flex min-h-8 flex-wrap items-center justify-center gap-1 px-5 pb-3 pt-2 text-[12px] leading-5 text-muted-foreground${
           separatedFromPrevious ? " mt-3" : ""
         }`}
         data-channel-event="automation-changed"
@@ -497,13 +581,17 @@ const MessageRow = memo(function MessageRow({
           aria-label={`Open routine ${routineEvent.automationName}`}
           className="inline-flex h-6 min-w-0 items-center gap-1 rounded-full px-1.5 outline-none transition-colors hover:bg-[#f1f1f1] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/35 dark:hover:bg-[#252525]"
           data-routine-event-link=""
-          onClick={() => onOpenRoutine?.(routineEvent.automationId)}
+          onClick={(event) => onOpenRoutine?.(routineEvent.automationId, event.currentTarget)}
           title={routineEvent.automationName}
           type="button"
         >
           <Clock3 className="size-3 shrink-0" strokeWidth={1.7} />
           <span className="max-w-[240px] truncate">{routineEvent.automationName}</span>
         </ButtonPrimitive>
+        {routineEvent.webhook && (routineEvent.action === "created" || routineEvent.action === "updated") && (
+          <RoutineWebhook compact id={routineEvent.automationId}
+            onConnect={(trigger) => onOpenRoutine?.(routineEvent.automationId, trigger, true)} />
+        )}
       </div>
     );
   }
@@ -551,7 +639,7 @@ const MessageRow = memo(function MessageRow({
           className="w-[156px] min-w-0"
         >
           <DropdownMenuItem className="h-8 text-[13px]" onSelect={() => copyMessage(message)}>
-            <Copy className="size-3.5" /> Copy
+            <Copy className="size-3.5" /> Copy message
           </DropdownMenuItem>
           <DropdownMenuItem className="h-8 text-[13px]" onSelect={() => copyRequestId(message)}>
             <Copy className="size-3.5" /> Copy request ID
@@ -569,7 +657,7 @@ const MessageRow = memo(function MessageRow({
     </MessageActions>
   );
   return (
-    <ContextMenu>
+    <ContextMenu onOpenChange={(open) => { if (!open) setCopySelection(null); }}>
       <ContextMenuTrigger asChild>
         <Message
           className={`group/message${separatedFromPrevious && !hasAgentGutter ? " mt-3" : ""}`}
@@ -581,6 +669,10 @@ const MessageRow = memo(function MessageRow({
           data-pending={pending || undefined}
           aria-busy={pending || undefined}
           from={from}
+          onContextMenu={(event) => {
+            const action = messageSelectionCopyAction(event);
+            setCopySelection(() => action);
+          }}
           onAnimationEnd={(event) => {
             if (
               event.animationName === "message-row-enter" ||
@@ -677,6 +769,7 @@ const MessageRow = memo(function MessageRow({
                         </span>
                       </article>
                     ))}
+                    {display.voiceNote && <VoiceNotePill durationMs={display.voiceNote.durationMs} />}
                     {displayContent && (
                       <div className="message-caption relative max-w-full">
                         <MessageContent
@@ -684,7 +777,9 @@ const MessageRow = memo(function MessageRow({
                           data-group-position={groupPosition}
                           from={from}
                         >
-                          <MessageResponse>{displayContent}</MessageResponse>
+                          <MessageResponse>
+                            {from === "user" ? withoutCallerWords(displayContent) : displayContent}
+                          </MessageResponse>
                         </MessageContent>
                         {actions}
                       </div>
@@ -696,7 +791,7 @@ const MessageRow = memo(function MessageRow({
                     data-message-bubble-id={message.id}
                     from={from}
                   >
-                    <MessageResponse>{message.content}</MessageResponse>
+                    <MessageResponse>{from === "user" ? withoutCallerWords(message.content) : message.content}</MessageResponse>
                   </MessageContent>
                 )}
                 {!actionsBesideCaption && actions}
@@ -803,8 +898,13 @@ const MessageRow = memo(function MessageRow({
             </ContextMenuItem>
           </>
         )}
+        {copySelection && (
+          <ContextMenuItem onSelect={copySelection}>
+            <Copy className="size-4" /> Copy selection
+          </ContextMenuItem>
+        )}
         <ContextMenuItem onSelect={() => copyMessage(message)}>
-          <Copy className="size-4" /> Copy
+          <Copy className="size-4" /> Copy message
         </ContextMenuItem>
         {from === "user" && (
           <ContextMenuItem onSelect={() => copyRequestId(message)}>
@@ -817,25 +917,60 @@ const MessageRow = memo(function MessageRow({
 });
 
 
+/** A Bot arriving in the activity row gathers itself out of specks before it gets to work. */
+const SPAWN_MS = 2_000;
+/** When each run's row first appeared, so a row scrolled away and back does not arrive twice. */
+const entrances = new Map<string, number>();
+function useEntrance(mounted: boolean, key?: string): boolean {
+  const [enteredAt, setEnteredAt] = useState<number | null>(null);
+  const [, refresh] = useState(0);
+  if (mounted && enteredAt === null) {
+    const at = (key ? entrances.get(key) : undefined) ?? performance.now();
+    if (key) {
+      entrances.set(key, at);
+      if (entrances.size > 64) entrances.delete(entrances.keys().next().value!);
+    }
+    setEnteredAt(at);
+  }
+  // A run that takes over a row already on screen has arrived too.
+  if (mounted && enteredAt !== null && key && !entrances.has(key)) entrances.set(key, enteredAt);
+  if (!mounted && enteredAt !== null) setEnteredAt(null);
+  useEffect(() => {
+    if (enteredAt === null) return;
+    const timer = window.setTimeout(
+      () => refresh((value) => value + 1),
+      // A little late, so the render it causes is always past the entrance.
+      Math.max(0, enteredAt + SPAWN_MS - performance.now()) + 16
+    );
+    return () => window.clearTimeout(timer);
+  }, [enteredAt]);
+  return enteredAt !== null && performance.now() - enteredAt < SPAWN_MS;
+}
+
 const BotThinkingSlot = memo(function BotThinkingSlot({
   bot,
   phase,
   activity = "Thinking",
+  avatarMode = "thinking",
   group = false,
   groupActivity,
   groupStart = false,
   persistent = false,
+  entranceKey,
 }: {
   bot?: BotView;
   phase: ThinkingPhase;
   activity?: string;
+  avatarMode?: BotAvatarMode;
   group?: boolean;
   groupActivity?: GroupActivity;
   groupStart?: boolean;
   persistent?: boolean;
+  entranceKey?: string;
 }) {
   const name = bot?.name ?? "Bot";
   const mounted = phase !== "hidden";
+  const entering = useEntrance(mounted, entranceKey);
   return (
     <div
       aria-hidden={!mounted}
@@ -853,6 +988,7 @@ const BotThinkingSlot = memo(function BotThinkingSlot({
             "bot-thinking-content flex min-w-0 items-center gap-2",
             group && "group-activity-content"
           )}
+          data-avatar-gaze-scope=""
           data-bot-thinking=""
           data-persistent={persistent || undefined}
           data-exiting={phase === "exiting" || undefined}
@@ -862,7 +998,7 @@ const BotThinkingSlot = memo(function BotThinkingSlot({
             <GroupActivityContent activity={groupActivity} />
           ) : (
             <>
-              <BotAvatar bot={bot} size="sm" mode="thinking" />
+              <BotAvatar bot={bot} gaze="emphasis" size="sm" mode={entering ? "spawning" : avatarMode} />
               <ThinkingCaption text={activity} group={group} />
             </>
           )}
@@ -875,38 +1011,40 @@ const BotThinkingSlot = memo(function BotThinkingSlot({
 const A2AActivityRow = memo(function A2AActivityRow({
   count,
   direction,
+  id,
   onOpen,
   peer,
   peerName,
 }: {
   count: number;
-  direction?: "incoming" | "outgoing";
+  direction: "incoming" | "outgoing";
+  id: string;
   onOpen?: (trigger: HTMLButtonElement) => void;
   peer?: BotView;
   peerName: string;
 }) {
   const name = peer?.name ?? peerName;
+  const label = direction === "incoming"
+    ? count === 1 ? "Message from" : `${count} messages from`
+    : count === 1 ? "Messaged" : `Sent ${count} messages to`;
   const peerContent = (
     <>
-      <BotAvatar bot={peer} size="activity" />
+      <BotAvatar bot={peer} className="shrink-0" size="activity" />
       <span className="truncate">{name}</span>
     </>
   );
   return (
     <div
-      className="mx-auto mt-2 flex h-6 items-center gap-1.5 px-2 text-xs text-muted-foreground dark:text-[#9a9a9a]"
+      className="mx-auto mt-2 flex min-w-0 max-w-full items-center gap-1 px-2 text-xs text-muted-foreground"
       data-a2a-activity=""
     >
-      <span className="leading-5">
-        {count === 1 && direction
-          ? direction === "incoming" ? "Message from" : "Messaged"
-          : `${count} ${count === 1 ? "message" : "messages"} with`}
-      </span>
+      <span className="shrink-0 leading-5">{label}</span>
       {onOpen ? (
         <ButtonPrimitive
           aria-label={`Open A2A exchange with ${name}`}
-          className="inline-flex h-6 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5 text-inherit transition-colors hover:bg-[#efefef] focus-visible:bg-[#efefef] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 dark:hover:bg-[#1b1b1b] dark:focus-visible:bg-[#1b1b1b]"
+          className="inline-flex h-6 min-w-0 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5 text-inherit transition-colors hover:bg-[#efefef] focus-visible:bg-[#efefef] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/30 dark:hover:bg-[#1b1b1b] dark:focus-visible:bg-[#1b1b1b]"
           data-a2a-peer-pill=""
+          id={id}
           onClick={(event) => onOpen(event.currentTarget)}
           type="button"
         >
@@ -914,7 +1052,7 @@ const A2AActivityRow = memo(function A2AActivityRow({
         </ButtonPrimitive>
       ) : (
         <span
-          className="inline-flex h-6 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5"
+          className="inline-flex h-6 min-w-0 max-w-[min(320px,55vw)] items-center gap-1 rounded-full bg-transparent pl-1 pr-2 leading-5"
           data-a2a-peer-pill=""
         >
           {peerContent}
@@ -940,6 +1078,7 @@ export const ChatPane = memo(function ChatPane({
   botById,
   activeRun,
   runtime,
+  liveCallAvailable = false,
   mutate,
   threadContextMessageIds,
   searchContextMessageIds,
@@ -993,16 +1132,16 @@ export const ChatPane = memo(function ChatPane({
   const [composerExpanded, setComposerExpanded] = useState(false);
   const fileDropTargetRef = useRef<HTMLDivElement>(null);
   const [sendController] = useState(desktopDurableSendController);
-  const durableSends = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getSnapshot,
-    sendController.getSnapshot
+  const readSends = useMemo(
+    () => channelSendSnapshot(sendController.getSnapshot, channel.id),
+    [channel.id, sendController]
   );
-  const durableRecoveries = useSyncExternalStore(
-    sendController.subscribe,
-    sendController.getRecoverySnapshot,
-    sendController.getRecoverySnapshot
+  const readRecoveries = useMemo(
+    () => channelSendSnapshot(sendController.getRecoverySnapshot, channel.id),
+    [channel.id, sendController]
   );
+  const channelSends = useSyncExternalStore(sendController.subscribe, readSends, readSends);
+  const channelRecoveries = useSyncExternalStore(sendController.subscribe, readRecoveries, readRecoveries);
   const [composerRecovery, setComposerRecovery] = useState<{
     id: string;
     payload: DurableSendPayload;
@@ -1048,14 +1187,6 @@ export const ChatPane = memo(function ChatPane({
   useEffect(() => {
     void sendController.reconcile(messages);
   }, [messages, sendController]);
-  const channelSends = useMemo(
-    () => durableSends.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableSends]
-  );
-  const channelRecoveries = useMemo(
-    () => durableRecoveries.filter((record) => record.target.channelId === channel.id),
-    [channel.id, durableRecoveries]
-  );
   const outgoingKeyAliases = useRef(new Map<string, string>());
   const outgoingMessages = useMemo(
     () =>
@@ -1068,6 +1199,17 @@ export const ChatPane = memo(function ChatPane({
       })),
     [channelSends, enteringMessageIds, messages]
   );
+  // Use the delivery projection's nonce matching, including retries. A user
+  // message from another device has no local delivery and still counts.
+  const localEchoIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (channelSends.length) {
+      for (const { delivery, message } of outgoingMessages) {
+        if (delivery) ids.add(message.id);
+      }
+    }
+    return ids;
+  }, [channelSends, outgoingMessages]);
   const questionMessages = useMemo(() => projectQuestionLifecycle(outgoingMessages
     .filter((entry) => entry.delivery?.phase !== "failed" || entry.delivery.failure?.uncertain)
     .map((entry) => entry.message)), [outgoingMessages]);
@@ -1300,6 +1442,7 @@ export const ChatPane = memo(function ChatPane({
         richText?: string;
         isFork?: boolean;
         stagedAttachments?: DurableSendPayload["stagedAttachments"];
+        voiceNote?: DurableSendPayload["voiceNote"];
       }
     ) =>
       sendController.enqueue({
@@ -1317,6 +1460,7 @@ export const ChatPane = memo(function ChatPane({
           ...(replyToMessageId ? { replyToMessageId } : {}),
           ...(options?.richText ? { richText: options.richText } : {}),
           ...(options?.isFork !== undefined ? { isFork: options.isFork } : {}),
+          ...(options?.voiceNote ? { voiceNote: options.voiceNote } : {}),
         },
       }),
     [channel.id, channel.kind, selectedBot, sendController]
@@ -1329,7 +1473,7 @@ export const ChatPane = memo(function ChatPane({
     const loadingLatest = Promise.resolve(onScrollToNewest?.());
     const glide = () => {
       const conversation = conversationRef.current;
-      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, durationMs: 350 });
+      if (conversation) void glideConversationToBottom(conversation, { awaitGrowth: 1_000, sending: true });
     };
     if (historyMode === "latest" && !hasNewerGap) {
       glide();
@@ -1347,6 +1491,7 @@ export const ChatPane = memo(function ChatPane({
       options?: {
         richText?: string;
         stagedAttachments?: DurableSendPayload["stagedAttachments"];
+        voiceNote?: DurableSendPayload["voiceNote"];
       }
     ) => {
       const sent = enqueueDurableSend(content, attachments, replyingTo?.id, options);
@@ -1436,9 +1581,16 @@ export const ChatPane = memo(function ChatPane({
       : thinkingActivity(activeRun ? itemsByRun.get(activeRun.id) : undefined));
   }, [activeRun, groupActivity, hasBackgroundTask, itemsByRun]);
   const unreadMessageId = firstUnreadMessageId(mainMessages, unreadVisit.current.through);
-  const lastThinkingText = useRef({ channelId: channel.id, text: thinkingText });
+  const thinkingAvatarMode = useMemo<BotAvatarMode>(
+    () =>
+      hasBackgroundTask && !activeRun
+        ? "working"
+        : activityAvatarMode(botActivityKind(activeRun ? itemsByRun.get(activeRun.id) : undefined)),
+    [activeRun, hasBackgroundTask, itemsByRun]
+  );
+  const lastThinkingText = useRef({ channelId: channel.id, text: thinkingText, mode: thinkingAvatarMode });
   if (showThinkingIndicator || lastThinkingText.current.channelId !== channel.id) {
-    lastThinkingText.current = { channelId: channel.id, text: thinkingText };
+    lastThinkingText.current = { channelId: channel.id, text: thinkingText, mode: thinkingAvatarMode };
   }
   const thinkingMounted = thinkingPhase !== "hidden";
   // Keep the thinking row's space when it exits. Removing that space in a
@@ -1475,6 +1627,9 @@ export const ChatPane = memo(function ChatPane({
       ? null
       : { index, messageId: focusMessage.messageId, nonce: focusMessage.nonce };
   }, [focusMessage, messagesById, renderedTimeline]);
+  // Where this conversation's bubbles sat last time, drawn until its transcript first lays out.
+  const [remembered] = useState(() => readRememberedBubbles(channel.id));
+  const rememberedBubbles = remembered ? <SkeletonBubbles bubbles={remembered} /> : undefined;
   const content = (
     <div
       className={cn(
@@ -1491,6 +1646,7 @@ export const ChatPane = memo(function ChatPane({
           <ConversationTimestampPeek />
           <ConversationContent
             initialContentPending={initialHistoryPending}
+            placeholder={rememberedBubbles}
             warmLayout={conversationLayoutIsWarm(channel.id, historyGeneration)}
             overlayScrollbars
             className="max-w-none gap-1 px-4 pt-11"
@@ -1570,11 +1726,12 @@ export const ChatPane = memo(function ChatPane({
                         from={entry.type === "message" && entry.message.sender === "user" ? "user" : "other"}
                       >
                       {entry.type === "thinking" ? (
-                        <BotThinkingSlot bot={entry.bot} phase={entry.phase} activity={lastThinkingText.current.text} persistent={hasBackgroundTask && !activeRun} group={channel.kind === "group"} groupStart={channel.kind === "group" && mainMessages.length > 0 && mainMessages.at(-1)?.sender !== "agent"} groupActivity={groupActivity ? { ...groupActivity, text: lastThinkingText.current.text } : undefined} />
+                        <BotThinkingSlot bot={entry.bot} phase={entry.phase} activity={lastThinkingText.current.text} avatarMode={lastThinkingText.current.mode} entranceKey={activeRun ? `${channel.id}:${activeRun.id}` : undefined} persistent={hasBackgroundTask && !activeRun} group={channel.kind === "group"} groupStart={channel.kind === "group" && mainMessages.length > 0 && mainMessages.at(-1)?.sender !== "agent"} groupActivity={groupActivity ? { ...groupActivity, text: lastThinkingText.current.text } : undefined} />
                       ) : entry.type === "a2a" ? (
                         <A2AActivityRow
                           count={entry.entries.length}
-                          direction={entry.entries[0]?.message ? a2aProjectionFor(entry.entries[0].message)?.direction : undefined}
+                          direction={entry.direction}
+                          id={`exchange-trigger:${channel.id}:${entry.id}`}
                           onOpen={
                             entry.peerId && onOpenA2A && selectedBot
                               ? (trigger) =>
@@ -1672,21 +1829,17 @@ export const ChatPane = memo(function ChatPane({
                 }
               />
             )}
+            {/* Room for a call's bar, which floats above the composer: the newest message rests above it. */}
+            <div aria-hidden className="live-call-room" />
           </ConversationContent>
           <ConversationViewportAnchor
             active={composerExpanded || pendingAttachmentCount > 0}
           />
           <ConversationScrollButton
-            authoritativeMessageCount={messages.length}
             conversationId={channel.id}
             forceLatest={historyMode !== "latest" || hasNewerGap}
-            latestEntryKey={
-              renderedTimeline.length > 0
-                ? `${renderedTimeline[renderedTimeline.length - 1]?.type}:${renderedTimeline[renderedTimeline.length - 1]?.id}`
-                : null
-            }
-            latestMessageKey={messages.at(-1)?.id ?? null}
-            messageCount={renderedTimeline.length}
+            localEchoIds={localEchoIds}
+            messages={messages}
             onAtBottomChange={onViewportAtBottomChange}
             onScrollToNewest={onScrollToNewest}
             trackNewMessages={historyMode === "latest"}
@@ -1714,6 +1867,12 @@ export const ChatPane = memo(function ChatPane({
             <PromptInput
               focusRequest={composerFocusRequest}
               transcriptionConfigured={runtime.transcription === "configured" && !threadState?.open}
+              emptyAction={
+                liveCallAvailable && channel.kind === "bot_dm" && selectedBot && canSend ? (
+                  <LiveCallButton bot={selectedBot} />
+                ) : undefined
+              }
+              voiceNotesInMessages={capabilities.voiceNoteMessages === true}
               uploadCapabilities={capabilities.uploads}
               disabled={!canSend}
               docked
@@ -1763,6 +1922,7 @@ export const ChatPane = memo(function ChatPane({
         <ThreadTray
           key={threadState.pin.root.id}
           transcriptionConfigured={runtime.transcription === "configured"}
+          voiceNotesInMessages={capabilities.voiceNoteMessages === true}
           botById={botById}
           deliveries={channelSends}
           recoveries={channelRecoveries}

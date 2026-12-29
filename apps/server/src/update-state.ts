@@ -4,8 +4,13 @@ import {
   ApiError,
   DisconnectChannelToolInput,
   resolveBotAvatarColorName,
+  routineEmailAddress,
+  routineEmailTriggers,
+  routineWebhookTriggers,
+  ROUTINE_WEBHOOK_HISTORY_LIMIT,
   STATE_TOOL_TARGETS,
   type StateToolName,
+  type RoutineEmailMailbox,
   UpdateAvatarToolInput,
   UpdateMemoryToolInput,
   UpdateProfileToolInput,
@@ -21,6 +26,7 @@ import {
   type RoutineService,
   type TimelineEventWakeHost,
 } from "@openteam/messaging";
+import { readRoutineWebhookStatus } from "./services/routine-webhooks";
 
 const requiredText = (
   value: string | undefined,
@@ -73,7 +79,8 @@ export class DurableStateService {
     private readonly prisma: PrismaClient,
     private readonly routines: RoutineService,
     private readonly agentData: AgentDataStore,
-    private readonly timelineHost: TimelineEventWakeHost
+    private readonly timelineHost: TimelineEventWakeHost,
+    private readonly listEmailMailboxes = async (): Promise<RoutineEmailMailbox[]> => []
   ) {}
 
   /** Run one state tool call as an update of its fixed target. */
@@ -85,7 +92,10 @@ export class DurableStateService {
     runId: string | null = null
   ): Promise<Record<string, unknown>> {
     const schema: Schema.Schema.AnyNoContext = stateToolArguments[tool];
-    const input: Partial<UpdateStateInput> = Schema.decodeUnknownSync(schema)(args);
+    const decoded = Schema.decodeUnknownSync(schema)(args);
+    if (tool === "UpdateRoutine" && decoded.action === "mailboxes")
+      return { target: "routine", action: "mailboxes", mailboxes: await this.listEmailMailboxes() };
+    const input: Partial<UpdateStateInput> = decoded;
     const run = (state: UpdateStateInput, key = callId) => this.execute(botId, key, state, runId, tool);
     if (tool === "DisconnectChannel") return run({ ...input, target: "channel", action: "disconnect" });
     if (tool === "UpdateRoutine" && input.action === "get") return this.readRoutine(botId, runId, input.id);
@@ -212,6 +222,18 @@ export class DurableStateService {
             : undefined;
           if (refused) return { target: "routine", action: input.action, refused };
         }
+        if (input.action === "create" || input.action === "update") {
+          const emailTriggers = routineEmailTriggers(input.trigger).filter((trigger) => trigger.type !== "email");
+          if (emailTriggers.length) {
+            const mailboxes = await this.listEmailMailboxes();
+            const allConnected = emailTriggers.every((trigger) => mailboxes.some((mailbox) =>
+              mailbox.id === trigger.mailboxId.toLowerCase() &&
+              mailbox.inbox === routineEmailAddress(trigger.inbox) &&
+              mailbox.provider === (trigger.type === "gmail" ? "gmail" : "email")
+            ));
+            if (!allConnected) return refused("routine", input.action, "Choose a connected mailbox of the requested type from UpdateRoutine mailboxes.");
+          }
+        }
         const routine = await this.routines.mutateOwner(owner, callId, runId, {
           action: input.action as "create" | "update" | "pause" | "resume" | "delete",
           id: input.id,
@@ -267,7 +289,7 @@ export class DurableStateService {
     return { owner, group, firing, inRun };
   }
 
-  /** UpdateRoutine get: the saved prompt and trigger, without changing anything. */
+  /** Read the definition and recent outcomes for an owned routine. */
   private async readRoutine(botId: string, runId: string | null, id: string | undefined): Promise<Record<string, unknown>> {
     if (!id) throw new ApiError(400, "state_field_required", "'id' is required for routine get.");
     // Routine files the bot edited directly are read back first.
@@ -280,9 +302,21 @@ export class DurableStateService {
         throw new ApiError(404, "routine_not_found", `no routine with folder "${id}" exists. Your routines and their folder ids are in the latest <automation_status> reminder.`);
       throw error;
     });
+    const [runs, webhook] = await Promise.all([
+      this.routines.executionsOwner(owner, routine.id, ROUTINE_WEBHOOK_HISTORY_LIMIT),
+      routineWebhookTriggers(routine.trigger).length
+        ? readRoutineWebhookStatus(this.prisma, routine.id)
+        : null,
+    ]);
     return {
       target: "routine", action: "get", id: routine.id, folder: routine.folder, name: routine.name,
       enabled: routine.enabled, schedule: routine.schedule, trigger: routine.trigger, prompt: routine.prompt,
+      recent_runs: runs.map((run) => ({
+        id: run.id, kind: run.kind, status: run.status, scheduled_at: run.scheduledFor,
+        started_at: run.startedAt, completed_at: run.completedAt,
+      })),
+      ...(webhook ? { webhook } : {}),
+      ...(routine.validationError ? { validation_error: routine.validationError } : {}),
     };
   }
 

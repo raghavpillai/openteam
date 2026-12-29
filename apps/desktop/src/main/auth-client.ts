@@ -1,4 +1,5 @@
-import { createOpenTeamAuthClient, normalizeBaseUrl } from "@openteam/client-core";
+import { createOpenTeamAuthClient } from "@openteam/client-core/auth";
+import { normalizeBaseUrl } from "@openteam/client-core/http";
 
 const authClient = (serverUrl: unknown) => {
   if (typeof serverUrl !== "string" || serverUrl.length > 8_192) {

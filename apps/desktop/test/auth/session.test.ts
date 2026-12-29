@@ -83,6 +83,11 @@ const openTeamFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
 globalThis.fetch = openTeamFetch;
 
 const auth = await import("../../src/renderer/client/auth");
+const { API_BASE } = await import("../../src/renderer/client/http");
+// Renderer modules can be cached by an earlier fixture. Keep this fake page on
+// its transport's origin, just as one real renderer remains on its selected host.
+window.location.href = API_BASE;
+const { captureServerUpdateConsent } = await import("../../src/renderer/lib/update-ownership");
 
 afterAll(() => {
   globalThis.fetch = originalFetch;
@@ -93,6 +98,43 @@ afterAll(() => {
 });
 
 describe("desktop authenticated session", () => {
+  test("server update consent survives same-account verification but not a later login", async () => {
+    await auth.signIn("owner", "synthetic");
+    const assertConsent = captureServerUpdateConsent();
+    await auth.refreshAuthSession();
+    expect(assertConsent).not.toThrow();
+    let release!: () => void;
+    const preflight = new Promise<void>((resolve) => { release = resolve; });
+    let mutations = 0;
+    const updating = preflight.then(() => { assertConsent(); mutations++; });
+    await auth.signOut();
+    await auth.signIn("owner", "synthetic");
+    release();
+    await expect(updating).rejects.toThrow("Review the update again");
+    expect(mutations).toBe(0);
+    expect(captureServerUpdateConsent()).not.toThrow();
+  });
+
+  test("server update consent rejects a replaced account even without token rotation", async () => {
+    await auth.signIn("owner", "synthetic");
+    const assertConsent = captureServerUpdateConsent();
+    const originalId = user.id;
+    try {
+      user.id = "replacement-owner";
+      await auth.refreshAuthSession();
+      expect(assertConsent).toThrow("Review the update again");
+    } finally { user.id = originalId; await auth.signOut(); }
+  });
+
+  test("server update consent rejects a newly selected host before the window reloads", async () => {
+    await auth.signIn("owner", "synthetic");
+    const assertConsent = captureServerUpdateConsent();
+    try {
+      localStorage.setItem("openteam:server-url", "https://other-server.example");
+      expect(assertConsent).toThrow("Review the update again");
+    } finally { localStorage.removeItem("openteam:server-url"); await auth.signOut(); }
+  });
+
   test("failed secure persistence cannot publish a signed-in session", async () => {
     await auth.clearAuthCredentialsForServerChange();
     failTokenWrite = true;
@@ -199,7 +241,7 @@ describe("desktop authenticated session", () => {
       globalThis.fetch = openTeamFetch;
     }
   });
-  test("ScreenBot scopes survive same-account verification and rotate at sign-out/relogin", async () => {
+  test("the ScreenBot scope is opaque, survives same-account verification, and rotates at sign-out/relogin or a verified account change", async () => {
     await auth.signIn("owner", "synthetic");
     const scope = auth.getScreenBotAccountScope();
     expect(typeof scope).toBe("string");
@@ -211,27 +253,28 @@ describe("desktop authenticated session", () => {
     expect(auth.getScreenBotAccountScope()).toBeNull();
     expect(screenBotRosters.at(-1)).toEqual({ accountScope: null, bots: [], dictation: false });
     await auth.signIn("owner", "synthetic");
-    expect(auth.getScreenBotAccountScope()).not.toBe(scope);
-    await auth.signOut();
+    const relogin = auth.getScreenBotAccountScope();
+    expect(relogin).not.toBe(scope);
+    const originalId = user.id;
+    try {
+      // Same credentials and bot ids, different verified account.
+      user.id = "replacement-owner";
+      await auth.refreshAuthSession();
+      expect(auth.getScreenBotAccountScope()).not.toBe(relogin);
+    } finally { user.id = originalId; await auth.signOut(); }
   });
 
-  test("credential replacement invalidates ScreenBot before native storage finishes", async () => {
+  test("ScreenBot ownership ends before credential replacement, late verification or remote sign-out can finish", async () => {
     await auth.signIn("owner", "synthetic");
-    const scope = auth.getScreenBotAccountScope();
     const replacement = auth.signInToServer("https://owned.example.test", "owner", "synthetic");
-    // Native sign-in resolves, then persist invalidates before awaiting writeToken.
     await Promise.resolve();
     expect(auth.getScreenBotAccountScope()).toBeNull();
     await replacement;
     expect(auth.getScreenBotAccountScope()).toBeNull();
-    expect(scope).toBeTruthy();
     await auth.clearAuthCredentialsForServerChange();
-  });
 
-  test("late session verification cannot reauthorize ScreenBot after credential invalidation", async () => {
     await auth.signIn("owner", "synthetic");
-    let resolve!: (response: Response) => void;
-    let entered!: () => void;
+    let resolve!: (response: Response) => void, entered!: () => void;
     const pending = new Promise<Response>((done) => { resolve = done; });
     const started = new Promise<void>((done) => { entered = done; });
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -240,30 +283,21 @@ describe("desktop authenticated session", () => {
     }) as typeof fetch;
     try {
       const refresh = auth.refreshAuthSession(); await started;
-      auth.clearAuthToken();
+      const callsBeforeLogout = nativeCalls.length;
+      auth.forceLogOut();
+      expect(auth.getAuthSnapshot().status).toBe("signed-out");
+      expect(auth.getAuthToken()).toBeNull();
+      expect(secureToken).toBeNull();
+      expect(nativeCalls.slice(callsBeforeLogout).some(({ method }) => method === "signOut")).toBe(false);
       resolve(Response.json({ session: { id: "old-session" }, user }));
       await refresh;
       expect(auth.getScreenBotAccountScope()).toBeNull();
       expect(auth.getAuthSnapshot().status).toBe("signed-out");
     } finally { globalThis.fetch = openTeamFetch; }
-  });
 
-  test("verified account replacement rotates scope even when credentials and bot ids are unchanged", async () => {
-    await auth.signIn("owner", "synthetic");
-    const scope = auth.getScreenBotAccountScope();
-    const originalId = user.id;
-    try {
-      user.id = "replacement-owner";
-      await auth.refreshAuthSession();
-      expect(auth.getScreenBotAccountScope()).not.toBe(scope);
-      expect(auth.getScreenBotAccountScope()).not.toContain("replacement-owner");
-    } finally { user.id = originalId; await auth.signOut(); }
-  });
-
-  test("local ScreenBot ownership ends before remote sign-out finishes", async () => {
     await auth.signIn("owner", "synthetic");
     let finish!: () => void;
-    signOutWork = () => new Promise<void>((resolve) => { finish = resolve; });
+    signOutWork = () => new Promise<void>((done) => { finish = done; });
     try {
       const signingOut = auth.signOut();
       expect(auth.getScreenBotAccountScope()).toBeNull();
@@ -271,5 +305,4 @@ describe("desktop authenticated session", () => {
       finish(); await signingOut;
     } finally { signOutWork = async () => {}; }
   });
-
 });

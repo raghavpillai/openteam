@@ -1,3 +1,5 @@
+import { type CachedView, decodeView, ViewCache } from "./view-delta";
+
 /** Minimal cross-platform fetch surface; avoids Bun/browser-specific static properties. */
 export type OpenTeamFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -67,11 +69,6 @@ export const withDefaultScheme = (value: string): string => {
   return `${local || (port && port !== "443") ? "http" : "https"}://${trimmed}`;
 };
 
-export const normalizeOptionalBaseUrl = (value: string | null | undefined): string | null => {
-  if (!value?.trim()) return null;
-  return normalizeBaseUrl(value);
-};
-
 export const createJsonTransport = ({
   baseUrl,
   fetch: fetchOverride,
@@ -82,7 +79,14 @@ export const createJsonTransport = ({
   const fetchImpl = fetchOverride ?? globalThis.fetch;
   if (!fetchImpl) throw new Error("This platform does not provide fetch");
 
-  const open = async (path: string, init?: RequestInit): Promise<Response> => {
+  const cache = new ViewCache();
+  let viewAuthToken: string | null = null;
+  let viewGeneration = 0;
+  const open = async (
+    path: string,
+    init?: RequestInit,
+    projection?: () => string
+  ): Promise<Response> => {
     let response: Response;
     let requestAuthToken: string | null = null;
     try {
@@ -90,6 +94,12 @@ export const createJsonTransport = ({
       const explicitAuthorization = headers.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
       const token = explicitAuthorization ? null : await getAuthToken?.();
       requestAuthToken = explicitAuthorization?.trim() || token?.trim() || null;
+      if (viewAuthToken !== requestAuthToken) {
+        viewAuthToken = requestAuthToken;
+        viewGeneration++;
+        cache.clear();
+      }
+      if (projection) headers.set("accept", `application/json; openteam-view=${projection()}`);
       if (requestAuthToken && !explicitAuthorization) {
         headers.set("authorization", `Bearer ${requestAuthToken}`);
       }
@@ -108,8 +118,7 @@ export const createJsonTransport = ({
     return response;
   };
 
-  const request = async <T>(path: string, init?: RequestInit): Promise<T> => {
-    const response = await open(path, init);
+  const parse = async <T>(response: Response): Promise<T> => {
     const text = await response.text();
     let body: {
       error?: { code?: string; message?: string };
@@ -136,5 +145,31 @@ export const createJsonTransport = ({
     return body;
   };
 
-  return { baseUrl: origin, open, request };
+  const request = async <T>(path: string, init?: RequestInit): Promise<T> =>
+    parse(await open(path, init));
+
+  const project = async <T>(path: string, init?: RequestInit): Promise<T> => {
+    const key = path.split("?", 1)[0]!;
+    let generation = viewGeneration;
+    let base: CachedView | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await open(path, init, () => {
+        generation = viewGeneration;
+        base = attempt === 0 ? cache.get(key) : undefined;
+        return base?.tag ?? "1";
+      });
+      const body = await parse<T>(response);
+      if (generation !== viewGeneration) {
+        throw new OpenTeamClientError("The account changed during this request.", "auth_changed");
+      }
+      if (!body || typeof body !== "object" || !("_openteamView" in body)) return body;
+      const decoded = decodeView(body, base);
+      if (!decoded) continue;
+      cache.set(key, { tag: decoded.tag, json: JSON.stringify(decoded.value) });
+      return decoded.value as T;
+    }
+    throw new OpenTeamClientError("OpenTeam returned an invalid response", "invalid_response");
+  };
+
+  return { baseUrl: origin, open, request, project };
 };

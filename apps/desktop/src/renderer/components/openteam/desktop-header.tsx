@@ -16,6 +16,7 @@ import { measureUntilNextPaint } from "../../lib/performance";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import { BotAvatar, ChannelAvatar } from "./avatar";
+import { LiveCallBadge } from "./live-call";
 
 export function DesktopHeader({
   agentNameById,
@@ -41,7 +42,7 @@ export function DesktopHeader({
     phase: A2AExchangePhase;
   };
   inspectorWidth: number;
-  inspectorMode: "summary" | "settings" | "routine";
+  inspectorMode: "summary" | "settings";
   selected: ChannelView | null;
   selectedBot?: BotView;
   onDetailsOpenChange: (open: boolean) => void;
@@ -110,8 +111,8 @@ export function DesktopHeader({
   const directTail = (
     <>
       <ArrowLeftRight className="size-3.5 shrink-0 text-muted-foreground" />
-      <BotAvatar bot={directMembers[1]?.bot} size="xs" />
-      <span className="ml-0.5 text-[13px] font-medium">{directMembers[1]?.name ?? "Agent"}</span>
+      <BotAvatar bot={directMembers[1]?.bot} className="shrink-0" mode="still" size="xs" />
+      <span className="min-w-0 truncate text-[13px] font-medium">{directMembers[1]?.name ?? "Agent"}</span>
     </>
   );
 
@@ -127,22 +128,22 @@ export function DesktopHeader({
             )}
           >
             <h2
-              aria-label={selected.name}
+              aria-label={directChannel ? directMembers.map(({ name }) => name).join(" ↔ ") : selected.name}
               className="pointer-events-auto inline-flex h-6 max-w-full items-center gap-1.5 overflow-hidden"
               data-chat-header-title=""
             >
               {directChannel ? (
                 <div
-                  className="inline-flex min-w-max shrink-0 items-center gap-1.5 whitespace-nowrap"
+                  className="inline-flex h-9 min-w-0 max-w-full items-center gap-2 rounded-full border-[0.5px] border-border bg-[var(--conversation-surface)] px-3 shadow-[var(--conversation-pill-shadow)]"
                   data-a2a-header-pair=""
                 >
-                  <BotAvatar bot={directMembers[0]?.bot} size="xs" />
-                  <span className="ml-0.5 text-[13px] font-medium">
+                  <BotAvatar bot={directMembers[0]?.bot} className="shrink-0" mode="still" size="xs" />
+                  <span className="min-w-0 truncate text-[13px] font-medium">
                     {directMembers[0]?.name ?? "Agent"}
                   </span>
                   {exchange ? (
                     <span
-                      className="a2a-exchange-header-tail shrink-0 whitespace-nowrap"
+                      className="a2a-exchange-header-tail min-w-0"
                       data-a2a-exchange-header-tail=""
                       data-state={exchange.phase}
                     >
@@ -170,12 +171,15 @@ export function DesktopHeader({
                   <span aria-hidden="true" className="desktop-conversation-surface" />
                   <span className="desktop-conversation-avatar">
                     {selectedBot ? (
-                      <BotAvatar bot={selectedBot} size="xs" className="size-full" />
+                      <BotAvatar bot={selectedBot} mode="still" size="xs" className="size-full" />
                     ) : (
                       <MessageCircle className="size-4 text-violet-500" />
                     )}
                   </span>
-                  <span className="desktop-conversation-name truncate">{selected.name}</span>
+                  <span className="desktop-conversation-name flex items-center gap-1.5">
+                    <span className="truncate" data-conversation-name="">{selected.name}</span>
+                    {selectedBot ? <LiveCallBadge botId={selectedBot.id} /> : null}
+                  </span>
                   <ChevronRight
                     aria-hidden
                     className="desktop-conversation-chevron size-3 shrink-0"
@@ -234,22 +238,6 @@ export function DesktopHeader({
                   </Button>
                   <span className="relative top-0.5 text-center text-[13px] font-medium leading-[18px]">
                     Settings
-                  </span>
-                </>
-              ) : inspectorMode === "routine" ? (
-                <>
-                  <Button
-                    aria-label="Back to Routines"
-                    ref={backRef}
-                    className="rounded-full text-foreground-tertiary"
-                    onClick={showSummary}
-                    size="icon-sm"
-                    variant="ghost"
-                  >
-                    <ChevronLeft className="size-4" />
-                  </Button>
-                  <span className="relative top-0.5 text-center text-[13px] font-medium leading-[18px]">
-                    Routine
                   </span>
                 </>
               ) : (

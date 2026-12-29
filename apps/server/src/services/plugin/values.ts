@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { publicDeviceLink } from "./device-link";
 import { oauthCallbackMode, MANUAL_OAUTH_REDIRECT } from "../../plugins/oauth-callback";
 import { createToolValidator } from "@openteam/plugin-sdk/json-schema";
@@ -7,16 +8,31 @@ import type { Prisma } from "@openteam/db";
 import { toJson } from "../service-utils";
 import { pluginIconUrl, substituteConfiguration, fieldsForConnector, validateValues, type ConfigValue, type PluginDefinition, type PluginToolDefinition } from "@openteam/plugin-sdk";
 
-export function runtimeConfiguration(connection: {
+type ConfiguredConnection = {
   configuration: Prisma.JsonValue;
   credentials?: Prisma.JsonValue;
-}): JsonObject {
+  connectorKey?: string;
+  installation?: { manifest: unknown };
+};
+
+function connectionValues(connection: ConfiguredConnection, plugin?: PluginDefinition) {
+  const definition = plugin ?? definitionFromManifest(connection.installation?.manifest);
+  const defaults = definition && connection.connectorKey
+    ? Object.fromEntries(fieldsForConnector(definition, connection.connectorKey)
+        .filter(field => field.default !== undefined)
+        .map(field => [field.key, field.default]))
+    : {};
+  return {
+    ...defaults,
+    ...jsonObject(jsonObject(connection.configuration).values),
+    ...jsonObject(jsonObject(connection.credentials).values),
+  } as Record<string, ConfigValue>;
+}
+
+export function runtimeConfiguration(connection: ConfiguredConnection, plugin?: PluginDefinition): JsonObject {
   const config = jsonObject(connection.configuration);
   const credentials = jsonObject(connection.credentials);
-  const values = { ...jsonObject(config.values), ...jsonObject(credentials.values) } as Record<
-    string,
-    ConfigValue
-  >;
+  const values = connectionValues(connection, plugin);
   const resolved = jsonObject(
     substituteConfiguration(
       {
@@ -39,17 +55,10 @@ export function runtimeConfiguration(connection: {
   return resolved;
 }
 
-export function runtimeEndpoint(connection: {
+export function runtimeEndpoint(connection: ConfiguredConnection & {
   endpoint: string | null;
-  configuration: Prisma.JsonValue;
-  credentials?: Prisma.JsonValue;
 }): string | null {
-  const config = jsonObject(connection.configuration);
-  const credentials = jsonObject(connection.credentials);
-  const values = { ...jsonObject(config.values), ...jsonObject(credentials.values) } as Record<
-    string,
-    ConfigValue
-  >;
+  const values = connectionValues(connection);
   const endpoint = substituteConfiguration(connection.endpoint, values);
   return typeof endpoint === "string" ? endpoint : null;
 }
@@ -215,6 +224,59 @@ export const canonicalJson = (value: unknown): string => {
   return JSON.stringify(value) ?? "null";
 };
 
+const DIGEST_SLICE = 1 << 20;
+
+/**
+ * SHA-256 (hex) of `canonicalJson(value)`, hashed as it is written: a package's files (tens of MB of
+ * base64) are never copied into one canonical string.
+ */
+export const canonicalDigest = (value: unknown): string => {
+  const hash = createHash("sha256");
+  let pending = "";
+  const write = (text: string) => {
+    pending += text;
+    if (pending.length >= 1 << 16) {
+      hash.update(pending);
+      pending = "";
+    }
+  };
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      write("[");
+      for (let index = 0; index < node.length; index++) {
+        if (index) write(",");
+        // `map` skips holes and `join` writes them as nothing.
+        if (index in node) visit(node[index]);
+      }
+      write("]");
+    } else if (node && typeof node === "object") {
+      write("{");
+      Object.entries(node as JsonObject)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .forEach(([key, nested], index) => {
+          write(`${index ? "," : ""}${JSON.stringify(key)}:`);
+          visit(nested);
+        });
+      write("}");
+    } else if (typeof node === "string" && node.length > DIGEST_SLICE) {
+      // JSON.stringify escapes each code point on its own, so a long string is escaped in slices
+      // that never split a surrogate pair.
+      write('"');
+      for (let start = 0; start < node.length; ) {
+        let end = Math.min(start + DIGEST_SLICE, node.length);
+        const last = node.charCodeAt(end - 1);
+        if (end < node.length && last >= 0xd800 && last <= 0xdbff) end--;
+        write(JSON.stringify(node.slice(start, end)).slice(1, -1));
+        start = end;
+      }
+      write('"');
+    } else write(JSON.stringify(node) ?? "null");
+  };
+  visit(value);
+  hash.update(pending);
+  return hash.digest("hex");
+};
+
 const MAX_PLUGIN_IMAGE_BASE64 = 2 * 1024 * 1024;
 /** A transport ceiling only: the computer writes text over 40 KB to a file the agent reads selectively. */
 export const PLUGIN_RESULT_TEXT_LIMIT = 4_000_000;
@@ -288,23 +350,6 @@ export const validateJsonSchema = (
 
 export const manifestJson = (plugin: PluginDefinition) => toJson(plugin);
 
-export const substituteValues = (value: unknown, values: Record<string, string>): unknown => {
-  if (typeof value === "string") {
-    return value.replace(
-      /\$\{([A-Z][A-Z0-9_]*)\}/g,
-      (placeholder, key: string) => values[key] ?? placeholder
-    );
-  }
-  if (Array.isArray(value)) return value.map((item) => substituteValues(item, values));
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(
-    Object.entries(value as JsonObject).map(([key, nested]) => [
-      key,
-      substituteValues(nested, values),
-    ])
-  );
-};
-
 export const hasPlaceholder = (value: unknown): boolean =>
   typeof value === "string"
     ? /\$\{(?!PLUGIN_ROOT\})[A-Za-z_][A-Za-z0-9_]*\}/.test(value)
@@ -369,7 +414,7 @@ export function connectionConfigured(connection: {
   credentials: unknown;
   connectorKey?: string;
 }, plugin?: PluginDefinition): boolean {
-  const configuration = runtimeConfiguration({ configuration: connection.configuration as Prisma.JsonValue, credentials: connection.credentials as Prisma.JsonValue });
+  const configuration = runtimeConfiguration({ connectorKey: connection.connectorKey, configuration: connection.configuration as Prisma.JsonValue, credentials: connection.credentials as Prisma.JsonValue }, plugin);
   if (hasPlaceholder(configuration)) return false;
   if (plugin && connection.connectorKey) {
     const credentials = jsonObject(connection.credentials);

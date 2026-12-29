@@ -45,13 +45,16 @@ import {
 import { ComputerEventQueue } from "./computer-event-queue";
 import { InferenceProviderService } from "./inference-providers";
 import { assertGraphicalModel, requireInferenceModel } from "./inference-models";
+import { TurnConflictError, TurnRefusedError } from "./turn-start-errors";
 import { decodeInlineImages, loadAttachmentImages } from "./runtime/attachments";
 import {
   compactionExtension,
   compactionObservation,
   inferCompaction,
   publishCompaction,
+  releaseAdoptedImages,
 } from "./runtime/compaction";
+import { dropSummarizedImagesFromFile, releaseSummarizedImages } from "./runtime/session-images";
 import { textFromContent } from "./runtime/content";
 import { graphicalFinalReport } from "./runtime/graphical-completion";
 import { attachSession, routeEvent, startAgentMessage } from "./runtime/events";
@@ -60,10 +63,11 @@ import { withAgentOutputBudget } from "./runtime/output-budget";
 import { inferenceMetricsExtension } from "./runtime/inference-metrics";
 import { IdleProviderConnections, InferenceProviderConnections } from "./runtime/provider-connections";
 import { untrustedResultsExtension } from "./runtime/untrusted-results";
-import { retryFirstOutputStalls, streamDeadlines, type StreamTimers } from "./runtime/stream-deadlines";
+import { extendModelRetries, streamDeadlines } from "./runtime/stream-deadlines";
 import { directDynamicToolsExtension } from "./runtime/direct-dynamic-tools";
-import { enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder } from "./runtime/prompt-context";
-import { endTurnHoldExtension } from "./runtime/end-turn-hold";
+import { endsOnUndeliveredWork, enrichUserInfo, OUTPUT_LIMIT_REMINDER, owesOutputLimitReminder, reportedRequestComplete } from "./runtime/prompt-context";
+import { endTurnHoldExtension, keepHeldTurnOpen } from "./runtime/end-turn-hold";
+import { isPromiseVerdictYes, PROMISE_JUDGE_TIMEOUT_MS, promiseJudgeRequest, type PromiseQuestion, typedUserRequest } from "./runtime/promise-hold";
 import { prepareDynamicToolCatalog } from "./runtime/catalog-snapshot";
 import { pinUserInfo } from "./runtime/user-info-snapshot";
 import { DiskPressureMonitor, reminderStepPersisted } from "./runtime/disk-pressure";
@@ -82,17 +86,31 @@ import type { ActiveTurn, RuntimeImage, TurnStatus } from "./runtime/types";
 import { ScreenBroker } from "./screen-broker";
 
 export const REPLY_NUDGE_PROMPT = SEND_TO_USER_REPLY_NUDGE_PROMPT;
+export const FINAL_REPLY_REMINDER =
+  "<system_reminder>Private assistant text does not reach the user. If your last response contains a result or follow-up the user is still waiting for, deliver it now with SendToUser. If everything they need was already delivered, finish quietly.</system_reminder>";
+/** The turn acknowledged the user, did more work, then stopped without saying what came of it. */
+export const UNDELIVERED_WORK_REMINDER =
+  "<system_reminder>Your turn stopped after work the user has not heard about. Your last SendToUser came before that work, and an acknowledgement does not deliver its result. If the user is waiting on what it found or did, deliver that now with SendToUser. If they already have everything they need, finish quietly.</system_reminder>";
+/** A background wake closed its request without telling anyone; later completion wakes for it no longer run. */
+export const COMPLETED_REQUEST_REMINDER =
+  "<system_reminder>You marked this request complete, but this turn sent the user nothing, and once a request is complete later notices about it no longer reach you. If the user has not been told this outcome yet, tell them now with SendToUser, leading with the concrete result. If they already know, or a routine's delivery instruction says to stay quiet, finish quietly.</system_reminder>";
 
 /** Reply nudges a turn that delivered nothing gets before it settles anyway. */
 export const MAX_REPLY_NUDGES = 3;
 
-export const isDeliveryOwed = (
+const isDeliveryOwed = (
   requestSource: NonNullable<ComputerTurnRequest["requestSource"]>
 ): boolean => ["turn", "handoff-resume", "broadcast", "connector"].includes(requestSource);
 
 export class ComputerRuntime {
   private readonly tools: RuntimeTools;
   get userForms() { return this.tools.userForms; }
+  /** A turn or helper is using this bot's desktop, or a form waits on its browser page. */
+  async screenBusy(botId: string): Promise<boolean> {
+    for (const active of this.activeByRun.values()) if (active.botId === botId || active.screenBotId === botId) return true;
+    return this.tools.userForms.waitsOnBrowser(botId).catch(() => true);
+  }
+  formTabs(botId: string) { return this.tools.userForms.waitingTabs(botId); }
   stopBackgroundShells(botId: string) { return this.tools.stopBackgroundShells(botId); }
 
   private readonly activeByRun = new Map<string, ActiveTurn>();
@@ -126,8 +144,6 @@ export class ComputerRuntime {
   private authenticated = false;
   private authentication: { type: "api_key" | "oauth"; source?: string } | undefined;
   private started = false;
-  /** Model stream deadline clock; tests replace it. */
-  private readonly streamTimers?: StreamTimers;
 
   constructor(
     private readonly screens = new ScreenBroker(),
@@ -273,10 +289,10 @@ export class ComputerRuntime {
     signal?.throwIfAborted();
     const modelRef = parsePiModelRef(request.model);
     if (this.activeByRun.has(request.runId)) {
-      throw new Error(`Run ${request.runId} is already active`);
+      throw new TurnConflictError(`Run ${request.runId} is already active`);
     }
     if (this.activeByContext.has(request.contextSessionId)) {
-      throw new Error(`Context ${request.contextSessionId} already has an active Pi turn`);
+      throw new TurnConflictError(`Context ${request.contextSessionId} already has an active Pi turn`);
     }
 
     const queue = new ComputerEventQueue();
@@ -290,6 +306,7 @@ export class ComputerRuntime {
       botId: request.botId,
       contextSessionId: request.contextSessionId,
       screenBotId: request.screenBotId ?? request.botId,
+      attachmentOwnerBotId: request.attachmentOwnerBotId ?? request.botId,
       conversationId: request.conversationId,
       channelId: request.channelId,
       deliveryId: request.deliveryId,
@@ -325,6 +342,7 @@ export class ComputerRuntime {
       userAcknowledged: false,
       initialUserStarted: false,
       initialUserClientId: request.clientMessageId,
+      userRequestText: (request.requestSource ?? "turn") === "turn" ? typedUserRequest(request.content) : undefined,
       pluginNamespaces: request.dynamicNamespaces ?? [],
       pluginRuntimePackages: request.pluginRuntimePackages as import("@openteam/plugin-sdk").PluginRuntimePackage[] | undefined,
       pluginAbortController: new AbortController(),
@@ -342,7 +360,7 @@ export class ComputerRuntime {
       const authentication = await this.modelRuntime?.checkAuth(modelRef.providerId);
       signal?.throwIfAborted();
       if (!authentication) {
-        throw new Error(`Pi inference provider ${modelRef.providerId} is not configured`);
+        throw new TurnRefusedError(`Pi inference provider ${modelRef.providerId} is not configured`);
       }
       // Routine runs can't message the user, so they neither own forms nor use up the low-disk reminder.
       if (!active.subagentType && active.requestSource !== "automation") {
@@ -382,6 +400,7 @@ export class ComputerRuntime {
       const sessionPath = request.sessionPath
         ? assertSessionPath(this.sessionsDir, request.sessionPath)
         : await existingContextSessionPath(this.sessionsDir, active.contextSessionId);
+      await this.releaseStoredImages(active.contextSessionId, sessionPath);
       const contextState = await this.contextState(active.contextSessionId);
       await this.compactionArchive.enforceSizeLimit(active.contextSessionId, sessionPath);
       const uploaded = await prepareUserImages(decodeInlineImages(request.images ?? []));
@@ -492,6 +511,32 @@ export class ComputerRuntime {
     };
   }
 
+  /**
+   * Before the conversation is opened whole: shrink what an earlier version stored, or
+   * what a crash left between adopting a summary and rewriting the file.
+   */
+  private async releaseStoredImages(contextSessionId: string, sessionPath: string | null): Promise<void> {
+    try {
+      const archiveBytes = await this.compactionArchive.redactStoredImages(contextSessionId);
+      const leafId = sessionPath
+        ? (await this.compactionArchive.latest(contextSessionId))?.piBoundary?.leafId
+        : undefined;
+      const session = sessionPath && leafId ? await dropSummarizedImagesFromFile(sessionPath, leafId) : null;
+      if (archiveBytes > 0 || session) {
+        console.info(JSON.stringify({
+          event: "conversation.images_released",
+          contextSessionId,
+          archiveBytes,
+          sessionBytesBefore: session?.before ?? null,
+          sessionBytesAfter: session?.after ?? null,
+        }));
+      }
+    } catch (error) {
+      // Housekeeping only. A damaged archive is reported by the turn's own checks.
+      console.warn("Could not drop summarized images from a stored conversation", error);
+    }
+  }
+
   private async recoverStagedCompaction(contextSessionId: string): Promise<void> {
     // Startup may recover before constructing its reader. Once a live reader
     // exists, a separate manager must not adopt a different coordinate system.
@@ -563,7 +608,7 @@ export class ComputerRuntime {
   }
 
   async infer(request: {
-    kind?: ComputerInferenceRequest["kind"];
+    kind?: ComputerInferenceRequest["kind"] | "promise-check";
     images?: RuntimeImage[];
     instructions: string;
     prompt: string;
@@ -745,6 +790,7 @@ export class ComputerRuntime {
     active.compactionReadPiMessages = compactionHistory.read;
     active.compactionReadPiBoundary = compactionHistory.boundary;
     active.compactionUsageInvalidated = compactionHistory.hasUnmeasuredRecovery;
+    await releaseSummarizedImages(sessionManager, compactionHistory.archiveLeafId);
     let model = this.resolveModel(modelRef);
     if (active.subagentType === "computerUse" && !model.input.includes("image")) {
       // Refresh stale saved capabilities before rejecting a graphical task.
@@ -781,7 +827,10 @@ export class ComputerRuntime {
         inferenceMetricsExtension(active.runId),
         pluginComponentsExtension(active),
         untrustedResultsExtension(),
-        endTurnHoldExtension(active),
+        endTurnHoldExtension(active, {
+          pendingReturn: () => this.tools.pendingReturn(active),
+          judge: (question, signal) => this.judgePromise(active, question, signal),
+        }),
         directDynamicToolsExtension({
           registered: () => active.session?.getActiveToolNames() ?? this.tools.directToolNames(active),
           cursor: () => this.tools.cursorToolNames(active),
@@ -806,14 +855,15 @@ export class ComputerRuntime {
     // Pi's request timeout covers headers. Its CLI also installs a body-idle
     // dispatcher, but embedded sessions need their own response-body guard.
     const stream = session.agent.streamFunction;
-    const deadlines = streamDeadlines(this.streamTimers);
+    const deadlines = streamDeadlines();
     session.agent.streamFunction = deadlines.wrap((model, context, options) => stream(model, context,
       model.api === "openai-completions" ? {
         ...options,
         fetch: providerIdleFetch(options?.fetch ?? fetch, settingsManager.getHttpIdleTimeoutMs()),
       } : options));
     session.subscribe((event) => deadlines.observe(event));
-    retryFirstOutputStalls(session);
+    extendModelRetries(session);
+    keepHeldTurnOpen(active, session.agent);
     return session;
   }
 
@@ -847,6 +897,19 @@ export class ComputerRuntime {
     );
   }
 
+  /** One short side call on the turn's own model at its lowest reasoning setting; see promise-hold.ts. */
+  private async judgePromise(active: ActiveTurn, question: PromiseQuestion, signal: AbortSignal): Promise<boolean> {
+    return isPromiseVerdictYes(await this.infer({
+      kind: "promise-check",
+      ...promiseJudgeRequest(question),
+      cwd: active.cwd,
+      timeoutMs: PROMISE_JUDGE_TIMEOUT_MS,
+      model: formatPiModelRef(active.modelRef),
+      reasoning: "off",
+      signal,
+    }));
+  }
+
   private customTools(active: ActiveTurn) {
     return this.tools.customTools(active);
   }
@@ -878,18 +941,32 @@ export class ComputerRuntime {
           item: { type: "agentMessage", id: graphicalReport.id, text: graphicalReport.text, status: "completed" },
         });
       }
-      // Nudge a turn that sent nothing, up to three times. As in the reference, a turn that
-      // acknowledged the user and then only dispatched work or saved a memory gets no closing
-      // nudge: the worker's result arrives in a later turn.
+      // A foreground answer can still owe delivery after a progress send. A quiet
+      // finish after dispatching work or saving memory needs no extra prompt.
       const settledNormally = () => !active.endTurnRequested && !active.pluginAbortController?.signal.aborted &&
         !["aborted", "error"].includes(active.lastStopReason ?? "");
       if (isDeliveryOwed(active.requestSource)) {
+        const final = session.messages.findLast(message => message.role === "assistant");
+        if (active.sentMessageCount > 0 && settledNormally() && active.lastStopReason === "stop" &&
+            !graphicalReport && final) {
+          if (textFromContent(final.content).trim())
+            await session.prompt(FINAL_REPLY_REMINDER, { source: "rpc", expandPromptTemplates: false });
+          // An empty stop after a progress send and further work leaves the result undelivered.
+          else if (endsOnUndeliveredWork(session.messages as BotMessage[]))
+            await session.prompt(UNDELIVERED_WORK_REMINDER, { source: "rpc", expandPromptTemplates: false });
+        }
         for (let attempt = 0; attempt < MAX_REPLY_NUDGES && active.sentMessageCount === 0 && settledNormally(); attempt++) {
           await session.prompt(REPLY_NUDGE_PROMPT, {
             source: "rpc",
             expandPromptTemplates: false,
           });
         }
+      } else if (active.requestSource === "background-revival" && !active.subagentType &&
+          active.sentMessageCount === 0 && settledNormally() && active.lastStopReason === "stop" &&
+          reportedRequestComplete(session.messages as BotMessage[])) {
+        // Completing the request fences off the task's own completion wake, so this turn is
+        // the last one that can deliver the result.
+        await session.prompt(COMPLETED_REQUEST_REMINDER, { source: "rpc", expandPromptTemplates: false });
       }
       await checkDraftFollowupDelivery(active, session);
       if (!active.pluginAbortController?.signal.aborted && active.lastStopReason !== "aborted" && active.lastStopReason !== "error") {
@@ -897,7 +974,10 @@ export class ComputerRuntime {
           ...compactionObservation(active),
           infer: (request, signal) => this.inferCompaction(active, request, signal),
         });
-        if (adopted) publishCompaction(active, adopted);
+        if (adopted) {
+          publishCompaction(active, adopted);
+          await releaseAdoptedImages(this.compaction, session.sessionManager, active.contextSessionId);
+        }
       }
       if (active.pluginAbortController?.signal.aborted || active.lastStopReason === "aborted") status = "interrupted";
       else if (active.lastStopReason === "error") {
@@ -1003,5 +1083,3 @@ export class ComputerRuntime {
 }
 
 export { decodeInlineImages } from "./runtime/attachments";
-
-export { modelVisibleSummaryTools } from "./runtime/compaction";

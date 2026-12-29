@@ -32,6 +32,7 @@ import { compactRepeatedDiscovery } from "./discovery-context";
 import { DISK_PRESSURE_REMINDER } from "./disk-pressure";
 import { INSTALL_NOTICE_TYPE } from "./install-notice";
 import { PROCESS_NOTICE_TYPE } from "./process-notice";
+import { releaseSummarizedImages } from "./session-images";
 
 const TOO_MANY_MEDIA_MARKERS = [
   "request contained too many images or documents",
@@ -42,10 +43,10 @@ const TOO_MANY_MEDIA_MARKERS = [
 // Pi's overflow detector recognizes this phrase, which routes the error into compaction.
 const MEDIA_OVERFLOW_NOTE = "context_length_exceeded: too many images or documents";
 
-export const isTooManyMediaError = (message: unknown): boolean =>
+const isTooManyMediaError = (message: unknown): boolean =>
   typeof message === "string" && TOO_MANY_MEDIA_MARKERS.some((marker) => message.toLowerCase().includes(marker));
 
-export const modelVisibleSummaryTools = (
+const modelVisibleSummaryTools = (
   tools: ReadonlyArray<{
     name: string;
     description: string;
@@ -216,6 +217,7 @@ export function compactionExtension(
         if (adopted) {
           active.compactionEarlyThreshold = undefined;
           publishCompaction(active, adopted);
+          await releaseAdoptedImages(compaction, sessionManager, active.contextSessionId);
         }
         active.compactionRequestMessages = structuredClone(readPiMessages());
         messages = compactRepeatedDiscovery(messages);
@@ -395,6 +397,7 @@ export function compactionExtension(
         history?.acceptCompaction(checkpoint.id);
         active.compactionEarlyThreshold = undefined;
         publishCompaction(active, adopted);
+        await releaseAdoptedImages(compaction, sessionManager, active.contextSessionId);
       });
       pi.on("session_compact_failed", async () => {
         if (deferredAutomatic) {
@@ -480,8 +483,10 @@ export async function inferCompaction(
 }
 
 /** Close only unanswered snapshot calls before Pi can invent error results.
- * This projection never changes the durable tape or the real continuation tail. */
-export function withPendingSummaryResults(messages: readonly BotMessage[]): BotMessage[] {
+ * This projection never changes the durable tape or the real continuation tail.
+ * Pi leaves a stopped or failed reply out of the request, so its calls get no result:
+ * providers reject a result whose call is missing. */
+function withPendingSummaryResults(messages: readonly BotMessage[]): BotMessage[] {
   const answered = new Set(
     messages.flatMap((message) =>
       message.role === "toolResult" && typeof message.toolCallId === "string"
@@ -491,6 +496,7 @@ export function withPendingSummaryResults(messages: readonly BotMessage[]): BotM
   );
   return messages.flatMap((message) => {
     if (message.role !== "assistant" || !Array.isArray(message.content)) return [message];
+    if (message.stopReason === "aborted" || message.stopReason === "error") return [message];
     const missing = message.content.filter(
       (part) => part?.type === "toolCall" && typeof part.id === "string" && !answered.has(part.id)
     );
@@ -511,6 +517,18 @@ export function withPendingSummaryResults(messages: readonly BotMessage[]): BotM
       })),
     ];
   });
+}
+
+/** The screenshots an adopted summary covers are never sent again: stop holding and storing them. */
+export async function releaseAdoptedImages(
+  compaction: BotCompactionCoordinator,
+  sessionManager: SessionManager,
+  contextSessionId: string
+): Promise<void> {
+  await releaseSummarizedImages(
+    sessionManager,
+    await compaction.summarizedLeafId(contextSessionId).catch(() => null)
+  );
 }
 
 export function publishCompaction(active: ActiveTurn, adopted: BotCompactionEvent): void {

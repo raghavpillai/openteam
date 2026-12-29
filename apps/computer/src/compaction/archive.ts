@@ -8,6 +8,7 @@ import {
   botSummaryMessage,
   canonicalJson,
   closeBotPreservedTail,
+  redactBotArchiveMessages,
   sha256,
 } from "./messages";
 import type {
@@ -20,7 +21,7 @@ import type {
   BotMessage,
 } from "./types";
 
-export const EMPTY_MANIFEST: BotArchiveManifest = {
+const EMPTY_MANIFEST: BotArchiveManifest = {
   version: 1,
   epoch: 0,
   selfSummaryCount: 0,
@@ -28,12 +29,12 @@ export const EMPTY_MANIFEST: BotArchiveManifest = {
   archives: [],
 };
 
-export const CONTEXT_ID =
+const CONTEXT_ID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-export const SHA256 = /^[0-9a-f]{64}$/;
+const SHA256 = /^[0-9a-f]{64}$/;
 
-export const COMPACTION_REASONS = new Set<string>([
+const COMPACTION_REASONS = new Set<string>([
   "approaching_token_limit",
   "approaching_image_limit",
   "fallback_on_limit_error",
@@ -43,19 +44,19 @@ export const COMPACTION_REASONS = new Set<string>([
   "significantly_over_token_limit",
 ]);
 
-export const isRecord = (value: unknown): value is Record<string, unknown> =>
+const isRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
-export const isNonNegativeInteger = (value: unknown): value is number =>
+const isNonNegativeInteger = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 
-export const isNullableNonNegativeInteger = (value: unknown): value is number | null =>
+const isNullableNonNegativeInteger = (value: unknown): value is number | null =>
   value === null || isNonNegativeInteger(value);
 
-export const isTimestamp = (value: unknown): value is string =>
+const isTimestamp = (value: unknown): value is string =>
   typeof value === "string" && Number.isFinite(Date.parse(value));
 
-export const hasValidArchiveMetrics = (value: {
+const hasValidArchiveMetrics = (value: {
   tokensBefore: unknown;
   tokensAfter: unknown;
   imageCount: unknown;
@@ -71,12 +72,24 @@ export const hasValidArchiveMetrics = (value: {
   isTimestamp(value.completedAt) &&
   Date.parse(value.completedAt) >= Date.parse(value.startedAt);
 
-export const assertContextId = (value: string): string => {
+const assertContextId = (value: string): string => {
   if (!CONTEXT_ID.test(value)) throw new Error("Invalid context session id");
   return value;
 };
 
-export const atomicWrite = async (path: string, data: string): Promise<void> => {
+/** What an archive keeps of the messages it summarized: everything but their screenshots. */
+const withRedactedImages = <T extends BotArchiveIntentInput>(archive: T): T =>
+  archive.summarizedMessages
+    ? {
+        ...archive,
+        summarizedMessages: redactBotArchiveMessages(
+          archive.summarizedMessages,
+          archive.preservedTailMessages
+        ),
+      }
+    : archive;
+
+const atomicWrite = async (path: string, data: string): Promise<void> => {
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
@@ -271,7 +284,11 @@ export class BotCompactionArchiveStore {
       }
       await atomicWrite(
         this.intentPath(contextSessionId),
-        canonicalJson({ version: 1, contextSessionId, archive } satisfies BotArchiveIntent)
+        canonicalJson({
+          version: 1,
+          contextSessionId,
+          archive: withRedactedImages(archive),
+        } satisfies BotArchiveIntent)
       );
       return isCurrent ? true : undefined;
     });
@@ -337,7 +354,7 @@ export class BotCompactionArchiveStore {
     const sequence = manifest.epoch + 1;
     const summaryDigest = sha256(input.summary);
     const blob: BotArchiveBlob = {
-      ...input,
+      ...withRedactedImages(input),
       version: 1,
       sequence,
       selfSummaryCount: manifest.selfSummaryCount + 1,
@@ -368,6 +385,7 @@ export class BotCompactionArchiveStore {
       selfSummaryCount: blob.selfSummaryCount,
       latestArchiveId: blob.id,
       archives: [...manifest.archives, record],
+      ...(manifest.imagesRedacted || manifest.epoch === 0 ? { imagesRedacted: true } : {}),
     };
     await atomicWrite(join(directory, "manifest.json"), canonicalJson(next));
     return blob;
@@ -425,6 +443,52 @@ export class BotCompactionArchiveStore {
         join(this.directory(contextSessionId), "manifest.json"),
         canonicalJson({ ...manifest, selfSummaryCount: 0 })
       );
+    });
+  }
+
+  /**
+   * Archives written before screenshots were left out still hold every image they
+   * summarized. Rewrite those once. Each new blob is complete before the manifest names
+   * it, and the old one is removed only after that, so a crash leaves a valid archive.
+   */
+  async redactStoredImages(contextSessionId: string): Promise<number> {
+    return this.locked(contextSessionId, async () => {
+      const manifest = await this.manifest(contextSessionId);
+      if (manifest.imagesRedacted || manifest.archives.length === 0) return 0;
+      const blobs = join(this.directory(contextSessionId), "blobs");
+      const replaced: string[] = [];
+      let reclaimed = 0;
+      const archives: BotArchiveRecord[] = [];
+      for (const record of manifest.archives) {
+        const path = join(blobs, `${record.summaryBlob}.json`);
+        const source = await readFile(path, "utf8").catch(() => null);
+        // A missing or damaged blob is left as it is for latest() to report.
+        const blob =
+          source?.includes('"type":"image') && sha256(source) === record.summaryBlob
+            ? (JSON.parse(source) as BotArchiveBlob)
+            : null;
+        const summarized = blob?.summarizedMessages;
+        const redacted =
+          blob && Array.isArray(summarized) && Array.isArray(blob.preservedTailMessages)
+            ? redactBotArchiveMessages(summarized, blob.preservedTailMessages)
+            : null;
+        if (!blob || !redacted || redacted.every((message, index) => message === summarized?.[index])) {
+          archives.push(record);
+          continue;
+        }
+        const next = canonicalJson({ ...blob, summarizedMessages: redacted });
+        const summaryBlob = sha256(next);
+        await atomicWrite(join(blobs, `${summaryBlob}.json`), next);
+        archives.push({ ...record, summaryBlob });
+        replaced.push(path);
+        reclaimed += (await stat(path)).size - Buffer.byteLength(next);
+      }
+      await atomicWrite(
+        join(this.directory(contextSessionId), "manifest.json"),
+        canonicalJson({ ...manifest, archives, imagesRedacted: true } satisfies BotArchiveManifest)
+      );
+      for (const path of replaced) await unlink(path).catch(() => undefined);
+      return reclaimed;
     });
   }
 

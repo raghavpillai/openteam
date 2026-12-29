@@ -32,6 +32,8 @@ Voice notes need a transcription service. Set it up once on the server and it wo
 5. Choose **Save**, then **Test connection**. In `openteam model`, use **Save transcription** and **Test saved connection**.
 6. Record a short note to check that it works.
 
+On desktop, **Language** updates when you change the provider or model. Deepgram lists languages from its public model catalog. OpenAI shows built-in suggestions for known transcription models. For a custom endpoint, OpenTeam looks for a `languages` array of codes on the selected model in the saved endpoint’s `/models` response. Choose **Enter a language code** if the option you need is missing.
+
 Transcription uses its own API key. A ChatGPT or Claude sign-in for chat doesn't cover it.
 
 Saved keys stay on your server, and the apps show only their last four characters. Leave the key field blank to keep the saved key. To remove it, choose **Delete key**, then **Save**. To switch to a different provider or base URL, enter a new key or delete the saved one first.

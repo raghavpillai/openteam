@@ -1,5 +1,5 @@
 import { EVENT_POLL_MAX_WAIT_MS, eventPoll, eventStream } from "../event-stream";
-import { corsHeaders, json } from "../http";
+import { chatJson, corsHeaders } from "../http";
 import type { RouteContext } from "./context";
 import { boundedQueryInteger, eventCursor } from "./input";
 
@@ -35,6 +35,6 @@ export async function eventRoutes({
       EVENT_POLL_MAX_WAIT_MS,
       "waitMs"
     );
-    return json(await eventPoll(app, cursor, request.signal, waitMs));
+    return chatJson(request, await eventPoll(app, cursor, request.signal, waitMs));
   }
 }

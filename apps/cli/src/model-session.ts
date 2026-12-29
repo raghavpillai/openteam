@@ -1,3 +1,4 @@
+import { isTranscriptionLanguageCode } from "@openteam/contracts/transcription";
 import { errorMessage } from "./errors";
 import type { InteractiveOutcome, InteractiveSession } from "./interactive-session";
 import {
@@ -38,7 +39,7 @@ const endpoint = (value: TranscriptionDraft) =>
       ? "https://api.deepgram.com/v1"
       : value.baseUrl.replace(/\/+$/, "");
 
-export type ModelExit = boolean | { connectProvider: string; authType?: "oauth" | "api_key" };
+type ModelExit = boolean | { connectProvider: string; authType?: "oauth" | "api_key" };
 export class ModelSession implements InteractiveSession<ModelExit> {
   tab = 0;
   private cursors = [0, 0];
@@ -487,11 +488,7 @@ export class ModelSession implements InteractiveSession<ModelExit> {
       if (value) t.apiKey = value;
       else delete t.apiKey;
     } else if (id === "language") {
-      if (
-        value &&
-        !(t.provider === "deepgram" && value === "multi") &&
-        !/^[a-z]{2,3}(?:-[A-Za-z]{2,4})?$/.test(value)
-      )
+      if (value && !isTranscriptionLanguageCode(value, t.provider))
         throw new Error(
           "Use a language code such as en, or leave it blank for automatic detection."
         );

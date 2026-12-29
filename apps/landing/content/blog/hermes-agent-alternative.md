@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Comparisons
 image: /blog/images/openteam-desktop.png
 imageAlt: The OpenTeam desktop app on macOS with three bots in the sidebar, a research chat, the bot's live screen preview and a weekday routine
-related: openclaw-alternative, best-self-hosted-ai-agents, introducing-openteam
+related: openclaw-vs-hermes-agent-vs-openteam, openclaw-alternative, best-self-hosted-ai-agents
 ---
 
 **OpenTeam is a self-hosted Hermes Agent alternative: open-source AI agents that work as a team on your server, with group chats and a Linux desktop for every bot on from install. It's GPL-3.0 and runs in Docker on macOS, Windows or Linux hosts, and the team keeps working on the server with every app closed.**

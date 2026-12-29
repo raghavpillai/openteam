@@ -1,3 +1,4 @@
+import { ApiError } from "@openteam/contracts";
 import { json } from "../http";
 import { type RouteContext, run } from "./context";
 import { dispatchRoutes, effectRoute } from "./dispatch";
@@ -6,20 +7,16 @@ import { routineBody } from "./input";
 export async function routineRoutes(context: RouteContext): Promise<Response | undefined> {
   const { app, request, path } = context;
 
-  const botRoutinesMatch = path.match(/^\/api\/bots\/([^/]+)\/routines$/);
+  const creating = request.method === "POST" && /^\/api\/(bots|channels)\/[^/]+\/routines$/.test(path);
+  const editing = request.method === "PATCH" && /^\/api\/routines\/[^/]+$/.test(path);
+  if (creating || editing)
+    throw new ApiError(405, "routine_requires_agent", "Ask the bot in chat to create or edit this routine.");
 
-  if (request.method === "POST" && botRoutinesMatch?.[1]) {
-    const input = await routineBody(request);
-    return json(await run(app.createRoutine(botRoutinesMatch[1], input.clientId, input)), 201);
-  }
-  const groupRoutinesMatch = path.match(/^\/api\/channels\/([^/]+)\/routines$/);
-
-  if (request.method === "POST" && groupRoutinesMatch?.[1]) {
-    const input = await routineBody(request);
-    return json(
-      await run(app.createGroupRoutine(groupRoutinesMatch[1], input.clientId, input)),
-      201
-    );
+  const webhook = path.match(/^\/api\/routines\/([\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})\/webhook$/i);
+  if (webhook?.[1] && request.method === "GET") return json(await app.routineWebhooks.view(webhook[1]));
+  if (webhook?.[1] && request.method === "POST") {
+    const input = await request.json().catch(() => null);
+    return json(await app.routineWebhooks.rotate(webhook[1], input?.mode));
   }
 
   const routineActionMatch = path.match(/^\/api\/routines\/([^/]+)\/(pause|resume|test)$/);
@@ -42,10 +39,6 @@ export async function routineRoutes(context: RouteContext): Promise<Response | u
   }
   const routineMatch = path.match(/^\/api\/routines\/([^/]+)$/);
 
-  if (request.method === "PATCH" && routineMatch?.[1]) {
-    const input = await routineBody(request);
-    return json(await run(app.updateRoutine(routineMatch[1], input.clientId, input)));
-  }
   if (request.method === "DELETE" && routineMatch?.[1]) {
     const input = await routineBody(request);
     return json(

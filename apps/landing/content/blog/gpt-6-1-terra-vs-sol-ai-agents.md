@@ -6,7 +6,7 @@ date: 2026-10-28
 category: Comparisons
 image: /blog/images/terra-sol-agent-scorecard.png
 imageAlt: A results table for six agent tasks run by GPT-6.1 Terra and GPT-6.1 Sol, each with a score, busy time and billed cost, and a per-task total of $0.113 for Terra and $0.221 for Sol
-related: how-ai-agents-talk-to-each-other, ai-agent-own-computer, self-host-ai-agents
+related: gpt-6-2-sol-vs-gpt-6-1-sol-ai-agents, amazon-ergo-ai-agents, ai-agent-own-computer
 ---
 
 **For most bot work, yes. GPT-6.1 Terra passed all six of our agent tasks in OpenTeam, an open-source app for self-hosted AI agents, matching GPT-6.1 Sol's scores to within a point, at $0.11 a task against $0.22. It wasn't much faster in practice. The catch is in OpenAI's own safety testing: Terra followed instructions from apparent peer agents far more often than Sol.**

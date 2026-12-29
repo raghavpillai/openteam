@@ -1,5 +1,4 @@
 import { ApiError, type SearchCategory } from "@openteam/contracts";
-import type { RoutineMutationInput } from "@openteam/messaging";
 
 export const searchCategories = new Set<SearchCategory>([
   "all",
@@ -54,28 +53,12 @@ export const historyCursor = (value: string | null): bigint | null => {
 
 export const routineBody = async (
   request: Request
-): Promise<RoutineMutationInput & { clientId: string }> => {
+): Promise<{ clientId: string; expectedRevision?: number }> => {
   const raw = await request.json().catch(() => null);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new ApiError(400, "invalid_routine", "Routine input must be an object");
   }
   const input = raw as Record<string, unknown>;
-  const optionalString = (field: string): string | undefined => {
-    const value = input[field];
-    if (value === undefined) return undefined;
-    if (typeof value !== "string") {
-      throw new ApiError(400, "invalid_routine", `${field} must be a string`);
-    }
-    return value;
-  };
-  const optionalBoolean = (field: string): boolean | undefined => {
-    const value = input[field];
-    if (value === undefined) return undefined;
-    if (typeof value !== "boolean") {
-      throw new ApiError(400, "invalid_routine", `${field} must be a boolean`);
-    }
-    return value;
-  };
   const expectedRevision = input.expectedRevision;
   if (
     expectedRevision !== undefined &&
@@ -83,24 +66,7 @@ export const routineBody = async (
   ) {
     throw new ApiError(400, "invalid_routine", "expectedRevision must be a positive integer");
   }
-  const presentation = input.presentation;
-  if (
-    presentation !== undefined &&
-    (!presentation ||
-      typeof presentation !== "object" ||
-      Array.isArray(presentation) ||
-      JSON.stringify(presentation).length > 100_000)
-  ) {
-    throw new ApiError(400, "invalid_routine", "presentation must be a bounded object");
-  }
   return {
-    action: "update",
-    name: optionalString("name"),
-    prompt: optionalString("prompt"),
-    schedule: optionalString("schedule"),
-    trigger: input.trigger,
-    presentation,
-    enabled: optionalBoolean("enabled"),
     expectedRevision: expectedRevision === undefined ? undefined : Number(expectedRevision),
     clientId:
       typeof input.clientId === "string" && input.clientId.trim()

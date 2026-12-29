@@ -6,7 +6,7 @@ date: 2026-11-09
 category: Comparisons
 image: /blog/images/claude-fable-5-2-vs-opus-5-5-task-scores.png
 imageAlt: A results table for six agent tasks run by Claude Fable 5.2 at medium and high effort and by Claude Opus 5.5 at medium, with a score, time and billed cost in each cell
-related: gpt-6-1-terra-vs-sol-ai-agents, ai-agent-own-computer, self-host-ai-agents
+related: gpt-6-2-sol-vs-gpt-6-1-sol-ai-agents, ai-agent-own-computer, self-host-ai-agents
 ---
 
 **Claude Fable 5.2 passed all six of our agent tasks at medium effort, in OpenTeam, an open-source app for self-hosted AI agents. It averaged $0.76 and 78 seconds a task. High effort scored the same at twice the cost. Scored on its answers and files, Opus 5.5 did about as well for $0.31 a task.**

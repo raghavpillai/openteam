@@ -1,75 +1,136 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { Download, ImageOff, X } from "lucide-react";
-import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Download, ImageOff, X, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  type ReactNode,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { getAuthCredentialGeneration, subscribeAuthSnapshot } from "../../client/auth";
 import { API_BASE } from "../../client/http";
 import { useAuthenticatedResource } from "../../hooks/use-authenticated-resource";
+import { usePreviewZoom } from "../../hooks/use-preview-zoom";
 import { useResourceActive } from "../../hooks/resource-activity";
 import { cn } from "../../lib/cn";
 import { LoadingOrb } from "../ui/loading-orb";
-import { AttachmentStage } from "./attachment-stage";
+import { AttachmentStage, AttachmentStageTools } from "./attachment-stage";
 import { imageRowWidth, planImageRow } from "./attachment-visuals";
+import { protectedResourceUrl } from "../../lib/resource-url";
 
-export interface DisplayImage {
+interface DisplayImage {
   url: string;
   fileName?: string;
+  mimeType?: string;
   alt?: string;
   width?: number;
   height?: number;
 }
 
-/**
- * Keeps showing the previous image until its replacement has decoded. A sent
- * image changes from its local staged preview to the uploaded copy, which is
- * fetched with authentication; swapping immediately would blank the frame.
- * Blob URLs are not retained: their owner may already have revoked them.
- */
-const useSettledImageSource = (source: string | null) => {
-  const [shown, setShown] = useState(source);
-  useEffect(() => {
-    if (!source || source === shown) return;
-    if (!shown || shown.startsWith("blob:")) {
-      setShown(source);
-      return;
-    }
-    let cancelled = false;
-    const next = new Image();
-    next.src = source;
-    void next
-      .decode()
-      .catch(() => undefined)
-      .then(() => {
-        if (!cancelled) setShown(source);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [shown, source]);
-  return !source || source === shown || !shown || shown.startsWith("blob:") ? source : shown;
+const previewMimeTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
+type PreviewSize = { width: number; height: number };
+
+const getPixelRatio = () => window.devicePixelRatio || 1;
+const subscribePixelRatio = (onChange: () => void) => {
+  let query = window.matchMedia(`(resolution: ${getPixelRatio()}dppx)`);
+  const update = () => {
+    query.removeEventListener("change", update);
+    query = window.matchMedia(`(resolution: ${getPixelRatio()}dppx)`);
+    query.addEventListener("change", update);
+    onChange();
+  };
+  query.addEventListener("change", update);
+  return () => query.removeEventListener("change", update);
 };
+
+function imagePreviewUrl(
+  source: string,
+  mimeType: string | undefined,
+  size: PreviewSize | undefined,
+  pixelRatio: number,
+  fit: "contain" | "cover"
+) {
+  if (!size || !mimeType || !previewMimeTypes.has(mimeType)) return null;
+  const protectedUrl = protectedResourceUrl(source, API_BASE);
+  if (!protectedUrl) return null;
+  const url = new URL(protectedUrl);
+  const asset = /^\/api\/(?:v0\/)?assets\/([a-f0-9]{64})$/.exec(url.pathname);
+  if (!asset) return null;
+
+  // Round up to reuse nearby sizes while always covering the device pixels.
+  const width = Math.ceil((size.width * pixelRatio) / 32) * 32;
+  const height = Math.ceil((size.height * pixelRatio) / 32) * 32;
+  if (width < 1 || height < 1 || width > 2048 || height > 2048) return null;
+  url.pathname = `/api/v0/assets/${asset[1]}/preview`;
+  url.search = new URLSearchParams({
+    width: String(width),
+    height: String(height),
+    fit,
+  }).toString();
+  url.hash = "";
+  return url.toString();
+}
+
+function useImagePreview(
+  source: string,
+  mimeType: string | undefined,
+  size: PreviewSize | undefined,
+  fit: "contain" | "cover",
+  enabled: boolean,
+  onError?: () => void
+) {
+  const pixelRatio = useSyncExternalStore(subscribePixelRatio, getPixelRatio);
+  const generation = useSyncExternalStore(subscribeAuthSnapshot, getAuthCredentialGeneration);
+  const preview = imagePreviewUrl(source, mimeType, size, pixelRatio, fit);
+  const [failedPreview, setFailedPreview] = useState<{ url: string; generation: number }>();
+  const usePreview =
+    preview !== null && (failedPreview?.url !== preview || failedPreview.generation !== generation);
+  return useAuthenticatedResource(usePreview ? preview : source, {
+    enabled,
+    retainPreviousFor: source,
+    onError: () => {
+      if (usePreview) setFailedPreview({ url: preview, generation });
+      else onError?.();
+    },
+  });
+}
 
 export function ImageAttachment({
   image,
   onOpen,
   onRemove,
+  overlay,
+  previewSize,
   variant = "composer",
 }: {
   image: DisplayImage;
   onOpen?: () => void;
   onRemove?: () => void;
+  /** Drawn over the image, such as its upload state in the composer. */
+  overlay?: ReactNode;
+  previewSize?: PreviewSize;
   variant?: "composer" | "message" | "message-grid" | "tile";
 }) {
   const [open, setOpen] = useState(false);
   const resourcesActive = useResourceActive();
+  const generation = useSyncExternalStore(subscribeAuthSnapshot, getAuthCredentialGeneration);
   const label = image.alt?.trim() || "Image";
   const rawSource = image.url.startsWith("/api/")
     ? new URL(image.url, API_BASE).toString()
     : image.url;
+  const [loadedStage, setLoadedStage] = useState<{
+    url: string;
+    fileName: string | undefined;
+    generation: number;
+  }>();
+  useEffect(() => {
+    if (!resourcesActive) setLoadedStage(undefined);
+  }, [resourcesActive]);
   const [failedImage, setFailedImage] = useState<string | null>(null);
-  const fetchedSource = useAuthenticatedResource(rawSource, {
-    enabled: resourcesActive,
-    onError: () => setFailedImage(rawSource),
-  });
-  const source = useSettledImageSource(fetchedSource);
+  const failureKey = `${generation}:${rawSource}`;
+  const failed = failedImage === failureKey;
   // Reserve the frame from attachment metadata before fetching/decoding bytes.
   // Images without dimensions keep the fallback frame even after load, so
   // revisiting a chat or remounting a virtual row cannot change its height.
@@ -83,6 +144,27 @@ export function ImageAttachment({
   const width = hasDimensions ? image.width! : 320;
   const height = hasDimensions ? image.height! : 180;
   const messageWidth = Math.min(width, 320, (width / height) * 300);
+  const size = variant === "message"
+    ? { width: messageWidth, height: messageWidth * height / width }
+    : variant === "composer" ? { width: 56, height: 56 } : previewSize;
+  const fetchedSource = useImagePreview(
+    rawSource,
+    image.mimeType,
+    size,
+    variant === "message" ? "contain" : "cover",
+    resourcesActive,
+    () => setFailedImage(failureKey)
+  );
+  // Keep the already loaded image element in place while fetching the upload.
+  // The send queue can remove the staged file as soon as the upload commits.
+  const stagedSource =
+    resourcesActive &&
+    loadedStage?.generation === generation &&
+    loadedStage.fileName === image.fileName &&
+    protectedResourceUrl(rawSource, API_BASE)
+      ? loadedStage.url
+      : null;
+  const source = fetchedSource ?? stagedSource;
   const messageStyle =
     variant === "message"
       ? {
@@ -113,9 +195,19 @@ export function ImageAttachment({
           style={{ cursor: "zoom-in" }}
           type="button"
         >
-          {source && failedImage !== rawSource ? (
+          {source && (!failed || source === stagedSource) ? (
             <img
-              onError={() => setFailedImage(rawSource)}
+              onLoad={() => {
+                setLoadedStage(
+                  source.startsWith("openteam-staged:")
+                    ? { url: source, fileName: image.fileName, generation }
+                    : undefined
+                );
+              }}
+              onError={() => {
+                if (source === stagedSource) setLoadedStage(undefined);
+                else setFailedImage(failureKey);
+              }}
               alt={label}
               className={cn(
                 variant === "message" ? "size-full object-contain" : "size-full object-cover"
@@ -125,7 +217,7 @@ export function ImageAttachment({
               onContextMenu={(event) => event.stopPropagation()}
               src={source}
             />
-          ) : failedImage === rawSource ? (
+          ) : failed ? (
             <span
               aria-label={`Image unavailable: ${label}`}
               className="grid size-full place-items-center text-foreground-secondary"
@@ -135,6 +227,7 @@ export function ImageAttachment({
             </span>
           ) : null}
         </ButtonPrimitive>
+        {overlay}
         {onRemove && (
           <ButtonPrimitive
             aria-label={`Remove ${label}`}
@@ -207,7 +300,13 @@ function MediaThumbnail({
   }, []);
   const resourcesActive = useResourceActive();
   const raw = image.url.startsWith("/api/") ? new URL(image.url, API_BASE).toString() : image.url;
-  const source = useAuthenticatedResource(raw, { enabled: resourcesActive && (visible || active) });
+  const source = useImagePreview(
+    raw,
+    image.mimeType,
+    { width: 48, height: 48 },
+    "cover",
+    resourcesActive && (visible || active)
+  );
   return (
     <ButtonPrimitive
       ref={thumbnail}
@@ -236,12 +335,12 @@ function MediaThumbnail({
   );
 }
 
-/** The chat column a message sits in: the message body row spans it at full width. */
+/** Measure the full message row so attachment content can size independently. */
 const useChatColumnWidth = (ref: RefObject<HTMLElement | null>) => {
   const [width, setWidth] = useState(640);
   useLayoutEffect(() => {
-    const column =
-      ref.current?.closest<HTMLElement>(".group-message-body") ?? ref.current?.parentElement;
+    const column = ref.current?.closest<HTMLElement>(".group-message-body, [data-thread-message-id]")
+      ?? ref.current?.parentElement;
     if (!column) return;
     const measure = () => setWidth(column.getBoundingClientRect().width);
     measure();
@@ -274,7 +373,12 @@ export function MessageImageGallery({ images }: { images: DisplayImage[] }) {
               key={key}
               style={{ width, height: plan.height }}
             >
-              <ImageAttachment image={image} onOpen={() => setActiveIndex(index)} variant="tile" />
+              <ImageAttachment
+                image={image}
+                onOpen={() => setActiveIndex(index)}
+                previewSize={{ width, height: plan.height }}
+                variant="tile"
+              />
               {folded ? (
                 <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/50 text-[22px] font-semibold text-white/[0.96]">
                   +{plan.foldedCount}
@@ -390,14 +494,11 @@ export function ImageAttachmentPreview({
         <div className="media-stage-viewer" data-media-viewer="">
           <div className="media-stage-cell">
             {activeSource && failedImage !== activeRawSource ? (
-              <img
+              <ZoomableImage
                 alt={activeImage.alt || activeLabel}
-                decoding="async"
-                width={activeImage.width}
-                height={activeImage.height}
+                key={`${activeIndex}:${activeRawSource}`}
                 onError={() => setFailedImage(activeRawSource)}
-                onContextMenu={(event) => event.stopPropagation()}
-                src={activeSource}
+                source={activeSource}
               />
             ) : (
               <div className="media-stage-status" role="status">
@@ -436,5 +537,99 @@ export function ImageAttachmentPreview({
         </div>
       )}
     </AttachmentStage>
+  );
+}
+
+const IMAGE_MAX_ZOOM = 5;
+
+function ZoomableImage({
+  alt,
+  onError,
+  source,
+}: {
+  alt: string;
+  onError: () => void;
+  source: string;
+}) {
+  const { zoom, changeZoom, scrollRef, contentRef } = usePreviewZoom(1, IMAGE_MAX_ZOOM);
+  const [naturalSize, setNaturalSize] = useState<PreviewSize>();
+  const [fit, setFit] = useState<PreviewSize>();
+
+  useLayoutEffect(() => {
+    const scroll = scrollRef.current;
+    if (!naturalSize || !scroll) return;
+    const resize = () => {
+      // Measure the whole scrollport so newly visible scrollbars don't change the fit.
+      const ratio = Math.min(
+        1,
+        scroll.offsetWidth / naturalSize.width,
+        scroll.offsetHeight / naturalSize.height
+      );
+      setFit({ width: naturalSize.width * ratio, height: naturalSize.height * ratio });
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(scroll);
+    return () => observer.disconnect();
+  }, [naturalSize, scrollRef]);
+
+  return (
+    <>
+      {fit && (
+        <AttachmentStageTools>
+          <div className="preview-zoom-controls">
+            <button
+              aria-label="Zoom out"
+              className="preview-icon-button"
+              disabled={zoom <= 1}
+              onClick={() => changeZoom(1 / 1.25)}
+              type="button"
+            >
+              <ZoomOut size={15} />
+            </button>
+            <button
+              aria-label="Fit image"
+              className="preview-icon-button image-zoom-reset"
+              disabled={zoom === 1}
+              onClick={() => changeZoom(1 / zoom)}
+              type="button"
+            >
+              {Math.round(zoom * 100)}%
+            </button>
+            <button
+              aria-label="Zoom in"
+              className="preview-icon-button"
+              disabled={zoom >= IMAGE_MAX_ZOOM}
+              onClick={() => changeZoom(1.25)}
+              type="button"
+            >
+              <ZoomIn size={15} />
+            </button>
+          </div>
+        </AttachmentStageTools>
+      )}
+      <div className="image-zoom-scroll preview-zoom-scroll" ref={scrollRef}>
+        <div className="image-zoom-layout">
+          <div ref={contentRef} style={{ zoom }}>
+            <img
+              alt={alt}
+              decoding="async"
+              draggable={false}
+              onContextMenu={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => {
+                changeZoom(zoom > 1 ? 1 / zoom : 2, { x: event.clientX, y: event.clientY });
+              }}
+              onError={onError}
+              onLoad={({ currentTarget }) => {
+                const { naturalWidth: width, naturalHeight: height } = currentTarget;
+                if (width > 0 && height > 0) setNaturalSize({ width, height });
+              }}
+              src={source}
+              style={fit ?? { width: 0, height: 0 }}
+            />
+          </div>
+        </div>
+      </div>
+    </>
   );
 }

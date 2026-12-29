@@ -1,3 +1,4 @@
+import { watchLocationWhileFocused } from "./lib/location";
 import { startNotificationPresence } from "./lib/notification-presence";
 import { isShortcut } from "./hooks/use-shortcut-bindings";
 import { startTimeZoneReporting } from "./lib/time-zone";
@@ -18,12 +19,17 @@ import type { DesktopNotificationTarget } from "@openteam/contracts/notification
 import { CircleAlert, LoaderCircle, RefreshCw } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./client/openteam-api";
-import { preloadMessageRenderers } from "./components/ai-elements/message";
+import { preloadMarkdownRenderers, preloadMessageRenderers } from "./components/ai-elements/message";
 import { ChatPane } from "./components/openteam/chat-pane";
 import { DesktopHeader } from "./components/openteam/desktop-header";
+import { LiveCallBar } from "./components/openteam/live-call";
+import { LiveCallPillLink } from "./hooks/use-live-call-pill";
+import { useLiveCallAvailable } from "./lib/live/live-call";
 import type { SearchAction } from "./components/openteam/search-dialog";
+import type { PluginDialogTarget } from "./components/openteam/plugin-settings";
 import { Sidebar } from "./components/openteam/sidebar";
 import { FirstRunShell } from "./components/openteam/first-run-shell";
+import { WorkspaceSkeleton } from "./components/openteam/workspace-skeleton";
 import {
   clearLandingRow,
   LANDING_HOLD_MS,
@@ -39,6 +45,7 @@ import { AttachmentStageChannel } from "./hooks/attachment-stage-channel";
 import { AttachmentComposerProvider } from "./components/openteam/attachment-composer";
 import { type InspectorMode, useBotRowActions } from "./hooks/use-bot-row-actions";
 import { useChannelSelection } from "./hooks/use-channel-selection";
+import { usePluginUpdates } from "./hooks/use-plugin-updates";
 import { useRecentChannels } from "./hooks/use-recent-channels";
 import { useSidebarPreferences } from "./hooks/use-sidebar-preferences";
 import {
@@ -109,6 +116,9 @@ const DesktopDialogs = lazy(() =>
 const Inspector = lazy(() =>
   import("./components/openteam/inspector").then((module) => ({ default: module.Inspector }))
 );
+const RoutineDialog = lazy(() =>
+  import("./components/openteam/routine-panel").then((module) => ({ default: module.RoutineDialog }))
+);
 const NewBotDialog = lazy(() =>
   import("./components/openteam/new-bot-dialog").then((module) => ({
     default: module.NewBotDialog,
@@ -160,10 +170,12 @@ export default function App() {
     detachedMessageIds,
     capabilities,
     error,
+    liveConnected,
     refresh,
     mutate,
     clearSearchContext,
     ensureMessageLoaded,
+    ensureNotificationLoaded,
     reactToMessage,
     historyByChannel,
     jumpToLatest,
@@ -238,9 +250,7 @@ export default function App() {
     target: DesktopNotificationTarget;
     error?: string;
   } | null>(null);
-  const [pluginTarget, setPluginTarget] = useState<{ pluginId: string; nonce: number } | null>(
-    null
-  );
+  const [pluginTarget, setPluginTarget] = useState<PluginDialogTarget | null>(null);
   const [asyncTasksBotId, setAsyncTasksBotId] = useState<string | null>(null);
   const [searchMessageTarget, setSearchMessageTarget] = useState<{
     channelId: string;
@@ -251,8 +261,14 @@ export default function App() {
   const [routineOpenTarget, setRoutineOpenTarget] = useState<{
     channelId: string;
     routineId: string;
-    nonce: number;
+    trigger: HTMLElement;
   } | null>(null);
+  const returnToWebhookRoutine = useRef<NonNullable<typeof routineOpenTarget> | null>(null);
+  const [routineSectionTarget, setRoutineSectionTarget] = useState<{ channelId: string; nonce: number } | null>(null);
+  useEffect(() => {
+    setRoutineOpenTarget((current) => current?.channelId === selectedId ? current : null);
+    setRoutineSectionTarget((current) => current?.channelId === selectedId ? current : null);
+  }, [selectedId]);
   const [transferredDraft, setTransferredDraft] = useState<{
     channelId: string | null;
     draft: PromptDraft;
@@ -281,8 +297,14 @@ export default function App() {
   const inspectorPanelRef = useRef<HTMLDivElement | null>(null);
   const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   const [inspectorMode, setInspectorMode] = useState<InspectorMode>("summary");
-  // A routine opened from bot settings returns there, not to the details summary.
-  const [routineReturnMode, setRoutineReturnMode] = useState<"summary" | "settings">("summary");
+  const showRoutineSection = useCallback((channelId: string) => {
+    setInspectorMode("summary");
+    setDetailsOpen(true);
+    setRoutineSectionTarget((current) => ({ channelId, nonce: (current?.nonce ?? 0) + 1 }));
+  }, []);
+  const clearRoutineSectionTarget = useCallback((nonce: number) => {
+    setRoutineSectionTarget((current) => current?.nonce === nonce ? null : current);
+  }, []);
   const [enabledScreenIds, setEnabledScreenIds] = useState<ReadonlySet<string>>(() => new Set());
   const [computerHandoff, setComputerHandoff] = useState<ComputerHandoffOpenDetail | null>(null);
   const [a2aExchange, setA2AExchange] = useState<A2AExchangeState | null>(null);
@@ -300,6 +322,9 @@ export default function App() {
   const [composerFocus, setComposerFocus] = useState<{ channelId: string; nonce: number } | null>(
     null
   );
+  const requestComposerFocus = useCallback((channelId: string) => {
+    setComposerFocus((previous) => ({ channelId, nonce: (previous?.nonce ?? 0) + 1 }));
+  }, []);
   const selectedIdRef = useRef(selectedId);
   selectedIdRef.current = selectedId;
   const readReceipts = useRef(createReadReceiptController());
@@ -330,9 +355,12 @@ export default function App() {
     );
   }, []);
   const searchLoadNonce = useRef(0);
+  const notificationRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => notificationRequest.current?.abort(), []);
   const invalidateSearchNavigation = useCallback(
     (channelIds: Array<string | null | undefined>, preserveChannelId?: string) => {
       searchLoadNonce.current += 1;
+      notificationRequest.current?.abort();
       setSearchMessageTarget(null);
       setNotificationOpening(null);
       for (const channelId of new Set(channelIds.filter((id): id is string => Boolean(id)))) {
@@ -349,6 +377,9 @@ export default function App() {
     settings: false,
   });
   const appReady = Boolean(snapshot);
+  const pluginUpdateKeys = usePluginUpdates(appReady, pluginsOpen, liveConnected);
+  const liveCallAvailable = useLiveCallAvailable(snapshot?.runtime.transcription ?? "missing");
+  const pluginUpdatesAvailable = pluginUpdateKeys.size > 0;
 
   const markChannelRead = useCallback(
     (channelId: string) => {
@@ -368,10 +399,17 @@ export default function App() {
       const newestKnown = index.latestMessageByChannel.get(channelId)?.sequence;
       const viewingOlder = notifiedSequence && newestKnown && /^\d+$/.test(newestKnown)
         && BigInt(notifiedSequence) < BigInt(newestKnown);
+      const throughNotificationSequence = viewingOlder
+        ? channel?.notificationState?.lastReadNotificationSequence ?? "0"
+        : channel?.notificationState?.notificationCursor ?? "0";
+      // Publish before awaiting persistence or asynchronous notification-avatar work.
+      window.openteam?.notifications.read?.({
+        channelId,
+        lastReadSequence: throughSequence,
+        lastReadNotificationSequence: throughNotificationSequence,
+      });
       void readReceipts.current.request(channelId, throughSequence, {
-        throughNotificationSequence: viewingOlder
-          ? channel?.notificationState?.lastReadNotificationSequence ?? "0"
-          : channel?.notificationState?.notificationCursor,
+        throughNotificationSequence,
         send: (id, sequence, activity) => api.markChannelRead(id, sequence, activity),
         onAcknowledged: () => refresh(true),
       });
@@ -381,6 +419,8 @@ export default function App() {
   );
 
   useEffect(() => () => readReceipts.current.clear(), []);
+  // With Location on, the fix is kept current while the window is in use, so sends rarely wait.
+  useEffect(() => watchLocationWhileFocused(), []);
   useEffect(
     () => () => {
       // Cancel avatar work and reset native presence/cursors across sign-out or server changes.
@@ -434,23 +474,31 @@ export default function App() {
         setSettingsOpen(true);
       }
       if (target?.kind === "plugin") {
-        setPluginTarget({ pluginId: target.pluginId, nonce: Date.now() });
+        setPluginTarget({ pluginId: target.pluginId });
         setPluginsOpen(true);
+      }
+      if (target?.kind === "routines" && selectedId) {
+        const channel = index.channelById.get(selectedId);
+        if (channel?.kind !== "bot_dm" && channel?.kind !== "group") return;
+        showRoutineSection(selectedId);
       }
     };
     window.addEventListener(OPENTEAM_DEEP_LINK_EVENT, handleDeepLink);
     return () => window.removeEventListener(OPENTEAM_DEEP_LINK_EVENT, handleDeepLink);
-  }, []);
+  }, [index.channelById, selectedId, showRoutineSection]);
   const openDesktopNotification = useCallback((target: DesktopNotificationTarget) => {
     const { channelId } = target;
     invalidateSearchNavigation([selectedId, searchMessageTarget?.channelId, channelId], channelId);
     const nonce = ++searchLoadNonce.current;
+    const request = new AbortController();
+    notificationRequest.current = request;
     setNotificationOpening({ target });
     setA2AExchange(null);
     a2aExchangeTrigger.current = null;
     restoreA2AFocusAfterClose.current = false;
     setNewBotPicker(false);
     setSelectedId(channelId);
+    requestComposerFocus(channelId);
     setInspectorMode("summary");
     setDetailsOpen(false);
     void (async () => {
@@ -458,31 +506,35 @@ export default function App() {
         const message = await resolveNotificationMessage(
           target,
           snapshot?.channelMessages ?? [],
-          api.channelHistory
+          api.channelHistory,
+          request.signal
         );
         if (searchLoadNonce.current !== nonce) return;
-        const found = await ensureMessageLoaded(channelId, message.messageId);
+        const messageId = await ensureNotificationLoaded(channelId, message.messageId, request.signal);
         if (searchLoadNonce.current !== nonce) return;
-        if (!found) throw new Error("This message could not be loaded.");
+        if (!messageId) throw new Error("This message could not be loaded.");
         setSearchMessageTarget({
           channelId,
-          messageId: message.messageId,
+          messageId,
           nonce,
           readThroughSequence: message.sequence,
         });
         setNotificationOpening(null);
       } catch (cause) {
-        if (searchLoadNonce.current === nonce) {
+        if (!request.signal.aborted && searchLoadNonce.current === nonce) {
           setNotificationOpening({
             target,
             error: requestErrorMessage(cause, "Couldn’t open this message."),
           });
         }
+      } finally {
+        if (notificationRequest.current === request) notificationRequest.current = null;
       }
     })();
   }, [
-    ensureMessageLoaded,
+    ensureNotificationLoaded,
     invalidateSearchNavigation,
+    requestComposerFocus,
     searchMessageTarget?.channelId,
     selectedId,
     setSelectedId,
@@ -579,6 +631,11 @@ export default function App() {
       unsubscribe();
     };
   }, [searchOpen]);
+  // The chat a launch restores is usually full of bot replies, and its rows stay hidden
+  // until their renderer has loaded. Load it alongside the first snapshot, not after.
+  useEffect(() => {
+    void preloadMarkdownRenderers().catch(() => undefined);
+  }, []);
   useEffect(() => {
     if (!appReady) return;
     // Search is frequent enough that evaluating it on the first click is visible,
@@ -676,10 +733,11 @@ export default function App() {
       await landingStep("open", () => {
         clearLandingRow();
         setSelectedId(channelId);
+        requestComposerFocus(channelId);
         setLanding(null);
       });
     },
-    [finishOnboarding, refresh, setSelectedId]
+    [finishOnboarding, refresh, requestComposerFocus, setSelectedId]
   );
 
   // Setup's first bot. Setup keeps one request ID per profile, so pressing Create again after
@@ -705,8 +763,9 @@ export default function App() {
   useEffect(() => {
     if (!pendingBot?.dmChannelId || !index.channelById.has(pendingBot.dmChannelId)) return;
     setSelectedId(pendingBot.dmChannelId);
+    requestComposerFocus(pendingBot.dmChannelId);
     setPendingBot(null);
-  }, [index.channelById, pendingBot, setSelectedId]);
+  }, [index.channelById, pendingBot, requestComposerFocus, setSelectedId]);
 
   const retryInspectorBot = useCallback(
     async (botId: string) => {
@@ -794,25 +853,36 @@ export default function App() {
     setSettingsOpen(true);
   }, []);
   const openSettings = useCallback(() => openSettingsTarget(null), [openSettingsTarget]);
+  const openWebhookDelivery = useCallback((routine: NonNullable<typeof routineOpenTarget>) => {
+    returnToWebhookRoutine.current = routine;
+    setRoutineOpenTarget(null);
+    openSettingsTarget("webhook-delivery");
+  }, [openSettingsTarget]);
+  const changeSettingsOpen = useCallback((open: boolean) => {
+    setSettingsOpen(open);
+    if (!open && returnToWebhookRoutine.current) {
+      setRoutineOpenTarget(returnToWebhookRoutine.current);
+      returnToWebhookRoutine.current = null;
+    }
+  }, []);
   useEffect(
     () =>
       window.openteam?.onMenuAction?.((action) => {
         if (action === "about") openAbout();
         else if (action === "updates") openSettingsTarget("update-status");
-        else openSettings();
+        else if (action === "settings") openSettings();
       }),
     [openAbout, openSettings, openSettingsTarget]
   );
   const openPlugins = useCallback(() => {
-    setPluginTarget(null);
+    setPluginTarget(pluginUpdatesAvailable ? { page: "installed" } : null);
     setPluginsOpen(true);
-  }, []);
+  }, [pluginUpdatesAvailable]);
   const openSearch = useCallback(() => setSearchOpen(true), []);
   const selectSidebarChannel = useCallback(
     (id: string, focusComposer = false) => {
-      setComposerFocus((previous) =>
-        focusComposer ? { channelId: id, nonce: (previous?.nonce ?? 0) + 1 } : null
-      );
+      if (focusComposer) requestComposerFocus(id);
+      else setComposerFocus(null);
       invalidateSearchNavigation([selectedId, searchMessageTarget?.channelId]);
       setA2AExchange(null);
       a2aExchangeTrigger.current = null;
@@ -824,6 +894,7 @@ export default function App() {
     },
     [
       invalidateSearchNavigation,
+      requestComposerFocus,
       searchMessageTarget?.channelId,
       selectedId,
       markChannelRead,
@@ -916,6 +987,7 @@ export default function App() {
             async () => {
               const historyStatus = historyByChannelRef.current.get(channelId);
               searchLoadNonce.current += 1;
+              notificationRequest.current?.abort();
               setNotificationOpening(null);
               clearSearchContext(channelId, { preserveWindow: true });
               setSearchMessageTarget((current) =>
@@ -950,15 +1022,15 @@ export default function App() {
           (channelId) =>
             [
               channelId,
-              (routineId: string) => {
-                setRoutineOpenTarget({ channelId, routineId, nonce: Date.now() });
-                setInspectorMode("routine");
-                setDetailsOpen(true);
+              (routineId: string, trigger: HTMLElement, connectWebhook?: boolean) => {
+                const target = { channelId, routineId, trigger };
+                if (connectWebhook) openWebhookDelivery(target);
+                else setRoutineOpenTarget(target);
               },
             ] as const
         )
       ),
-    [warmIds]
+    [openWebhookDelivery, warmIds]
   );
 
   const updateInspectorWidth = (width: number) => {
@@ -1090,7 +1162,9 @@ export default function App() {
       if (!restoreA2AFocusAfterClose.current) return;
       restoreA2AFocusAfterClose.current = false;
       a2aExchangeTrigger.current = null;
-      trigger?.focus();
+      // The transcript may remount its activity row while the exchange is open.
+      const target = trigger?.isConnected ? trigger : document.getElementById(trigger?.id ?? "");
+      target?.focus({ preventScroll: true });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [a2aExchange]);
@@ -1104,6 +1178,27 @@ export default function App() {
     document.addEventListener("keydown", closeOnEscape);
     return () => document.removeEventListener("keydown", closeOnEscape);
   }, [a2aExchange, closeA2AChat]);
+  // Remember the layout on screen for the next launch's skeleton: as the window hides or closes,
+  // and shortly after the conversation or roster settles.
+  const shapeReady = Boolean(snapshot) && !showSetup && !pendingBot && !landing && !a2aExchange;
+  useEffect(() => {
+    if (!shapeReady) return;
+    let active = true;
+    let stopCapture: (() => void) | undefined;
+    // Measuring the live workspace only helps subsequent launches.
+    void import("./lib/workspace-shape-capture").then(
+      ({ watchWorkspaceShape }) => {
+        if (active) stopCapture = watchWorkspaceShape(selectedId ?? null);
+      },
+      () => {
+        // The skeleton still has a default layout if the capture module cannot load.
+      }
+    );
+    return () => {
+      active = false;
+      stopCapture?.();
+    };
+  }, [shapeReady, selectedId, visibleChannels, sidebarLayout]);
   const directPerspectiveBotId =
     selected?.kind === "agent_dm"
       ? (a2aPerspectiveBotId.current ??
@@ -1201,6 +1296,10 @@ export default function App() {
       }
       if (!result.channelId) return;
       selectSidebarChannel(result.channelId);
+      if (result.kind === "routine") {
+        showRoutineSection(result.channelId);
+        return;
+      }
       if (result.messageId) {
         const nonce = ++searchLoadNonce.current;
         const startedAt = performance.now();
@@ -1230,7 +1329,25 @@ export default function App() {
           .catch(() => undefined);
       }
     },
-    [ensureMessageLoaded, selectSidebarChannel]
+    [ensureMessageLoaded, selectSidebarChannel, showRoutineSection]
+  );
+
+  // From the call's bar: back to the chat the call is in, or to a result it landed there (the jump a search makes).
+  const openCallChat = useCallback((bot: BotView) => selectSidebarChannel(bot.dmChannelId), [selectSidebarChannel]);
+  const openCallMessage = useCallback(
+    (bot: BotView, messageId: string) =>
+      selectSearchResult({
+        id: messageId,
+        kind: "message",
+        title: "",
+        subtitle: "",
+        channelId: bot.dmChannelId,
+        messageId,
+        botId: null,
+        url: null,
+        createdAt: "",
+      }),
+    [selectSearchResult]
   );
 
   if (!snapshot) {
@@ -1242,15 +1359,7 @@ export default function App() {
     if (!onboardingFinished) {
       return <FirstRunShell onRetry={() => void refresh()} problem={problem} serverCheck />;
     }
-    return (
-      <main className="grid h-screen place-items-center bg-background text-foreground">
-        <div className="text-center">
-          <LoadingOrb aria-hidden className="mx-auto" size={28} />
-          <p className="mt-3 text-sm">Connecting to OpenTeam…</p>
-          {problem && <p className="mt-2 max-w-sm text-xs text-destructive">{problem}</p>}
-        </div>
-      </main>
-    );
+    return <WorkspaceSkeleton onRetry={() => void refresh()} problem={problem} />;
   }
 
   if (showSetup) {
@@ -1273,6 +1382,8 @@ export default function App() {
       channel={pendingBot ? null : (a2aExchangeChannel ?? selected)}
       run={index.activeRunByChannel.get((a2aExchangeChannel ?? selected)?.id ?? "")}
       runsByChannel={index.runsByChannel}
+      itemsByRun={index.itemsByRun}
+      latestMessageByChannel={index.latestMessageByChannel}
     >
       <TooltipProvider>
         <main className="relative flex h-screen overflow-hidden bg-background text-foreground">
@@ -1306,7 +1417,9 @@ export default function App() {
             onSearch={openSearch}
             onSelect={selectSidebarChannel}
             pendingBot={pendingBot}
+            pluginUpdateCount={pluginUpdateKeys.size}
             preferences={sidebarPreferences}
+            serverConnection={liveConnected ? "connected" : "reconnecting"}
             selectedId={
               pendingBot || landing
                 ? null
@@ -1329,11 +1442,10 @@ export default function App() {
                 inspectorMode={inspectorMode}
                 onDetailsOpenChange={(open) => {
                   if (open) setInspectorMode("summary");
+                  else setRoutineSectionTarget(null);
                   setDetailsOpen(open);
                 }}
-                onShowSummary={() =>
-                  setInspectorMode(inspectorMode === "routine" ? routineReturnMode : "summary")
-                }
+                onShowSummary={() => setInspectorMode("summary")}
                 onShowSettings={() => setInspectorMode("settings")}
                 exchange={
                   a2aExchange && a2aExchangeChannel
@@ -1348,6 +1460,16 @@ export default function App() {
                 selectedBot={selectedBot}
               />
             )}
+            {/* The call, floating above the composer in whatever chat is up. */}
+            <LiveCallBar
+              bots={snapshot.bots}
+              chat={pendingBot || landing ? null : selected?.id}
+              onOpenChat={openCallChat}
+              onOpenMessage={openCallMessage}
+              selectedBotId={a2aExchange || pendingBot || landing ? undefined : selectedBot?.id}
+            />
+            {/* The same call, floating over other apps while this window isn't the one in use. */}
+            <LiveCallPillLink bots={snapshot.bots} onOpenChat={openCallChat} />
 
             <VersionMismatchBanner />
             <ModelStatusBanner
@@ -1411,6 +1533,7 @@ export default function App() {
                             historyByChannel.get(channelId)?.threadContextTruncated ?? false
                           }
                           activeRun={index.activeRunByChannel.get(channelId)}
+                          liveCallAvailable={liveCallAvailable}
                           agentNameById={index.agentNameById}
                           botById={index.botById}
                           channel={channel}
@@ -1608,21 +1731,24 @@ export default function App() {
                             mode={inspectorMode}
                             onEnableScreen={enableScreen}
                             onFinishComputerHandoff={() => setComputerHandoff(null)}
-                            onModeChange={(mode) => {
-                              if (mode === "routine")
-                                setRoutineReturnMode(inspectorMode === "settings" ? "settings" : "summary");
-                              setInspectorMode(mode);
-                            }}
+                            onModeChange={setInspectorMode}
                             onOpenTeam={openInspectorBot}
                             onRetryBot={retryInspectorBot}
                             onSetGroupAvatar={setChannelAvatar}
                             onSetMembers={setChannelMembers}
                             onUpdateGroupProfile={updateGroupProfile}
-                            routineOpenRequest={
-                              routineOpenTarget?.channelId === selected.id
-                                ? routineOpenTarget
-                                : null
+                            onOpenRoutine={(routineId, trigger) =>
+                              setRoutineOpenTarget({ channelId: selected.id, routineId, trigger })
                             }
+                            focusRoutinesRequest={routineSectionTarget?.channelId === selected.id ? routineSectionTarget.nonce : undefined}
+                            onRoutineSectionFocused={clearRoutineSectionTarget}
+                            onDraftRoutinePrompt={(content) => {
+                              setTransferredDraft({
+                                channelId: selected.id,
+                                draft: { id: crypto.randomUUID(), content, attachments: [] },
+                              });
+                              if (detailsOverlay) setDetailsOpen(false);
+                            }}
                             onUpdateBot={updateInspectorBot}
                             onBotAction={handleStandardBotRowAction}
                           />
@@ -1649,6 +1775,25 @@ export default function App() {
             </AttachmentComposerProvider>
             </AttachmentStageChannel>
           </section>
+
+          {routineOpenTarget && selected?.id === routineOpenTarget.channelId && (
+            <Suspense fallback={null}>
+              <RoutineDialog
+                key={routineOpenTarget.routineId}
+                routineId={routineOpenTarget.routineId}
+                trigger={routineOpenTarget.trigger}
+                onClose={() => setRoutineOpenTarget(null)}
+                onConnectWebhook={() => openWebhookDelivery(routineOpenTarget)}
+                onEdit={(content) => {
+                  setTransferredDraft({
+                    channelId: routineOpenTarget.channelId,
+                    draft: { id: crypto.randomUUID(), content, attachments: [] },
+                  });
+                  if (detailsOverlay) setDetailsOpen(false);
+                }}
+              />
+            </Suspense>
+          )}
 
           {newBotPicker && (
             <Suspense fallback={null}>
@@ -1690,9 +1835,10 @@ export default function App() {
             <Suspense fallback={null}>
               <SidebarBotOrderContext.Provider value={sidebarBotOrder}>
                 <SettingsPanel
-                  onOpenChange={setSettingsOpen}
+                  onOpenChange={changeSettingsOpen}
                   open={settingsOpen}
                   target={settingsTarget}
+                  onWebhookReady={() => { if (returnToWebhookRoutine.current) changeSettingsOpen(false); }}
                 />
               </SidebarBotOrderContext.Provider>
             </Suspense>
@@ -1703,6 +1849,7 @@ export default function App() {
                 onOpenChange={setPluginsOpen}
                 open={pluginsOpen}
                 target={pluginTarget}
+                updateKeys={pluginUpdateKeys}
               />
             </Suspense>
           )}

@@ -20,6 +20,7 @@ import {
 import { parseReferenceArguments } from "@openteam/contracts/reference-parsers";
 import { parseDraftExternalMessage } from "@openteam/contracts/external-draft-body";
 import { HostShellCompletions } from "../host-shell-completions";
+import { expectedReturn, noteExpectedReturn, trackedRequestPending } from "./promise-hold";
 import { expandPluginAgent } from "./plugin-components";
 import { isReadonlyConnectorRead } from "./readonly-connectors";
 import { computerArgumentsWithAliases } from "@openteam/contracts/computer-action-aliases";
@@ -30,6 +31,7 @@ import {
 } from "@openteam/contracts/connector-transfers";
 import { createHash } from "node:crypto";
 import { DESKTOP_CAPABILITY_TOOLS, DESKTOP_MESSAGES_TOOLS } from "@openteam/contracts/desktop-capabilities";
+import { GET_USER_LOCATION_TOOL } from "@openteam/contracts/user-location";
 import { agentFileIO } from "../agent-file-io";
 import { connectorResultParts, spillConnectorText } from "./connector-results";
 import { boundToolImage } from "./image-input";
@@ -73,7 +75,7 @@ import { parseHostAwaitShellRequest, type ShellAwaitResponse } from "@openteam/c
 import { mkdir, writeFile, realpath } from "node:fs/promises";
 import { join, basename, resolve, dirname, sep } from "node:path";
 import { Type } from "typebox";
-import { BROWSER_USE_TOOLS, BrowserUseSession } from "../browser/use";
+import { BROWSER_CONNECT_UNANSWERED, BROWSER_USE_TOOLS, BrowserUseSession } from "../browser/use";
 import {
   discoverDynamicTools,
   DynamicLookupMiss,
@@ -87,7 +89,7 @@ import { assertGraphicalShellBoundary } from "../graphical-shell-policy";
 import {
   NativeToolExecutor,
 } from "../native-tool-executor";
-import type { ScreenBroker } from "../screen-broker";
+import { BROWSER_ENDPOINT_UNANSWERED, type ScreenBroker } from "../screen-broker";
 import { dynamicCatalog } from "./dynamic-catalog";
 import { PRELOADED_TOOL_NAMES } from "./prompt-context";
 import { firstPartyNamespaceDescription, taskToolContract } from "@openteam/contracts/tool-contracts";
@@ -99,19 +101,28 @@ import { serverSearchConfiguration, serverFetchConfiguration } from "../search-s
 import { UserFormHost, type FormBrowser, type FormPageBinding } from "../user-form-host";
 import { boxHelpPage } from "../box-help-page";
 import type { ActiveTurn, RuntimeDynamicTool } from "./types";
+import { uploadedAttachmentRoots } from "./attachments";
 import { renderShellAwaitResult } from "@openteam/shell-jobs";
 
-export const GRAPHICAL_WORKER_SHELL_DESCRIPTION = [
+const GRAPHICAL_WORKER_SHELL_DESCRIPTION = [
   "Executes a given command in a shell session with optional foreground timeout.",
   "Use it for commands, scripts, installs, and creating or converting files. Read files with Read rather than `cat`, `head`, or `tail`, search file contents with `rg` rather than `grep` or `find`, and wait for a background command with AwaitShell rather than `sleep`. Before a destructive git step (force-pushing, skipping hooks with `--no-verify`, amending or rebasing commits that are already pushed, `reset --hard`), tell the user what it would overwrite and get their confirmation first, even when they asked for it.",
   "- Do not truncate output with `head`, `tail`, or `sed -n` solely to limit its size; large output is saved to a terminal file.\n- Run independent commands as parallel Shell calls. Chain dependent commands with `&&`.",
 ].join("\n\n");
 
-export const GRAPHICAL_WORKER_READ_DESCRIPTION =
+const GRAPHICAL_WORKER_READ_DESCRIPTION =
   "Reads a file on the box, the same filesystem Shell acts on.\n\nText files include line numbers and support offset/limit paging. Image files (jpeg/jpg, png, gif, webp) are returned inline so you can see them. PDF files are converted to text.";
 
 /** The reference's per-call guard: its 15-minute tier less a minute of headroom. */
-export const TOOL_CALL_TIMEOUT_MS = 840_000;
+const TOOL_CALL_TIMEOUT_MS = 840_000;
+/** Well above the longest browser command: a navigation with its retries ends within 90 seconds. */
+const BROWSER_CALL_TIMEOUT_MS = 180_000;
+const BROWSER_CALL_STALLED =
+  "The browser did not answer within 3 minutes, so this call was stopped. It may or may not have taken effect. The next browser call reconnects; take a new snapshot before acting, because earlier element refs no longer work.";
+/** A browser that cannot start must not be restarted in a loop. Per desktop. */
+const BROWSER_RESTART_EVERY_MS = 5 * 60_000;
+const BROWSER_RESTARTED =
+  "The browser had stopped answering, so it was restarted and its tabs were reopened. Every page loaded again from its address, so anything typed into a page and not yet submitted is gone. Element refs from before no longer work: take a new snapshot.";
 /** Tools that wait on the user or a whole subagent run rather than on a service. */
 const USER_PACED_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "Task",
@@ -125,11 +136,11 @@ const USER_PACED_CONTROL_TOOLS: ReadonlySet<string> = new Set([
   "RenameMcpAccount",
   "SetMcpInstructions",
 ]);
-export const toolCallTimedOutMessage = (tool: string, timeoutMs: number) =>
+const toolCallTimedOutMessage = (tool: string, timeoutMs: number) =>
   `The ${tool} tool call timed out after ${Math.round(timeoutMs / 1000)} seconds and was terminated. The execution environment may be unresponsive, or the operation needs longer than the per-call time limit.`;
 
 /** A failed control-plane call, carrying the server's error code for callers that act on it. */
-export class ControlPlaneError extends Error {
+class ControlPlaneError extends Error {
   constructor(message: string, readonly code: string | undefined, readonly status: number) {
     super(message);
   }
@@ -194,7 +205,7 @@ const BOX_HELP_PAGE_TIMEOUT_MS = 12_000;
 /** A question card waits on the user's answer, so it ends the turn after its response. */
 const isQuestionSend = (args: unknown): boolean =>
   ["widget", "secret-request"].includes(String((args as { type?: unknown } | null)?.type));
-export const EARLIER_SEND_FAILED_QUESTION_HELD =
+const EARLIER_SEND_FAILED_QUESTION_HELD =
   "Failed to send the message to the user: An earlier message in this response was not delivered (its own result says why), so this question was not shown either and the turn is still yours. Fix and resend that message, then ask again.";
 
 /** Browser and desktop workers stay on the box, so their box tools take no machineId. */
@@ -232,7 +243,7 @@ const COMBINED_COMPUTER_GUIDANCE =
 /** A readonly agent lists and greps with Shell, since Read opens one file and cannot list a directory. */
 const READONLY_NATIVE_TOOLS = ["Read", "Shell", "RecallMemory", "GetDynamicTools", "CallDynamicTool", "ListSections"];
 
-export const SUBAGENT_PRIVATE_NATIVE_TOOLS: ReadonlySet<string> = new Set([
+const SUBAGENT_PRIVATE_NATIVE_TOOLS: ReadonlySet<string> = new Set([
   "RecallMemory",
   "ListSections",
   SEND_TO_USER_TOOL.name,
@@ -243,7 +254,7 @@ export const SUBAGENT_PRIVATE_NATIVE_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** First-party tools a worker or routine run calls directly instead of looking them up with GetDynamicTools. */
-export const workerTopLevelTools = (
+const workerTopLevelTools = (
   active: Pick<ActiveTurn, "subagentType" | "readOnly"> & Partial<Pick<ActiveTurn, "requestSource" | "runtimeProfile">>
 ): readonly string[] => {
   if (active.requestSource === "automation" && active.runtimeProfile !== "subagent") return [WAKE_PARENT_TOOL.name];
@@ -287,6 +298,18 @@ export class RuntimeTools {
   private readonly stepFileWriters = new Map<string, Set<Promise<unknown>>>();
   /** Box shells a stopped subagent left running in the background end with it. */
   stopBackgroundShells(botId: string) { return this.nativeToolExecutor.stopBackgroundShells(botId); }
+
+  /**
+   * What will wake this agent again without the user, as far as this process knows: something the
+   * turn started or scheduled, a background command, or a tracked request the server resumes.
+   * Helpers from earlier turns and wakes already queued on the server are not visible here.
+   */
+  pendingReturn(active: ActiveTurn): string | undefined {
+    const [started] = active.expectedReturns ?? [];
+    if (started) return started;
+    if (this.nativeToolExecutor.hasPendingBackgroundShell(active.botId)) return "background_shell";
+    return trackedRequestPending(active.instructions) ? "tracked_request" : undefined;
+  }
 
   private async awaitShellForTurn(
     turn: ActiveTurn,
@@ -381,6 +404,13 @@ export class RuntimeTools {
     this.userForms = new UserFormHost(join(agentDir, "private-user-forms"), (botId) =>
       this.formBrowser(botId)
     );
+    // The idle close saves the agent's tabs with the browser's restore marker (see connectBrowser).
+    screens.setAgentTabsSource?.((screenBotId) => {
+      const onScreen = [...this.browserUseSessions.entries()]
+        .filter(([id]) => this.browserSessionScreens.get(id) === screenBotId).map(([, session]) => session);
+      const session = onScreen.find((candidate) => candidate.connected) ?? this.lastUsedBrowserSession(onScreen);
+      return session && { lease: session.savedLease(), committed: session.committedUrls() };
+    });
     const deliverShellCompletion = async (
       completion: import("@openteam/contracts").ShellCompletionInput
     ) => {
@@ -423,6 +453,7 @@ export class RuntimeTools {
   readonly userForms: UserFormHost;
   private readonly mutationTails = new Map<string, Promise<unknown>>();
   private readonly toolCallTimeoutMs = TOOL_CALL_TIMEOUT_MS;
+  private readonly browserCallTimeoutMs = BROWSER_CALL_TIMEOUT_MS;
   private readonly browserSessionScreens = new Map<string, string>();
 
   async recoverFormOutcomes(active: ActiveTurn) {
@@ -505,7 +536,14 @@ export class RuntimeTools {
 
   private readonly privateBrowserValues = new Map<string, Set<string>>();
   private readonly browserUseSessions = new Map<string, BrowserUseSession>();
+  /** When each session last served a browser call; the latest one reconnects after an idle close. */
+  private readonly browserSessionUsedAt = new WeakMap<BrowserUseSession, number>();
   private readonly browserConnects = new Map<string, Promise<BrowserUseSession>>();
+  /** Desktops whose last browser call stalled or could not attach, with none answered since. */
+  private readonly browserUnanswered = new Set<string>();
+  private readonly browserRestartedAt = new Map<string, number>();
+  /** Desktops whose browser was restarted and whose agent has not been told yet. */
+  private readonly browserRestartsUntold = new Set<string>();
 
   customTools(active: ActiveTurn) {
     this.prewarmBrowser(active);
@@ -754,6 +792,8 @@ export class RuntimeTools {
               outputPath: result.details.output_path,
               title: (shellInput.description?.trim() || shellInput.command).slice(0, 4000),
             });
+            // Its completion notice wakes this agent.
+            noteExpectedReturn(active, "background_shell");
           }
           return result;
         })();
@@ -920,21 +960,45 @@ export class RuntimeTools {
       if (!browser?.connected) {
         // Reuse only the trusted parent desktop, never a process-wide endpoint.
         // Sequential workers retain tab state and bounded console history.
-        browser = [...this.browserUseSessions.entries()].find(([id, session]) =>
-          session.connected && this.browserSessionScreens.get(id) === active.screenBotId)?.[1] ?? browser;
+        const onScreen = [...this.browserUseSessions.entries()].filter(([id]) =>
+          this.browserSessionScreens.get(id) === active.screenBotId).map(([, session]) => session);
+        // After the browser closed (idle) and reopened its tabs, the session last used on this
+        // desktop reconnects, so the next worker keeps its tab IDs, order and selected tab.
+        browser = onScreen.find((session) => session.connected) ?? browser ?? this.lastUsedBrowserSession(onScreen);
       }
       if (!browser?.connected) {
-        browser = browser ? await browser.reconnect(endpoint) : await BrowserUseSession.connect(
-          endpoint,
-          join(this.workspaceRoot, "shared", "screenshots")
-        );
+        const stale = browser;
+        browser = await this.connectBrowser(endpoint, active.screenBotId, stale);
+        // Every worker that shared the closed connection moves to the new one.
+        for (const [id, session] of this.browserUseSessions) if (stale && session === stale) this.browserUseSessions.set(id, browser);
         this.browserUseSessions.set(active.botId, browser);
         this.browserSessionScreens.set(active.botId, active.screenBotId);
       }
+      this.browserSessionUsedAt.set(browser, Date.now());
       return browser;
     })().finally(() => this.browserConnects.delete(active.botId));
     this.browserConnects.set(active.botId, connect);
     return connect;
+  }
+
+  /**
+   * Connects to a bot's browser: through the stale session when there is one, which keeps its tab
+   * IDs. A first connection to a browser that reopened after an idle close (the computer restarted
+   * since) keeps them through the tabs saved with the restore marker.
+   */
+  private connectBrowser(endpoint: string, screenBotId: string, stale?: BrowserUseSession): Promise<BrowserUseSession> {
+    const saved = this.screens.takeSavedTabLease?.(screenBotId);
+    if (stale) return stale.reconnect(endpoint);
+    return BrowserUseSession.open(endpoint, join(this.workspaceRoot, "shared", "screenshots"),
+      saved && { targets: new Map(), urls: new Map(saved.views), selected: saved.selected, nextId: saved.nextId });
+  }
+
+  /** The session that served a browser call most recently; on a tie the earliest entry (usually the desktop owner's). */
+  private lastUsedBrowserSession(sessions: readonly BrowserUseSession[]): BrowserUseSession | undefined {
+    let latest: BrowserUseSession | undefined;
+    for (const session of sessions)
+      if (!latest || (this.browserSessionUsedAt.get(session) ?? 0) > (this.browserSessionUsedAt.get(latest) ?? 0)) latest = session;
+    return latest;
   }
 
   /** A computerUse worker almost always starts in the browser, so connect while its first model call runs:
@@ -955,25 +1019,93 @@ export class RuntimeTools {
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     try {
       return await this.screens.withAgentBrowserInput(active.screenBotId, active.cwd, async controlSignal => {
-        const combined = signal && controlSignal ? AbortSignal.any([signal, controlSignal]) : signal ?? controlSignal;
-        combined?.throwIfAborted();
-        const browser = await this.browserSession(active);
-        combined?.throwIfAborted();
-        this.browserUseSessions.set(active.botId, browser);
-        this.browserSessionScreens.set(active.botId, active.screenBotId);
-        browser.configureUploads(this.workspaceRoot, [this.agentDir]);
-        browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
-        const result = await browser.execute(toolName, args, combined);
-        // Some browser commands cannot cancel midway. Drain them before granting human input,
-        // and report the interruption even if the underlying command completed successfully.
-        combined?.throwIfAborted();
-        active.lastGraphicalSurface = "browser";
-        return result;
+        // Whether the failed call had reached the page: one that had is never run again.
+        let reached = false;
+        const attempt = async () => {
+          const stalled = new AbortController();
+          const combined = AbortSignal.any([signal, controlSignal, stalled.signal].filter((part): part is AbortSignal => part !== undefined));
+          let session: BrowserUseSession | undefined;
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const call = (async () => {
+            combined.throwIfAborted();
+            const browser = session = await this.browserSession(active);
+            combined.throwIfAborted();
+            this.browserUseSessions.set(active.botId, browser);
+            this.browserSessionScreens.set(active.botId, active.screenBotId);
+            if (this.browserRestartsUntold.delete(active.screenBotId)) browser.replaceRecoveryNotice(BROWSER_RESTARTED);
+            // A worker uploads the files its parent was sent: the task prompt carries their paths.
+            browser.configureUploads(this.workspaceRoot, [this.agentDir], uploadedAttachmentRoots(active.attachmentOwnerBotId ?? active.botId));
+            browser.registerPrivateValues([...(this.privateBrowserValues.get(active.screenBotId) ?? [])]);
+            reached = true;
+            const result = await browser.execute(toolName, args, combined);
+            // Some browser commands cannot cancel midway. Drain them before granting human input,
+            // and report the interruption even if the underlying command completed successfully.
+            combined.throwIfAborted();
+            active.lastGraphicalSurface = "browser";
+            return result;
+          })();
+          // Every browser command has its own, much shorter limit. One that is still
+          // pending here will not return, and it holds this desktop's input queue and
+          // the worker's turn until it does. Stop waiting, and give up on its connection:
+          // the session runs one command at a time, so the next would wait behind it.
+          const stall = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const error = new Error(BROWSER_CALL_STALLED);
+              session?.retire();
+              stalled.abort(error);
+              reject(error);
+            }, this.browserCallTimeoutMs);
+          });
+          try {
+            const result = await Promise.race([call, stall]);
+            this.browserUnanswered.delete(active.screenBotId);
+            return result;
+          }
+          finally { clearTimeout(timer); }
+        };
+        try { return await attempt(); }
+        catch (error) {
+          if (signal?.aborted || controlSignal?.aborted) throw error;
+          const recovery = await this.recoverUnansweringBrowser(active.screenBotId, error, reached);
+          if (recovery === "retry") return attempt();
+          throw recovery ?? error;
+        }
       });
     } catch (error) {
       active.lastGraphicalSurface = undefined;
       throw error;
     }
+  }
+
+  /**
+   * Gets a bot out of a browser that no longer answers, without the user: stops it, so the next
+   * connection starts it again with its tabs. Only on the signs of a browser that is not merely
+   * slow: its DevTools port went unanswered, or two calls in a row stalled or could not attach
+   * (one may be a stuck page or a busy moment, which a reconnect gets past). Returns "retry" when
+   * the failed call never reached the page, an error to report in its place, or nothing when
+   * this is not that.
+   */
+  private async recoverUnansweringBrowser(screenBotId: string, error: unknown, reached: boolean): Promise<"retry" | Error | undefined> {
+    const message = error instanceof Error ? error.message : String(error);
+    const stalled = message === BROWSER_CALL_STALLED;
+    if (stalled || (!reached && message.includes(BROWSER_CONNECT_UNANSWERED))) {
+      const again = this.browserUnanswered.has(screenBotId);
+      this.browserUnanswered.add(screenBotId);
+      if (!again) return undefined;
+    } else if (reached || !message.includes(BROWSER_ENDPOINT_UNANSWERED)) return undefined;
+    const sinceRestart = Date.now() - (this.browserRestartedAt.get(screenBotId) ?? -Infinity);
+    if (sinceRestart < BROWSER_RESTART_EVERY_MS)
+      return new Error(`${message}\nThe browser was restarted ${Math.max(1, Math.round(sinceRestart / 60_000))} minute(s) ago because it had stopped answering, and it is not answering again, so it was not restarted a second time. Do this step another way if you can, or try the browser again in a few minutes.`);
+    this.browserRestartedAt.set(screenBotId, Date.now());
+    this.browserUnanswered.delete(screenBotId);
+    // Their connections are to the browser being stopped; the next call reconnects through one of them.
+    for (const [id, session] of this.browserUseSessions)
+      if (id === screenBotId || this.browserSessionScreens.get(id) === screenBotId) session.retire();
+    await this.screens.stopUnresponsiveBrowser(screenBotId);
+    this.browserRestartsUntold.add(screenBotId);
+    return stalled
+      ? new Error("The browser did not answer two calls in a row, so it was closed. Your next browser call starts it again with its tabs reopened. The call that was running may or may not have taken effect; take a new snapshot before acting.")
+      : "retry";
   }
 
   private async formBrowser(botId: string, existingEndpoint?: string): Promise<FormBrowser> {
@@ -986,11 +1118,16 @@ export class RuntimeTools {
       );
     if (!sessions().length) {
       const endpoint = existingEndpoint ?? await this.screens.browserEndpointForAgent(botId, this.workspaceRoot);
-      this.browserUseSessions.set(
-        botId,
-        await BrowserUseSession.connect(endpoint, join(this.workspaceRoot, "shared", "screenshots"))
-      );
+      // A session that lost a tab's page process, or was given up on, is replaced through
+      // reconnect(): it reloads crashed tabs first, and no new connection can be made while one is open.
+      // The session last used on this desktop keeps its tab IDs and selection (as browser calls do).
+      const stale = this.lastUsedBrowserSession([...this.browserUseSessions.entries()]
+        .filter(([id]) => id === botId || this.browserSessionScreens.get(id) === botId).map(([, session]) => session));
+      const fresh = await this.connectBrowser(endpoint, botId, stale);
+      for (const [id, session] of this.browserUseSessions) if (session === stale) this.browserUseSessions.set(id, fresh);
+      this.browserUseSessions.set(botId, fresh);
       this.browserSessionScreens.set(botId, botId);
+      this.browserSessionUsedAt.set(fresh, Date.now());
     }
     const resolveSession = async (binding: FormPageBinding) => {
       const ordered = sessions().sort(
@@ -1486,6 +1623,7 @@ export class RuntimeTools {
       throw error;
     }
     if (!response.ok) throw controlPlaneError(response.status, body);
+    noteExpectedReturn(active, expectedReturn(tool, args, body));
     if (tool === SEND_TO_USER_TOOL.name && body && typeof body === "object" &&
         (body as Record<string, unknown>).reason === "draft_state_changed" &&
         typeof (body as Record<string, unknown>).draft_state_revision === "string") {
@@ -1575,7 +1713,11 @@ export class RuntimeTools {
       if (question || closes || [REQUEST_BOX_HELP_TOOL.name, "RequestUserForm"].includes(tool)) {
         // A question or closing send still runs the rest of its response; a form or box handoff stops it.
         if (question || closes) active.finishResponseCalls = true;
-        if (closes) active.endTurnCallId = callId;
+        if (closes) {
+          active.endTurnCallId = callId;
+          const send = args as { type?: string; content?: unknown };
+          active.endTurnText = (send.type ?? "text") === "text" && typeof send.content === "string" ? send.content : undefined;
+        }
         active.endTurnRequested = true;
       }
     }
@@ -1730,6 +1872,15 @@ export class RuntimeTools {
                   : this.desktopTool(turn, definition.name, args, signal, callId),
               })
             )),
+        // The user's bot and its routines read where the user is; a subagent is told by its parent.
+        ...(active.runtimeProfile === "subagent"
+          ? []
+          : [{
+              ...GET_USER_LOCATION_TOOL,
+              source: "first-party",
+              decodeArguments: (args) => args ?? {},
+              execute: (turn, callId, args, signal) => this.callControlPlaneTool(turn, callId, GET_USER_LOCATION_TOOL.name, args, signal),
+            } satisfies RuntimeDynamicTool]),
         ...(active.runtimeProfile === "subagent"
           ? []
           : ["DraftExternalMessage", "CreateBotShareJson"].map(

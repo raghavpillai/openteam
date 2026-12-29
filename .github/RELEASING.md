@@ -1,9 +1,16 @@
-# Releasing OpenTeam locally
+# Releasing OpenTeam
 
-Build releases on the appropriate local machine. Tag pushes do not run a release
-workflow. GitHub Releases remains the download host used by `openteam.so/download`
-and the install scripts; uploading locally built artifacts does not require GitHub
-Actions. The CLI installer workflow runs tests only.
+Push a new stable version tag from the tested release commit. The tag must match
+all package versions. The release workflow builds both architectures in GHCR,
+pins the Compose manifest by digest and signs Compose, the five raw CLI binaries
+and the Linux AppImage with GitHub Actions OIDC and Sigstore. It verifies every
+bundle before uploading the signed-release workflow artifact. It does not promote
+the GitHub release. Keep the workflow at `.github/workflows/release.yml` because
+installed clients check the exact workflow path and tag.
+
+Combine the workflow artifact with the separately notarized Mac builds in a draft,
+generate DESKTOP_SHA256SUMS, then test the previous client against these assets.
+Verify anonymous image pulls and both installer paths before marking Latest.
 
 ## Preparation checks
 
@@ -82,7 +89,7 @@ private, gitignored `.agents/skills/openteam-macos-release/` folder.
 Build on an x86_64 Linux machine from an isolated checkout prepared the same way.
 From `apps/desktop`, run `bun run typecheck` and `bun run package`. electron-builder
 builds for the current platform, so this writes `OpenTeam-<version>-linux-x86_64.AppImage`
-and `latest-linux.yml` to `apps/desktop/release/`, then checks package budgets. Sign the
+and `latest-linux.yml` to `apps/desktop/release/`, then checks package budgets. For a local fallback, sign the
 AppImage with `apps/cli/scripts/sign-release.ts` (it takes any file paths) so it ships with
 its `.sigstore.json` bundle, as published releases do.
 
@@ -101,25 +108,14 @@ the installer after publication. A local build alone does not make a public down
 
 ## Core artifacts and trust
 
-Core releases are built locally and include native CLI binaries, digest-pinned
-server/worker/migrate/computer images, and the signed Compose manifest. The protected
-local P-256 signing key lives outside Git. Its public key is pinned in
-`apps/cli/src/release-signing-key.ts`. `apps/cli/scripts/sign-release.ts` accepts the
-key path through `OPENTEAM_RELEASE_SIGNING_KEY_PATH`, verifies that the public key
-matches the pin, publishes the signature to Rekor, and verifies each resulting
-Sigstore bundle before writing it. The signed payload binds the repository,
-version, and artifact SHA256; clients require the pinned key and a verified
-transparency-log entry. Historical workflow signatures remain verifiable using
-their original issuer and exact release-tag identity.
-
-Build all four images for linux/amd64 and linux/arm64, push immutable image digests,
-and render `deploy/compose.yaml` with `scripts/render-release-compose.ts`. Run
-`bun --filter @openteam/cli build:release`, then sign the rendered Compose and five
-raw CLI binaries with the local signing helper. Publish raw and gzip binaries,
-signature bundles and SHA256SUMS together. Test the downloaded signature bundles,
-anonymous image pulls, and a fresh public-installer installation before declaring
-success. Keep signing keys, registry credentials, and generated notarization material
-out of Git and logs.
+Use workflow signatures for public releases so older clients can update. The
+retired October 2026 local key is trusted only for historical versions through
+0.0.22. The replacement local key is for clients that include its public key
+starting in 0.1.0. Keep its private PEM outside Git, owner-readable only, with a
+protected backup. For local signing, set OPENTEAM_RELEASE_SIGNING_KEY_PATH and
+run `bun apps/cli/scripts/sign-release.ts <files>`. The helper verifies the public
+key, records signatures in Rekor, and checks each bundle before writing it.
+Never substitute a local signature for the workflow signature during migration.
 
 The tag version must match the CLI, server, worker, computer, desktop, and iOS package
 versions and `apps/ios/release.json`. Before cutting a new core release, run the full

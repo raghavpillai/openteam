@@ -1,21 +1,23 @@
+import { clearUserLocation } from "./services/user-location";
 import { ApnsSettingsStore } from "@openteam/db/apns-settings";
 import { MachineService } from "./services/machine-service";
-import { AutomationWebhooksService } from "./services/automation-webhooks";
-import { ApiError, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
+import { RoutineWebhooksService } from "./services/routine-webhooks";
+import { ApiError, type AssetRef, type UpdateUserTimeZoneInput, type UploadAssetInput } from "@openteam/contracts";
 import { createPrismaClient, Prisma, type PrismaClient } from "@openteam/db";
 import {
   AgentDataStore,
   AgentMessaging,
   appendAgentTimelineEvent,
   AssetStore,
-  type RoutineMutationInput,
+  AssetUploadSessions,
   RoutineService,
   userTimeZoneView,
 } from "@openteam/messaging";
 import { Effect } from "effect";
 import { join, resolve } from "node:path";
-import { TranscriptionService } from "./transcription/service";
+import { readStoredVoiceNote, TranscriptionService } from "./transcription/service";
 import { TranscriptionStore } from "./transcription/store";
+import { LiveStore } from "./live/store";
 import { PgBoss } from "pg-boss";
 import { EventWakeup } from "./event-wakeup";
 import { AdministrationService } from "./services/administration-service";
@@ -46,9 +48,10 @@ const ASSET_ID = /^[a-f0-9]{64}$/;
 
 export class AppService {
   readonly transcription: TranscriptionService;
+  readonly live: LiveStore;
   readonly apnsSettings: ApnsSettingsStore;
   readonly webProviders: WebProviderSettingsService;
-  readonly automationWebhooks: AutomationWebhooksService;
+  readonly routineWebhooks: RoutineWebhooksService;
   private readonly settings: SettingsService;
 
   readonly prisma: PrismaClient;
@@ -76,6 +79,7 @@ export class AppService {
   readonly library: ChannelLibraryService;
   readonly snapshots: SnapshotService;
   readonly assets: AssetStore;
+  readonly assetUploads: AssetUploadSessions;
   readonly notifications: NotificationService;
   readonly eventWakeup: EventWakeup;
   private queueReady = false;
@@ -119,6 +123,7 @@ export class AppService {
     this.transcription = new TranscriptionService(
       new TranscriptionStore(join(this.agentData.root, "transcription.json"))
     );
+    this.live = new LiveStore(join(this.agentData.root, "live.json"));
     this.screens = new ScreenService(
       this.prisma,
       this.agentData.root,
@@ -133,6 +138,7 @@ export class AppService {
       agentDataRoot: this.agentData.root,
       allowedFileRoots: [this.workspaceRoot, this.agentData.root],
     });
+    this.assetUploads = new AssetUploadSessions(this.assets);
     this.notifications = new NotificationService(this.prisma, authMode);
     this.messaging = new AgentMessaging(this.prisma, this.boss, this.agentData, this.assets);
     this.agentData.setTimelineEventSink((tx, input) =>
@@ -170,7 +176,11 @@ export class AppService {
       this.workspaceRoot,
       (path, init) => this.computerFetch(path, init),
       this.agentData,
-      this.assets
+      this.assets,
+      (voiceNote) =>
+        this.transcription.transcribeStored(voiceNote.assetId, () =>
+          readStoredVoiceNote(this.assets.contentPath(voiceNote.assetId))
+        )
     );
     this.plugins = new PluginService(
       this.prisma,
@@ -208,19 +218,19 @@ export class AppService {
     );
     this.routines = new RoutineService(this.prisma, this.messaging, this.agentData);
     this.messaging.onGroupRoutineSettled = (settled) => this.routines.afterGroupExecution(settled);
-    this.automationWebhooks = new AutomationWebhooksService(this.prisma, (owner, event) =>
-      this.routines.dispatchEvent(owner, event)
-    );
+    this.routineWebhooks = new RoutineWebhooksService(this.prisma,
+      this.routines.dispatchRoutineWebhook.bind(this.routines), process.env.OPENTEAM_AUTH_SECRET ?? "");
     this.pluginEvents = new PluginEventPoller(
       this.prisma,
-      (connection, toolName, args) => this.plugins.callHostTool(connection, toolName, args),
-      (event) => this.routines.dispatchEventToAll(event)
+      (connection, tool, args) => this.plugins.callHostTool(connection, tool, args),
+      this.routines
     );
     this.durableState = new DurableStateService(
       this.prisma,
       this.routines,
       this.agentData,
-      this.messaging
+      this.messaging,
+      this.plugins.listRoutineEmailMailboxes
     );
     this.internalTools = new InternalToolService(
       this.prisma,
@@ -246,9 +256,6 @@ export class AppService {
       await this.eventWakeup.start();
       await this.snapshots.pruneEvents();
       this.eventPruneTimer = setInterval(() => {
-        void this.automationWebhooks
-          .renew()
-          .catch(() => console.warn("Automation subscription renewal failed"));
         void this.snapshots.pruneEvents().catch((error) => console.error("event retention", error));
       }, 5 * 60_000);
       this.eventPruneTimer.unref?.();
@@ -365,6 +372,7 @@ export class AppService {
       candidates.flatMap(({ assetId }) => (assetId && ASSET_ID.test(assetId) ? [assetId] : []))
     );
     await this.assets.prune(referenced);
+    await this.assetUploads.prune();
   }
 
   createBot = forwardServiceMethod(() => this.bots.create);
@@ -386,6 +394,8 @@ export class AppService {
   userTimeZone = async () =>
     userTimeZoneView(await this.prisma.userTimeZoneSettings.findUnique({ where: { id: "global" } }));
 
+  clearUserLocation = () => clearUserLocation(this.prisma);
+
   updateUserTimeZone = (input: UpdateUserTimeZoneInput) =>
     this.prisma.$transaction((tx) =>
       this.messaging.updateUserTimeZone(tx, {
@@ -403,39 +413,6 @@ export class AppService {
     serviceEffect(async () =>
       this.routines.detailOwner(await this.routines.owner(routineId), routineId)
     );
-
-  createGroupRoutine = (channelId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const owner = { kind: "group" as const, id: channelId };
-      const created = await this.routines.mutateOwner(owner, clientId, null, {
-        ...input,
-        action: "create",
-        source: "ui",
-      });
-      return this.routines.detailOwner(owner, String(created.id));
-    });
-
-  createRoutine = (botId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const created = await this.routines.mutate(botId, clientId, null, {
-        ...input,
-        action: "create",
-        source: "ui",
-      });
-      return this.routines.detail(botId, String(created.id));
-    });
-
-  updateRoutine = (routineId: string, clientId: string, input: RoutineMutationInput) =>
-    serviceEffect(async () => {
-      const owner = await this.routines.owner(routineId);
-      await this.routines.mutateOwner(owner, clientId, null, {
-        ...input,
-        id: routineId,
-        action: "update",
-        source: "ui",
-      });
-      return this.routines.detailOwner(owner, routineId);
-    });
 
   routineLifecycle = (
     routineId: string,
@@ -613,6 +590,12 @@ export class AppService {
   clientRuntime = forwardServiceMethod(() => this.snapshots.clientRuntime);
 
   uploadAsset = (input: UploadAssetInput) => serviceEffect(() => this.assets.decodeUpload(input));
+
+  /** A voice note's upload: start transcribing it before the message that carries it arrives. */
+  prefetchVoiceNote = (asset: Pick<AssetRef, "assetId">) =>
+    this.transcription.prefetchStored(asset.assetId, () =>
+      readStoredVoiceNote(this.assets.contentPath(asset.assetId))
+    );
 
   uploadBinaryAsset = (
     stream: ReadableStream<Uint8Array>,

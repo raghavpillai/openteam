@@ -3,11 +3,11 @@ title: The best self-hosted AI agents in 2026
 seoTitle: Best self-hosted AI agents in 2026, and who each one is for
 description: OpenClaw, Hermes Agent, goose, NanoClaw, Agent Zero, Eigent, MausBot and OpenTeam: eight self-hosted AI agents compared on license, models and setup.
 date: 2026-10-12
-updated: 2026-11-10
+updated: 2026-12-14
 category: Comparisons
 image: /blog/images/openteam-desktop.png
 imageAlt: The OpenTeam desktop app with a Research bot's chat, a live preview of its Linux screen, and a weekday routine
-related: openclaw-alternative, hermes-agent-alternative, introducing-openteam
+related: openclaw-vs-hermes-agent-vs-openteam, mausbot-vs-openteam, self-host-ai-agents
 ---
 
 **The best self-hosted AI agent depends on the job. OpenClaw (MIT, about 392,000 GitHub stars) is the pick for reaching you in 20+ chat apps. Hermes Agent suits bots that learn, and Agent Zero one agent with a full Linux desktop. OpenTeam, our self-hosted AI agent team, fits several bots with their own computers on a server you control.**
@@ -23,7 +23,7 @@ Each entry passed four tests:
 - **Open source.** The core is MIT, Apache-2.0 or GPL-3.0.
 - **Maintained.** It shipped a release between September 23 and October 12, 2026.
 
-We didn't install or benchmark these projects. The facts come from each project's README, docs and releases as of October 12, 2026. Where a project doesn't document something, the table says so.
+We didn't install or benchmark these projects. The facts come from each project's README, docs and releases as of October 12, 2026. We rechecked MausBot's approvals, hosting and prices on December 14. Where a project doesn't document something, the table says so.
 
 ## The short list
 
@@ -37,7 +37,7 @@ Stars were read from the GitHub API on October 12, 2026, and rounded. "Asks befo
 | NanoClaw | A small, readable assistant | MIT | Chat apps and CLI; no dashboard | A container, no desktop | Claude; others per agent group | Teammates in shared rooms | For risky actions | ~31,000 |
 | Agent Zero | One agent with a desktop | MIT | Web UI; launcher for macOS, Windows, Linux | One Linux desktop per instance | Many, local too | Subordinate agents | Not documented | ~19,400 |
 | Eigent | A Cowork-style desktop app | Apache-2.0 | Desktop for macOS, Windows, Linux | No; your computer | Many, local too | A Workforce of agents | Not documented | ~15,500 |
-| MausBot | Bots on your Claude or ChatGPT plan | Apache-2.0 core | Desktop for macOS, Windows, Ubuntu | Cloud desktop, local VM or your computer | Claude, Codex or Grok CLI, per bot | Rooms of bots | Allow/Deny cards | ~4,600 |
+| MausBot | Bots on your Claude or ChatGPT plan | Apache-2.0 core | Desktop for macOS, Windows, Ubuntu | Cloud desktop, local VM or your computer | Claude, Codex or Grok CLI, per bot | Rooms of bots | No (Full access) | ~4,600 |
 | OpenTeam | An open-source Grok Bot alternative | GPL-3.0 | Desktop for macOS (Apple silicon), Linux; iPhone beta | A Linux desktop per bot | Any provider, local too | Group chats of up to 6 bots | For email, Slack and texts | New (first release Oct 6) |
 
 ## 1. OpenClaw: best for reaching you in your chat apps
@@ -140,15 +140,15 @@ Stars were read from the GitHub API on October 12, 2026, and rounded. "Asks befo
 
 **What it is.** MausBot (repo: OpenMausBot) is a desktop chat app where every contact is a bot ([README](https://github.com/milind-soni/OpenMausBot)). Bots run on the `claude`, `codex` or `grok` command-line tools on your machine, with your existing logins.
 
-**What it does well.** Control. Each bot has its own model, switchable mid-conversation, and shell commands and file edits appear as Allow/Deny cards before they run. A bot can use a cloud Linux desktop, a local VM or, after you opt in, your own computer, and Composio connects 500+ apps.
+**What it does well.** Control. Each bot has its own model, switchable mid-conversation, and its own [approval level](https://github.com/milind-soni/OpenMausBot/blob/v0.1.175/docs/approval-levels.md). New bots start at Full access, which runs commands and edits without asking. Switch a bot to **Ask for approval** and it asks first. A bot can use a cloud Linux desktop, a local VM or, after you opt in, your own computer, and Composio connects 500+ apps.
 
-**Trade-offs.** On the free tier, bots work only while your computer is on; always-on cloud computers need a paid plan ([pricing](https://mausbot.com/pricing)). The `enterprise/` folder is source-available, not Apache-licensed ([license](https://github.com/milind-soni/OpenMausBot/blob/main/enterprise/LICENSE)).
+**Trade-offs.** Bots work while the machine running MausBot is on. To keep them working with your laptop closed, [run its server](https://github.com/milind-soni/OpenMausBot/blob/v0.1.175/docs/self-hosting.md) on another machine or buy a cloud plan ([pricing](https://mausbot.com/pricing)). The `enterprise/` folder is source-available, not Apache-licensed ([license](https://github.com/milind-soni/OpenMausBot/blob/main/enterprise/LICENSE)).
 
 ![MausBot's Computer panel with a live preview of the bot's screen and a Runs on setting for Cloud box, This Mac or Off](/blog/images/mausbot-computer-panel.png "MausBot's Computer panel, where each bot's screen can run in the cloud or on your Mac. Image: OpenMausBot (Apache-2.0).")
 
-**License and cost.** Apache-2.0 core, and the app is free. Personal, Pro and Max cloud plans cost $29, $49 and $99 a month, excluding AI usage.
+**License and cost.** Apache-2.0 core, and the app is free. Starter, Pro and Max cloud plans cost $15, $49 and $99 a month, excluding AI usage.
 
-**Versus OpenTeam.** MausBot is close in shape: a roster of bots, each with a computer. OpenTeam keeps bots always on at no extra cost, because they run on your own server.
+**Versus OpenTeam.** MausBot is close in shape: a roster of bots, each with a computer. OpenTeam is a server from the start, and it brings a Linux desktop for every bot with it.
 
 [GitHub](https://github.com/milind-soni/OpenMausBot) · [Website](https://mausbot.com) · Latest: v0.1.107, October 10, 2026.
 
@@ -164,7 +164,7 @@ Stars were read from the GitHub API on October 12, 2026, and rounded. "Asks befo
 
 **Versus the rest.** OpenTeam gives every bot a desktop from install, on a server that keeps working with the apps closed. [Introducing OpenTeam](/blog/introducing-openteam) explains the design, and [our open-source Grok Bot alternative](/blog/open-source-grok-bot-alternative) compares it with Grok Bot side by side.
 
-[GitHub](https://github.com/raghavpillai/openteam) · [Docs](/docs/getting-started/quickstart) · Latest: v0.0.16, November 8, 2026.
+[GitHub](https://github.com/raghavpillai/openteam) · [Docs](/docs/getting-started/quickstart) · Latest: v0.0.21, December 9, 2026.
 
 ## Archived or retired projects
 
@@ -178,7 +178,7 @@ Bytebot, a self-hosted agent with its own containerized Linux desktop, is archiv
 - You want a local laptop agent with many MCP extensions: pick goose.
 - You want one agent with a full Linux desktop and office documents: pick Agent Zero.
 - You want a Cowork-style app with local models, on Windows too: pick Eigent.
-- You want bots on your existing Claude or ChatGPT plan, with Allow/Deny cards: pick MausBot.
+- You want bots on your existing Claude or ChatGPT plan, with a model and approval level for each: pick MausBot.
 
 ## Frequently asked questions
 
@@ -200,7 +200,7 @@ Yes. Hermes Agent's Bot Mode has group chats, NanoClaw spawns teammates into sha
 
 ### Is it safe to let a self-hosted AI agent run commands?
 
-It depends on where the commands run and whether the agent asks first. OpenClaw and goose run on your own computer and don't ask by default, NanoClaw and OpenTeam run agents in containers, and Hermes Agent and MausBot ask before risky actions. With OpenTeam, run the server on its own machine or VM, keep the host and Docker updated, and give bots narrow accounts of their own.
+It depends on where the commands run and whether the agent asks first. OpenClaw, goose and MausBot run on your own computer and don't ask by default, NanoClaw and OpenTeam run agents in containers, and Hermes Agent asks before risky actions. With OpenTeam, run the server on its own machine or VM, keep the host and Docker updated, and give bots narrow accounts of their own.
 
 ## Try OpenTeam
 

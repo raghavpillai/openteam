@@ -1,6 +1,5 @@
 import { MachineDirectory } from "./machine-directory";
 import { DESKTOP_MESSAGES_TOOLS } from "@openteam/contracts/desktop-capability-names";
-import type { TaskConfiguration } from "@openteam/contracts/task-configuration";
 import type { ChildProcess } from "node:child_process";
 import { Readable } from "node:stream";
 import { agentReadStream, agentWriteStream } from "./agent-file-stream";
@@ -8,18 +7,13 @@ import { formatBytes2 } from "@openteam/contracts/reference-formatters";
 import { READ_CHAR_LIMIT, ReadWindowText, formatNotebookForModel, readLineWindow, renderReadText, renderPdfReadText } from "@openteam/contracts/read-output";
 import { boundToolImage, resizeImageForModel } from "./runtime/image-input";
 import { SHELL_ID_VARIABLE } from "./runtime/process-notice";
-import { decodeReadableText, readableTextEncoding, sniffImageMimeType } from "./read-text";
+import { decodeReadableText, readableTextEncoding, sniffImageMimeType, stripControlCharacters } from "./read-text";
 import { randomInt, randomUUID } from "node:crypto";
 import { constants, createReadStream, createWriteStream } from "node:fs";
 import { access, mkdir, open, realpath, stat } from "node:fs/promises";
 import { dirname, basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { AgentToolResult } from "@earendil-works/pi-coding-agent";
-import type {
-  AwaitShellInput,
-  ReadToolInput,
-  ShellToolInput,
-  TaskInput,
-} from "@openteam/contracts";
+import type { AwaitShellInput, ReadToolInput, ShellToolInput } from "@openteam/contracts";
 import { ShellJobRegistry, SecretRedactor, redactSecrets, validateShellWait, renderShellAwaitResult, type ShellCompletion } from "@openteam/shell-jobs";
 import { createShellEnvironmentCapture, loadShellEnvironment, SHELL_ENVIRONMENT_CAPTURE } from "@openteam/shell-jobs";
 import {
@@ -100,7 +94,7 @@ const textResult = (
   details,
 });
 
-export interface CopyFileInput { computer_path?: string; box_path?: string; machineId: string }
+interface CopyFileInput { computer_path?: string; box_path?: string; machineId: string }
 
 export class NativeToolExecutor {
   async desktopCapability(tool: string, botId: string, args: unknown, signal?: AbortSignal, callId?: string, channelId?: string): Promise<Record<string, any>> {
@@ -162,6 +156,11 @@ export class NativeToolExecutor {
     );
     for (const shell of running) shell.stop();
     return running.length;
+  }
+
+  /** A background command of this agent is running, or ended without its notice having gone out yet. */
+  hasPendingBackgroundShell(scope: string): boolean {
+    return this.shellJobs.hasPendingCompletion(scope);
   }
 
   /** A routine run that handed off to its parent stops the background commands it started. */
@@ -644,13 +643,13 @@ export class NativeToolExecutor {
           if (pending.length > READ_CHAR_LIMIT + 1) { window.push(line, pending); open = false; break scan; }
         }
         if (newline === -1) break;
-        if (line >= start && !window.push(line, pending)) { open = false; break scan; }
+        if (line >= start && !window.push(line, stripControlCharacters(pending))) { open = false; break scan; }
         pending = "";
         if (++line >= end) { open = false; break scan; }
         from = newline + 1;
       }
     }
-    if (open && line < end) window.push(line, pending);
+    if (open && line < end) window.push(line, stripControlCharacters(pending));
     const { text, ...details } = window.render(totalLines, end, fileSize, false);
     if (details.exceededLimit) throw new ReadResultError(text);
     return textResult(text, { path: canonical, ...details });

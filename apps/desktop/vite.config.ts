@@ -1,4 +1,4 @@
-import { emojiPickerRuntimeEntries, type EmojiRuntimeSource } from "./scripts/emoji-runtime-data";
+import { packEmojiRuntimeEntries, type EmojiRuntimeSource } from "./scripts/emoji-runtime-data";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
@@ -25,7 +25,7 @@ const emojiPickerRuntimeData = (): Plugin => ({
   enforce: "pre",
   transform(source, id) {
     if (!/[\\/]emojibase-data[\\/]en[\\/]compact\.json(?:\?|$)/.test(id)) return;
-    const entries = emojiPickerRuntimeEntries(JSON.parse(source) as EmojiRuntimeSource[]);
+    const entries = packEmojiRuntimeEntries(JSON.parse(source) as EmojiRuntimeSource[]);
     return JSON.stringify(entries);
   },
 });
@@ -83,16 +83,11 @@ export default defineConfig({
     outDir: "dist",
     // Let lifecycle/resource modules follow automatic chunking. Fixed groups can
     // import React from their importing entry and create an initialization cycle.
-    // Shared plugin primitives must not pull their parent screens into a detail
-    // chunk. These modules declare components/functions without startup effects.
+    // Let each plugin screen pull in only the artwork and authorization UI it uses.
     rolldownOptions: {
-      // The floating screenbot composer is its own small page (src/renderer/screenbot).
-      input: { index: "index.html", screenbot: "screenbot.html" },
-      output: { codeSplitting: { groups: [{
-      name: "plugin-common",
-      test: /(?:plugins\/(?:plugin-ui|plugin-mark|plugin-authorization)|product-core\/src\/plugin-authorization|renderer\/lib\/plugin-settings-scale)\.(?:ts|tsx)$/,
-      includeDependenciesRecursively: false,
-    }] } },
+      // The floating screenbot composer and the call's pill are their own small pages (src/renderer/screenbot,
+      // src/renderer/call-pill).
+      input: { index: "index.html", screenbot: "screenbot.html", "call-pill": "call-pill.html" },
     },
   },
 });

@@ -3,6 +3,7 @@ import { auth } from "@modelcontextprotocol/sdk/client/auth.js";
 import { ApiError } from "@openteam/contracts";
 import { connectorHostTools, MCP_TOOL_CALL_TIMEOUT_MS, type PluginToolDefinition } from "@openteam/plugin-sdk";
 import type { Prisma, PrismaClient } from "@openteam/db";
+import { pluginPackageSummary, WITHOUT_PLUGIN_PACKAGE } from "@openteam/messaging";
 import { isMcpAuthorizationError, type McpHttpClientManager } from "../../plugins/mcp-client-manager";
 import { OpenTeamOAuthProvider, type StoredOAuthState } from "../../plugins/oauth-provider";
 import {
@@ -28,7 +29,7 @@ import {
 } from "./values";
 
 /** MCP tool `_meta` key marking a tool the host calls and Bots must not see. */
-export const HOST_ONLY_TOOL_META = "openteam/hostOnly";
+const HOST_ONLY_TOOL_META = "openteam/hostOnly";
 
 type OAuthConnection = {
   id: string;
@@ -60,7 +61,7 @@ export class PluginTransport {
       const current = await this.prisma.pluginConnection.findUnique({
         where: { id: invocation.connectionId },
         include: {
-          installation: true,
+          installation: WITHOUT_PLUGIN_PACKAGE,
         },
       });
       if (
@@ -74,7 +75,7 @@ export class PluginTransport {
           "Connection access was revoked before this call could run"
         );
       const hostTools = connectorHostTools(
-        definitionFromManifest(current.installation.manifest)?.connections.find(
+        definitionFromManifest((await pluginPackageSummary(this.prisma, current.installation)).manifest)?.connections.find(
           (connector) => connector.key === current.connectorKey
         )
       );
@@ -91,16 +92,14 @@ export class PluginTransport {
       if (!claim.count)
         throw new ApiError(409, "plugin_call_replayed", "This call is already executing");
       const rawResult =
-        current.transport === "builtin"
-          ? await this.invokeBuiltin(invocation.toolName, invocation.arguments, invocation)
-          : current.transport === "stdio"
-            ? await this.callStdio(current, invocation.toolName, invocation.arguments, signal)
-            : await this.callHttp(
-                current,
-                invocation.toolName,
-                invocation.arguments,
-                signal
-              );
+        current.transport === "stdio"
+          ? await this.callStdio(current, invocation.toolName, invocation.arguments, signal)
+          : await this.callHttp(
+              current,
+              invocation.toolName,
+              invocation.arguments,
+              signal
+            );
       receivedResult = true;
       const result = boundPluginResult(await this.redactValue(
         redactConnectionSecrets(rawResult, current), invocation.connection
@@ -297,15 +296,14 @@ export class PluginTransport {
       runtimeGeneration?: number;
     },
     toolName: string,
-    args: unknown
+    args: unknown,
+    signal?: AbortSignal
   ): Promise<unknown> {
     try {
       const result =
-        connection.transport === "builtin"
-          ? await this.invokeBuiltin(toolName, args, { connectionId: connection.id })
-          : connection.transport === "stdio"
-            ? await this.callStdio(connection, toolName, args)
-            : await this.callHttp(connection, toolName, args);
+        connection.transport === "stdio"
+          ? await this.callStdio(connection, toolName, args, signal)
+          : await this.callHttp(connection, toolName, args, signal);
       return boundPluginResult(await this.redactValue(result, connection));
     } catch (error) {
       throw await this.redactError(error, connection);
@@ -363,6 +361,7 @@ export class PluginTransport {
         credentials: toJson({ ...credentials, oauth }),
         runtimeGeneration: { increment: 1 },
         status: "needs_auth",
+        accountIdentity: null,
         statusMessage: new OAuthReauthorizationRequiredError().message,
         lastCheckedAt: new Date(),
       } });
@@ -386,11 +385,11 @@ export class PluginTransport {
     const response = await this.callComputer(`/v1/mcp/connections/${connection.id}/discover`, await this.stdioRuntime(connection));
     const current = await this.prisma.pluginConnection.findUnique({
       where: { id: connection.id },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     const hidden = current
       ? connectorHostTools(
-          definitionFromManifest(current.installation.manifest)?.connections.find(
+          definitionFromManifest((await pluginPackageSummary(this.prisma, current.installation)).manifest)?.connections.find(
             (c) => c.key === current.connectorKey
           )
         )
@@ -451,7 +450,7 @@ export class PluginTransport {
     args: unknown,
     signal?: AbortSignal
   ): Promise<unknown> {
-    const { configuration, runtimeGeneration } = await this.stdioRuntime(connection);
+    const { configuration, runtimeGeneration } = await this.stdioRuntime(connection, signal);
     const response = await this.callComputer(`/v1/mcp/connections/${connection.id}/call`, {
       configuration,
       runtimeGeneration,
@@ -481,11 +480,12 @@ export class PluginTransport {
     configuration: Prisma.JsonValue;
     credentials?: Prisma.JsonValue;
     runtimeGeneration?: number;
-  }) {
+  }, signal?: AbortSignal) {
     // A database lock serializes refreshes across server processes, including rotating tokens.
     const result = await this.prisma.$transaction(
       async (tx) => {
         await tx.$queryRaw`SELECT id FROM "PluginConnection" WHERE id = ${connection.id}::uuid FOR UPDATE`;
+        signal?.throwIfAborted();
         const current = await tx.pluginConnection.findUniqueOrThrow({
           where: { id: connection.id },
           include: { installation: { select: { manifest: true } } },
@@ -512,7 +512,7 @@ export class PluginTransport {
           if (provider.snapshot().state && !provider.tokens())
             throw new ApiError(409, "plugin_oauth_in_progress", "Complete sign-in in this account's settings.");
           try {
-            env = { ...env, [oauth.accessTokenEnv]: await packagedAccessToken(provider, oauth) };
+            env = { ...env, [oauth.accessTokenEnv]: await packagedAccessToken(provider, oauth, signal) };
           } catch (error) {
             if (!(error instanceof OAuthReauthorizationRequiredError)) throw error;
             const credentials = jsonObject(current.credentials);
@@ -525,6 +525,7 @@ export class PluginTransport {
                 credentials: toJson({ ...credentials, oauth: failedOAuth }),
                 runtimeGeneration: { increment: 1 },
                 status: "needs_auth",
+                accountIdentity: null,
                 statusMessage: error.message,
                 lastCheckedAt: new Date(),
               },
@@ -661,27 +662,5 @@ export class PluginTransport {
       );
     }
     return jsonObject(value);
-  }
-
-  private async invokeBuiltin(
-    toolName: string,
-    argsValue: unknown,
-    context: { connectionId: string; botId?: string }
-  ): Promise<unknown> {
-    const args = jsonObject(argsValue);
-    if (toolName === "echo") return { text: args.text };
-    if (toolName === "add") return { value: Number(args.a) + Number(args.b) };
-    if (toolName === "remember_note") {
-      await this.prisma.pluginActivity.create({
-        data: {
-          connectionId: context.connectionId,
-          botId: context.botId,
-          kind: "fixture.note",
-          summary: `Remembered: ${String(args.note).slice(0, 160)}`,
-        },
-      });
-      return { remembered: true };
-    }
-    throw new ApiError(404, "plugin_tool_not_found", "Builtin plugin tool not found");
   }
 }

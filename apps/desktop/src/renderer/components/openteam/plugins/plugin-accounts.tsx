@@ -1,5 +1,5 @@
 import { ButtonPrimitive } from "../../ui/button-primitive";
-import { PluginSelect } from "./plugin-ui";
+import { PluginSelect } from "./plugin-select";
 import type { PluginConnectionView } from "@openteam/contracts";
 import { Check, SquarePen, Plus, Settings2 } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
@@ -19,6 +19,7 @@ export function PluginAccountRow({
   busy,
   onRename,
   onConnect,
+  onCheckAccount,
   onRemove,
   onCancelAuthentication,
   children,
@@ -27,6 +28,7 @@ export function PluginAccountRow({
   busy: boolean;
   onRename: (name: string) => Promise<boolean>;
   onConnect: (force?: boolean) => void;
+  onCheckAccount: () => void;
   onRemove: () => void;
   onCancelAuthentication: () => void;
   children: React.ReactNode;
@@ -38,6 +40,14 @@ export function PluginAccountRow({
   const [alias, setAlias] = useState(connection.alias);
   useEffect(() => setAlias(connection.alias), [connection.alias]);
   const ready = connection.status === "ready";
+  const account = connection.accountDetails;
+  const accountCaption = account?.verifiedIdentity
+    ? `Connected as ${account.verifiedIdentity}`
+    : account?.verifiedDestination
+      ? `Connected to ${account.verifiedDestination}`
+      : account?.configuredTarget
+        ? `Configured · ${account.configuredTarget}`
+        : account?.method;
   const now = useVisibleNow(1_000, Boolean(connection.deviceLink));
   const qrCodeDataUrl = connection.deviceLink && connection.deviceLink.expiresAt > now
     ? connection.deviceLink.qrCodeDataUrl : null;
@@ -56,60 +66,67 @@ export function PluginAccountRow({
   return (
     <div className="border-t border-black/[0.065] first:border-t-0 dark:border-white/[0.07]">
       <div className="group/account flex min-h-[48px] items-center gap-2 px-3.5 py-3">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {editing ? (
-            <input
-              autoFocus
-              data-plugin-account-editor
-              aria-label={`Rename ${connection.alias} account`}
-              value={alias}
-              onChange={(e) => setAlias(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") save();
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  setAlias(connection.alias);
-                  setEditing(false);
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            {editing ? (
+              <input
+                autoFocus
+                data-plugin-account-editor
+                aria-label={`Rename ${connection.alias} account`}
+                value={alias}
+                onChange={(e) => setAlias(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") save();
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAlias(connection.alias);
+                    setEditing(false);
+                  }
+                }}
+                className="min-w-0 max-w-full [field-sizing:content] border-0 bg-transparent p-0 text-[13px] leading-[18px] outline-none"
+              />
+            ) : (
+              <span className="truncate text-[13px] font-medium">{connection.alias}</span>
+            )}
+            <ButtonPrimitive
+              aria-label={`${editing ? "Save" : "Edit"} ${connection.alias} account`}
+              aria-expanded={editing}
+              disabled={busy || (editing && alias.trim().length < 2)}
+              className={iconButton}
+              onClick={() => {
+                if (editing) save();
+                else {
+                  setConfirmingRemove(false);
+                  setEditing(true);
                 }
               }}
-              className="min-w-0 max-w-full [field-sizing:content] border-0 bg-transparent p-0 text-[13px] leading-[18px] outline-none"
-            />
-          ) : (
-            <span className="truncate text-[13px] font-medium">{connection.alias}</span>
-          )}
-          <ButtonPrimitive
-            aria-label={`${editing ? "Save" : "Edit"} ${connection.alias} account`}
-            aria-expanded={editing}
-            disabled={busy || (editing && alias.trim().length < 2)}
-            className={iconButton}
-            onClick={() => {
-              if (editing) save();
-              else {
-                setConfirmingRemove(false);
-                setEditing(true);
-              }
-            }}
-            type="button"
-          >
-            {editing ? <Check className="size-3" /> : <SquarePen className="size-3" />}
-          </ButtonPrimitive>
-          {!editing && (
-            <ButtonPrimitive
-              aria-label={`${connection.alias} account settings`}
-              aria-expanded={expanded}
-              aria-controls={settingsId}
-              title="Account settings"
-              className={cn(
-                iconButton,
-                "opacity-0 group-hover/account:opacity-100 focus-visible:opacity-100",
-                expanded && "opacity-100"
-              )}
-              onClick={() => setExpanded((value) => !value)}
               type="button"
             >
-              <Settings2 className="size-3" />
+              {editing ? <Check className="size-3" /> : <SquarePen className="size-3" />}
             </ButtonPrimitive>
+            {!editing && (
+              <ButtonPrimitive
+                aria-label={`${connection.alias} account settings`}
+                aria-expanded={expanded}
+                aria-controls={settingsId}
+                title="Account settings"
+                className={cn(
+                  iconButton,
+                  "opacity-0 group-hover/account:opacity-100 focus-visible:opacity-100",
+                  expanded && "opacity-100"
+                )}
+                onClick={() => setExpanded((value) => !value)}
+                type="button"
+              >
+                <Settings2 className="size-3" />
+              </ButtonPrimitive>
+            )}
+          </div>
+          {!editing && accountCaption && (
+            <div className="mt-0.5 truncate text-[12px] leading-4 text-foreground-secondary" title={accountCaption}>
+              {accountCaption}
+            </div>
           )}
         </div>
         {!editing && (
@@ -130,6 +147,18 @@ export function PluginAccountRow({
           >
             {status}
           </span>
+        )}
+        {!editing && ready && account?.canCheck && (
+          <ButtonPrimitive
+            aria-label={`Check ${connection.alias} account`}
+            className={button}
+            disabled={busy}
+            loading={busy}
+            onClick={onCheckAccount}
+            type="button"
+          >
+            Check account
+          </ButtonPrimitive>
         )}
         {!editing && !ready && !authorization && !connection.deviceLink && (
           <ButtonPrimitive
@@ -210,7 +239,7 @@ export function AddPluginAccount({
 }: {
   connections: PluginConnectionView[];
   busy: boolean;
-  onAdd: (connection: PluginConnectionView, alias: string) => Promise<boolean>;
+  onAdd: (connection: PluginConnectionView, alias: string, onCreated: () => void) => void;
 }) {
   const [open, setOpen] = useState(false);
   const formId = useId();
@@ -221,6 +250,10 @@ export function AddPluginAccount({
     if (open) labelRef.current?.focus({ preventScroll: true });
   }, [open]);
   const choices = [...new Map(connections.map((c) => [c.connectorKey, c])).values()];
+  const closeForm = () => {
+    setOpen(false);
+    setAlias("");
+  };
   return (
     <div className="border-t border-black/[0.065] [overflow-anchor:none] dark:border-white/[0.07]">
       <AnimatedCollapse open={open} id={formId}>
@@ -231,18 +264,14 @@ export function AddPluginAccount({
             if (event.key === "Escape") {
               event.preventDefault();
               event.stopPropagation();
-              setOpen(false);
-              setAlias("");
+              closeForm();
             }
           }}
-          onSubmit={async (e) => {
+          onSubmit={(e) => {
             e.preventDefault();
             const connection = choices.find((c) => c.connectorKey === connector);
-            if (connection && !busy && alias.trim().length >= 2 &&
-              (await onAdd(connection, alias.trim()))) {
-              setOpen(false);
-              setAlias("");
-            }
+            const trimmedAlias = alias.trim();
+            if (connection && !busy && trimmedAlias.length >= 2) onAdd(connection, trimmedAlias, closeForm);
           }}
         >
           {choices.length > 1 && (
@@ -268,10 +297,7 @@ export function AddPluginAccount({
           <ButtonPrimitive
             className={button}
             type="button"
-            onClick={() => {
-              setOpen(false);
-              setAlias("");
-            }}
+            onClick={closeForm}
           >
             Cancel
           </ButtonPrimitive>

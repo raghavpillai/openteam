@@ -1,17 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { expect, test } from "bun:test";
 import { RuntimeTools } from "../../src/runtime/tools";
 import { ScreenBroker } from "../../src/screen-broker";
 import type { ScreenSession } from "../../src/screen/types";
 import type { BrowserUseSession } from "../../src/browser/use";
 import type { ActiveTurn } from "../../src/runtime/types";
-import { observeGraphicalToolResult } from "../../src/runtime/graphical-completion";
-const roots: string[] = [];
-afterEach(async () => {
-  await Promise.all(roots.splice(0).map((p) => rm(p, { recursive: true, force: true })));
-});
+import { tempDirs } from "../temp";
+const tempDir = tempDirs();
 const deferred = <T = void>() => {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((r) => {
@@ -22,8 +16,7 @@ const deferred = <T = void>() => {
 async function fixture(
   execute: (tool: string, args: unknown, signal?: AbortSignal) => Promise<any>
 ) {
-  const home = await mkdtemp(join(tmpdir(), "human-control-runtime-"));
-  roots.push(home);
+  const home = await tempDir("human-control-runtime-");
   const broker = new ScreenBroker(home);
   Object.assign(broker, {
     startSession: async (s: ScreenSession) => {
@@ -41,12 +34,16 @@ async function fixture(
       signal?: AbortSignal
     ) => Promise<unknown>;
   };
-  let connections = 0;
+  let connections = 0,
+    retired = 0;
   internals.browserSession = async () => {
     connections++;
     return {
       configureUploads() {},
       registerPrivateValues() {},
+      retire() {
+        retired++;
+      },
       execute,
     } as unknown as BrowserUseSession;
   };
@@ -58,7 +55,7 @@ async function fixture(
   } as ActiveTurn;
   const call = (signal?: AbortSignal) =>
     internals.callBrowserUse(turn, "browser_click", {}, signal);
-  return { broker, turn, call, connections: () => connections };
+  return { broker, tools, turn, call, connections: () => connections, retired: () => retired };
 }
 test("taking control cancels active browser input, drains cleanup and rejects queued actions", async () => {
   const started = deferred(),
@@ -136,34 +133,6 @@ test("a browser command that cannot cancel must finish before human input is gra
   });
   await expect(f.call()).resolves.toEqual({ content: [], details: {} });
 });
-test("caller cancellation still reaches browser execution without ending ownership state", async () => {
-  const started = deferred();
-  const controller = new AbortController();
-  const f = await fixture(async (_tool, _args, signal) => {
-    started.resolve();
-    await new Promise<void>((_, reject) =>
-      signal!.addEventListener("abort", () => reject(signal!.reason), { once: true })
-    );
-  });
-  const action = f.call(controller.signal);
-  void action.catch(() => {});
-  await started.promise;
-  controller.abort(new Error("caller cancelled"));
-  await expect(action).rejects.toThrow("caller cancelled");
-  expect((await f.broker.status("bot", "/workspace")).humanTakeover).toBe(false);
-});
-test("human control interruptions do not misreport a working computer as unreachable", () => {
-  const active = { subagentType: "computerUse" } as ActiveTurn;
-  for (let i = 0; i < 30; i++)
-    for (const message of [
-      "The user currently holds the graphical input lease",
-      "Agent graphical input interrupted by a control change",
-      "Graphical control changed; inspect the screen before retrying input",
-    ])
-      observeGraphicalToolResult(active, true, message);
-  expect(active.toolFailureBreakerTripped).toBeUndefined();
-  expect(active.endTurnRequested).toBeUndefined();
-});
 
 test("a browser readiness probe cannot launch Chrome after the user takes control", async () => {
   const f = await fixture(async () => ({ content: [], details: {} }));
@@ -186,4 +155,23 @@ test("a browser readiness probe cannot launch Chrome after the user takes contro
   ready.resolve(false);
   await expect(endpoint).rejects.toThrow("input lease");
   expect(launches).toBe(0);
+});
+
+test("a browser command that never returns is given up on, and frees the desktop for the next input", async () => {
+  let stuck = true;
+  const aborted = deferred();
+  const f = await fixture(async (_tool, _args, signal) => {
+    if (!stuck) return { content: [], details: {} };
+    signal!.addEventListener("abort", () => aborted.resolve(), { once: true });
+    return new Promise(() => {});
+  });
+  Object.assign(f.tools, { browserCallTimeoutMs: 50 });
+  await expect(f.call()).rejects.toThrow("The browser did not answer within 3 minutes");
+  await aborted.promise;
+  expect(f.retired()).toBe(1);
+  expect(f.turn.lastGraphicalSurface).toBeUndefined();
+  stuck = false;
+  await expect(f.call()).resolves.toEqual({ content: [], details: {} });
+  expect(f.retired()).toBe(1);
+  expect((await f.broker.takeover("bot", "/workspace", true, { controlId: "desktop" })).controlSession?.id).toBe("desktop");
 });

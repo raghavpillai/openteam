@@ -1,6 +1,7 @@
 import { spoolFile, type StagedFile } from "@openteam/plugin-sdk/file-spool";
 import { createHash } from "node:crypto";
 import type { PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE } from "@openteam/messaging";
 import { loadConnectionNamespaces } from "./namespaces";
 import {
   parseConnectorTransfer,
@@ -29,7 +30,7 @@ export class ConnectorFileTransfers {
           status: "installed",
         },
       },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
     const available = connections.filter((c) => providers.has(c.installation.pluginKey));
     const namespaces = await loadConnectionNamespaces(this.db);

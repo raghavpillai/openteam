@@ -4,9 +4,10 @@ export const ELECTRON_BUNDLE_ARTIFACTS = [
   "openteam-cli.js",
   "preload.cjs",
   "screenbot-preload.cjs",
+  "call-pill-preload.cjs",
 ] as const;
 
-export interface DevElectronEnvironment {
+interface DevElectronEnvironment {
   host: string;
   rendererUrl: string;
   waitResource: string;

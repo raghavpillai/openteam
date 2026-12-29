@@ -79,35 +79,10 @@ struct MarketplaceShortcut: View {
           Text("Connect apps").font(.system(size: 15)).lineLimit(1)
             .transition(.opacity.combined(with: .scale(scale: 0.94)))
         }
-        HStack(spacing: compact ? -SidebarMetrics.pluginOverlap : 0) {
-          if compact {
-            ForEach(Array(installed.prefix(3))) { plugin in
-              PluginCatalogMark(
-                plugin: plugin.artwork, fallback: nil,
-                size: SidebarMetrics.pluginSize, allowsRemoteArtwork: false
-              )
-              .overlay {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                  .stroke(NativePalette.color("A6A6A6", "666666"), lineWidth: 0.75)
-              }
-              .shadow(color: .black.opacity(0.22), radius: 0.5, x: -0.3, y: 0)
-              .accessibilityHidden(true)
-            }
-          }
-          if compact && !hovered {
-            Image(systemName: "plus").font(.system(size: 10, weight: .regular))
-              .foregroundStyle(Color(white: 0.55)).frame(
-                width: SidebarMetrics.pluginSize, height: SidebarMetrics.pluginSize
-              )
-              .background(.white.opacity(0.97), in: RoundedRectangle(cornerRadius: 4))
-              .overlay(
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                  .stroke(NativePalette.color("A6A6A6", "666666"), lineWidth: 0.75)
-              )
-              .accessibilityHidden(true)
-          } else if !compact {
-            MarketplaceMark().frame(width: 23, height: 23)
-          }
+        if compact {
+          PluginMarkStack(plugins: installed.prefix(3).map(\.artwork), showsAdd: !hovered)
+        } else {
+          MarketplaceMark().frame(width: 23, height: 23)
         }
       }.padding(.horizontal, compact ? SidebarMetrics.pluginPadding : 0)
         .frame(minWidth: 44, minHeight: compact ? SidebarMetrics.capsuleHeight : 44)
@@ -136,17 +111,102 @@ struct MarketplaceShortcut: View {
   }
 }
 
-/// The expanded sidebar uses the reference's smaller account disc; it has no outer glass button.
-struct SidebarAccountMark: View {
-  var name: String
-  private var initials: String {
-    String(name.split(separator: " ").prefix(2).compactMap(\.first)).uppercased()
+/// Installed plugins overlap like a facepile: each mark cuts a gap out of the one beneath
+/// it, so the stack reads cleanly on any background without outlines or shadows.
+struct PluginMarkStack: View {
+  let plugins: [JSON]
+  var showsAdd = true
+  var size = SidebarMetrics.pluginSize
+  var overlap = SidebarMetrics.pluginOverlap
+  var gap: CGFloat = 1.25
+  private var count: Int { plugins.count + (showsAdd ? 1 : 0) }
+  var body: some View {
+    HStack(spacing: -overlap) {
+      ForEach(0..<count, id: \.self) { index in
+        Group {
+          if index < plugins.count {
+            PluginCatalogMark(plugin: plugins[index], fallback: nil, size: size, allowsRemoteArtwork: false)
+          } else {
+            PluginAddTile(size: size)
+          }
+        }.mask { if index < count - 1 { cutout } else { Rectangle() } }
+      }
+    }.accessibilityHidden(true)
+  }
+  private var cutout: some View {
+    ZStack(alignment: .topLeading) {
+      Rectangle()
+      RoundedRectangle(cornerRadius: size * 0.25 + gap, style: .continuous)
+        .frame(width: size + gap * 2, height: size + gap * 2)
+        .offset(x: size - overlap - gap, y: -gap)
+        .blendMode(.destinationOut)
+    }.frame(width: size, height: size, alignment: .topLeading).compositingGroup()
+  }
+}
+
+/// An empty slot rather than another app tile, so the stack ends in an action.
+struct PluginAddTile: View {
+  @Environment(\.colorScheme) private var colorScheme
+  let size: CGFloat
+  var body: some View {
+    let dark = colorScheme == .dark
+    Image(systemName: "plus").font(.system(size: size * 0.6, weight: .medium))
+      .foregroundStyle(dark ? Color.white.opacity(0.62) : Color.black.opacity(0.45))
+      .frame(width: size, height: size)
+      .background(
+        dark ? Color.white.opacity(0.08) : Color.black.opacity(0.04),
+        in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
+      .overlay(PluginTileRim(size: size))
+  }
+}
+
+/// The inbox shows the server in place of the account (an OpenTeam server has one account), with
+/// a dot for its connection. The expanded sidebar draws it without an outer glass button.
+struct ServerMark: View {
+  var connection: ServerConnection
+  var size: CGFloat = SidebarMetrics.accountSize
+  /// The expanded sidebar's disc sits on material; the toolbar and rail discs use a flat tint.
+  var material = false
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var dimmed = false
+  private var dotColor: Color {
+    switch connection {
+    case .connected: NativePalette.color("22C55E", "4ADE80")
+    case .reconnecting: NativePalette.color("F59E0B", "FBBF24")
+    case .connecting: NativePalette.color("A3A3A3", "737373")
+    }
   }
   var body: some View {
-    Text(initials.isEmpty ? "OT" : initials).font(.system(size: 13, weight: .semibold))
-      .foregroundStyle(NativePalette.muted).frame(width: SidebarMetrics.accountSize, height: SidebarMetrics.accountSize)
-      .background(NativePalette.color("E5E5E8", "2D2C31").opacity(0.75), in: Circle())
-      .background(.ultraThinMaterial, in: Circle())
+    let dot = (size * 0.3).rounded()
+    Image(systemName: "server.rack")
+      .font(.system(size: size * 0.42, weight: .regular))
+      .foregroundStyle(NativePalette.muted)
+      .frame(width: size, height: size)
+      .background {
+        if material {
+          Circle().fill(NativePalette.color("E5E5E8", "2D2C31").opacity(0.75))
+            .background(.ultraThinMaterial, in: Circle())
+        } else {
+          Circle().fill(NativePalette.muted.opacity(0.13))
+        }
+      }
+      .overlay(alignment: .bottomTrailing) {
+        Circle().fill(dotColor).frame(width: dot, height: dot)
+          .opacity(dimmed ? 0.45 : 1)
+          .padding(1.5).background(Circle().fill(NativePalette.background))
+          .offset(x: 2, y: 2)
+          .accessibilityIdentifier("server-connection-dot")
+      }
+      .animation(.easeOut(duration: 0.24), value: connection)
+      .task(id: connection) {
+        dimmed = false
+        // Reconnecting breathes like the desktop dot; other states hold still.
+        guard connection == .reconnecting, !reduceMotion else { return }
+        while !Task.isCancelled {
+          withAnimation(.easeInOut(duration: 0.8)) { dimmed.toggle() }
+          try? await Task.sleep(for: .milliseconds(800))
+        }
+      }
       .accessibilityHidden(true)
   }
 }

@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Guides
 image: /blog/images/openteam-sheets-routine-chat.png
 imageAlt: An OpenTeam chat in which the Operations bot reports its weekly update to a Google Sheet called Weekly metrics, with its Update weekly metrics routine open beside it, set to run every Monday at 8:00 AM
-related: ai-agent-memory, ai-agent-phone-calls, introducing-openteam
+related: ai-agent-spreadsheets-pdfs-photos, gmail-ai-agent-draft-approval, ramp-ai-agent-month-end
 ---
 
 **Yes, AI agents can now edit Google Docs, Sheets and Slides in place. OpenTeam is a self-hosted AI agent team, and v0.0.3 added Docs, Sheets and Slides plugins plus an office worker for decks. Bots can edit any doc, sheet or deck your Google account can edit, and keep a sheet updated on a schedule.**

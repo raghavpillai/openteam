@@ -9,6 +9,16 @@ export function isPublicAddress(value: string): boolean {
   }
 }
 
+/**
+ * The addresses of a host that a request may go to. A public site that also publishes a private
+ * or link-local address stays reachable: nothing ever connects to an address dropped here.
+ */
+export function publicAddresses<T extends { address: string }>(addresses: readonly T[]): T[] {
+  const reachable = addresses.filter((entry) => isPublicAddress(entry.address));
+  if (!reachable.length) throw new Error("Private and local network destinations are not allowed");
+  return reachable;
+}
+
 export function publicWebUrl(value: string): URL {
   const url = new URL(value);
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password)
@@ -30,7 +40,7 @@ export async function validatePublicWebUrl(value: string, signal?: AbortSignal):
   const url = publicWebUrl(value);
   const addresses = await lookup(url.hostname.replace(/^\[|\]$/g, ""), { all: true });
   signal?.throwIfAborted();
-  if (!addresses.length || addresses.some((entry) => !isPublicAddress(entry.address)))
-    throw new Error("Private and local network destinations are not allowed");
+  // The provider fetches from its own network, so this only keeps internal names from leaving.
+  publicAddresses(addresses);
   return url;
 }

@@ -6,7 +6,7 @@ date: 2026-11-08
 category: Engineering
 image: /blog/images/compaction-prompt-growth-run.png
 imageAlt: A bar chart of one long agent task, with the prompt sent on each model call growing toward the 829,800-token compaction threshold, a drop after the summary, and cumulative cost at OpenRouter's listed prices
-related: ai-agent-memory, ai-agent-own-computer, how-ai-agents-talk-to-each-other
+related: ai-agent-memory, human-ai-shared-desktop-control, how-ai-agents-talk-to-each-other
 ---
 
 **A model keeps nothing between calls, so an agent resends the whole conversation on every step, and each step costs more than the last. Prompt caching makes the resent part 20 times cheaper. Compaction caps the size by swapping the history for a summary. OpenTeam, our open-source app for self-hosted AI agents, does it at 90% of the model's prompt limit.**

@@ -1,4 +1,4 @@
-import { GoogleApi, page, segment, servePlugin, string, strings, type Args, type Tool } from '../../_shared/google';
+import { GoogleApi, page, segment, servePlugin, string, strings, tool, type Args, type Tool } from '../../_shared/google';
 import { compact, referenceTool } from '../../_shared/reference';
 import { eventBody, eventTypes, normalizeEvent, notification } from './events';
 import { availableSlots, instant, plusDays, resolveZone } from './time';
@@ -59,6 +59,10 @@ export function calendarTools(api = new GoogleApi('https://www.googleapis.com/ca
     return compact({ ...value, items: normalized, events: normalized, nextPageToken: value.nextPageToken ? token({ pageToken: value.nextPageToken }) : undefined });
   };
   return [
+    tool('get_profile', 'Identify the signed-in Google Calendar account.', {}, [], async () => {
+      const calendar = await api.request('/users/me/calendarList/primary', { fields: 'id' });
+      return { emailAddress: calendar.id };
+    }),
     ref('list_calendars', async a => {
       const value = await api.request('/users/me/calendarList', { maxResults: a.pageSize ?? a.maxResults ?? 100, pageToken: a.pageToken });
       return { ...value, calendars: value.items ?? [] };

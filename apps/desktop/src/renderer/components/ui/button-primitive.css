@@ -7,6 +7,13 @@
   }
 }
 
+/* A working control is live, not unavailable: keep its orb and progress label at full
+   ink. It stays natively disabled, and its disabled fill still applies. This sheet is
+   unlayered, so it outranks Tailwind's disabled opacity utilities. */
+button[aria-busy="true"]:disabled {
+  opacity: 1;
+}
+
 .button-loading-indicator {
   display: inline-flex;
   flex: 0 0 auto;

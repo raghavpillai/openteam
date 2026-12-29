@@ -1,3 +1,4 @@
+import { PluginSelect } from "./plugin-select";
 import { createPluginTemplate, type PluginTemplateMode } from "@openteam/plugin-sdk/templates";
 import type { PluginDraftView, PluginManagementView } from "@openteam/contracts/plugin-management";
 import { pluginIconUrl } from "@openteam/plugin-sdk";
@@ -9,7 +10,6 @@ import {
   inputClass,
   PluginButton,
   PluginField,
-  PluginSelect,
   usePluginOperation,
 } from "./plugin-ui";
 

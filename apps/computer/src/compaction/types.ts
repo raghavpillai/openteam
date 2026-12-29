@@ -35,7 +35,7 @@ export interface BotSummaryResult {
   };
 }
 
-export interface BotCompactionMetrics {
+interface BotCompactionMetrics {
   generationCompletedAt: string;
   generationDurationMs: number;
   summaryInputTokens: number | null;
@@ -115,6 +115,8 @@ export interface BotArchiveManifest {
   selfSummaryCount: number;
   latestArchiveId: string | null;
   archives: BotArchiveRecord[];
+  /** Every blob was written, or rewritten, without the screenshots of summarized tool results. */
+  imagesRedacted?: boolean;
 }
 
 export interface BotCompactionEvent extends BotArchiveRecord {

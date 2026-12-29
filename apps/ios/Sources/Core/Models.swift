@@ -125,6 +125,35 @@ public struct Asset: Codable, Sendable, Hashable, Identifiable {
   public var alt: String?
   public var id: String { assetId }
 }
+/// One line of a live call's notes: who said it ("Caller" or the Bot's name) and what.
+public struct LiveCallLine: Sendable, Hashable {
+  public let who: String
+  public let text: String
+  public init(who: String, text: String) {
+    self.who = who
+    self.text = text
+  }
+  /// The call's title: the caller's first real sentence (as the desktop titles its call records).
+  public static func title(_ lines: [LiveCallLine], maxChars: Int = 60) -> String? {
+    let filler = #"^(?:(?:hi|hey|hello|okay|ok|so|um+|uh+|yeah|alright|right)\b[\s,.!?\-—–]*)+"#
+    for line in lines where line.who == "Caller" {
+      let text = line.text.replacingOccurrences(of: filler, with: "", options: [.regularExpression, .caseInsensitive])
+        .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+      guard text.split(separator: " ").count >= 3 else { continue }
+      let title = text.prefix(1).uppercased() + text.dropFirst()
+      let trimmed = { (text: String) -> String in
+        var text = text
+        while let last = text.last, ".,;:".contains(last) { text.removeLast() }
+        return text
+      }
+      guard title.count > maxChars else { return trimmed(title) }
+      let cut = String(title.prefix(maxChars + 1))
+      let space = cut.range(of: " ", options: .backwards).map { cut.distance(from: cut.startIndex, to: $0.lowerBound) }
+      return trimmed(String(cut.prefix(space.map { $0 > 20 ? $0 : maxChars } ?? maxChars))) + "…"
+    }
+    return nil
+  }
+}
 public struct Message: Codable, Identifiable, Sendable, Hashable {
   public var id: String
   public var clientId: String?
@@ -158,7 +187,33 @@ public struct Message: Codable, Identifiable, Sendable, Hashable {
     if assets.count == 1, content == assets[0].fileName,
       metadata["type"].string == "attachment" || metadata["attachment"] != .null
     { return "" }
+    // A request handed off from a live call carries a note for the agent; the chat shows the request.
+    if isUser, let note = Self.liveCallNoteMarkers.compactMap({ content.range(of: $0) }).min(by: {
+      $0.lowerBound < $1.lowerBound
+    }) { return String(content[..<note.lowerBound]) }
     return content
+  }
+  private static let liveCallNoteMarkers = [
+    "\n\n(From the live call", "\n\n(The caller's own words, from speech-to-text",
+  ]
+  /// A live call's notes (what was said, posted for the agent when a call ends), as the call's lines; nil otherwise.
+  public var liveCallLines: [LiveCallLine]? {
+    guard isUser, content.hasPrefix("Notes from a live call") else { return nil }
+    guard let body = content.range(of: "\n\n") else { return [] }
+    return content[body.upperBound...].split(separator: "\n").compactMap { line in
+      let text = String(line)
+      guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return nil }
+      guard let colon = text.range(of: ": ") else { return LiveCallLine(who: "", text: text) }
+      return LiveCallLine(who: String(text[..<colon.lowerBound]), text: String(text[colon.upperBound...]))
+    }
+  }
+  /// How long the call in these notes ran ("4:58"), when they say.
+  public var liveCallLength: String? {
+    let prefix = "Notes from a live call ("
+    guard isUser, content.hasPrefix(prefix), let close = content.dropFirst(prefix.count).firstIndex(of: ")")
+    else { return nil }
+    let length = String(content[content.index(content.startIndex, offsetBy: prefix.count)..<close])
+    return length.range(of: #"^\d+(:\d{2}){1,2}$"#, options: .regularExpression) == nil ? nil : length
   }
   public var date: Date? {
     MessageTimestampParser.shared.date(createdAt)
@@ -226,6 +281,14 @@ public struct Bootstrap: Codable, Sendable {
   // Older disk snapshots predate background task activity.
   public var subagents: [SubagentActivity]?
   public var runtime: JSON
+  /// Product limits and features the server supports (packages/contracts/src/capabilities.ts).
+  /// Optional: older servers and disk snapshots have none.
+  public var capabilities: JSON?
+  /// The server transcribes a voice note sent with its message (`SendInput.voiceNote`).
+  /// Older servers ignore that field, so the app transcribes first and sends text to them.
+  public var voiceNoteMessages: Bool { capabilities?["voiceNoteMessages"].bool == true }
+  /// Whether the server takes attachments in resumable pieces (`/api/v0/asset-uploads`).
+  public var resumableUploads: Bool { capabilities?["resumableUploads"].bool == true }
 }
 public struct History: Codable, Sendable {
   public var channelId: String
@@ -248,10 +311,23 @@ public struct MessageContext: Decodable, Sendable {
   public var hasMoreAfter: Bool
   public var revision: String
 }
+/// One step of a run, as the server reports it for the open conversation.
+public struct RunItem: Codable, Identifiable, Sendable, Equatable {
+  public var id: String
+  public var runId: String
+  public var kind: String
+  public var status: String
+  public var title: String?
+  public var content: JSON
+  public var createdAt: String
+  public var updatedAt: String
+}
+
 public struct ChannelState: Decodable, Sendable {
   public var channelId: String
   public var revision: String
   public var runs: [Run]
+  public var runItems: [RunItem]?
   public var subagents: [SubagentActivity]?
 }
 public struct SubagentActivity: Codable, Identifiable, Sendable {
@@ -281,6 +357,7 @@ public struct SearchResult: Decodable, Identifiable, Sendable {
 public struct SearchResponse: Decodable, Sendable { public var results: [SearchResult] }
 public struct Routine: Codable, Identifiable, Sendable {
   public var id: String
+  public var folder: String?
   public var name: String
   public var prompt: String
   public var schedule: String
@@ -297,6 +374,26 @@ public struct Routine: Codable, Identifiable, Sendable {
     scheduleKind != "event" && (schedules?.count ?? 0) <= 1 && trigger?["type"].string != "group"
   }
 }
+/// A location fix sent with a message while Share location is on in Settings.
+public struct DeviceLocation: Codable, Sendable, Equatable {
+  public var latitude: Double
+  public var longitude: Double
+  public var accuracyMeters: Double?
+  /// When the device took the fix, ISO 8601.
+  public var capturedAt: String
+  /// phone or computer.
+  public var device: String
+  public init(
+    latitude: Double, longitude: Double, accuracyMeters: Double?, capturedAt: Date,
+    device: String = "phone"
+  ) {
+    self.latitude = latitude
+    self.longitude = longitude
+    self.accuracyMeters = accuracyMeters
+    self.capturedAt = ISO8601DateFormatter().string(from: capturedAt)
+    self.device = device
+  }
+}
 public struct SendInput: Codable, Sendable, Equatable {
   public var content: String
   public var clientId: String
@@ -304,9 +401,14 @@ public struct SendInput: Codable, Sendable, Equatable {
   public var replyToMessageId: String?
   public var isFork: Bool?
   public var timeZone: String
+  /// Added when the message is sent, never stored in the outbox.
+  public var location: DeviceLocation?
+  /// The uploaded recording of a voice note. The server transcribes it and appends the
+  /// transcript to `content`; the audio itself is not kept on the message.
+  public var voiceNote: Asset?
   public init(
     content: String, clientId: String = UUID().uuidString, attachments: [Asset] = [],
-    replyToMessageId: String? = nil, isFork: Bool? = nil
+    replyToMessageId: String? = nil, isFork: Bool? = nil, voiceNote: Asset? = nil
   ) {
     self.content = content
     self.clientId = clientId
@@ -314,6 +416,7 @@ public struct SendInput: Codable, Sendable, Equatable {
     self.replyToMessageId = replyToMessageId
     self.isFork = isFork
     self.timeZone = TimeZone.current.identifier
+    self.voiceNote = voiceNote
   }
 }
 public struct DeliveryStatus: Decodable, Sendable {

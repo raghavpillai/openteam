@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { AgentDataStore } from "@openteam/messaging";
 import { parsePluginRuntimeComponents } from "@openteam/plugin-sdk";
 import { exportPackageArchive, importPackageArchive } from "@openteam/plugin-sdk/archive";
-import { pluginCatalog } from "@openteam/plugins";
+import { readPluginPackage } from "@openteam/plugins";
 import { resolveUpstreamPlugin } from "../../src/plugins/upstream-package";
 
 // Opt-in network QA: no provider text is copied into the repository and no account tools are called.
@@ -23,7 +23,7 @@ test.skipIf(process.env.OPENTEAM_TEST_UPSTREAM_SOURCES !== "1")(
         ["granola", 3, 6, 1, 1],
         ["notion", 14, 0, 0, 0],
       ] as const) {
-        const catalog = pluginCatalog.find((plugin) => plugin.key === key)!;
+        const catalog = (await readPluginPackage(key))!;
         const installed = await resolveUpstreamPlugin(catalog);
         expect(installed.skills).toHaveLength(skills);
         expect(installed.connections).toEqual(catalog.connections);

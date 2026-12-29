@@ -1,4 +1,4 @@
-import { GoogleApi, integer, segment, servePlugin, string, strings, type Args, type Tool } from '../../_shared/google';
+import { GoogleApi, integer, segment, servePlugin, string, strings, tool, type Args, type Tool } from '../../_shared/google';
 import { base64Bytes, compact, mapConcurrent, referenceTool } from '../../_shared/reference';
 import { exportFormats, exportMimeTypes, importable, kindOf, lineRange, native, readable, readText, textual } from './content';
 import { extractContent } from './extract';
@@ -140,6 +140,10 @@ export function driveTools(api = new GoogleApi('https://www.googleapis.com')): T
     return shape(await upload(meta, bytes, inputMime.startsWith(native) ? 'text/plain' : inputMime, query));
   };
   return [
+    tool('get_profile', 'Identify the signed-in Google Drive account.', {}, [], async () => {
+      const result = await api.request('/drive/v3/about', { fields: 'user(emailAddress,displayName)' });
+      return { emailAddress: result.user?.emailAddress, displayName: result.user?.displayName };
+    }),
     files('search', async a => {
       let folderId: string | undefined = a.folderId || undefined, resolved: Args = {};
       if (!folderId && a.folderName) {

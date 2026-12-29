@@ -73,13 +73,6 @@ Store builds don't enable preview testing, and the Simulator verifies actions an
 indexing only. See Apple's [preview requirements](https://developer.apple.com/documentation/appintents/siri-ai-developer-preview)
 and [app skills guide](https://developer.apple.com/documentation/appintents/orchestrating-complex-actions-with-app-skills).
 
-The opt-in `SiriSkills` scheme runs device-only `SiriEvaluations` tests for server
-search, named-group drafting and a conversational follow-up. Use an isolated QA
-account with a group named `Release review`, and set `OPENTEAM_LIVE_SIRI_TESTS=1` and
-`OPENTEAM_SIRI_QA_CONVERSATION_ID` (the group's `TeamConversationEntity` ID, not the
-raw server channel ID) in the test runner's environment. Without them the tests skip.
-The tests open drafts, so clear them between runs.
-
 ## Shortcuts and Spotlight
 
 App Shortcuts (`Sources/App/TeamIntents.swift`) expose **Open a Bot**, **Record a
@@ -118,7 +111,9 @@ Shortcuts actions work with the switch off.
 ## QA
 
 The loopback parity server uses synthetic accounts and content, never a model or
-connected service. Start it with:
+connected service. It serves sign-in, chats, sending, attachments, read state, first-run
+setup and voice notes; other screens (plugins, routines, network, providers, updates)
+show an empty or unavailable state. Start it with:
 
 ```sh
 bun apps/ios/scripts/parity-server.ts
@@ -135,34 +130,48 @@ The script needs `bun`, `curl` and ripgrep (`rg`):
 bash apps/ios/scripts/verify.sh <simulator-udid> [result-dir]
 ```
 
-It starts fixtures on ports 19997, 19992, 19994, 20070, 20071, 20072, 20081, 20085,
-20093, 20137 and 20171 (reusing any already running) and writes logs and the result
-bundle to `output/swift-native-<timestamp>/` unless you pass a result directory. It
-uses ad hoc simulator signing so the discovery tests can exercise Keychain persistence
-across cold launches.
+It starts fixtures on ports 19997 and 19992 (reusing any already running) and writes
+logs and the result bundle to `output/swift-native-<timestamp>/` unless you pass a
+result directory. The default UI suites are a lean smoke set: sign-in and saved-session
+reset plus private attachments (`AuthFlowUITests`) and keyboard send with a lost
+acknowledgement (`NativeSmokeTests`). It uses ad hoc simulator signing so the saved-session test can
+exercise Keychain persistence across cold launches.
 
-Other schemes in `OpenTeamNative.xcodeproj/xcshareddata/xcschemes` run separately;
-see `Tests/UITests` for the current checks:
+The `NativePush` scheme checks notification taps and read sync against
+`scripts/native-push-fixture.ts` (port 20016), which proxies a parity fixture on
+20015 and injects real notifications into the disposable simulator named by
+`SWIFT_PUSH_QA_SIMULATOR`. `NativeSmokeTests` and `NativePushUITests` read their
+fixture address from `NATIVE_SMOKE_SERVER` and `NATIVE_PUSH_SERVER`; pass them to
+`xcodebuild` with a `TEST_RUNNER_` prefix.
 
-- `Acceptance` runs `RoutineScheduleUITests` (fixture on port 20032),
-  `EdgeBackUITests` (port 20043, or set `EDGE_BACK_SERVER`) and `LiveHTTPUITests`.
-  `LiveHTTPUITests` (also its own `LiveHTTP` scheme) checks discovery and sign-in
-  against a real installation over HTTP and HTTPS. Its two server addresses are
-  hard-coded in `Tests/UITests/LiveHTTPUITests.swift`; replace them with your own
-  server's before running it.
-- `MotionPerformance` covers composer motion and history performance (fixtures 20070
-  and 19996). Run it after other simulator suites finish.
-- `SearchNavigation` checks search, result highlighting and history paging against a
-  fixture started with `SWIFT_PARITY_PORT=20124`.
-- `RealServer` includes `testLiveVoiceTranscriptionThroughMicrophone`, which uses
-  `scripts/real-server-qa.ts`. Other optional schemes cover message motion and
-  performance, widgets, settings and VNC; live-server tests need their own isolated
-  backend.
+For throttled notification UI tests, start the parity server, push fixture and
+HTTP link in separate terminals. Use an isolated simulator.
 
-Some suites read their fixture address from an environment variable. Pass it to
-`xcodebuild` with a `TEST_RUNNER_` prefix, for example
-`TEST_RUNNER_FUNCTIONAL_FLOW_SERVER=http://127.0.0.1:<fixture-port>` (default 19992)
-or `TEST_RUNNER_CHAT_MOTION_SERVER=…` (default 20070).
+```sh
+SWIFT_PARITY_PORT=20015 bun apps/ios/scripts/parity-server.ts
+SWIFT_PUSH_QA_SIMULATOR=<simulator-udid> bun apps/ios/scripts/native-push-fixture.ts
+node apps/ios/scripts/native-push-link.cjs
+```
+
+Run the `NativePush` scheme with both endpoints. The test runner controls
+notification injection directly while the app's API traffic goes through the link.
+
+```sh
+TEST_RUNNER_NATIVE_PUSH_SERVER=http://127.0.0.1:20016 \
+TEST_RUNNER_NATIVE_PUSH_APP_SERVER=http://127.0.0.1:20017 \
+xcodebuild -project apps/ios/OpenTeamNative.xcodeproj -scheme NativePush \
+  -destination 'platform=iOS Simulator,id=<simulator-udid>' \
+  -parallel-testing-enabled NO -collect-test-diagnostics never CODE_SIGN_IDENTITY=- test
+```
+
+The tests attach fixture and link snapshots on failure. This command skips
+Xcode's simulator-wide diagnostic collection so failures can finish promptly.
+
+The link defaults to 96 kbps down, 32 kbps up and 600 ms round-trip latency.
+Set `downBytesPerSecond`, `upBytesPerSecond` and `rttMs` by posting JSON to
+`http://127.0.0.1:20017/__link/control`. The socket fault test uses this endpoint
+to disconnect active requests and restore the link. Request traces are available
+at `/__link/state`.
 
 The `SystemIntents` scheme runs hosted tests of the real intents, Keychain and
 Spotlight with synthetic data. Start the fixture and the upload proxy (port 20086,
@@ -180,13 +189,11 @@ xcodebuild -project apps/ios/OpenTeamNative.xcodeproj -scheme SystemIntents \
   -parallel-testing-enabled NO CODE_SIGN_IDENTITY=- test
 ```
 
-`SystemIntegrationUITests` (part of the `OpenTeamNative` scheme, fixture on port
-20085) checks the **Siri and Spotlight** switch through the signed-in UI. Use
-isolated simulators for these suites: they save synthetic sessions in Keychain and
-clear the app's Spotlight index. Manual Shortcuts UI checks need a simulator build
+Use isolated simulators for these suites: they save synthetic sessions in Keychain
+and clear the app's Spotlight index. Manual Shortcuts UI checks need a simulator build
 signed with a team; with ad hoc signing, `linkd` may not find the App Shortcuts
 provider. On the iOS 27.1 Duo simulator the app can stay in the foreground after
-Home, so the voice background check skips there.
+Home, so the push suite's background checks skip there.
 
 Simulators don't show the share sheet's per-Bot suggestions until you run
 `bash apps/ios/scripts/enable-share-suggestions.sh <simulator-udid>` after each boot
@@ -276,15 +283,54 @@ The Release configuration takes its bundle ID and `DEVELOPMENT_TEAM` from
 archiving the `OpenTeamNative` scheme uses the Release configuration. Distribute the
 archive through Organizer.
 
-The app and its `OpenTeamNotifications` and `OpenTeamShare` extensions each need a
-matching provisioning profile; their App IDs are the bundle ID, plus
-`.notifications` and `.share`. To pin profiles, set the `APP_PROVISIONING_PROFILE`,
-`EXTENSION_PROVISIONING_PROFILE` and `SHARE_PROVISIONING_PROFILE` build settings. The
-share extension needs no capabilities beyond the team's Keychain access group.
+The app and its `OpenTeamNotifications`, `OpenTeamShare` and `OpenTeamCalls` extensions
+each need a matching provisioning profile; their App IDs are the bundle ID, plus
+`.notifications`, `.share` and `.calls`. To pin profiles, set the
+`APP_PROVISIONING_PROFILE`, `EXTENSION_PROVISIONING_PROFILE`,
+`SHARE_PROVISIONING_PROFILE` and `CALLS_PROVISIONING_PROFILE` build settings. The share
+extension needs no capabilities beyond the team's Keychain access group, and the calls
+extension needs none at all. The TestFlight job (`scripts/ci-testflight.sh`) reads the
+four profiles from the `IOS_APP_PROFILE_BASE64`, `IOS_EXTENSION_PROFILE_BASE64`,
+`IOS_SHARE_PROFILE_BASE64` and `IOS_CALLS_PROFILE_BASE64` secrets.
+
+## Calls
+
+A call with a Bot runs the desktop's call engine (`packages/live`, bundled as
+`Sources/App/Resources/LiveCall.js` by `scripts/export-live-call.ts`) inside the app, in
+JavaScriptCore (`Sources/App/LiveCallRuntime.swift`). The engine decides what the call
+does; native code does everything else:
+
+- `LiveCallMedia.swift` makes the WebRTC connection to the voice, captures the
+  microphone and plays the voice, with the WebRTC framework (a pinned Swift package).
+  The engine drives it through messages, as it would a browser's `RTCPeerConnection`
+  (`scripts/live-call-media.ts`).
+- `LiveCallSystem.swift` makes the call one the phone knows about, with CallKit: the
+  system's call screen on the Lock Screen and in the Dynamic Island, its mute and hang
+  up, a car's and a headset's buttons, a place in Recents (picking a call there calls
+  the Bot again), and a turn with other calls, which can hold this one. On hold neither
+  side hears the other; a result that lands meanwhile is told once the caller is back.
+  A call that moves to another Bot stays the same call to the phone, still muted or on
+  hold if it was. CallKit needs the `voip` background mode. It is left out where it isn't allowed (mainland China)
+  and in the simulator, which has no call screen; calls work the same there without it.
+- `LiveCall.swift` draws the call in the app and owns everything private: the engine
+  never sees the owner token and reaches only the few endpoints a call uses.
+
+A call carries on after you leave the app or lock the phone: the engine and the sound
+are in the app's own process, which the `audio` background mode keeps running. The call
+also shows as a Live Activity in the Dynamic Island and on the Lock Screen, with the
+Bot, the call's length, mute and hang up, and what the Bot's agent is working on.
+Tapping it opens the call's chat. `Sources/App/LiveCallActivity.swift` starts and
+updates the activity; the `OpenTeamCalls` widget extension (`CallActivity/`) draws it,
+and its buttons are App Intents that the system runs in the app. People can turn Live
+Activities off for the app in Settings; calls work the same without them.
+
+CallKit and the phone's audio can't be tried in the simulator: it has no call screen,
+so its call service hangs up every call at once. `scripts/live-call.test.ts` covers the
+engine outside a browser and its side of the native connection, and
+`Tests/SystemTests/LiveCallRuntimeTests.swift` the bundled engine in the app.
 
 ## Product boundaries
 
-Voice notes are transcribed, added to any draft text and sent; there is no live
-voice call. Re-auth clears local account data and returns to sign-in. Push
-notifications are delivered through APNs only. Moving the source directory does not
-change app identity or data.
+Voice notes are transcribed, added to any draft text and sent. Re-auth clears local
+account data and returns to sign-in. Push notifications are delivered through APNs
+only. Moving the source directory does not change app identity or data.

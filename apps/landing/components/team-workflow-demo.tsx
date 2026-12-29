@@ -1,17 +1,15 @@
 "use client";
 
 import {
-  FileJson,
   Check,
   ChevronsRight,
-  FileText,
   FolderOpen,
-  Info,
   Settings,
 } from "lucide-react";
 import { useDemoCycle } from "./use-demo-cycle";
 import { DataStream } from "./data-stream";
 import { BotAvatar } from "./bot-avatar";
+import { ConversationPill, FileCard } from "./app-ui";
 import { DesktopMicIcon, DesktopPlusIcon } from "./desktop-demo-controls";
 import "./team-workflow-demo.css";
 import "./team-polish.css";
@@ -69,7 +67,7 @@ function GroupAvatar() {
     <span className="twd-group-avatar" aria-hidden="true">
       {members.map((member) => (
         <span key={member.name}>
-          <BotAvatar shape={member.shape} color={member.color} size={16} mode="still" />
+          <BotAvatar shape={member.shape} color={member.color} size={16} seed={member.name} />
         </span>
       ))}
     </span>
@@ -78,21 +76,11 @@ function GroupAvatar() {
 
 function FileAttachment({ file }: { file: SampleFile }) {
   return (
-    <div className="twd-file">
-      <span className="twd-file-icon" aria-hidden="true">
-        {file === "options" ? (
-          <FileJson size={17} strokeWidth={1.65} />
-        ) : (
-          <FileText size={17} strokeWidth={1.65} />
-        )}
-      </span>
-      <span>
-        <strong>{files[file].name}</strong>
-        <small>
-          {file === "options" ? "Shared workspace · JSON" : "Shared workspace · Markdown"}
-        </small>
-      </span>
-    </div>
+    <FileCard
+      className="twd-file-card"
+      fileName={files[file].name}
+      detail={file === "options" ? "Shared workspace · JSON" : "Shared workspace · Markdown"}
+    />
   );
 }
 
@@ -141,14 +129,7 @@ export function TeamWorkflowDemo() {
       <div className="twd-app">
         <section className="twd-chat" aria-label="Boston trip sample group conversation">
           <header className="twd-header">
-            <GroupAvatar />
-            <strong>Boston trip</strong>
-            <span className="twd-header-members">
-              Finance <span>+ </span>Travel planner
-            </span>
-            <span className="twd-info" aria-hidden="true">
-              <Info size={16} />
-            </span>
+            <ConversationPill avatar={<GroupAvatar />} name="Boston trip" />
           </header>
 
           <div className="twd-transcript">
@@ -172,7 +153,7 @@ export function TeamWorkflowDemo() {
                   shape="pod"
                   color="#925df2"
                   size={22}
-                  mode={playing ? "idle" : "still"}
+                  mode="idle"
                 />
                 <div className="twd-message-content">
                   <p className="twd-bubble">
@@ -198,7 +179,7 @@ export function TeamWorkflowDemo() {
                   shape="chip"
                   color="#27baae"
                   size={22}
-                  mode={playing ? "idle" : "still"}
+                  mode="idle"
                 />
                 <div className="twd-message-content">
                   <p className="twd-bubble">
@@ -224,7 +205,7 @@ export function TeamWorkflowDemo() {
                   shape="pod"
                   color="#925df2"
                   size={22}
-                  mode={playing ? "idle" : "still"}
+                  mode="idle"
                 />
                 <div className="twd-message-content">
                   <p className="twd-bubble">
@@ -301,7 +282,7 @@ export function TeamWorkflowDemo() {
                   ((member.name === "Finance" && stage === 2) ||
                     (member.name === "Travel planner" && (stage === 0 || stage === 4)))
                     ? "thinking"
-                    : "still"
+                    : "idle"
                 }
               />
               <span>{member.name}</span>

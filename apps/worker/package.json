@@ -1,13 +1,13 @@
 {
   "name": "@openteam/worker",
-  "version": "0.0.19",
+  "version": "0.1.0",
   "license": "GPL-3.0-only",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "bun build src/main.ts src/healthcheck.ts --outdir dist --target node --format esm --external pg-native",
     "dev": "bun --watch src/main.ts",
-    "start": "node dist/main.js",
+    "start": "node --liftoff-only dist/main.js",
     "typecheck": "tsc -p tsconfig.json",
     "test": "bun test --pass-with-no-tests"
   },

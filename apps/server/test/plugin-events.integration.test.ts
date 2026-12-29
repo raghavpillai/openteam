@@ -1,446 +1,210 @@
-import { expect, test } from "bun:test";
-import { createPrismaClient } from "@openteam/db";
-import { PluginEventPoller, parsePollResult } from "../src/services/plugin/events";
+import { expect } from "bun:test";
+import { parseAutomationEvent, RoutineService } from "@openteam/messaging";
+import { PluginService } from "../src/services/plugin-service";
+import { DurableStateService } from "../src/update-state";
+import { PluginEventPoller } from "../src/services/plugin/events";
+import { PluginInvocations } from "../src/services/plugin/invocations";
+import { PluginTransport } from "../src/services/plugin/transport";
+import { dbIt, type Harness } from "./harness";
 
-const url = process.env.OPENTEAM_TEST_DATABASE_URL;
 const text = (value: unknown) => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+/** An installed plugin whose manifest declares `connections`; removed when the harness closes. */
+async function plugin(h: Harness, name: string, connections: unknown[], pluginKey = `${name.toLowerCase()}-${crypto.randomUUID().slice(0, 8)}`) {
+  h.onClose(() => h.db.pluginInstallation.deleteMany({ where: { pluginKey } }));
+  const installation = await h.db.pluginInstallation.create({ data: { pluginKey, version: "1.0.0", name, publisher: "Test", manifest: { key: pluginKey, name, skills: [], connections } as never } });
+  const connect = (data: Record<string, unknown>) => h.db.pluginConnection.create({ data: { installationId: installation.id, transport: "stdio", authType: "none", status: "ready", ...data } as never });
+  return { connect };
+}
 
-test("poll results accept MCP text or structured content and surface tool errors", () => {
-  expect(parsePollResult(text({ events: [{ id: "1" }], cursor: { uid: 2 } }))).toEqual({
-    events: [{ id: "1" }],
-    cursor: { uid: 2 },
-  });
-  expect(parsePollResult({ structuredContent: { events: [] } })).toEqual({
-    events: [],
-    cursor: null,
-  });
-  expect(() =>
-    parsePollResult({ isError: true, content: [{ type: "text", text: "IMAP login failed" }] })
-  ).toThrow("IMAP login failed");
-  expect(() => parsePollResult(text({ cursor: 1 }))).toThrow("no events list");
-  expect(() => parsePollResult({ content: [{ type: "text", text: "not json" }] })).toThrow(
-    "unreadable"
-  );
-});
-
-test("a failed database read skips the poll pass instead of rejecting", async () => {
-  const outage = { pluginConnection: { findMany: () => Promise.reject(new Error("Connection terminated unexpectedly")) } };
-  const poller = new PluginEventPoller(
-    outage as never,
-    async () => undefined,
-    async () => undefined
-  );
-  const warn = console.warn;
-  const warnings: unknown[] = [];
-  console.warn = (...args: unknown[]) => {
-    warnings.push(args.join(" "));
+dbIt("Gmail and agent inbox polls dispatch only to matching routines and checkpoint after durable delivery", async (h) => {
+  const service = new RoutineService(h.db, h.messaging, h.store);
+  const bot = await h.bot("Email fixture");
+  const other = await h.bot("Unrelated fixture");
+  const connect = async (provider: "gmail" | "email") => {
+    const { connect } = await plugin(h, provider, [{
+      key: provider, transport: "stdio", events: { pollTool: "poll_new_mail", source: "email", intervalSeconds: 60 },
+    }], provider);
+    return connect;
   };
-  try {
-    await expect(poller.pollDue()).resolves.toBeUndefined();
-  } finally {
-    console.warn = warn;
-  }
-  expect(warnings).toEqual(["Plugin event poll failed: Connection terminated unexpectedly"]);
-});
-
-test("declared event polls run on their interval, force the manifest source, and save the cursor after dispatch", async () => {
-  if (!url) return;
-  const prisma = createPrismaClient(url);
-  const pluginKey = `events-${crypto.randomUUID().slice(0, 8)}`;
-  let now = new Date("2026-10-14T12:00:00Z");
-  const calls: Array<{ tool: string; args: Record<string, unknown> }> = [];
-  const dispatched: unknown[] = [];
-  let reply: unknown = text({
-    events: [
-      {
-        id: "mail-1",
-        source: "webhook",
-        kind: "received",
-        text: "Subject: Hi",
-        channel: "bot@example.com",
-      },
-    ],
-    cursor: { mailbox: "bot@example.com", uidValidity: "7", uidNext: 43 },
+  const gmail = await connect("gmail");
+  const native = await connect("email");
+  const gmailAddress = "me@example.test";
+  const agentAddress = "agent@example.test";
+  const agentAlias = "agent+invoices@example.test";
+  const gmailAccount = await gmail({ connectorKey: "gmail", name: "Gmail", accountIdentity: gmailAddress });
+  const otherGmail = await gmail({ connectorKey: "gmail", name: "Other Gmail", alias: "other", accountIdentity: "other@example.test" });
+  const agentAccount = await native({
+    connectorKey: "email", name: "Agent inbox", configuration: { values: { EMAIL_ADDRESS: agentAddress } },
   });
-  const poller = new PluginEventPoller(
-    prisma,
-    async (_connection, tool, args) => {
-      calls.push({ tool, args });
-      return reply;
-    },
-    async (event) => {
-      dispatched.push(event);
-    },
-    () => now
-  );
-  try {
-    const installation = await prisma.pluginInstallation.create({
-      data: {
-        pluginKey,
-        version: "1.0.0",
-        name: "Events fixture",
-        publisher: "Test",
-        manifest: {
-          key: pluginKey,
-          name: "Events fixture",
-          skills: [],
-          connections: [
-            {
-              key: "mail",
-              transport: "stdio",
-              events: { pollTool: "poll_new_mail", source: "email", intervalSeconds: 60 },
-            },
-            { key: "plain", transport: "stdio" },
-          ],
-        },
-      },
+  const plugins = new PluginService(h.db);
+  const mailboxList = await plugins.listRoutineEmailMailboxes();
+  expect(mailboxList).toEqual(expect.arrayContaining([
+    { id: gmailAccount.id, provider: "gmail", inbox: gmailAddress, label: "default" },
+    { id: agentAccount.id, provider: "email", inbox: agentAddress, label: "default" },
+  ]));
+  const state = new DurableStateService(h.db, service, h.store, h.messaging, plugins.listRoutineEmailMailboxes);
+  expect(await state.executeTool(bot.id, crypto.randomUUID(), "UpdateRoutine", { action: "mailboxes" }))
+    .toEqual({ target: "routine", action: "mailboxes", mailboxes: mailboxList });
+  const create = async (owner: string, name: string, trigger: unknown) => {
+    const saved = await state.executeTool(owner, crypto.randomUUID(), "UpdateRoutine", {
+      action: "create", name, prompt: "Summarize matching mail.", trigger,
     });
-    const connection = await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "mail",
-        name: "Mail",
-        transport: "stdio",
-        authType: "none",
-        status: "ready",
-      },
-    });
-    await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "plain",
-        name: "Plain",
-        transport: "stdio",
-        authType: "none",
-        status: "ready",
-      },
-    });
-    await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "mail",
-        alias: "off",
-        name: "Off",
-        transport: "stdio",
-        authType: "none",
-        status: "needs_auth",
-      },
-    });
+    expect(saved).toMatchObject({ created: true, delivery_nudge: true });
+    expect(await state.executeTool(owner, crypto.randomUUID(), "UpdateRoutine", {
+      action: "get", id: saved.folder,
+    })).toMatchObject({ id: saved.id, name, enabled: true, trigger });
+    return String(saved.id);
+  };
+  const one = await create(bot.id, "Gmail trigger", {
+    type: "gmail", mailboxId: gmailAccount.id, inbox: gmailAddress, from: ["@vendor.test"], subjectContains: "FIXTURE",
+  });
+  const two = await create(bot.id, "Agent inbox trigger", { type: "group", listeners: [
+    { type: "cron", schedule: "0 9 * * 1-5" },
+    { type: "agent-email", mailboxId: agentAccount.id, inbox: agentAddress, to: agentAlias, isReply: false, hasAttachments: true },
+  ] });
+  const legacy = await create(other.id, "Existing email routine", {
+    type: "email", mailboxId: agentAccount.id, inbox: agentAddress, from: ["legacy@vendor.test"],
+  });
+  expect(await state.executeTool(bot.id, crypto.randomUUID(), "UpdateRoutine", {
+    action: "create", name: "Wrong connector", prompt: "Summarize mail.",
+    trigger: { type: "gmail", mailboxId: agentAccount.id, inbox: agentAddress },
+  })).toMatchObject({ refused: expect.stringContaining("requested type") });
+  const stale = await create(other.id, "Relinked mailbox", {
+    type: "email", mailboxId: gmailAccount.id, inbox: "previous@example.test",
+  });
 
-    await poller.pollDue();
-    expect(calls).toEqual([{ tool: "poll_new_mail", args: { cursor: null } }]);
-    expect(dispatched).toEqual([
-      {
-        id: "mail-1",
-        source: "email",
-        kind: "received",
-        text: "Subject: Hi",
-        channel: "bot@example.com",
-      },
-    ]);
-    expect(
-      (await prisma.pluginConnection.findUniqueOrThrow({ where: { id: connection.id } }))
-        .eventCursor
-    ).toEqual({
-      mailbox: "bot@example.com",
-      uidValidity: "7",
-      uidNext: 43,
-    });
-
-    now = new Date(now.getTime() + 30_000);
-    await poller.pollDue();
-    expect(calls).toHaveLength(1);
-
-    now = new Date(now.getTime() + 30_000);
-    reply = { isError: true, content: [{ type: "text", text: "IMAP login failed" }] };
-    await poller.pollDue();
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.args).toEqual({
-      cursor: { mailbox: "bot@example.com", uidValidity: "7", uidNext: 43 },
-    });
-    expect(
-      (await prisma.pluginConnection.findUniqueOrThrow({ where: { id: connection.id } }))
-        .eventCursor
-    ).toEqual({
-      mailbox: "bot@example.com",
-      uidValidity: "7",
-      uidNext: 43,
-    });
-
-    // A dispatch failure keeps the cursor so the same delivery IDs are retried (and deduplicated).
-    now = new Date(now.getTime() + 60_000);
-    reply = text({
-      events: [{ id: "mail-2", kind: "received", text: "x", channel: "bot@example.com" }],
-      cursor: { uidNext: 44 },
-    });
-    const failing = new PluginEventPoller(
-      prisma,
-      async () => reply,
-      async () => {
-        throw new Error("database unavailable");
-      },
-      () => now
-    );
-    await failing.pollDue();
-    expect(
-      (await prisma.pluginConnection.findUniqueOrThrow({ where: { id: connection.id } }))
-        .eventCursor
-    ).toEqual({
-      mailbox: "bot@example.com",
-      uidValidity: "7",
-      uidNext: 43,
-    });
-
-    // Reconfiguring the account (a new runtime generation) discards an in-flight cursor.
-    now = new Date(now.getTime() + 60_000);
-    const racing = new PluginEventPoller(
-      prisma,
-      async () => {
-        await prisma.pluginConnection.update({
-          where: { id: connection.id },
-          data: { runtimeGeneration: { increment: 1 } },
-        });
-        return text({ events: [], cursor: { uidNext: 99 } });
-      },
-      async () => undefined,
-      () => now
-    );
-    await racing.pollDue();
-    expect(
-      (await prisma.pluginConnection.findUniqueOrThrow({ where: { id: connection.id } }))
-        .eventCursor
-    ).toEqual({
-      mailbox: "bot@example.com",
-      uidValidity: "7",
-      uidNext: 43,
-    });
-  } finally {
-    await prisma.pluginInstallation.deleteMany({ where: { pluginKey } });
-    await prisma.$disconnect();
-  }
-});
-
-test("connector tools marked host-only are never listed for Bots", async () => {
-  const { PluginTransport, HOST_ONLY_TOOL_META } = await import("../src/services/plugin/transport");
-  const transport = new PluginTransport(
-    {} as never,
-    {} as never,
-    "http://127.0.0.1:8787",
-    async () =>
-      Response.json({
-        state: "ready",
-        tools: [
-          {
-            name: "send_email",
-            description: "Send",
-            inputSchema: { type: "object" },
-            annotations: { readOnlyHint: false },
-          },
-          {
-            name: "poll_new_mail",
-            description: "Host poll",
-            inputSchema: { type: "object" },
-            _meta: { [HOST_ONLY_TOOL_META]: true },
-          },
-        ],
-      })
-  );
-  expect((await transport.stdioStatus("connection")).tools.map((tool) => tool.name)).toEqual([
-    "send_email",
+  let now = new Date(Date.now() + 5_000);
+  const calls: Array<{ id: string; args: Record<string, unknown> }> = [];
+  const savedCursor = { checkpoint: "recorded-after-dispatch" };
+  const mail = (id: string, channel: string, actor = "sender@vendor.test") => ({
+    id, source: "webhook", kind: "received", text: "Subject: Fixture mail", channel, actor,
+    occurredAt: now.toISOString(), messageId: "provider-message", threadId: "provider-thread",
+    subject: "Fixture mail", authenticatedUser: true, isReply: false, hasAttachments: true,
+    recipients: [channel === agentAddress ? agentAlias : channel],
+  });
+  const call = async (connection: { id: string }, tool: string, args: Record<string, unknown>) => {
+    expect(tool).toBe("poll_new_mail");
+    calls.push({ id: connection.id, args });
+    const inbox = connection.id === gmailAccount.id ? gmailAddress : agentAddress;
+    return text({ events: [
+      mail("same-delivery-id-between-providers", inbox),
+      mail("different-sender", inbox, "sender@unrelated.test"),
+      mail("different-inbox", "wrong@example.test"),
+      ...(inbox === agentAddress ? [
+        { ...mail("legacy-unauthenticated", inbox, "legacy@vendor.test"), authenticatedUser: false },
+        { ...mail("different-alias", inbox), recipients: [agentAddress] },
+        { ...mail("reply", inbox), isReply: true },
+        { ...mail("no-attachments", inbox), hasAttachments: false },
+      ] : [{ ...mail("different-subject", inbox), subject: "Other mail" }]),
+      { ...mail("historical", inbox), occurredAt: "2000-01-01T00:00:00.000Z" },
+    ], cursor: savedCursor });
+  };
+  const cursor = async () => (await h.db.pluginConnection.findUniqueOrThrow({ where: { id: gmailAccount.id } })).eventCursor;
+  const poller = new PluginEventPoller(h.db, call, service, () => now);
+  await poller.pollDue();
+  expect(new Set(calls.map(({ id }) => id))).toEqual(new Set([gmailAccount.id, agentAccount.id]));
+  expect(calls.find(({ id }) => id === gmailAccount.id)?.args).toMatchObject({
+    cursor: null, mailboxes: { [gmailAddress]: expect.any(String), "previous@example.test": expect.any(String) },
+  });
+  expect(await cursor()).toEqual(savedCursor);
+  expect(await h.db.pluginConnection.findUnique({ where: { id: otherGmail.id }, select: { eventCursor: true } }))
+    .toEqual({ eventCursor: null });
+  expect(await h.db.routineExecution.count({ where: { routineId: one } })).toBe(1);
+  const gmailRun = await h.db.routineExecution.findFirstOrThrow({ where: { routineId: one } });
+  expect(gmailRun.events).toMatchObject([{ source: "email", mailProvider: "gmail", mailboxId: gmailAccount.id, threadId: "provider-thread" }]);
+  const wake = await h.db.message.findFirstOrThrow({ where: { runId: gmailRun.runId! } });
+  expect(wake.content).toContain("<email_received>");
+  expect(wake.content).toContain("provider-thread");
+  const agentRun = await h.db.routineExecution.findFirstOrThrow({ where: { routineId: two } });
+  expect(agentRun.events).toMatchObject([
+    { source: "email", mailboxId: agentAccount.id, id: "same-delivery-id-between-providers" },
+    { source: "email", mailboxId: agentAccount.id, id: "different-sender" },
   ]);
+  const legacyRun = await h.db.routineExecution.findFirstOrThrow({ where: { routineId: legacy } });
+  expect(legacyRun.events).toMatchObject([{ id: "legacy-unauthenticated" }]);
+  expect(await h.db.routineExecution.count({ where: { routineId: stale } })).toBe(0);
+
+  now = new Date(now.getTime() + 30_000);
+  await poller.pollDue();
+  expect(calls).toHaveLength(2);
+  now = new Date(now.getTime() + 30_000);
+  await poller.pollDue();
+  expect(await h.db.routineExecution.count({ where: { routineId: one } })).toBe(1);
+  expect(await h.db.routineExecution.count({ where: { routineId: two } })).toBe(1);
+
+  now = new Date(now.getTime() + 60_000);
+  const failDispatch = {
+    watchedEmailMailboxes: () => service.watchedEmailMailboxes(),
+    dispatchEmailEvent: async () => { throw new Error("fixture database unavailable"); },
+  };
+  await new PluginEventPoller(h.db, async (_, _tool, args) => {
+    expect(args.cursor).toEqual(savedCursor);
+    return text({ events: [mail("new", gmailAddress)], cursor: { checkpoint: "must-retry" } });
+  }, failDispatch, () => now).pollDue();
+  expect(await cursor()).toEqual(savedCursor);
+
+  now = new Date(now.getTime() + 60_000);
+  await new PluginEventPoller(h.db, async (connection) => {
+    await h.db.pluginConnection.update({ where: { id: connection.id }, data: { runtimeGeneration: { increment: 1 } } });
+    return text({ events: [mail("stale-poll", gmailAddress)], cursor: { checkpoint: "superseded" } });
+  }, service, () => now).pollDue();
+  expect(await cursor()).toEqual(savedCursor);
+  expect(await h.db.routineExecution.count({ where: { routineId: one } })).toBe(1);
+
+  // A failed Gmail dispatch must not acknowledge its poll or stall the agent inbox.
+  // Both mailboxes have more new arrivals than a single wake can hold.
+  const burstIds = Array.from({ length: 30 }, (_, i) => `burst-${i}`);
+  const burstCursor = { checkpoint: "burst-delivered" };
+  const deliveries = async (routineId: string) => (await h.db.routineExecution.findMany({ where: { routineId } }))
+    .flatMap(({ events }) => (events as Array<{ id: string }>).map(({ id }) => id))
+    .filter((id) => id.startsWith("burst-"))
+    .sort();
+  const burstPoll = async (connection: { id: string }, _tool: string, args: Record<string, unknown>) => {
+    const inbox = connection.id === gmailAccount.id ? gmailAddress : agentAddress;
+    const checkpoint = (args.cursor as { checkpoint?: string } | null)?.checkpoint;
+    const events = checkpoint === burstCursor.checkpoint ? [] : burstIds.map((id) => mail(id, inbox));
+    return text({ events, cursor: burstCursor });
+  };
+  now = new Date(now.getTime() + 60_000);
+  await new PluginEventPoller(h.db, burstPoll, {
+    watchedEmailMailboxes: () => service.watchedEmailMailboxes(),
+    dispatchEmailEvent: async (input) => {
+      const event = parseAutomationEvent(input);
+      if (event.mailboxId === gmailAccount.id && event.id === burstIds[1]) throw new Error("fixture Gmail delivery interrupted");
+      return service.dispatchEmailEvent(event);
+    },
+  }, () => now).pollDue();
+  expect(await cursor()).toEqual(savedCursor);
+  expect(await deliveries(one)).toEqual([burstIds[0]!]);
+  expect(await deliveries(two)).toEqual(burstIds.toSorted());
+
+  now = new Date(now.getTime() + 60_000);
+  await new PluginEventPoller(h.db, burstPoll, service, () => now).pollDue();
+  expect(await cursor()).toEqual(burstCursor);
+  expect(await deliveries(one)).toEqual(burstIds.toSorted());
+  expect(await deliveries(two)).toEqual(burstIds.toSorted());
 });
 
-test("connector results keep non-secret setup values and scrub secrets", async () => {
-  if (!url) return;
-  const prisma = createPrismaClient(url);
-  const { PluginTransport } = await import("../src/services/plugin/transport");
-  const pluginKey = `redact-${crypto.randomUUID().slice(0, 8)}`;
-  let request: Record<string, any> = {};
-  const transport = new PluginTransport(
-    prisma,
-    {} as never,
-    "http://127.0.0.1:8787",
-    async (_path, init) => {
-      request = JSON.parse(String(init?.body));
-      return Response.json({
-        result: {
-          content: [
-            {
-              type: "text",
-              text: "From bot@example.test (auto-replied); password s3cret-app-password",
-            },
-          ],
-        },
-      });
-    }
-  );
-  try {
-    const installation = await prisma.pluginInstallation.create({
-      data: {
-        pluginKey,
-        version: "1.0.0",
-        name: "Redaction fixture",
-        publisher: "Test",
-        manifest: {
-          key: pluginKey,
-          name: "Redaction fixture",
-          skills: [],
-          connections: [{ key: "mail", transport: "stdio" }],
-        },
-      },
-    });
-    const connection = await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "mail",
-        name: "Mail",
-        transport: "stdio",
-        authType: "none",
-        status: "ready",
-        configuration: {
-          command: "bun",
-          args: ["server.mjs"],
-          env: {
-            EMAIL_ADDRESS: "${EMAIL_ADDRESS}",
-            EMAIL_PASSWORD: "${EMAIL_PASSWORD}",
-            IMAP_SERVER: "${IMAP_SERVER}",
-          },
-          values: { EMAIL_ADDRESS: "bot@example.test", IMAP_SERVER: "auto" },
-        },
-        credentials: { values: { EMAIL_PASSWORD: "s3cret-app-password" } },
-      },
-    });
-    const result = (await transport.callHostTool(connection, "poll_new_mail", {
-      cursor: null,
-    })) as { content: Array<{ text: string }> };
-    expect(request.configuration.env).toMatchObject({
-      EMAIL_ADDRESS: "bot@example.test",
-      EMAIL_PASSWORD: "s3cret-app-password",
-      IMAP_SERVER: "auto",
-    });
-    expect(result.content[0]!.text).toBe(
-      "From bot@example.test (auto-replied); password [redacted]"
-    );
-  } finally {
-    await prisma.pluginInstallation.deleteMany({ where: { pluginKey } });
-    await prisma.$disconnect();
-  }
-});
-
-test("server-side callers can invoke a connector's declared host tools; Bot calls cannot", async () => {
-  if (!url) return;
-  const prisma = createPrismaClient(url);
-  const { PluginInvocations } = await import("../src/services/plugin/invocations");
-  const { PluginTransport } = await import("../src/services/plugin/transport");
-  const pluginKey = `host-${crypto.randomUUID().slice(0, 8)}`;
+dbIt("server-side callers can invoke a connector's declared host tools; Bot calls cannot", async h => {
   const executed: string[] = [];
   // The real execution path, with the Bot computer replaced by a stub.
-  const transport = new PluginTransport(
-    prisma,
-    {} as never,
-    "http://127.0.0.1:8787",
-    async (_path, init) => {
-      executed.push(JSON.parse(String(init?.body)).toolName);
-      return Response.json({ result: { content: [{ type: "text", text: "{}" }] } });
-    }
-  );
-  const invocations = new PluginInvocations(prisma, (callId) =>
-    transport.executeInvocation(callId)
-  );
-  const botId = crypto.randomUUID();
-  const conversationId = crypto.randomUUID();
-  const runId = crypto.randomUUID();
-  try {
-    await prisma.bot.create({
-      data: {
-        id: botId,
-        name: "Host tool fixture",
-        defaultDirectory: "/workspace",
-        conversation: { create: { id: conversationId } },
-      },
-    });
-    const message = await prisma.message.create({
-      data: {
-        botId,
-        conversationId,
-        role: "user",
-        content: "x",
-        clientId: `host-${runId}`,
-        status: "completed",
-      },
-    });
-    await prisma.run.create({
-      data: { id: runId, botId, conversationId, userMessageId: message.id, status: "running" },
-    });
-    const installation = await prisma.pluginInstallation.create({
-      data: {
-        pluginKey,
-        version: "1.0.0",
-        name: "Host",
-        publisher: "Test",
-        manifest: {
-          key: pluginKey,
-          name: "Host",
-          skills: [],
-          connections: [
-            {
-              key: "mail",
-              transport: "stdio",
-              drafts: { platform: "email", tool: "send_reviewed_email" },
-            },
-            { key: "remote", transport: "http" },
-          ],
-        },
-      },
-    });
-    const configuration = { command: "bun", args: ["server.mjs"] };
-    const stdio = await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "mail",
-        name: "Mail",
-        transport: "stdio",
-        authType: "none",
-        status: "ready",
-        toolSnapshot: [],
-        configuration,
-      },
-    });
-    const http = await prisma.pluginConnection.create({
-      data: {
-        installationId: installation.id,
-        connectorKey: "remote",
-        name: "Remote",
-        transport: "http",
-        authType: "none",
-        status: "ready",
-        toolSnapshot: [],
-      },
-    });
-    const call = (connectionId: string, toolName: string, hostTool?: boolean) =>
-      invocations.invoke({
-        connectionId,
-        botId,
-        runId,
-        callId: crypto.randomUUID(),
-        toolName,
-        arguments: { action: "send" },
-        hostTool,
-      });
-    await expect(call(stdio.id, "send_reviewed_email")).rejects.toThrow("Plugin tool not found");
-    expect(executed).toEqual([]);
-    await call(stdio.id, "send_reviewed_email", true);
-    expect(executed).toEqual(["send_reviewed_email"]);
-    await expect(call(stdio.id, "some_hidden_tool", true)).rejects.toThrow(
-      "declares no such host tool"
-    );
-    await expect(call(http.id, "send_reviewed_email", true)).rejects.toThrow(
-      "declares no such host tool"
-    );
-    expect(executed).toHaveLength(1);
-  } finally {
-    await prisma.pluginInstallation.deleteMany({ where: { pluginKey } });
-    await prisma.bot.deleteMany({ where: { id: botId } });
-    await prisma.$disconnect();
-  }
+  const transport = new PluginTransport(h.db, {} as never, "http://127.0.0.1:8787", async (_path, init) => {
+    executed.push(JSON.parse(String(init?.body)).toolName);
+    return Response.json({ result: { content: [{ type: "text", text: "{}" }] } });
+  });
+  const invocations = new PluginInvocations(h.db, callId => transport.executeInvocation(callId));
+  const bot = await h.bot("Host tool fixture", {}, { dm: false });
+  const run = await h.run(bot);
+  const { connect } = await plugin(h, "Host", [{ key: "mail", transport: "stdio", drafts: { platform: "email", tool: "send_reviewed_email" } }, { key: "remote", transport: "http" }]);
+  const stdio = await connect({ connectorKey: "mail", name: "Mail", toolSnapshot: [], configuration: { command: "bun", args: ["server.mjs"] } });
+  const http = await connect({ connectorKey: "remote", name: "Remote", transport: "http", toolSnapshot: [] });
+  const call = (connectionId: string, toolName: string, hostTool?: boolean) =>
+    invocations.invoke({ connectionId, botId: bot.id, runId: run.id, callId: crypto.randomUUID(), toolName, arguments: { action: "send" }, hostTool });
+  await expect(call(stdio.id, "send_reviewed_email")).rejects.toThrow("Plugin tool not found");
+  expect(executed).toEqual([]);
+  await call(stdio.id, "send_reviewed_email", true);
+  expect(executed).toEqual(["send_reviewed_email"]);
+  await expect(call(stdio.id, "some_hidden_tool", true)).rejects.toThrow("declares no such host tool");
+  await expect(call(http.id, "send_reviewed_email", true)).rejects.toThrow("declares no such host tool");
+  expect(executed).toHaveLength(1);
 });

@@ -39,8 +39,8 @@ def configs(name, settings):
             build['ENABLE_TESTABILITY'] = 'YES' if mode == 'Debug' else 'NO'
         if name == 'share':
             build.update(APP_DISPLAY_NAME='OpenTeam Swift' if mode == 'Debug' else 'OpenTeam', APP_BUNDLE_IDENTIFIER='dev.openteam.mobile.swift' if mode == 'Debug' else release['bundleIdentifier'])
-        if mode == 'Release' and name in ['app', 'extension', 'share']:
-            build.update(PRODUCT_BUNDLE_IDENTIFIER=release['bundleIdentifier'] + {'app': '', 'extension': '.notifications', 'share': '.share'}[name], CURRENT_PROJECT_VERSION=release['buildNumber'], MARKETING_VERSION=release['version'], DEVELOPMENT_TEAM=release['teamIdentifier'], PROVISIONING_PROFILE_SPECIFIER={'app': '$(APP_PROVISIONING_PROFILE)', 'extension': '$(EXTENSION_PROVISIONING_PROFILE)', 'share': '$(SHARE_PROVISIONING_PROFILE)'}[name])
+        if mode == 'Release' and name in ['app', 'extension', 'share', 'calls']:
+            build.update(PRODUCT_BUNDLE_IDENTIFIER=release['bundleIdentifier'] + {'app': '', 'extension': '.notifications', 'share': '.share', 'calls': '.calls'}[name], CURRENT_PROJECT_VERSION=release['buildNumber'], MARKETING_VERSION=release['version'], DEVELOPMENT_TEAM=release['teamIdentifier'], PROVISIONING_PROFILE_SPECIFIER={'app': '$(APP_PROVISIONING_PROFILE)', 'extension': '$(EXTENSION_PROVISIONING_PROFILE)', 'share': '$(SHARE_PROVISIONING_PROFILE)', 'calls': '$(CALLS_PROVISIONING_PROFILE)'}[name])
         if name == 'app': build['APNS_ENVIRONMENT'] = 'development' if mode == 'Debug' else 'production'
         build.update({'SWIFT_OPTIMIZATION_LEVEL': '-Onone' if mode == 'Debug' else '-O', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS': 'DEBUG' if mode == 'Debug' else '', 'DEBUG_INFORMATION_FORMAT': 'dwarf' if mode == 'Debug' else 'dwarf-with-dsym'})
         # Swift packages build only the active architecture in Debug; the targets that import them must match.
@@ -91,7 +91,7 @@ share_file('ShareExtension/ShareViewController.swift', 'sourcecode.swift')
 share_file('ShareExtension/ConversationDonation.swift', 'sourcecode.swift', app_too=True)
 share_file('NotificationService/RobotNotificationArtwork.json', 'text.json', ref=uid('notification-RobotNotificationArtwork.json'), app_too=True)
 share_file('NotificationService/RobotNotificationAvatar.swift', 'sourcecode.swift', ref=uid('notification-RobotNotificationAvatar.swift'), app_too=True)
-for path in ['Sources/Core/API.swift', 'Sources/Core/Models.swift', 'Sources/Core/ShareDirectory.swift', 'Sources/Core/UserFacingError.swift', 'Sources/Core/SessionRecord.swift', 'Sources/App/SecureSession.swift', 'Sources/App/NativeDesign.swift']:
+for path in ['Sources/Core/API.swift', 'Sources/Core/ChatViewDelta.swift', 'Sources/Core/Models.swift', 'Sources/Core/ShareDirectory.swift', 'Sources/Core/UserFacingError.swift', 'Sources/Core/SessionRecord.swift', 'Sources/Core/PhotoUpload.swift', 'Sources/App/SecureSession.swift', 'Sources/App/NativeDesign.swift']:
     share_file(path, 'sourcecode.swift')
 share_config = configs('share', dict(PRODUCT_NAME='OpenTeamShare', PRODUCT_BUNDLE_IDENTIFIER='dev.openteam.mobile.swift.share', INFOPLIST_FILE='ShareExtension/Info.plist', GENERATE_INFOPLIST_FILE='NO', CODE_SIGN_ENTITLEMENTS='ShareExtension/ShareExtension.entitlements', CURRENT_PROJECT_VERSION='1', MARKETING_VERSION=release['version'], APPLICATION_EXTENSION_API_ONLY='YES', SKIP_INSTALL='YES', SWIFT_VERSION='5.0', LD_RUNPATH_SEARCH_PATHS=['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']))
 share_phases = phases('share', share_resources)
@@ -100,11 +100,31 @@ share_target = add('share-target', dict(isa='PBXNativeTarget', name='OpenTeamSha
 share_proxy = add('share-proxy', dict(isa='PBXContainerItemProxy', containerPortal=uid('project'), proxyType=1, remoteGlobalIDString=share_target, remoteInfo='OpenTeamShare'))
 objects[app_target]['dependencies'].append(add('share-dependency', dict(isa='PBXTargetDependency', target=share_target, targetProxy=share_proxy)))
 objects[uid('embed-extensions')]['files'].append(add('embed-share-build', dict(isa='PBXBuildFile', fileRef=share, settings={'ATTRIBUTES':['RemoveHeadersOnCopy']})))
+# Calls extension: a call's Live Activity (the Dynamic Island and the Lock Screen), drawn by WidgetKit. The app starts
+# and updates it, so the two share its attributes and button intents; it draws the Bot's robot like a notification does.
+calls = add('calls-ref', dict(isa='PBXFileReference', explicitFileType='wrapper.app-extension', path='OpenTeamCalls.appex', sourceTree='BUILT_PRODUCTS_DIR'))
+objects[products]['children'].append(calls)
+calls_sources = []
+for path, app_too in [('CallActivity/CallActivity.swift', True), ('CallActivity/CallActivityWidget.swift', False)]:
+    ref = add('calls-'+path, dict(isa='PBXFileReference', lastKnownFileType='sourcecode.swift', path=path, sourceTree='<group>'))
+    objects[main]['children'].append(ref)
+    calls_sources.append(add('calls-build-'+path, dict(isa='PBXBuildFile', fileRef=ref)))
+    if app_too: objects[uid('app-sources')]['files'].append(add('app-build-'+path, dict(isa='PBXBuildFile', fileRef=ref)))
+calls_sources.append(add('calls-build-avatar', dict(isa='PBXBuildFile', fileRef=uid('notification-RobotNotificationAvatar.swift'))))
+calls_config = configs('calls', dict(PRODUCT_NAME='OpenTeamCalls', PRODUCT_BUNDLE_IDENTIFIER='dev.openteam.mobile.swift.calls', INFOPLIST_FILE='CallActivity/Info.plist', GENERATE_INFOPLIST_FILE='NO', CURRENT_PROJECT_VERSION='1', MARKETING_VERSION=release['version'], APPLICATION_EXTENSION_API_ONLY='YES', SKIP_INSTALL='YES', SWIFT_VERSION='5.0', LD_RUNPATH_SEARCH_PATHS=['$(inherited)', '@executable_path/Frameworks', '@executable_path/../../Frameworks']))
+calls_phases = phases('calls', [add('calls-build-artwork', dict(isa='PBXBuildFile', fileRef=uid('notification-RobotNotificationArtwork.json')))])
+objects[uid('calls-sources')]['files'] = calls_sources
+calls_target = add('calls-target', dict(isa='PBXNativeTarget', name='OpenTeamCalls', buildConfigurationList=calls_config, buildPhases=calls_phases, buildRules=[], dependencies=[], productName='OpenTeamCalls', productReference=calls, productType='com.apple.product-type.app-extension'))
+calls_proxy = add('calls-proxy', dict(isa='PBXContainerItemProxy', containerPortal=uid('project'), proxyType=1, remoteGlobalIDString=calls_target, remoteInfo='OpenTeamCalls'))
+objects[app_target]['dependencies'].append(add('calls-dependency', dict(isa='PBXTargetDependency', target=calls_target, targetProxy=calls_proxy)))
+objects[uid('embed-extensions')]['files'].append(add('embed-calls-build', dict(isa='PBXBuildFile', fileRef=calls, settings={'ATTRIBUTES':['RemoveHeadersOnCopy']})))
 # Remote Swift packages, pinned to an exact revision so a regenerated project never tracks a branch.
 # Each product gets one XCSwiftPackageProductDependency per target (as Xcode itself writes them)
 # plus a PBXBuildFile in that target's Frameworks phase; SwiftPM links them statically.
 packages = {
     'libraries-dev': dict(url='https://github.com/Jakubantalik/Libraries.dev', revision='bfcb86329da15235a5ee2dcdb6417c8a80f82bb1'),
+    # Google's WebRTC, prebuilt (release 159.0.0): the package is a manifest naming the framework and its checksum.
+    'webrtc': dict(url='https://github.com/stasel/WebRTC', revision='bd2581ba9b7303ce058fc29bf8b387736991a930'),
 }
 package_refs = {name: add('package-'+name, dict(isa='XCRemoteSwiftPackageReference', repositoryURL=spec['url'], requirement=dict(kind='revision', revision=spec['revision']))) for name, spec in packages.items()}
 def link_package(target_name, target, package, product):
@@ -115,6 +135,8 @@ def link_package(target_name, target, package, product):
 link_package('app', app_target, 'libraries-dev', 'ThinkingOrbsKit')
 link_package('app', app_target, 'libraries-dev', 'VoiceGlowKit')
 link_package('share', share_target, 'libraries-dev', 'ThinkingOrbsKit')
+# A call's connection and sound are made natively (Sources/App/LiveCallMedia.swift).
+link_package('app', app_target, 'webrtc', 'WebRTC')
 proxy = add('proxy', dict(isa='PBXContainerItemProxy', containerPortal=uid('project'), proxyType=1, remoteGlobalIDString=app_target, remoteInfo='OpenTeamNative'))
 dependency = add('dependency', dict(isa='PBXTargetDependency', target=app_target, targetProxy=proxy))
 test_target = add('test-target', dict(isa='PBXNativeTarget', name='OpenTeamNativeUITests', buildConfigurationList=test_config, buildPhases=phases('test'), buildRules=[], dependencies=[dependency], fileSystemSynchronizedGroups=[ui_tests], productName='OpenTeamNativeUITests', productReference=test, productType='com.apple.product-type.bundle.ui-testing'))
@@ -126,7 +148,7 @@ system_tests = add('system-tests', dict(isa='PBXFileSystemSynchronizedRootGroup'
 objects[main]['children'].append(system_tests)
 system_config = configs('system-tests', dict(PRODUCT_NAME='OpenTeamSystemTests', PRODUCT_BUNDLE_IDENTIFIER='dev.openteam.mobile.swift.system-tests', GENERATE_INFOPLIST_FILE='YES', SWIFT_VERSION='6.0', TEST_HOST='$(BUILT_PRODUCTS_DIR)/OpenTeamNative.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/OpenTeamNative', BUNDLE_LOADER='$(TEST_HOST)'))
 system_target = add('system-test-target', dict(isa='PBXNativeTarget', name='OpenTeamSystemTests', buildConfigurationList=system_config, buildPhases=phases('system-tests'), buildRules=[], dependencies=[dependency], fileSystemSynchronizedGroups=[system_tests], productName='OpenTeamSystemTests', productReference=system_test_ref, productType='com.apple.product-type.bundle.unit-test'))
-project = add('project', dict(isa='PBXProject', attributes={'BuildIndependentTargetsInParallel':'YES', 'LastUpgradeCheck':'2660', 'TargetAttributes':{app_target:{'CreatedOnToolsVersion':'26.6','SystemCapabilities':{'com.apple.Push':{'enabled':1},'com.apple.BackgroundModes':{'enabled':1}}}, test_target:{'CreatedOnToolsVersion':'26.6','TestTargetID':app_target}}}, buildConfigurationList=project_config, compatibilityVersion='Xcode 16.0', developmentRegion='en', hasScannedForEncodings=0, knownRegions=['en', 'Base'], mainGroup=main, packageReferences=list(package_refs.values()), productRefGroup=products, projectDirPath='', projectRoot='', targets=[app_target, test_target, extension_target, share_target]))
+project = add('project', dict(isa='PBXProject', attributes={'BuildIndependentTargetsInParallel':'YES', 'LastUpgradeCheck':'2660', 'TargetAttributes':{app_target:{'CreatedOnToolsVersion':'26.6','SystemCapabilities':{'com.apple.Push':{'enabled':1},'com.apple.BackgroundModes':{'enabled':1}}}, test_target:{'CreatedOnToolsVersion':'26.6','TestTargetID':app_target}}}, buildConfigurationList=project_config, compatibilityVersion='Xcode 16.0', developmentRegion='en', hasScannedForEncodings=0, knownRegions=['en', 'Base'], mainGroup=main, packageReferences=list(package_refs.values()), productRefGroup=products, projectDirPath='', projectRoot='', targets=[app_target, test_target, extension_target, share_target, calls_target]))
 objects[project]['targets'].append(system_target)
 
 directory = root / 'OpenTeamNative.xcodeproj'
@@ -138,7 +160,7 @@ app_ref = reference(app_target, 'OpenTeamNative.app'); test_ref = reference(test
 (schemes / 'OpenTeamNative.xcscheme').write_text(f'''<?xml version="1.0" encoding="UTF-8"?>
 <Scheme LastUpgradeVersion="2660" version="1.7">
 <BuildAction parallelizeBuildables="YES" buildImplicitDependencies="YES"><BuildActionEntries><BuildActionEntry buildForTesting="YES" buildForRunning="YES" buildForProfiling="YES" buildForArchiving="YES" buildForAnalyzing="YES">{app_ref}</BuildActionEntry></BuildActionEntries></BuildAction>
-<TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES"><Testables><TestableReference skipped="NO">{test_ref}<SkippedTests><Test Identifier="LiveBackendUITests"/><Test Identifier="QAAuditUITests"/><Test Identifier="SettingsPluginAuditUITests"/><Test Identifier="NativePushUITests"/></SkippedTests></TestableReference></Testables></TestAction>
+<TestAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" shouldUseLaunchSchemeArgsEnv="YES"><Testables><TestableReference skipped="NO">{test_ref}<SkippedTests><Test Identifier="NativePushUITests"/></SkippedTests></TestableReference></Testables></TestAction>
 <LaunchAction buildConfiguration="Debug" selectedDebuggerIdentifier="Xcode.DebuggerFoundation.Debugger.LLDB" selectedLauncherIdentifier="Xcode.IDEFoundation.Launcher.LLDB" launchStyle="0" useCustomWorkingDirectory="NO" ignoresPersistentStateOnLaunch="NO" debugDocumentVersioning="YES" debugServiceExtension="internal" allowLocationSimulation="YES"><BuildableProductRunnable runnableDebuggingMode="0">{app_ref}</BuildableProductRunnable></LaunchAction>
 <ProfileAction buildConfiguration="Release" shouldUseLaunchSchemeArgsEnv="YES" savedToolIdentifier="" useCustomWorkingDirectory="NO" debugDocumentVersioning="YES"><BuildableProductRunnable runnableDebuggingMode="0">{app_ref}</BuildableProductRunnable></ProfileAction>
 <AnalyzeAction buildConfiguration="Debug"/><ArchiveAction buildConfiguration="Release" revealArchiveInOrganizer="YES"/>
@@ -152,51 +174,6 @@ system_scheme = system_scheme.replace('shouldUseLaunchSchemeArgsEnv="YES"', 'sho
 system_scheme = system_scheme.replace('</Testables></TestAction>', '</Testables><EnvironmentVariables><EnvironmentVariable key="OPENTEAM_SYSTEM_TEST_HOST" value="1" isEnabled="YES"/></EnvironmentVariables></TestAction>')
 (schemes / 'SystemIntents.xcscheme').write_text(system_scheme)
 
-visual_scheme = (schemes / 'OpenTeamNative.xcscheme').read_text().replace('<SkippedTests><Test Identifier="LiveBackendUITests"/><Test Identifier="QAAuditUITests"/><Test Identifier="SettingsPluginAuditUITests"/><Test Identifier="NativePushUITests"/></SkippedTests>', '<SelectedTests><Test Identifier="SelectedUITests"/></SelectedTests>')
-
-
-(schemes / "LiveBackend.xcscheme").write_text(visual_scheme.replace("SelectedUITests", "LiveBackendUITests"))
-
-
-(schemes / "QAAudit.xcscheme").write_text(visual_scheme.replace("SelectedUITests", "QAAuditUITests"))
-
-(schemes / "SettingsPluginAudit.xcscheme").write_text(visual_scheme.replace("SelectedUITests", "SettingsPluginAuditUITests"))
-
-(schemes / "NativePush.xcscheme").write_text(visual_scheme.replace("SelectedUITests", "NativePushUITests"))
-
-(schemes / "RealServer.xcscheme").write_text(visual_scheme.replace("SelectedUITests", "RealServerUITests"))
-# Real inference is explicitly opt-in; regular UI verification stays deterministic.
-(schemes / 'VNCValidation.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'VNCValidationUITests'))
-(schemes / 'LaunchRobot.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'LaunchRobotUITests'))
-(schemes / 'SiriSkills.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'SiriSkillsUITests'))
-(schemes / 'Palette.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'PaletteUITests'))
-(schemes / 'Haptics.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'HapticsUITests'))
-(schemes / 'RoutineSchedule.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'RoutineScheduleUITests'))
-for scheme in ['OpenTeamNative.xcscheme']:
-    path = schemes / scheme
-    path.write_text(path.read_text().replace('</SkippedTests>', '<Test Identifier="RoutineScheduleUITests"/></SkippedTests>'))
-    path.write_text(path.read_text().replace('</SkippedTests>', '<Test Identifier="RealServerUITests"/><Test Identifier="VNCValidationUITests"/><Test Identifier="LaunchRobotUITests"/><Test Identifier="PaletteUITests"/><Test Identifier="HapticsUITests"/></SkippedTests>'))
-
-# A real Tailscale address is required to catch HTTP policy bugs hidden by loopback fixtures.
-(schemes / 'LiveHTTP.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'LiveHTTPUITests'))
-for scheme in ['OpenTeamNative.xcscheme']:
-    path = schemes / scheme
-    path.write_text(path.read_text().replace('</SkippedTests>', '<Test Identifier="LiveHTTPUITests"/></SkippedTests>'))
-
-(schemes / 'GlassSections.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'GlassSectionsUITests'))
-(schemes / 'EdgeBack.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'EdgeBackUITests'))
-(schemes / 'MessagePerformance.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'MessagePerformanceUITests'))
-(schemes / 'ChatMotion.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'ChatMotionUITests'))
-for scheme in ['OpenTeamNative.xcscheme']:
-    path = schemes / scheme
-    path.write_text(path.read_text().replace('</SkippedTests>', '<Test Identifier="GlassSectionsUITests"/><Test Identifier="EdgeBackUITests"/><Test Identifier="MessagePerformanceUITests"/><Test Identifier="ChatMotionUITests"/></SkippedTests>'))
-
-# Broader acceptance: routines, edge gestures and local installation (fixture ports 20032/20043/20039).
-(schemes / 'Acceptance.xcscheme').write_text(visual_scheme.replace('<Test Identifier="SelectedUITests"/>', ''.join(f'<Test Identifier="{name}"/>' for name in ['RoutineScheduleUITests', 'EdgeBackUITests', 'LiveHTTPUITests'])))
-
-(schemes / 'MotionPerformance.xcscheme').write_text(visual_scheme.replace('<Test Identifier="SelectedUITests"/>', '<Test Identifier="ChatMotionUITests"/><Test Identifier="MessagePerformanceUITests"/>'))
-
-# Search/navigation fixtures run separately on port 20124.
-(schemes / 'SearchNavigation.xcscheme').write_text(visual_scheme.replace('SelectedUITests', 'SearchNavigationUITests'))
-path = schemes / 'OpenTeamNative.xcscheme'
-path.write_text(path.read_text().replace('</SkippedTests>', '<Test Identifier="SearchNavigationUITests"/></SkippedTests>'))
+# The push suite needs a disposable simulator and its own fixture, so it runs separately.
+push_scheme = (schemes / 'OpenTeamNative.xcscheme').read_text().replace('<SkippedTests>', '<SelectedTests>').replace('</SkippedTests>', '</SelectedTests>')
+(schemes / 'NativePush.xcscheme').write_text(push_scheme)

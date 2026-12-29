@@ -74,11 +74,68 @@ const LEASE_MS = 2 * 60_000;
 export const BOOTSTRAP_ATTEMPT_LIMIT = 4;
 /** How often a cut-off greeting asks whether the computer is ready again. */
 export const BOOTSTRAP_RETRY_PROBE_MS = 5_000;
-export const AUTOMATION_RECONCILE_BATCH_SIZE = 8;
-export const TRANSCRIPT_FINGERPRINT_TTL_MS = 5_000;
-export const TRANSCRIPT_FINGERPRINT_CACHE_MAX_ENTRIES = 1_024;
+/** Waits before each retry of a routine run, handoff or request check that failed before it acted. */
+export const AUTOMATION_RETRY_DELAYS_MS = [30_000, 120_000, 300_000] as const;
+// A failed request check would otherwise spend the request's bounded
+// reconciliations within seconds and leave it blocked after a short outage.
+// A worker's result or blocker is likewise reported once, and a redrive is the only
+// thing left that owes an interrupted user message its answer.
+const RETRIED_AUTOMATION_WAKES = new Set([
+  "routine.scheduled", "routine.manual", "routine.event", "automation.wake_parent", "request.check",
+  "subagent.progress", "subagent.completed", "subagent.failed", "shell.completed", "ack.redrive", "runtime.reconcile",
+]);
+/** How long an answer from the computer's health check stands for the next claims. */
+const COMPUTER_READY_TTL_MS = 2_000;
+const COMPUTER_PROBE_TIMEOUT_MS = 5_000;
+/** How often a computer that stopped answering is asked again. */
+const COMPUTER_RETRY_PROBE_MS = 5_000;
+/** A computer that has answered for this long is over its trouble. */
+const COMPUTER_SETTLED_MS = 10 * 60_000;
+/** How long people wait on a computer that is down before their chat says so. */
+export const COMPUTER_OUTAGE_NOTICE_MS = 3 * 60_000;
+export const COMPUTER_OUTAGE_NOTICE =
+  "The bot's computer isn't responding. Your message is saved, and the bot will continue once the computer is back.";
+/** Shown when a turn someone is waiting on has failed and nothing will retry or continue it. */
+export const TURN_FAILED_NOTICE =
+  "The bot ran into a problem and stopped before it finished. Send a message to have it pick this up again.";
+/** Shown when the computer turned a turn down, with the reason it gave. */
+export const turnRejectedNotice = (reason: string): string =>
+  `The bot could not start on this. Its computer said: ${reason}`;
+/** Wakes whose final failure a person would otherwise never see: their answer, or a task's result. */
+const NOTICED_FAILED_WAKES = new Set(["subagent.completed", "subagent.failed", "shell.completed", "request.check", "automation.wake_parent"]);
+/** How soon a turn that could not be sent to the computer is offered again, and for how long. */
+const UNSENT_TURN_RETRY_MS = 15_000;
+const UNSENT_TURN_WAIT_MS = 6 * 60 * 60_000;
+/** How often one wake is put back because the computer would not take it. */
+const UNSENT_TURN_LIMIT = 10;
+const NO_CONNECTION = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|UND_ERR_CONNECT_TIMEOUT|ConnectionRefused|FailedToOpenSocket)$/;
+const errorCode = (error: unknown): string => {
+  const value = error as { code?: unknown; cause?: { code?: unknown } } | null;
+  return String(value?.code ?? value?.cause?.code ?? "");
+};
+/** No connection to the computer was made, so it cannot have started anything. */
+const neverConnected = (error: unknown): boolean => NO_CONNECTION.test(errorCode(error));
+/** A request to the computer got no answer: it timed out, or the connection failed. */
+const computerUnreachable = (error: unknown): boolean =>
+  error instanceof Error && (error.name === "TimeoutError" || error.message === "fetch failed" ||
+    neverConnected(error) || /^(ECONNRESET|ETIMEDOUT|UND_ERR_SOCKET|ConnectionClosed)$/.test(errorCode(error)));
+/** Whether a chat already ends on a notice that its turn was interrupted: one notice is enough. */
+const latestIsInterruptionNotice = async (tx: Prisma.TransactionClient, channelId: string): Promise<boolean> => {
+  const latest = await tx.channelMessage.findFirst({
+    where: { channelId }, orderBy: { sequence: "desc" }, select: { sender: true, metadata: true },
+  });
+  return latest?.sender === "system" &&
+    (latest.metadata as { event?: { type?: string } } | null)?.event?.type === "turn-interrupted";
+};
+/** Turns a person is waiting on, continued after the computer cut them off, as after a restart. */
+const RECONCILED_ORIGINS: ReadonlySet<RunOrigin> = new Set(["user", "handoff_resume"]);
+const RUNTIME_RECONCILE_LIMIT = 3;
+const ORIGINAL_REQUEST_MARK = "Original pending request:\n";
+const AUTOMATION_RECONCILE_BATCH_SIZE = 8;
+const TRANSCRIPT_FINGERPRINT_TTL_MS = 5_000;
+const TRANSCRIPT_FINGERPRINT_CACHE_MAX_ENTRIES = 1_024;
 
-export const computerEventQueuesPushNotification = (event: ComputerEvent): boolean =>
+const computerEventQueuesPushNotification = (event: ComputerEvent): boolean =>
   event.type === "turn.completed";
 
 interface TranscriptFingerprintEntry {
@@ -87,7 +144,7 @@ interface TranscriptFingerprintEntry {
 }
 
 /** Small per-process LRU used only to suppress duplicate transcript uploads. */
-export class TranscriptFingerprintCache {
+class TranscriptFingerprintCache {
   private readonly entries = new Map<string, TranscriptFingerprintEntry>();
 
   constructor(
@@ -130,7 +187,7 @@ export class TranscriptFingerprintCache {
   }
 }
 
-export const transcriptEventsFingerprint = (events: unknown): string =>
+const transcriptEventsFingerprint = (events: unknown): string =>
   createHash("sha256").update(JSON.stringify(events)).digest("hex");
 
 class BotRunLeaseContended extends Error {}
@@ -174,6 +231,7 @@ interface Claimed {
   taskConfiguration: TaskConfiguration | null;
   fileAttachments: string[];
   attachmentOwnerBotId: string;
+  taskContextRunId?: string;
   /** The non-user run this typed message superseded. */
   interruptedRunId: string | null;
 }
@@ -209,13 +267,13 @@ export const runtimeRequestSourceForOrigin = (origin: RunOrigin, inboxType?: str
   origin === "user" && inboxType === "user.reaction" ? "event" : REQUEST_SOURCE_BY_ORIGIN[origin];
 
 /** Interrupted wakes that run again, and how often: agent messages up to 3 times, the rest once. */
-export const WAKE_REDRIVE_LIMITS: Partial<Record<RunOrigin, number>> = {
+const WAKE_REDRIVE_LIMITS: Partial<Record<RunOrigin, number>> = {
   agent: 3,
   connector: 1,
   background_revival: 1,
 };
 
-export const SUBAGENT_INTERRUPTED_RESULT = "The background task was interrupted before it finished.";
+const SUBAGENT_INTERRUPTED_RESULT = "The background task was interrupted before it finished.";
 
 export const runOwesUserDelivery = (origin: RunOrigin): boolean =>
   ["user", "bootstrap", "connector", "handoff_resume", "broadcast"].includes(origin);
@@ -250,7 +308,7 @@ export const wakeResetsSelfSummaryCount = (inboxType: string): boolean =>
 const REVIVAL_WAKES = new Set(["subagent.completed", "subagent.failed", "shell.completed"]);
 
 /** The delivery note a background result started from a group room carries. */
-export const groupRoomRevivalNote = (roomName: string): string =>
+const groupRoomRevivalNote = (roomName: string): string =>
   `This work belongs to group room ${JSON.stringify(roomName)}. The room has not seen this result. SendToUser in this continuation delivers to that room and wakes its peers; use it once for a useful final result. Do not repeat completed work or deliver stale results after a user cancellation.`;
 
 interface RevivalWake {
@@ -297,16 +355,35 @@ const revivalOf = (wake: RevivalWake): RevivalCompletion | null => {
   return typeof revival?.block === "string" ? revival : null;
 };
 
+/** Results already folded into this wake by an earlier claim. A wake claimed again still carries them. */
+type FoldedRevival = RevivalCompletion & { createdAt: string };
+const foldedInto = (wake: RevivalWake): FoldedRevival[] => {
+  const saved = (wake.payload as { foldedRevivals?: unknown } | null)?.foldedRevivals;
+  return Array.isArray(saved)
+    ? saved.filter((entry): entry is FoldedRevival => typeof entry?.block === "string" && Number.isFinite(Date.parse(entry?.createdAt)))
+    : [];
+};
+/** What a claim saves on its wake so the results it folded in are not lost if the turn is offered again. */
+export const foldedRevivals = (claimed: RevivalWake, folded: readonly RevivalWake[]): FoldedRevival[] => [
+  ...foldedInto(claimed),
+  ...folded.flatMap((wake) => {
+    const revival = revivalOf(wake);
+    return revival ? [{ ...revival, createdAt: wake.createdAt.toISOString() }] : [];
+  }),
+];
+
+const taskContextOf = (wake: RevivalWake) =>
+  (wake.payload as { taskContextRunId?: string } | null)?.taskContextRunId;
+
 /** A background result resumes either the chat it came from or the routine run that started it. */
-export const routineRevivalContext = (wake: RevivalWake): string | null =>
+const routineRevivalContext = (wake: RevivalWake): string | null =>
   wake.run.origin === "routine" && revivalOf(wake)
     ? ((wake.payload as { automationContextRunId?: unknown }).automationContextRunId as string | undefined) ?? null
     : null;
 
 /**
- * Background results ready in the same channel when the agent becomes free reach it
- * as one revival, as in the reference; a result that waited says how long. Null keeps
- * the claimed wake's own prompt.
+ * Background results for the same request reach the agent as one revival.
+ * A result that waited says how long. Null keeps the claimed wake's own prompt.
  */
 export const revivalBatch = <T extends RevivalWake>(claimed: T, pending: readonly T[], now = Date.now()): { content: string; folded: T[] } | null => {
   const batch = revivalBatchContent(claimed, pending, now);
@@ -329,15 +406,23 @@ const revivalBatchContent = <T extends RevivalWake>(claimed: T, pending: readonl
     if (!routine) return null;
     const folded = pending.filter((wake) => wake.id !== claimed.id && routineRevivalContext(wake) === routine);
     if (!folded.length) return null;
-    const blocks = [claimed, ...folded].sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime()).map((wake) => revivalOf(wake)!.block);
+    const blocks = [
+      ...[claimed, ...folded].map((wake) => ({ at: wake.createdAt.getTime(), block: revivalOf(wake)!.block })),
+      ...foldedInto(claimed).map((saved) => ({ at: Date.parse(saved.createdAt), block: saved.block })),
+    ].sort((a, b) => a.at - b.at).map(({ block }) => block);
     return { content: renderQuietRevivalBatchPrompt(blocks), folded };
   }
-  const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" && wake.run.channelId === claimed.run.channelId && revivalOf(wake));
-  const completions = [claimed, ...folded]
-    .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-    .map((wake) => {
-      const heldForMs = now - wake.createdAt.getTime();
-      return { ...revivalOf(wake)!, ...(heldForMs >= REVIVAL_HELD_AFTER_MS ? { heldForMs } : {}) };
+  const taskContext = taskContextOf(claimed);
+  const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" &&
+    wake.run.channelId === claimed.run.channelId && taskContextOf(wake) === taskContext && revivalOf(wake));
+  const completions = [
+    ...[claimed, ...folded].map((wake) => ({ at: wake.createdAt.getTime(), revival: revivalOf(wake)! })),
+    ...foldedInto(claimed).map(({ createdAt, ...revival }) => ({ at: Date.parse(createdAt), revival })),
+  ]
+    .sort((a, b) => a.at - b.at)
+    .map(({ at, revival }) => {
+      const heldForMs = now - at;
+      return { ...revival, ...(heldForMs >= REVIVAL_HELD_AFTER_MS ? { heldForMs } : {}) };
     });
   if (completions.length === 1 && completions[0]!.heldForMs === undefined) return null;
   return { content: renderRevivalBatchPrompt(completions), folded };
@@ -386,6 +471,34 @@ const assetRefs = (value: unknown): AssetRef[] => {
 
 /** The computer settled the turn as stopped (the cancel-run API), even before the server records the cancel. */
 export class TurnStoppedError extends Error {}
+
+/**
+ * The computer answered and turned the turn down, for example because the configured model
+ * cannot do what the turn needs. That is a decision with a reason: sending the same turn again
+ * gets the same answer, so it fails with that reason instead of being recovered like an outage.
+ */
+export class TurnRejectedError extends Error {
+  constructor(readonly status: number, readonly reason: string) {
+    super(`The computer rejected this turn (HTTP ${status}): ${reason}`);
+  }
+}
+/** "Not now" rather than "no": too slow, busy with an earlier turn, or rate limited. */
+const RETRYABLE_TURN_STATUSES = new Set([408, 409, 429]);
+const REJECTION_REASON_LIMIT = 400;
+/** The reason in a refusal's body, as one line short enough for a chat notice. */
+const rejectionReason = (body: string): string => {
+  let reason = body;
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown; message?: unknown } | null;
+    const nested = (parsed?.error as { message?: unknown } | null)?.message;
+    const stated = [parsed?.error, nested, parsed?.message].find((value) => typeof value === "string" && value.trim());
+    if (typeof stated === "string") reason = stated;
+  } catch {
+    // Not JSON: the body is the reason.
+  }
+  reason = reason.replace(/\s+/g, " ").trim();
+  return reason.length > REJECTION_REASON_LIMIT ? `${reason.slice(0, REJECTION_REASON_LIMIT - 1)}…` : reason;
+};
 
 export const turnCompletionFailure = (
   event: Extract<ComputerEvent, { type: "turn.completed" }>
@@ -466,6 +579,7 @@ export class WakeWorker {
   private agentStoreTimer: ReturnType<typeof setInterval> | null = null;
   private pushNotificationTimer: ReturnType<typeof setInterval> | null = null;
   private memoryReviewTimer: ReturnType<typeof setInterval> | null = null;
+  private stalledWakeTimer: ReturnType<typeof setInterval> | null = null;
   private memoryReviewScanActive = false;
   private memoryReviewCursor: string | null = null;
   private readonly memoryReviews = new Map<string, Promise<void>>();
@@ -475,6 +589,18 @@ export class WakeWorker {
   private agentStoreEtag: string | null = null;
   private pendingAgentStoreRecords = new Map<string, AgentDirectoryRecord>();
   private readonly transcriptFingerprints = new TranscriptFingerprintCache();
+  private computerReadyAt = 0;
+  /** When the computer first failed a check or a turn; cleared once a turn reaches it again. */
+  private computerTroubleSince = 0;
+  /** When the computer last came back, to tell one long freeze from a new one much later. */
+  private computerBackAt = 0;
+  /** Bots whose turn the computer just would not take, and when each is offered a turn again. */
+  private readonly unsentHold = new Map<string, number>();
+  /** Bots whose transcript copy failed. The job's own retries end long before an outage does. */
+  private readonly transcriptsBehind = new Set<string>();
+  private computerOutage: Promise<void> | null = null;
+  /** Cuts the outage watch's wait short, so shutdown does not sit out the rest of it. */
+  private endOutageWait: (() => void) | null = null;
 
   constructor() {
     const databaseUrl = process.env.DATABASE_URL ?? "";
@@ -536,6 +662,7 @@ export class WakeWorker {
     await this.boss.schedule("routine-dispatch", "* * * * *");
     await this.messaging.recoverRounds();
     await this.recoverDurableWork();
+    await this.kickStalledWakes();
     await dispatchTaskContinuations(this.prisma, this.messaging);
     await dispatchRequestChecks(this.prisma, this.messaging);
     await recoverRequestProgress(this.prisma, this.messaging);
@@ -588,6 +715,10 @@ export class WakeWorker {
       void this.recoverMemoryReviews().catch((error) => console.error("memory review recovery", error));
     }, 5_000);
     this.memoryReviewTimer.unref();
+    this.stalledWakeTimer = setInterval(() => {
+      void this.kickStalledWakes().catch((error) => console.error("stalled wake recovery", error));
+    }, 30_000);
+    this.stalledWakeTimer.unref();
   }
 
   async stop(): Promise<void> {
@@ -600,7 +731,11 @@ export class WakeWorker {
     this.pushNotificationTimer = null;
     if (this.memoryReviewTimer) clearInterval(this.memoryReviewTimer);
     this.memoryReviewTimer = null;
+    if (this.stalledWakeTimer) clearInterval(this.stalledWakeTimer);
+    this.stalledWakeTimer = null;
     await this.boss.stop({ graceful: true });
+    this.endOutageWait?.();
+    await this.computerOutage?.catch(() => {});
     await Promise.allSettled([...this.concurrentAutomations]);
     await Promise.allSettled([...this.memoryReviews.values()]);
     await this.prisma.$disconnect();
@@ -854,6 +989,31 @@ export class WakeWorker {
     return adopted;
   }
 
+  /**
+   * A wake left processing by a worker that crashed, or whose failure could not be
+   * recorded, is reclaimed by the next claim for its bot once its lease lapses. A bot
+   * with no other wake never claims again, and a routine's own ticks are skipped as
+   * overlapping that run, so queue the claim here.
+   */
+  async kickStalledWakes(): Promise<void> {
+    const now = new Date();
+    const stalled = await this.prisma.inboxEvent.findMany({
+      where: {
+        status: "processing",
+        claimedAt: { lt: new Date(now.getTime() - LEASE_MS) },
+        availableAt: { lte: now },
+        bot: { status: "active" },
+        run: { status: { in: ["queued", "running"] }, NOT: { lease: { is: { expiresAt: { gt: now } } } } },
+      },
+      distinct: ["botId"],
+      select: { botId: true },
+      take: 100,
+    });
+    for (const { botId } of stalled) {
+      await this.boss.send("bot-wake", { botId }, { retryLimit: 5, retryDelay: 2, retryBackoff: true, expireInSeconds: 3 * 60 });
+    }
+  }
+
   private async recoverDurableWork(): Promise<void> {
     const provisioning = await this.prisma.bot.findMany({
       where: { status: "provisioning" },
@@ -891,6 +1051,10 @@ export class WakeWorker {
       );
     }
 
+    await this.wakePendingBots();
+  }
+
+  private async wakePendingBots(): Promise<void> {
     const pending = await this.prisma.inboxEvent.findMany({
       where: {
         status: "pending",
@@ -1215,29 +1379,164 @@ export class WakeWorker {
     const transcript = await buildSafeTranscript(this.prisma, bot.id);
     const fingerprint = transcriptEventsFingerprint(transcript.events);
     if (this.transcriptFingerprints.matches(bot.id, fingerprint)) return;
-    const response = await this.computerFetch(`/v1/transcripts/${bot.id}`, {
-      method: "PUT",
-      body: JSON.stringify(transcript),
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!response.ok) throw new Error(`Transcript projection failed: ${await response.text()}`);
+    try {
+      const response = await this.computerFetch(`/v1/transcripts/${bot.id}`, {
+        method: "PUT",
+        body: JSON.stringify(transcript),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) throw new Error(`Transcript projection failed: ${await response.text()}`);
+    } catch (error) {
+      // With the computer down, the watch queues this copy again when the outage ends.
+      this.transcriptsBehind.add(bot.id);
+      if (computerUnreachable(error)) this.computerReadyAt = 0;
+      if (!(await this.computerAnswers())) this.waitForComputer();
+      throw error;
+    }
+    this.transcriptsBehind.delete(bot.id);
     this.transcriptFingerprints.remember(bot.id, fingerprint);
+  }
+
+  /** A worker that starts later copies every bot's transcript anyway, so memory is enough here. */
+  private async copyTranscriptsBehind(): Promise<void> {
+    const botIds = [...this.transcriptsBehind];
+    if (!botIds.length) return;
+    await this.prisma.$transaction((tx) => this.messaging.scheduleTranscriptProjection(tx, botIds));
+    // A copy that fails again puts its bot back.
+    for (const botId of botIds) this.transcriptsBehind.delete(botId);
   }
 
   private async handle(job: Job<WakeData>): Promise<void> {
     const botId = job.data.botId;
     while (!this.stopping) {
+      // A turn claimed while the computer is down can only fail, spending its retries on
+      // the outage. Its wake stays pending instead, and runs once the computer answers.
+      if (!(await this.computerAnswers())) {
+        await this.flushWaitingDraftStatuses(botId).catch((error) => console.warn("Draft status during an outage failed", { botId, error: error instanceof Error ? error.message : String(error) }));
+        return this.waitForComputer();
+      }
+      // A turn the computer just would not take is offered again by its own delayed wake,
+      // not at once: its wake keeps its place in the queue, so nothing else is claimed either.
+      if ((this.unsentHold.get(botId) ?? 0) > Date.now()) return;
+      this.unsentHold.delete(botId);
       const claimed = await this.claim(botId);
       if (!claimed) return;
       if (claimed.origin === "routine") {
-        const task = this.execute(claimed).catch(() => {
-          console.warn("Automation execution failed; durable recovery will reconcile its run", { runId: claimed.runId });
+        const task = this.execute(claimed).catch((error) => {
+          console.warn("Automation execution failed; durable recovery will reconcile its run", {
+            runId: claimed.runId,
+            error: error instanceof Error ? error.message : String(error),
+          });
         }).finally(() => {
           this.concurrentAutomations.delete(task);
           if (!this.stopping) void this.handle(job).catch(() => { if (!this.stopping) console.warn("Automation queue resume failed", { botId }); });
         });
         this.concurrentAutomations.add(task);
       } else await this.execute(claimed);
+    }
+  }
+
+  /**
+   * A draft's status row needs no model, so it is posted even while its turn waits for the
+   * computer. The turn finds the row already there when it runs.
+   */
+  private async flushWaitingDraftStatuses(botId: string): Promise<void> {
+    const waiting = await this.prisma.inboxEvent.findMany({
+      where: { botId, type: "draft.response", status: "pending", availableAt: { lte: new Date() }, run: { status: "queued", channelId: { not: null } } },
+      select: { runId: true, run: { select: { channelId: true } } },
+      take: 20,
+    });
+    for (const { runId, run } of waiting) await this.messaging.flushDraftNotification({ botId, channelId: run.channelId!, runId });
+  }
+
+  /**
+   * Whether the computer answers the first thing a turn asks it. Its health check is no guide:
+   * a frozen computer still passes the odd one. A degraded computer still takes turns and
+   * reports its own errors, and so does one that refuses the request.
+   */
+  private async computerAnswers(): Promise<boolean> {
+    if (Date.now() - this.computerReadyAt < COMPUTER_READY_TTL_MS) return true;
+    try {
+      const answer = await this.computerFetch("/v1/task-capabilities", { method: "GET", signal: AbortSignal.timeout(COMPUTER_PROBE_TIMEOUT_MS) });
+      await answer.body?.cancel();
+      if (answer.status >= 500) return false;
+      this.computerReadyAt = Date.now();
+      return true;
+    } catch {
+      this.computerReadyAt = 0;
+      return false;
+    }
+  }
+
+  /** One watch per outage: it tells waiting people about a long one, then wakes every bot with work. */
+  private waitForComputer(): void {
+    if (this.computerOutage) return;
+    // A freeze comes and goes; people are told once about the whole of it. Trouble long after
+    // the computer settled is a new outage, with its own wait before anyone is told.
+    if (this.computerBackAt && Date.now() - this.computerBackAt > COMPUTER_SETTLED_MS) this.computerTroubleSince = 0;
+    const since = this.computerTroubleSince ||= Date.now();
+    console.warn("The computer is not responding; bot turns wait until it is back");
+    this.computerOutage = (async () => {
+      while (!this.stopping) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, COMPUTER_RETRY_PROBE_MS);
+          this.endOutageWait = () => { clearTimeout(timer); resolve(); };
+        });
+        if (this.stopping) return;
+        try {
+          const answers = await this.computerAnswers();
+          // Shutdown closes the database next; nothing more is written from here.
+          if (this.stopping) return;
+          if (!answers) {
+            if (Date.now() - since >= COMPUTER_OUTAGE_NOTICE_MS) await this.announceComputerOutage(since);
+            continue;
+          }
+          this.computerBackAt = Date.now();
+          await this.wakePendingBots();
+          await this.copyTranscriptsBehind();
+          console.warn(`The computer is back after ${Math.round((Date.now() - since) / 1000)}s`);
+          return;
+        } catch (error) {
+          console.error("computer outage watch", error);
+        }
+      }
+    })().finally(() => { this.computerOutage = null; });
+  }
+
+  /** Once per chat and outage, and only where a person's message is what waits. */
+  async announceComputerOutage(since: number): Promise<void> {
+    const waiting = await this.prisma.run.findMany({
+      where: {
+        status: "queued",
+        origin: { in: [...RECONCILED_ORIGINS] },
+        bot: { status: "active", subagentIdentity: { is: null } },
+        channel: { archivedAt: null },
+        inboxEvents: { some: { status: "pending" } },
+      },
+      distinct: ["channelId"],
+      select: { id: true, channelId: true },
+    });
+    for (const { id, channelId } of waiting) {
+      await this.prisma.$transaction(async (tx) => {
+        // Another worker, or an earlier wave of the same freeze, may have said so already.
+        if (await latestIsInterruptionNotice(tx, channelId!)) return;
+        const created = await tx.channelMessage.createManyAndReturn({
+          data: [{
+            channelId: channelId!,
+            clientId: `computer-outage:${channelId}:${since}`,
+            sender: "system" as const,
+            content: COMPUTER_OUTAGE_NOTICE,
+            // Clients show this event's text as a centred notice.
+            metadata: { type: "event", event: { type: "turn-interrupted", reason: "computer", runId: id } },
+          }],
+          skipDuplicates: true,
+          select: { id: true },
+        });
+        // Open chats refresh on events, not on the row alone.
+        for (const message of created) await tx.event.create({
+          data: { topic: "channel.message.updated", entityId: message.id, payload: { channelId: channelId!, messageId: message.id } },
+        });
+      });
     }
   }
 
@@ -1373,6 +1672,7 @@ export class WakeWorker {
           clientId?: string;
           channelId?: string;
           automationContextRunId?: string;
+          taskContextRunId?: string;
           interruptedRunId?: unknown;
         };
         if (!payload.content || !payload.clientId) {
@@ -1412,7 +1712,11 @@ export class WakeWorker {
             await tx.event.create({ data: { topic: "inbox.completed", entityId: wake.id, payload: { inboxId: wake.id, runId: wake.runId, batchedIntoRunId: inbox.runId } } });
           }
           // The claimed wake carries the whole batch from now on, also if it is claimed again.
-          await tx.inboxEvent.update({ where: { id: inbox.id }, data: { payload: { ...(inbox.payload as Prisma.JsonObject), content: batch.content } } });
+          const saved = foldedRevivals(inbox, batch.folded);
+          await tx.inboxEvent.update({ where: { id: inbox.id }, data: { payload: {
+            ...(inbox.payload as Prisma.JsonObject), content: batch.content,
+            ...(saved.length ? { foldedRevivals: saved as unknown as Prisma.JsonArray } : {}),
+          } } });
           const messageId = (inbox.payload as { messageId?: unknown }).messageId;
           if (typeof messageId === "string") await tx.message.update({ where: { id: messageId }, data: { content: batch.content } });
         }
@@ -1509,6 +1813,7 @@ export class WakeWorker {
           conversationId: inbox.conversationId,
           ownerId,
           content: batch?.content ?? payload.content,
+          taskContextRunId: payload.taskContextRunId,
           interruptedRunId: typeof payload.interruptedRunId === "string" ? payload.interruptedRunId : null,
           images: await this.messaging.assets.runtimeImages(assetRefs(payload.attachments)),
           clientId: payload.clientId,
@@ -1540,12 +1845,11 @@ export class WakeWorker {
   }
 
   private async execute(claimed: Claimed): Promise<void> {
-    const needsMemoryReview = claimed.runtimeProfile === "agent" &&
-      ["user", "group"].includes(claimed.origin) && claimed.inboxType !== "user.reaction";
     const heartbeat = setInterval(() => {
       void this.heartbeat(claimed).catch((error) => console.error("run heartbeat", error));
     }, 30_000);
     let completion: Extract<ComputerEvent, { type: "turn.completed" }> | null = null;
+    let sent = false;
     try {
       let draftStatusAcknowledged = false;
       let draftStatusText: string | null = null;
@@ -1630,7 +1934,12 @@ export class WakeWorker {
           origin: claimed.origin,
           inboxType: claimed.inboxType,
           runtimeProfile: claimed.runtimeProfile,
-          notes: [platformPrompt.automationStatus, platformPrompt.agentProfileUpdate, platformPrompt.instructionsUpdate],
+          notes: [
+            platformPrompt.automationStatus, platformPrompt.agentProfileUpdate, platformPrompt.instructionsUpdate,
+            claimed.taskContextRunId && claimed.origin !== "routine" && claimed.runtimeProfile === "agent"
+              ? `This continuation belongs to request ${claimed.taskContextRunId}. Omit request_run_id in ReportRequestProgress to use that request. Confirm a check was saved before telling the user it is scheduled.`
+              : null,
+          ],
           unfinishedTasks: await this.supersededUnfinishedRun(claimed),
         }, draftContent),
         ...(draftSnapshot ? { draftStateRevision: draftSnapshot.revision } : {}),
@@ -1667,6 +1976,7 @@ export class WakeWorker {
         pluginRuntimePackages: pluginContext.pluginRuntimePackages,
       } satisfies ComputerTurnRequest;
       const streamAbort = new AbortController();
+      sent = true;
       const response = await dispatchComputerTurn(this.prisma, claimed.runId, (dispatchSignal) => fetch(`${this.computerUrl}${COMPUTER_API_PATHS.turns}`, {
         method: "POST",
         headers: {
@@ -1677,10 +1987,15 @@ export class WakeWorker {
         signal: AbortSignal.any([streamAbort.signal, dispatchSignal, AbortSignal.timeout(24 * 60 * 60_000)]),
       }));
       if (!response.ok || !response.body) {
-        throw new Error(`Computer rejected turn: ${response.status} ${await response.text()}`);
+        const body = await response.text();
+        const reason = rejectionReason(body);
+        if (response.status >= 400 && response.status < 500 && !RETRYABLE_TURN_STATUSES.has(response.status) && reason)
+          throw new TurnRejectedError(response.status, reason);
+        throw new Error(`Computer rejected turn: ${response.status} ${body}`);
       }
       await consumeComputerEvents(response.body, async (event) => {
         if (event.type === "prompt.delivered") {
+          this.computerTroubleSince = 0;
           await this.prisma.run.updateMany({ where: { botId: claimed.botId, id: { in: [claimed.runId, ...missed.map((input) => input.runId)] }, inputDeliveredAt: null }, data: { inputDeliveredAt: new Date() } });
           await this.messaging.acknowledgePlatformPrompt(claimed.botId, claimed.contextSessionId, platformPrompt);
         }
@@ -1699,72 +2014,109 @@ export class WakeWorker {
         throw new Error("Computer stream ended without an authoritative turn completion");
       const completionFailure = turnCompletionFailure(completion);
       if (completionFailure) throw completionFailure;
-      await this.prisma.$transaction(async (tx) => {
-        // Routine settlement may launch a follow-up. Acquire its owner gate before any run or
-        // inbox row, matching retirement and routine launch instead of inverting their order.
-        await lockAgentLifecycle(tx, claimed.botId);
-        const completedAt = new Date();
-        await tx.inboxEvent.update({
-          where: { id: claimed.inboxId },
-          data: { status: "completed", completedAt },
-        });
-        if (needsMemoryReview) {
-          // Commit the review intent with settlement. A stopped worker can be replaced
-          // before either the group reply is published or extraction starts.
-          const bot = await tx.bot.findUniqueOrThrow({ where: { id: claimed.botId }, select: { memoryRevision: true } });
-          const shared = await tx.memoryRevision.findUnique({ where: { scope: "user" }, select: { revision: true } });
-          await tx.run.update({ where: { id: claimed.runId }, data: {
-            memoryReviewPending: true,
-            memoryReviewRevision: bot.memoryRevision + (shared?.revision ?? 0),
-          } });
-        }
-        const settledRoutine = await reconcileRoutineExecution(tx, claimed.runId);
-        if (settledRoutine) await this.routines.afterExecution(tx, settledRoutine);
-        if (claimed.origin === "bootstrap") {
-          const onboarding = await tx.bot.updateMany({
-            where: { id: claimed.botId, onboardingStatus: "running" },
-            data: {
-              onboardingStatus: "completed",
-              onboardingCompletedAt: completedAt,
-            },
-          });
-          if (onboarding.count > 0) {
-            await tx.event.create({
-              data: {
-                topic: "bot.bootstrap.completed",
-                entityId: claimed.botId,
-                payload: { botId: claimed.botId, runId: claimed.runId },
-              },
-            });
-          }
-        }
-        await tx.botRunLease.deleteMany({
-          where: { botId: claimed.botId, ownerId: claimed.ownerId },
-        });
-        await tx.event.create({
-          data: {
-            topic: "inbox.completed",
-            entityId: claimed.inboxId,
-            payload: { inboxId: claimed.inboxId, runId: claimed.runId },
-          },
-        });
-        await this.messaging.scheduleTranscriptProjection(tx, [claimed.botId]);
-        await this.completeSubagent(tx, claimed);
-        if (claimed.runtimeProfile !== "subagent" && claimed.origin !== "routine") await settleRequestProgress(tx, this.messaging, claimed.botId, claimed.runId);
-      });
-      // Memory extraction needs the published replies, not the buffered group outbox.
-      if (claimed.deliveryId && !needsMemoryReview) {
-        await this.messaging.completeDelivery(claimed.deliveryId, "completed", undefined, claimed.runId);
-      }
-      if (needsMemoryReview) await this.reviewMemoryRun(claimed.runId);
-      await this.syncRoutineRunFile(claimed.botId, claimed.runId);
+      await this.settleCompletedWake(claimed);
     } catch (error) {
       // Without a completion the computer never settled the turn: it was
-      // unreachable or went away mid-stream. A reported failure is final.
-      await this.fail(claimed, error, !completion);
+      // unreachable or went away mid-stream. A reported failure is final, and so is a refusal.
+      const interrupted = !completion && !(error instanceof TurnRejectedError);
+      await this.fail(claimed, error, interrupted, interrupted && (!sent || neverConnected(error)));
     } finally {
       clearInterval(heartbeat);
     }
+  }
+
+  private async settleCompletedWake(claimed: Claimed): Promise<void> {
+    const needsMemoryReview = claimed.runtimeProfile === "agent" &&
+      ["user", "group"].includes(claimed.origin) && claimed.inboxType !== "user.reaction";
+    const settlement = await this.prisma.$transaction(async (tx) => {
+      // Routine settlement may launch a follow-up. Acquire its owner gate before any run or
+      // inbox row, matching retirement and routine launch instead of inverting their order.
+      await lockAgentLifecycle(tx, claimed.botId);
+      // Request settlement below takes the bot's claim gate after this lease is deleted, while a
+      // claim holds that gate and then clears finished leases. Take the gate first, as claims do.
+      // Routine and subagent turns skip request settlement. A group routine's follow-up takes its
+      // members' claim gates in ID order, so holding this one first would invert that order.
+      const settlesRequest = claimed.runtimeProfile !== "subagent" && claimed.origin !== "routine";
+      if (settlesRequest) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`bot-run-claim:${claimed.botId}`}))`;
+      await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
+      const current = await tx.run.findUnique({ where: { id: claimed.runId }, select: { status: true } });
+      if (await tx.botRunLease.findFirst({
+        where: { runId: claimed.runId, ownerId: { not: claimed.ownerId } },
+        select: { runId: true },
+      })) return null;
+      // Stop can win before a buffered successful completion is projected. Keep its
+      // cancellation authoritative, but still settle the inbox and release our lease.
+      if (current?.status === "cancelled") return "cancelled" as const;
+      if (current?.status !== "completed") return null;
+      const inbox = await tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { status: true } });
+      if (!inbox) return null;
+      // A later file or delivery error must not re-arm memory review or repeat
+      // transactional settlement that already committed successfully.
+      if (inbox.status === "completed") return "already-settled" as const;
+      const completedAt = new Date();
+      await tx.inboxEvent.update({
+        where: { id: claimed.inboxId },
+        data: { status: "completed", completedAt },
+      });
+      if (needsMemoryReview) {
+        // Commit the review intent with settlement. A stopped worker can be replaced
+        // before either the group reply is published or extraction starts.
+        const bot = await tx.bot.findUniqueOrThrow({ where: { id: claimed.botId }, select: { memoryRevision: true } });
+        const shared = await tx.memoryRevision.findUnique({ where: { scope: "user" }, select: { revision: true } });
+        await tx.run.update({ where: { id: claimed.runId }, data: {
+          memoryReviewPending: true,
+          memoryReviewRevision: bot.memoryRevision + (shared?.revision ?? 0),
+        } });
+      }
+      const settledRoutine = await reconcileRoutineExecution(tx, claimed.runId);
+      if (settledRoutine) await this.routines.afterExecution(tx, settledRoutine);
+      if (claimed.origin === "bootstrap") {
+        const onboarding = await tx.bot.updateMany({
+          where: { id: claimed.botId, onboardingStatus: "running" },
+          data: {
+            onboardingStatus: "completed",
+            onboardingCompletedAt: completedAt,
+          },
+        });
+        if (onboarding.count > 0) {
+          await tx.event.create({
+            data: {
+              topic: "bot.bootstrap.completed",
+              entityId: claimed.botId,
+              payload: { botId: claimed.botId, runId: claimed.runId },
+            },
+          });
+        }
+      }
+      await tx.botRunLease.deleteMany({
+        where: { botId: claimed.botId, ownerId: claimed.ownerId },
+      });
+      await tx.event.create({
+        data: {
+          topic: "inbox.completed",
+          entityId: claimed.inboxId,
+          payload: { inboxId: claimed.inboxId, runId: claimed.runId },
+        },
+      });
+      await this.messaging.scheduleTranscriptProjection(tx, [claimed.botId]);
+      await this.completeSubagent(tx, claimed);
+      if (settlesRequest) await settleRequestProgress(tx, this.messaging, claimed.botId, claimed.runId);
+      return "settled" as const;
+    });
+    if (!settlement) return;
+    if (settlement === "cancelled") {
+      await this.fail(claimed, new TurnStoppedError("Turn was stopped before completion settled"));
+      return;
+    }
+    // Memory extraction needs the published replies, not the buffered group outbox.
+    if (claimed.deliveryId && !needsMemoryReview) {
+      await this.messaging.completeDelivery(claimed.deliveryId, "completed", undefined, claimed.runId);
+    }
+    if (needsMemoryReview && settlement === "settled") {
+      this.agentData.retryMemoryReviewsNow(claimed.botId);
+      await this.reviewMemoryRun(claimed.runId);
+    }
+    await this.syncRoutineRunFile(claimed.botId, claimed.runId);
   }
 
   private async reconcileContextState(claimed: Claimed): Promise<void> {
@@ -1809,6 +2161,89 @@ export class WakeWorker {
       },
       signal: init.signal ?? AbortSignal.timeout(10_000),
     });
+  }
+
+  /**
+   * A routine run, its handoff, a request check, a worker's report or a redrive has no user
+   * waiting to resend it: an outage that fails it is otherwise a silently lost run, message or request.
+   * Retry in place, a bounded number of times, only while nothing has acted yet,
+   * so a retry cannot repeat a command, tool call or message.
+   */
+  private async requeueFailedAutomationWake(claimed: Claimed, error: unknown): Promise<boolean> {
+    if (!RETRIED_AUTOMATION_WAKES.has(claimed.inboxType) || error instanceof TurnStoppedError || error instanceof TurnRejectedError) return false;
+    const delayMs = await this.prisma.$transaction(async (tx) => {
+      await lockAgentLifecycle(tx, claimed.botId);
+      await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
+      // An expired attempt may report its failure after another worker reclaimed it.
+      // Its old owner must not put the successor's live attempt back in the queue.
+      if (await tx.botRunLease.findFirst({
+        where: { runId: claimed.runId, ownerId: { not: claimed.ownerId } },
+        select: { runId: true },
+      })) return null;
+      const [run, inbox, bot] = await Promise.all([
+        tx.run.findUnique({ where: { id: claimed.runId }, select: { status: true, error: true, requestStoppedAt: true } }),
+        tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { attempts: true, status: true } }),
+        tx.bot.findUnique({ where: { id: claimed.botId }, select: { status: true } }),
+      ]);
+      const delay = AUTOMATION_RETRY_DELAYS_MS[(inbox?.attempts ?? Infinity) - 1];
+      const errorCode = run?.error && typeof run.error === "object" && !Array.isArray(run.error)
+        ? (run.error as { code?: unknown }).code : undefined;
+      if (
+        delay === undefined ||
+        bot?.status !== "active" ||
+        inbox?.status !== "processing" ||
+        !run || !["running", "failed"].includes(run.status) ||
+        errorCode === "priority_peer_interrupt" ||
+        requestIsStopped(run)
+      ) return null;
+      const acted = await tx.runItem.count({
+        where: {
+          runId: claimed.runId,
+          kind: { in: ["command", "file_change", "tool"] },
+          // Every turn records its prompt fingerprint as a tool item before the model runs.
+          OR: [{ upstreamItemId: null }, { NOT: { upstreamItemId: { startsWith: "prompt:" } } }],
+        },
+      }) + await tx.channelMessage.count({ where: { sourceRunId: claimed.runId, sender: "agent" } });
+      if (acted) return null;
+      if (claimed.origin === "routine") {
+        // A routine deleted or paused since it fired is not run again.
+        const execution = await tx.routineExecution.findUnique({
+          where: { runId: claimed.runId },
+          select: { routine: { select: { deletedAt: true, pausedAt: true, enabled: true } } },
+        });
+        if (!execution || execution.routine.deletedAt || execution.routine.pausedAt || !execution.routine.enabled) return null;
+      }
+      await finalizeInterruptedItems(tx, claimed.runId, false);
+      await tx.botRunLease.deleteMany({ where: { botId: claimed.botId, ownerId: claimed.ownerId } });
+      await tx.inboxEvent.update({
+        where: { id: claimed.inboxId },
+        data: { status: "pending", claimedAt: null, availableAt: new Date(Date.now() + delay) },
+      });
+      await tx.run.update({
+        where: { id: claimed.runId },
+        data: { status: "queued", error: Prisma.DbNull, completedAt: null },
+      });
+      await tx.event.create({
+        data: {
+          topic: "run.retry_queued",
+          entityId: claimed.runId,
+          payload: {
+            botId: claimed.botId,
+            attempt: inbox!.attempts,
+            delayMs: delay,
+            message: error instanceof Error ? error.message : String(error),
+          },
+        },
+      });
+      return delay;
+    });
+    if (delayMs === null) return false;
+    await this.boss.send(
+      "bot-wake",
+      { botId: claimed.botId },
+      { startAfter: Math.ceil(delayMs / 1000), retryLimit: 5, retryDelay: 2, retryBackoff: true, expireInSeconds: 3 * 60 }
+    );
+    return true;
   }
 
   /**
@@ -1953,7 +2388,120 @@ export class WakeWorker {
     });
   }
 
-  private async fail(claimed: Claimed, error: unknown, interrupted = false): Promise<void> {
+  /**
+   * The computer went away after this turn had already spoken or acted, for example after
+   * "On it". Running it again could repeat an action, so a new turn checks what happened and
+   * goes on from there, as startup recovery does. Both share one bounded identity.
+   */
+  private async reconcileInterruptedTurn(tx: Prisma.TransactionClient, claimed: Claimed): Promise<boolean> {
+    if (!RECONCILED_ORIGINS.has(claimed.origin) || claimed.runtimeProfile === "subagent" ||
+        claimed.deliveryId || !claimed.runChannelId || claimed.inboxType === "draft.response") return false;
+    const [bot, inbox] = await Promise.all([
+      tx.bot.findUnique({ where: { id: claimed.botId }, select: { status: true } }),
+      tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { payload: true } }),
+    ]);
+    const payload = (inbox?.payload ?? {}) as { content?: string; attachments?: unknown };
+    if (bot?.status !== "active" || !payload.content) return false;
+    const request = await this.interruptedRequest(tx, claimed, payload.content);
+    const context = claimed.taskContextRunId ?? claimed.runId;
+    const prefix = `runtime-recovery:${context}:`;
+    const attempts = await tx.inboxEvent.count({ where: { idempotencyKey: { startsWith: prefix } } });
+    if (attempts >= RUNTIME_RECONCILE_LIMIT) return false;
+    await this.messaging.enqueueWake(tx, {
+      botId: claimed.botId,
+      channelId: claimed.runChannelId,
+      origin: "handoff_resume",
+      type: "runtime.reconcile",
+      clientId: `${prefix}${attempts + 1}`,
+      priority: 300,
+      taskContextRunId: context,
+      interruptedRunId: claimed.runId,
+      attachments: assetRefs(payload.attachments),
+      // The request below already names its files. Copying them again here would hold the
+      // failing turn's row locks for as long as the copy takes.
+      includeAttachmentPaths: false,
+      content: `Your computer stopped responding during this user's request and cut off your previous turn. Continue from the current transcript and authoritative state. Check existing delegated tasks before launching work; do not duplicate sends, submissions or completed actions, and respect newer cancellations and scope. If the user already has the complete result, do not repeat it.${request ? `\n${ORIGINAL_REQUEST_MARK}${request}` : ""}`,
+    });
+    return true;
+  }
+
+  /** The person's request behind an interrupted turn, also when that turn was itself a retry of it. */
+  private async interruptedRequest(tx: Prisma.TransactionClient, claimed: Claimed, content: string): Promise<string | null> {
+    if (claimed.inboxType === "runtime.reconcile") return content.split(ORIGINAL_REQUEST_MARK).at(-1) ?? null;
+    if (claimed.inboxType !== "ack.redrive") return content;
+    // A reply nudge names the run it follows up; that run's wake holds what the person asked.
+    const wake = await tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { idempotencyKey: true } });
+    const runId = /^ack-redrive:([0-9a-f-]{36})$/.exec(wake?.idempotencyKey ?? "")?.[1];
+    const asked = runId ? await tx.inboxEvent.findFirst({ where: { runId }, select: { payload: true } }) : null;
+    const original = (asked?.payload as { content?: unknown } | null)?.content;
+    return typeof original === "string" && original ? original : null;
+  }
+
+  /**
+   * The computer gave no answer before this turn was sent to it, as when it is frozen but
+   * still answers the odd check. Nothing ran, so the wake goes back unspent and is offered
+   * again once the computer answers. A wake the computer keeps refusing while it answers its
+   * checks has a problem of its own, and fails like any other after a few tries.
+   */
+  private async requeueUnsentTurn(claimed: Claimed, error: unknown): Promise<boolean> {
+    // A draft follow-up has told the person its status by now; offered again it would read as done.
+    if (!computerUnreachable(error) || claimed.inboxType === "draft.response") return false;
+    const requeued = await this.prisma.$transaction(async (tx) => {
+      await lockAgentLifecycle(tx, claimed.botId);
+      await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
+      if (await tx.botRunLease.findFirst({
+        where: { runId: claimed.runId, ownerId: { not: claimed.ownerId } },
+        select: { runId: true },
+      })) return false;
+      const [run, inbox, bot] = await Promise.all([
+        tx.run.findUnique({ where: { id: claimed.runId }, select: { status: true, inputDeliveredAt: true, requestStoppedAt: true } }),
+        tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { attempts: true, status: true, createdAt: true, payload: true } }),
+        tx.bot.findUnique({ where: { id: claimed.botId }, select: { status: true } }),
+      ]);
+      const payload = (inbox?.payload ?? {}) as Prisma.JsonObject;
+      const tries = Number(payload.unsentRequeues ?? 0);
+      if (
+        bot?.status !== "active" || inbox?.status !== "processing" || run?.status !== "running" ||
+        run.inputDeliveredAt || requestIsStopped(run) || tries >= UNSENT_TURN_LIMIT ||
+        Date.now() - inbox.createdAt.getTime() > UNSENT_TURN_WAIT_MS
+      ) return false;
+      if (claimed.origin === "routine") {
+        // A routine deleted or paused since it fired is not run again.
+        const execution = await tx.routineExecution.findUnique({
+          where: { runId: claimed.runId },
+          select: { routine: { select: { deletedAt: true, pausedAt: true, enabled: true } } },
+        });
+        if (!execution || execution.routine.deletedAt || execution.routine.pausedAt || !execution.routine.enabled) return false;
+      }
+      await finalizeInterruptedItems(tx, claimed.runId, false);
+      await tx.botRunLease.deleteMany({ where: { botId: claimed.botId, ownerId: claimed.ownerId } });
+      // Its place in the bot's queue is kept: a later message must not be answered first.
+      await tx.inboxEvent.update({
+        where: { id: claimed.inboxId },
+        data: {
+          status: "pending", claimedAt: null, attempts: Math.max(0, inbox.attempts - 1),
+          payload: { ...payload, unsentRequeues: tries + 1 },
+        },
+      });
+      await tx.run.update({ where: { id: claimed.runId }, data: { status: "queued", error: Prisma.DbNull, completedAt: null } });
+      return true;
+    });
+    if (!requeued) return false;
+    this.unsentHold.set(claimed.botId, Date.now() + UNSENT_TURN_RETRY_MS);
+    this.computerReadyAt = 0;
+    this.waitForComputer();
+    // A computer that answers its checks but takes no turns never fails the watch's own probe.
+    const since = this.computerTroubleSince;
+    if (since && Date.now() - since >= COMPUTER_OUTAGE_NOTICE_MS) {
+      await this.announceComputerOutage(since).catch((error) => console.error("computer outage notice", error));
+    }
+    // The watch wakes waiting bots when the computer answers; this covers a watch that just ended.
+    await this.boss.send("bot-wake", { botId: claimed.botId },
+      { startAfter: Math.ceil(UNSENT_TURN_RETRY_MS / 1000) + 1, retryLimit: 5, retryDelay: 2, retryBackoff: true, expireInSeconds: 3 * 60 });
+    return true;
+  }
+
+  private async fail(claimed: Claimed, error: unknown, interrupted = false, unsent = false): Promise<void> {
     if (
       interrupted &&
       claimed.origin === "bootstrap" &&
@@ -1962,17 +2510,34 @@ export class WakeWorker {
       void this.wakeBootstrapWhenComputerReady(claimed.botId);
       return;
     }
+    if (unsent && await this.requeueUnsentTurn(claimed, error)) return;
+    if (await this.requeueFailedAutomationWake(claimed, error)) return;
+    const computerDown = interrupted && claimed.runtimeProfile === "subagent" && !(await this.computerAnswers());
+    const rejected = error instanceof TurnRejectedError;
     const details = {
-      code: "runtime_interrupted",
+      code: rejected ? "turn_rejected" : "runtime_interrupted",
       message: error instanceof Error ? error.message : String(error),
     } satisfies Prisma.InputJsonObject;
     let priorityInterrupted = false;
+    let supersededOwner = false;
+    let projectedCompletion = false;
     await this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, claimed.botId);
       // Cancellation and failure settle the same run. Read its terminal state only after
       // taking the write lock, otherwise a late disconnect can undo a committed deletion.
       await tx.$executeRaw`SELECT id FROM "Run" WHERE id = ${claimed.runId}::uuid FOR NO KEY UPDATE`;
       const current = await tx.run.findUnique({ where: { id: claimed.runId } });
+      if (await tx.botRunLease.findFirst({
+        where: { runId: claimed.runId, ownerId: { not: claimed.ownerId } },
+        select: { runId: true },
+      })) {
+        supersededOwner = true;
+        return;
+      }
+      if (current?.status === "completed") {
+        projectedCompletion = true;
+        return;
+      }
       const currentError =
         current?.error && !Array.isArray(current.error) && typeof current.error === "object"
           ? (current.error as Prisma.InputJsonObject)
@@ -1996,7 +2561,7 @@ export class WakeWorker {
       const finalStatus =
         current?.status === "cancelled" || (error instanceof TurnStoppedError && current?.status !== "failed")
           ? "cancelled"
-          : current?.status === "failed"
+          : current?.status === "failed" || rejected
             ? "failed"
             : "interrupted";
       await tx.run.update({
@@ -2069,8 +2634,10 @@ export class WakeWorker {
           channel &&
           !lastMessage &&
           finalStatus !== "cancelled" &&
+          // A nudge to reply would be turned down the same way.
+          !rejected &&
           runOwesUserDelivery(claimed.origin) &&
-          claimed.inboxType !== "ack.redrive"
+          !["ack.redrive", "runtime.reconcile"].includes(claimed.inboxType)
         ) {
           await this.messaging.enqueueWake(tx, {
             botId: current.botId,
@@ -2081,6 +2648,26 @@ export class WakeWorker {
             clientId: `ack-redrive:${claimed.runId}`,
             priority: PRIORITY.agent,
             wrapUserContent: false,
+          });
+        } else if (
+          // A turn cut off before its prompt reached the model did nothing a new turn could go on from.
+          !(channel && interrupted && finalStatus === "interrupted" && current.inputDeliveredAt &&
+            await this.reconcileInterruptedTurn(tx, claimed)) &&
+          channel && finalStatus !== "cancelled" && claimed.runtimeProfile !== "subagent" && !claimed.deliveryId &&
+          // Only in the chat the turn belongs to: a routine's or a room's work is not this chat's to explain.
+          claimed.runChannelId === channel.id && claimed.origin !== "routine" &&
+          (runOwesUserDelivery(claimed.origin) || NOTICED_FAILED_WAKES.has(claimed.inboxType))
+        ) {
+          // Nothing will retry or continue this turn. Say so, once, instead of leaving silence.
+          if (!(await latestIsInterruptionNotice(tx, channel.id))) await tx.channelMessage.createMany({
+            data: [{
+              channelId: channel.id,
+              clientId: `turn-failed:${claimed.runId}`,
+              sender: "system",
+              content: rejected ? turnRejectedNotice(error.reason) : TURN_FAILED_NOTICE,
+              metadata: { type: "event", event: { type: "turn-interrupted", reason: rejected ? "rejected" : "failed", runId: claimed.runId } },
+            }],
+            skipDuplicates: true,
           });
         }
         if (
@@ -2094,8 +2681,14 @@ export class WakeWorker {
         }
       }
       await this.messaging.scheduleTranscriptProjection(tx, [claimed.botId]);
-      await this.failSubagent(tx, claimed, failureDetails, interrupted, finalStatus === "cancelled");
+      await this.failSubagent(tx, claimed, failureDetails, interrupted, finalStatus === "cancelled",
+        computerDown && !current?.inputDeliveredAt);
     });
+    if (supersededOwner) return;
+    if (projectedCompletion) {
+      await this.settleCompletedWake(claimed);
+      return;
+    }
     await this.syncRoutineRunFile(claimed.botId, claimed.runId);
     if (claimed.deliveryId) {
       if (claimed.origin === "group" && priorityInterrupted) {
@@ -2191,6 +2784,8 @@ export class WakeWorker {
         // Foreground settlement may have started a review while this query ran.
         if (this.memoryReviews.size >= 32) break;
         this.memoryReviewCursor = run.botId;
+        // A bot whose last review failed waits out its backoff; its next turn still reviews.
+        if (this.agentData.memoryReviewRetryAt(run.botId) > Date.now()) continue;
         void this.reviewMemoryRun(run.id);
       }
     } finally {
@@ -2379,7 +2974,8 @@ export class WakeWorker {
     claimed: Claimed,
     details: Prisma.InputJsonObject,
     interrupted: boolean,
-    stopped = false
+    stopped = false,
+    turnNeverRan = false
   ): Promise<void> {
     const subagent = await tx.subagent.findFirst({
       where: { childBotId: claimed.botId, currentRunId: claimed.runId },
@@ -2413,7 +3009,7 @@ export class WakeWorker {
       });
       return;
     }
-    if (interrupted && taskProgress(subagent.progress)?.remaining.length && await recoverTaskInterruption(tx, this.messaging, subagent.id, claimed.runId, attempt.id, details)) return;
+    if (interrupted && taskProgress(subagent.progress)?.remaining.length && await recoverTaskInterruption(tx, this.messaging, subagent.id, claimed.runId, attempt.id, details, { turnNeverRan })) return;
     // A run the computer never settled reads as interrupted; a reported failure gives its error.
     const result = interrupted ? SUBAGENT_INTERRUPTED_RESULT : String(details.message ?? "");
     const failed = await tx.subagent.updateMany({

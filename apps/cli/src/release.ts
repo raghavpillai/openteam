@@ -4,9 +4,9 @@ import { verify, type Bundle } from "sigstore";
 import { withBunCryptoVerifyCompatibility } from "./bun-crypto";
 import { normalizeRepository, normalizeVersion } from "./config";
 import { CliError } from "./errors";
-import { LOCAL_RELEASE_KEY_ID, LOCAL_RELEASE_PUBLIC_KEY, localReleaseSigningPayload } from "./release-signing-key";
+import { localReleasePublicKey, localReleaseSigningPayload } from "./release-signing-key";
 
-export interface ReleaseArtifact {
+interface ReleaseArtifact {
   version: string;
   composeUrl: string;
   checksumUrl: string;
@@ -14,7 +14,7 @@ export interface ReleaseArtifact {
   compose: string;
 }
 
-export const releaseComposeUrl = (repository: string, version: string): string =>
+const releaseComposeUrl = (repository: string, version: string): string =>
   `https://github.com/${normalizeRepository(repository)}/releases/download/v${normalizeVersion(version)}/openteam-compose.yaml`;
 
 const fetchText = async (url: string, accept = "text/plain"): Promise<string> => {
@@ -72,12 +72,12 @@ export const verifyArtifactSignature = async (options: {
   const keyHint = bundle.verificationMaterial?.publicKey?.hint;
   const identity = `https://github.com/${normalizeRepository(options.repository)}/.github/workflows/release.yml@refs/tags/v${normalizeVersion(options.version)}`;
   try {
-    if (keyHint !== undefined && keyHint !== LOCAL_RELEASE_KEY_ID)
+    if (keyHint !== undefined && !localReleasePublicKey(keyHint, options.version))
       throw new Error("Untrusted local release signing key");
-    const local = keyHint === LOCAL_RELEASE_KEY_ID;
+    const local = keyHint !== undefined;
     await withBunCryptoVerifyCompatibility(() =>
       verify(bundle, local ? localReleaseSigningPayload(options.repository, options.version, options.artifact) : Buffer.from(options.artifact), local ? {
-        keySelector: hint => hint === LOCAL_RELEASE_KEY_ID ? LOCAL_RELEASE_PUBLIC_KEY : undefined,
+        keySelector: hint => localReleasePublicKey(hint, options.version),
         ctLogThreshold: 0,
         tlogThreshold: 1,
       } : {
@@ -102,7 +102,7 @@ const checksumFor = (contents: string, filename: string): string | null => {
   return null;
 };
 
-export const validateCompose = (contents: string): void => {
+const validateCompose = (contents: string): void => {
   if (contents.length < 100 || contents.length > 1_000_000) {
     throw new CliError("The downloaded Compose file has an unexpected size");
   }

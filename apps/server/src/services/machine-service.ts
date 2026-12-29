@@ -6,9 +6,9 @@ import { MachineRelay } from "../machine-relay";
 
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 /** Allowed recipients match the exact handle a send names; emails ignore case. */
-export const messagesRecipientKey = (recipient: string) => recipient.includes("@") ? recipient.trim().toLowerCase() : recipient.trim();
+const messagesRecipientKey = (recipient: string) => recipient.includes("@") ? recipient.trim().toLowerCase() : recipient.trim();
 
-export type MachineMessagesState = "ready" | "needs_permission" | "off" | "unavailable";
+type MachineMessagesState = "ready" | "needs_permission" | "off" | "unavailable";
 /** What tools and clients may see of a Mac's Messages state. */
 const messagesView = (row: { messagesEnabled: boolean; messagesPermissions: unknown }) => {
   const permissions = row.messagesPermissions as { fullDiskAccess?: boolean; automation?: string; contacts?: string } | null;
@@ -233,6 +233,34 @@ export class MachineService {
     await this.db.hostMachine.deleteMany({ where: { machineId } });
     this.relay.disconnect(machineId);
     return { removed: true };
+  }
+  /** How long an unused bot browser stays open, in minutes. 0, the default, never closes it. */
+  async browser() {
+    const saved = await this.db.computerBrowserSettings.findUnique({ where: { id: "global" } });
+    return { idleCloseMinutes: saved?.idleCloseMinutes ?? 0 };
+  }
+  async saveBrowser(raw: unknown) {
+    const idleCloseMinutes = (raw as { idleCloseMinutes?: unknown } | null)?.idleCloseMinutes;
+    if (typeof idleCloseMinutes !== "number" || !Number.isInteger(idleCloseMinutes) || idleCloseMinutes < 0 || idleCloseMinutes > 10_080)
+      throw new ApiError(400, "invalid_browser_settings", "Choose a whole number of minutes up to one week, or 0 to keep browsers open");
+    await this.db.computerBrowserSettings.upsert({ where: { id: "global" }, create: { id: "global", idleCloseMinutes }, update: { idleCloseMinutes } });
+    return { idleCloseMinutes };
+  }
+  /** Memory the bots' computer and each desktop may use, in whole GiB. null, the default, is Automatic. */
+  async memory() {
+    const saved = await this.db.computerMemorySettings.findUnique({ where: { id: "global" } });
+    return { computerMemoryGb: saved?.computerMemoryGb ?? null, desktopMemoryGb: saved?.desktopMemoryGb ?? null };
+  }
+  async saveMemory(raw: unknown) {
+    const { computerMemoryGb, desktopMemoryGb } = (raw ?? {}) as { computerMemoryGb?: unknown; desktopMemoryGb?: unknown };
+    // Under 2 GiB the computer's own process and one browser no longer fit.
+    const valid = (size: unknown, least: number): size is number | null =>
+      size === null || (typeof size === "number" && Number.isInteger(size) && size >= least && size <= 1024);
+    if (!valid(computerMemoryGb, 2) || !valid(desktopMemoryGb, 1))
+      throw new ApiError(400, "invalid_memory_settings", "Choose a whole number of GB (at least 2 for the computer and 1 for a desktop), or null for automatic");
+    const data = { computerMemoryGb, desktopMemoryGb };
+    await this.db.computerMemorySettings.upsert({ where: { id: "global" }, create: { id: "global", ...data }, update: data });
+    return data;
   }
   async display() { return await this.db.computerDisplaySettings.findUnique({ where: { id: "global" } }) ?? { width: 1280, height: 800 }; }
   async saveDisplay(raw: unknown) {

@@ -17,6 +17,7 @@ import { managedSkillAgents } from "./managed-skill-agents";
 import { safePackagePath } from "@openteam/plugin-sdk";
 import { originalSkillMarkdown } from "@openteam/plugin-sdk/skill-markdown";
 import { pluginSkillsForAgent, renderPluginSkillCatalog, type PluginSkillCache } from "./plugin-skill-catalog";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginPackages } from "./plugin-packages";
 import { agentSkillItem, type CatalogItem, omittedSkillDirectories, omittedSkillsNotice, renderSkillCatalog } from "./skill-catalog";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
@@ -46,16 +47,12 @@ import {
   type AssetRef,
   type ServerInferenceSettings,
 } from "@openteam/contracts";
-import {
-  emptySidebarPreferences,
-  parseSidebarPreferences,
-  type SidebarPreferences,
-} from "@openteam/contracts/client-preferences";
+import { parseSidebarPreferences, type SidebarPreferences } from "@openteam/contracts/client-preferences";
 import type { ComputerInferenceRequest } from "@openteam/contracts/service-protocol";
 import { Prisma, type PrismaClient } from "@openteam/db";
 import { type FSWatcher, watch } from "chokidar";
 import { attachmentStorageName } from "./attachment-context";
-import { snapshotWatchedFiles } from "./file-watch-snapshot";
+import { inWatchedRoot, snapshotWatchedFiles } from "./file-watch-snapshot";
 import {
   automationDefinitionDigest,
   deleteAutomationFolder,
@@ -86,19 +83,7 @@ import {
 } from "./memory-facts";
 import { deleteSkillFolder, parseSkillFile, renderSkillFile, writeSkillFile } from "./skill-files";
 import type { AgentTimelineEvent } from "./timeline-events";
-import {
-  acknowledgeAutomationStatus,
-  acknowledgeMemoryContext,
-  acknowledgePromptSections,
-  parsePromptSections,
-  prepareAutomationStatus,
-  prepareMemoryContext,
-  preparePromptSections,
-  type AutomationStatusReceipt,
-  type MemoryContextLive,
-  type MemoryContextReceipt,
-  type PromptSectionReceipt,
-} from "./prompt-sections";
+import { acknowledgeAutomationStatus, acknowledgeMemoryContext, acknowledgePromptSections, prepareAutomationStatus, prepareMemoryContext, preparePromptSections, type AutomationStatusReceipt, type MemoryContextLive, type MemoryContextReceipt, type PromptSectionReceipt } from "./prompt-sections";
 import { AUTOMATION_STATUS_CLEARED } from "./automation-status";
 import { parseRecallInput, recallMemoryResult } from "./recall-memory";
 import { canonicalAgentId, lockAgentLifecycle } from "./agent-lifecycle";
@@ -211,11 +196,11 @@ const ensureEditableBotDirectory = async (directory: string): Promise<void> => {
 
 export type BotFileTarget = "profile" | "settings" | "avatar";
 
-export type MemoryInferenceRequest = Omit<ComputerInferenceRequest, "model" | "reasoning"> & {
+type MemoryInferenceRequest = Omit<ComputerInferenceRequest, "model" | "reasoning"> & {
   signal?: AbortSignal;
 };
 
-export type MemoryInference = (request: MemoryInferenceRequest) => Promise<string>;
+type MemoryInference = (request: MemoryInferenceRequest) => Promise<string>;
 
 interface AgentDataStoreOptions {
   root?: string;
@@ -238,7 +223,7 @@ export interface PendingIdentityAnnouncement {
 const profileUpdateXmlText = (value: string): string =>
   value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 
-export const renderAgentProfileUpdate = (name: string, description: string): string => {
+const renderAgentProfileUpdate = (name: string, description: string): string => {
   const identity = { name, description };
   const marker = Buffer.from(JSON.stringify(identity), "utf8").toString("base64url");
   return [
@@ -274,11 +259,11 @@ const sniffAvatarExtension = (bytes: Uint8Array): (typeof AVATAR_EXTENSIONS)[num
 
 type Tx = Prisma.TransactionClient;
 
-export interface ReconcileResult {
+interface ReconcileResult {
   warnings: string[];
 }
 
-export interface AutomationReconcileBatchResult extends ReconcileResult {
+interface AutomationReconcileBatchResult extends ReconcileResult {
   /** The last processed bot ID, or null when the current safety-sweep cycle is complete. */
   nextCursor: string | null;
   reconciled: number;
@@ -306,7 +291,7 @@ export interface LiveMemory extends MemoryContextLive {
   policy: string;
 }
 
-export interface RootSidebarSection {
+interface RootSidebarSection {
   id: string;
   name: string;
   agentIds: string[];
@@ -320,7 +305,7 @@ interface AccountScopedRootSettings {
   computerUseModel?: string;
 }
 
-export interface RootSettings extends AccountScopedRootSettings {
+interface RootSettings extends AccountScopedRootSettings {
   version: 1;
   inference: ServerInferenceSettings;
   mcpBoxServers: string[];
@@ -428,14 +413,6 @@ const stringRecord = (input: unknown, label: string): Record<string, string> => 
     throw new Error(`${label} values must be strings`);
   }
   return value as Record<string, string>;
-};
-
-const stringArrayRecord = (input: unknown, label: string): Record<string, string[]> => {
-  const value = parseJsonObject(JSON.stringify(input), label);
-  const parsed: Record<string, string[]> = {};
-  for (const [key, item] of Object.entries(value))
-    parsed[key] = uniqueStrings(item, `${label}.${key}`);
-  return parsed;
 };
 
 const parseAccountScopedSettings = (input: unknown, label: string): AccountScopedRootSettings => {
@@ -628,6 +605,10 @@ const parseRootSettings = (value: Record<string, unknown>): RootSettings => {
 
 type MemoryScope = "agent" | "user";
 
+/** First wait before background recovery retries a failed memory review; it doubles up to the maximum. */
+export const MEMORY_REVIEW_RETRY_BASE_MS = 30_000;
+export const MEMORY_REVIEW_RETRY_MAX_MS = 15 * 60_000;
+
 const canonicalMemoryBotId = (value: string): string => {
   if (!UUID_FOLDER.test(value)) throw new ApiError(404, "bot_not_found", "Bot not found");
   return canonicalAgentId(value);
@@ -752,6 +733,8 @@ export class AgentDataStore {
   private readonly agentAttachmentPaths = new Map<string, string>();
   private readonly agentAttachmentPathLookups = new Map<string, Promise<string | null>>();
   private readonly memoryInference: MemoryInference | null;
+  /** Bots whose last memory review failed, and when background recovery may try again. */
+  private readonly memoryReviewBackoff = new Map<string, { failures: number; retryAt: number }>();
   /** Held exchanges whose review is running in this process; the rest were left by one that stopped. */
   private timelineEventSink:
     | ((
@@ -1535,12 +1518,10 @@ export class AgentDataStore {
       let snapshot = await snapshotWatchedFiles(this.root, privateRuntimePath);
       this.watcher = watch(this.root, {
         ignoreInitial: true,
-        // The root-owned computer runtime maintains these private projections.
-        // AgentDataStore never imports them, so recursive watches only create
-        // permission errors for the unprivileged server process.
         ignored: [
-          { path: join(this.root, "agent-transcripts"), recursive: true },
-          { path: join(this.root, "transcript-publish"), recursive: true },
+          // The computer and its plugins keep private files in the other folders.
+          // One this process cannot read would stop the whole watch.
+          (path) => !inWatchedRoot(this.root, path),
           // Ignore these before Chokidar creates an fs.watch handle. The
           // computer's SQLite snapshots can create and remove `-journal`
           // sidecars quickly enough for Bun on Docker shared volumes to return
@@ -3029,7 +3010,9 @@ export class AgentDataStore {
       return "";
     }
     const [installations, privateSkills] = await Promise.all([
-      this.prisma.pluginInstallation.findMany({ where: { status: "installed" } }),
+      this.prisma.pluginInstallation
+        .findMany({ where: { status: "installed" }, ...WITHOUT_PLUGIN_PACKAGE })
+        .then((rows) => withPluginPackages(this.prisma, rows)),
       this.prisma.pluginPrivateSkill.findMany({
         where: { enabledBotIds: { array_contains: [botId] } },
       }),
@@ -3564,6 +3547,20 @@ export class AgentDataStore {
   }
 
   /** True acknowledges review (or an intentional skip); false preserves durable work for retry. */
+  /**
+   * When background recovery may next retry this bot's held memory review. A new
+   * turn still reviews at once; only the periodic scan waits, so a model outage is
+   * not retried every few seconds for every bot.
+   */
+  memoryReviewRetryAt(botId: string): number {
+    return this.memoryReviewBackoff.get(canonicalMemoryBotId(botId))?.retryAt ?? 0;
+  }
+
+  /** A new turn is a fresh reason to try: held reviews may run again right away. */
+  retryMemoryReviewsNow(botId: string): void {
+    this.memoryReviewBackoff.delete(canonicalMemoryBotId(botId));
+  }
+
   async recordTurnMemory(
     botId: string,
     input: { user: string; assistant: string; hidden?: boolean; occurredAt?: number; runId?: string; timeZone?: string; requirePendingRun?: boolean }
@@ -3602,9 +3599,16 @@ export class AgentDataStore {
       clearInterval(timer);
       await heartbeat;
       if (!reviewed || abort.signal.aborted) return false;
-      return await this.releaseMemoryExchanges(botId, ownerId, claimed);
+      const released = await this.releaseMemoryExchanges(botId, ownerId, claimed);
+      if (released) this.memoryReviewBackoff.delete(botId);
+      return released;
     } catch (error) {
       console.warn(`memory extraction for ${botId}`, error);
+      const failures = (this.memoryReviewBackoff.get(botId)?.failures ?? 0) + 1;
+      this.memoryReviewBackoff.set(botId, {
+        failures,
+        retryAt: Date.now() + Math.min(MEMORY_REVIEW_RETRY_MAX_MS, MEMORY_REVIEW_RETRY_BASE_MS * 2 ** (failures - 1)),
+      });
       return false;
     } finally {
       clearInterval(timer);
@@ -3779,5 +3783,3 @@ export class AgentDataStore {
     return difference === "" || (difference !== ".." && !difference.startsWith(`..${sep}`));
   }
 }
-
-export { memoryLogicalId, renderSkillFile, slugify };

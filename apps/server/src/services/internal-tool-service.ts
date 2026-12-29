@@ -39,6 +39,7 @@ import type { RichMessageService } from "./rich-message-service";
 import { processEnvironment } from "./process-secrets";
 import { withConnectorDraftCardReminder } from "./connector-draft-reminder";
 import { resolvePlaceReferences } from "./place-references";
+import { readUserLocation } from "./user-location";
 
 export class InternalToolService {
   constructor(
@@ -95,7 +96,7 @@ export class InternalToolService {
         select: { id: true, parentBotId: true, parentRunId: true, subagentType: true },
       });
       // Private supervisor operation, never registered in any model catalog.
-      if (request.tool === "RefreshToolCatalog") return {namespaces:await this.plugins.dynamicNamespaces(childIdentity?.parentBotId ?? request.botId)};
+      if (request.tool === "RefreshToolCatalog") { await this.plugins.refreshRemoteTools(); return {namespaces:await this.plugins.dynamicNamespaces(childIdentity?.parentBotId ?? request.botId)}; }
       if (request.tool === "ReadProcessSecrets") return { environment: await processEnvironment(this.prisma, request.botId) };
       if (run.origin === "routine" && AUTOMATION_PARENT_ONLY_TOOLS.has(request.tool)) {
         throw new ApiError(403, "automation_tool_forbidden", AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED);
@@ -107,7 +108,8 @@ export class InternalToolService {
         request = { ...request, arguments: { ...sent, presentation: await resolvePlaceReferences(this.prisma, request.botId, sent.presentation, { signal }) } };
       if (request.tool === "ReportRequestProgress") {
         if (childIdentity || run.origin === "routine") throw new ApiError(403, "request_progress_unavailable", "Only the user-facing parent may track a request");
-        const result = await reportRequestProgress(this.prisma, context, Schema.decodeUnknownSync(RequestProgressInput)(request.arguments));
+        const result = await reportRequestProgress(this.prisma, context, Schema.decodeUnknownSync(RequestProgressInput)(request.arguments)) as { ended?: boolean; request_run_id?: string };
+        if (result.ended && result.request_run_id) await this.subagents.stopParked(request.botId, request.callId, result.request_run_id);
         return { ...(result as Record<string, unknown>), requests: await requestProgressSnapshot(this.prisma, request.botId, request.channelId) };
       }
       if (request.tool === "ReportTaskProgress") {
@@ -175,6 +177,10 @@ export class InternalToolService {
       ]);
       if (childIdentity && parentOnlyTools.has(request.tool)) {
         throw new ApiError(403, "subagent_tool_forbidden", "This tool is parent-agent only");
+      }
+      if (request.tool === "GetUserLocation") {
+        if (childIdentity) throw new ApiError(403, "user_location_unavailable", "Only the user's bot can read their location");
+        return readUserLocation(this.prisma);
       }
       if (request.tool === "ReadTranscript") return readTranscript(this.prisma, context, request.arguments);
       if (request.tool === "ReadAgentActivity") return readAgentActivity(this.prisma, { botId: childIdentity?.parentBotId ?? request.botId }, request.arguments);
@@ -311,8 +317,7 @@ export class InternalToolService {
       }
       if (request.tool === "MessageSubagent") {
         return this.subagents.message(
-          request.botId,
-          request.callId,
+          context,
           Schema.decodeUnknownSync(MessageSubagentInput)(request.arguments)
         );
       }

@@ -16,7 +16,6 @@ import { DragDropProvider, KeyboardSensor, PointerSensor } from "@dnd-kit/react"
 import { isSortable, useSortable } from "@dnd-kit/react/sortable";
 import { PrivateSettingValue } from "./private-value";
 import {
-  SectionLabel,
   SettingsGroup,
   SettingsReveal,
   SkeletonBar,
@@ -30,7 +29,7 @@ import { browserNetworkLabel } from "../../../lib/browser-network-status";
 import { useWindowVisible } from "../../../hooks/use-window-active";
 import { NetworkProtocols } from "./network-protocols";
 
-export function BrowserNetworkSettings() {
+function BrowserNetworkSettings() {
   const visible = useWindowVisible();
   const [view, setView] = useState<BrowserNetworkView | null>(null);
   const [egress, setEgress] = useState<NetworkEgress | null>(null);
@@ -214,8 +213,7 @@ export function BrowserNetworkSettings() {
   const ready = view && ["ready", "server"].includes(view.runtime.state);
   const loading = !view && !error;
   return (
-    <section className="bn-network" data-settings-anchor="browser-network">
-      <SectionLabel>Computer network</SectionLabel>
+    <section className="bn-network" aria-label="Computer network">
       <SettingsGroup>
         <div
           role="status"

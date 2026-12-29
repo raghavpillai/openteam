@@ -7,7 +7,7 @@ updated: 2026-11-10
 category: Guides
 image: /blog/images/openteam-imessage-catch-up-sent-card.png
 imageAlt: An OpenTeam chat where the Chief of Staff bot summarizes four Messages conversations from the morning, then a Messages card shows its reply to Maya Chen was sent without asking, as allowed on the Mac mini
-related: ai-agent-phone-calls, tailscale-https-self-hosted-ai-agents, openclaw-alternative
+related: whatsapp-ai-agent-self-hosted, signal-ai-agent-self-hosted, text-your-ai-agent-imessage
 ---
 
 **Yes, an AI agent can read your Messages and reply in your own iMessage and SMS conversations. OpenTeam is an open-source, self-hosted AI agent team. Its bots reach Messages through the desktop app on a Mac where you turn Messages on. Each text waits on an approval card until you press Send, unless you allow that person, or every text, on that Mac.**

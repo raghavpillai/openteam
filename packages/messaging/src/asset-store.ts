@@ -89,7 +89,7 @@ const within = (root: string, candidate: string): boolean => {
   );
 };
 
-const safeFileName = (value: string): string => {
+export const safeFileName = (value: string): string => {
   const normalized = value.normalize("NFKC").trim();
   const hasControlCharacter = Array.from(normalized).some((character) => {
     const codePoint = character.codePointAt(0) ?? 0;
@@ -276,8 +276,11 @@ const errorCode = (error: unknown): string | undefined =>
 
 const abortable = <T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> => {
   if (!signal) return operation;
-  if (signal.aborted)
+  if (signal.aborted) {
+    // The read has already started and nobody else will hear it fail.
+    operation.catch(() => undefined);
     return Promise.reject(signal.reason ?? new Error("Attachment upload aborted"));
+  }
   return new Promise<T>((resolve, reject) => {
     const aborted = () => reject(signal.reason ?? new Error("Attachment upload aborted"));
     signal.addEventListener("abort", aborted, { once: true });

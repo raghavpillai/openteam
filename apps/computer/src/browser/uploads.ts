@@ -6,7 +6,13 @@ import { agentReadStream } from '../agent-file-stream';
 const FILE_LIMIT=25*1024*1024;
 const TOTAL_LIMIT=50*1024*1024;
 const within=(root:string,path:string)=>{const r=relative(root,path);return r==='' || (r!=='..'&&!r.startsWith('..'+sep)&&!isAbsolute(r));};
-export async function uploadPayloads(paths:unknown, workspace:string, excludedRoots:string[]=[]) {
+/** Each folder as the bot is told it and with links resolved; the agent data folder is reached through one. */
+const attachmentFolders=async(roots:string[])=>(await Promise.all(roots.map(async p=>{const real=await realpath(p).catch(()=>null);return real?[{named:resolve(p),real}]:[];}))).flat();
+/**
+ * `attachmentRoots` are folders outside the workspace that hold files the bot was given in its
+ * own conversations; a path the bot was told there uploads as it is. One that does not exist yet is skipped.
+ */
+export async function uploadPayloads(paths:unknown, workspace:string, excludedRoots:string[]=[], attachmentRoots:string[]=[]) {
   if(paths===undefined)return [];
   if(!Array.isArray(paths)||paths.length>10||paths.some(p=>typeof p!=='string'||!isAbsolute(p)))
     throw new Error('Upload paths must be at most ten absolute local file paths');
@@ -14,12 +20,14 @@ export async function uploadPayloads(paths:unknown, workspace:string, excludedRo
   const staging=await realpath(join(root,'.playwright-mcp')).catch(()=>join(root,'.playwright-mcp'));
   if(!within(root,staging))throw new Error('Upload staging root must remain within workspace');
   const excluded=await Promise.all(excludedRoots.map(p=>realpath(p).catch(()=>p)));
+  const attachments=await attachmentFolders(attachmentRoots);
   const result=[];let total=0;
   for(const path of paths as string[]) {
     // Both the requested path and the opened descriptor must stay inside the
     // allowed root. Bytes are read as the agent, never by the browser process.
-    if(!within(root,resolve(path))&&!within(resolve(workspace),resolve(path)))throw new Error('Upload path is outside the allowed workspace root');
-    const reader=agentReadStream(path,undefined,{allowedRoots:[staging,root],excludedRoots:excluded});
+    if(!within(root,resolve(path))&&!within(resolve(workspace),resolve(path))&&!attachments.some(a=>within(a.named,resolve(path))||within(a.real,resolve(path))))
+      throw new Error("Upload path is outside the allowed workspace root and this agent's attachments");
+    const reader=agentReadStream(path,undefined,{allowedRoots:[staging,root,...attachments.map(a=>a.real)],excludedRoots:excluded});
     const chunks:Buffer[]=[];let size=0;
     try {
       for await(const part of reader.stream){const bytes=Buffer.from(part);size+=bytes.length;total+=bytes.length;
@@ -38,6 +46,9 @@ export class BrowserUploads {
   private serial=0;
   workspace='/workspace';
   excludedRoots:string[]=[];
+  attachmentRoots:string[]=[];
+  /** Where a script may also take upload paths from; its files are still read through uploadPayloads. */
+  async attachmentFolders(){return [...new Set((await attachmentFolders(this.attachmentRoots)).flatMap(a=>[a.named,a.real]))];}
   private watched=new WeakSet<Page>();
   private captures=new Map<Page,Promise<void>>();
   watch(page:Page) {
@@ -59,7 +70,7 @@ export class BrowserUploads {
     this.watch(page);
     const result=await action();await this.captures.get(page);
     if(!this.pending.has(page))return result;
-    return {...result,content:[...result.content,{type:'text',text:'File chooser is pending. Use browser_file_upload with absolute workspace paths, or omit paths to cancel. Do not use native chooser clicks for this intercepted chooser.'}],details:{...result.details,pendingFileChooser:true}};
+    return {...result,content:[...result.content,{type:'text',text:'File chooser is pending. Use browser_file_upload with absolute paths of workspace files or of attachments from the conversation, or omit paths to cancel. Do not use native chooser clicks for this intercepted chooser.'}],details:{...result.details,pendingFileChooser:true}};
   }
 
   async observe(page:Page) {
@@ -79,7 +90,7 @@ export class BrowserUploads {
   async respond(page:Page,paths:unknown){
     const before=await this.observe(page);
     if(Array.isArray(paths)&&paths.length>1&&!before.multiple)throw new Error('This input accepts only one file');
-    return this.setFiles(page,before,await uploadPayloads(paths,this.workspace,this.excludedRoots));
+    return this.setFiles(page,before,await uploadPayloads(paths,this.workspace,this.excludedRoots,this.attachmentRoots));
   }
   /** Files a browser script already read or built in memory. */
   async respondWith(page:Page,files:Array<{name:string;mimeType:string;buffer:Buffer}>){

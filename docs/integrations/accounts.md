@@ -13,6 +13,7 @@ Each plugin signs in to its service in one of a few ways. This page explains wha
 | GitHub | A fine-grained personal access token |
 | Gmail, Google Calendar, Google Drive, Google Docs, Google Sheets, Google Slides | Your own Google OAuth app. See [Google](google.md). |
 | Slack (managed) | Your own Slack app. See [Slack](slack.md). Needs an HTTPS server address. |
+| X | Your own X app's OAuth 2.0 client ID (Native App), with API credits in the X Developer Console. See the [X guide](../../packages/plugins/x/README.md). |
 | Slack (stealth) | The browser token (`xoxc-`) and session cookie (`xoxd-`) from your signed-in Slack session. See the [stealth setup guide](../../packages/plugins/slack-stealth/README.md). |
 | WhatsApp | Scan a QR code with WhatsApp on your phone. No setup fields or API key. See [WhatsApp](#whatsapp). |
 | Email | The mailbox's email address and an app password. See [Email](email.md). |
@@ -54,7 +55,9 @@ Plugins that sign in through the browser have a **Sign-in callback** setting, wh
 
 ## Check the connected account
 
-After you connect, open the plugin in **Marketplace** and expand **Settings → Advanced settings**. Choose the account under **Connection / account**. Under **Test a tool**, pick a tool that shows who you're signed in as, enter its input, and choose **Run test**:
+Select **Check account** beside a connected account when the button is available. The account or destination returned by the provider appears below the account label. GitHub, X, Gmail, Google Calendar, Google Drive, Linear, Granola, Notion, T3 Code, Signal, and WhatsApp can provide this detail. Availability depends on the tools and profile information the connection exposes. Signal and WhatsApp show only the last four digits of a phone number.
+
+You can also open the plugin in **Marketplace** and expand **Settings → Advanced settings**. If the plugin has more than one account, choose it in the menu beside **Connection**. Under **Test a tool**, pick a tool that shows who you're signed in as, enter its input, and choose **Run test**:
 
 | Plugin | Tool | Input |
 | --- | --- | --- |

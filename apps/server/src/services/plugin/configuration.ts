@@ -5,6 +5,7 @@ import {
   type PluginConfigurationView,
 } from "@openteam/contracts";
 import type { Prisma, PrismaClient } from "@openteam/db";
+import { WITHOUT_PLUGIN_PACKAGE, withPluginManifest } from "@openteam/messaging";
 import {
   applySecretEdits,
   assertComputerMcpRuntime,
@@ -40,6 +41,15 @@ const authenticationFields = (auth: string): PluginField[] =>
         ]
       : [];
 
+/** Setup values a person typed are a bad request, not a server failure. */
+const checkSetup = <T>(validate: () => T): T => {
+  try {
+    return validate();
+  } catch (error) {
+    throw new ApiError(400, "plugin_setup_invalid", (error as Error).message);
+  }
+};
+
 const usesUrlField = (endpoint: string | undefined, fields: readonly PluginField[]): boolean =>
   fields.some(field => field.format === "mcp-url" && endpoint === `\${${field.key}}`);
 
@@ -51,11 +61,12 @@ export class PluginConfiguration {
   ) {}
 
   private async connection(id: string) {
-    const connection = await this.prisma.pluginConnection.findUnique({
+    const row = await this.prisma.pluginConnection.findUnique({
       where: { id },
-      include: { installation: true },
+      include: { installation: WITHOUT_PLUGIN_PACKAGE },
     });
-    if (!connection) throw new ApiError(404, "connection_not_found", "Connection not found");
+    if (!row) throw new ApiError(404, "connection_not_found", "Connection not found");
+    const connection = await withPluginManifest(this.prisma, row);
     const plugin = definitionFromManifest(connection.installation.manifest);
     const connector = plugin?.connections.find((entry) => entry.key === connection.connectorKey);
     const declared = plugin ? fieldsForConnector(plugin, connection.connectorKey) : [];
@@ -140,7 +151,7 @@ export class PluginConfiguration {
       if (credentials.stateRemovalPending === true)
         throw new ApiError(409, "plugin_account_removal_pending", "Account removal must finish before changing configuration.");
       if (input.values) {
-        const validated = validateValues(fields, input.values, false);
+        const validated = checkSetup(() => validateValues(fields, input.values!, false));
         // Compact setup clients can submit an empty advanced scope field. Keep the
         // installed provider's required scopes instead of generating invalid OAuth.
         const setup = connector?.setup ??
@@ -224,7 +235,7 @@ export class PluginConfiguration {
           configuration: toJson(config) as Prisma.JsonValue,
           credentials: toJson(credentials) as Prisma.JsonValue,
         });
-        if (resolved && !hasPlaceholder(resolved)) validateMcpUrl(resolved);
+        if (resolved && !hasPlaceholder(resolved)) checkSetup(() => validateMcpUrl(resolved));
       }
       const changed =
         JSON.stringify(config) !== JSON.stringify(connection.configuration) ||
@@ -245,6 +256,7 @@ export class PluginConfiguration {
             runtimeGeneration: { increment: 1 },
             status: "disconnected",
             statusMessage: null,
+            accountIdentity: null,
           },
         });
         if (updated.count !== 1)

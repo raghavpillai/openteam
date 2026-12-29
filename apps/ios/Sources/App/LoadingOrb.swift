@@ -49,3 +49,41 @@ struct LoadingOrbLabel: View {
     .accessibilityLabel(title)
   }
 }
+
+/// A button label that shows its own work: the orb slides in beside a progress title, and
+/// the label resizes with the same motion, so the control stays live instead of handing
+/// progress to a separate row. Pair with `FormStatus(progress: false)` and lock its button
+/// with `busyLocked(_:)`, not `disabled(_:)`: a working control is not an unavailable one.
+struct ProgressButtonLabel: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let title: String
+  let busyTitle: String
+  let busy: Bool
+  var orbSize: CGFloat = 20
+  /// Grows the orb with Dynamic Type so it stays in proportion to the label.
+  @ScaledMetric(relativeTo: .body) private var textScale: CGFloat = 1
+
+  var body: some View {
+    HStack(spacing: 10) {
+      if busy {
+        LoadingOrb(size: orbSize * textScale)
+          .accessibilityHidden(true)
+          .transition(reduceMotion ? .opacity : .scale(scale: 0.5).combined(with: .opacity))
+      }
+      Text(busy ? busyTitle : title)
+        .contentTransition(.opacity)
+    }
+    .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: busy)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(busy ? busyTitle : title)
+    .accessibilityAddTraits(busy ? .updatesFrequently : [])
+  }
+}
+
+extension View {
+  /// Blocks a control while its own work runs, without the disabled dimming that would grey
+  /// out its in-place progress. Callers still guard re-entry (as `FormOperation.run` does).
+  func busyLocked(_ busy: Bool) -> some View {
+    allowsHitTesting(!busy).accessibilityRespondsToUserInteraction(!busy)
+  }
+}

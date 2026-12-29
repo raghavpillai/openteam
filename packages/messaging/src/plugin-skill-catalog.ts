@@ -13,14 +13,15 @@ export interface PluginSkillCache {
   skills?: Array<{ name?: unknown; installPath?: unknown; filePath?: unknown }>;
 }
 
-export interface PluginSkillInstallation {
+interface PluginSkillInstallation {
   name: string;
   pluginKey: string;
   version: string;
   manifest: unknown;
+  revision: string;
 }
 
-export interface PluginPrivateSkillRecord {
+interface PluginPrivateSkillRecord {
   id: string;
   name: string;
   description: string;
@@ -28,7 +29,7 @@ export interface PluginPrivateSkillRecord {
   updatedAt: Date;
 }
 
-export interface PluginSkillEntry {
+interface PluginSkillEntry {
   /** Plugin key, or `private-<id>` for a private skill. */
   pluginId: string;
   /** Plugin display name; null for a private skill. */
@@ -92,7 +93,6 @@ export const pluginSkillsForAgent = (
   for (const installation of installations) {
     const manifest = objectValue(installation.manifest);
     if (!Array.isArray(manifest.skills)) continue;
-    const revision = pluginPackageRevision(manifest);
     for (const candidate of manifest.skills) {
       const skill = objectValue(candidate);
       if (typeof skill.name !== "string" || typeof skill.body !== "string") continue;
@@ -103,7 +103,7 @@ export const pluginSkillsForAgent = (
         name: skill.name,
         description: typeof skill.description === "string" ? skill.description : "",
         body: skill.body,
-        path: cachedSkillPath(cache, installation.pluginKey, installation.version, revision, skill.name),
+        path: cachedSkillPath(cache, installation.pluginKey, installation.version, installation.revision, skill.name),
       });
     }
   }

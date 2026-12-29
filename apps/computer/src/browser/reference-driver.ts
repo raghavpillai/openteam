@@ -2,6 +2,7 @@
 // Browser algorithms from the captured Grok Bot 0.47.0 driver (2026-09-12).
 // Adaptations: long-lived host navigation deadlines and private-value screenshot masks.
 import { randomUUID } from "node:crypto";
+import { withTabSession } from "./tab-session";
 
 const ACTION_TIMEOUT_MS = 10000;
 
@@ -38,16 +39,15 @@ function withDeadline(promise, ms, message) {
 	return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }
 
+// Adaptation: the three short exchanges below run through withTabSession, which
+// limits them and never waits for the detach. A tab whose page process has died
+// answers neither.
 async function navigationOutrunsPlaywright(context, page) {
-	let session;
 	try {
-		session = await context.newCDPSession(page);
-		const info = await session.send("Target.getTargetInfo");
+		const info = await withTabSession(context, page, (session) => session.send("Target.getTargetInfo"));
 		return info.targetInfo.url !== page.url();
 	} catch {
 		return false;
-	} finally {
-		if (session !== undefined) await detachOrNote(session, "navigation probe's");
 	}
 }
 
@@ -91,14 +91,10 @@ function anotherAttemptFitsWatchdog(startedAt) {
 }
 
 async function stopLoading(page) {
-	let session;
 	try {
-		session = await page.context().newCDPSession(page);
-		await session.send("Page.stopLoading");
+		await withTabSession(page.context(), page, (session) => session.send("Page.stopLoading"));
 	} catch (failure) {
 		noteIgnoredFailure("Page.stopLoading", failure);
-	} finally {
-		if (session !== undefined) await detachOrNote(session, "stop-loading");
 	}
 }
 
@@ -208,17 +204,13 @@ function navigationNote(outcome) {
 }
 
 async function intendedUrlFromHistory(context, page) {
-	let session;
 	try {
-		session = await context.newCDPSession(page);
-		const history = await session.send("Page.getNavigationHistory");
+		const history = await withTabSession(context, page, (session) => session.send("Page.getNavigationHistory"));
 		const entry = history.entries[history.currentIndex];
 		if (entry.transitionType === "form_submit") return undefined;
 		return typeof entry.url === "string" ? entry.url : undefined;
 	} catch {
 		return undefined;
-	} finally {
-		if (session !== undefined) await detachOrNote(session, "navigation-history");
 	}
 }
 

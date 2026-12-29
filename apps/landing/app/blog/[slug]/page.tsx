@@ -51,7 +51,9 @@ export default async function BlogPostPage({ params }: Props) {
   const sections = post.headings.filter((heading) => heading.level === 2);
   // Long posts get an "On this page" menu; comparisons open on their answer and table instead of a hero.
   const showContents = post.readingMinutes >= 7 && sections.length > 2;
-  const showHero = post.image && post.category !== "Comparisons";
+  // Skip the lead image when the article already shows it, so readers never see it twice.
+  const showHero =
+    post.image && post.category !== "Comparisons" && !post.html.includes(encodeURIComponent(post.image)) && !post.html.includes(`"${post.image}"`);
   const next = readNext(post.slug);
 
   return (

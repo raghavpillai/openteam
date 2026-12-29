@@ -25,6 +25,19 @@ struct PluginConnectionActions: View {
     MobilePluginAuthorization.googlePluginKeys.contains(connection["pluginKey"].string)
   }
   private var continueTitle: String { isGoogle ? "Continue to Google" : "Continue to browser" }
+  private var accountCaption: String {
+    let details = connection["accountDetails"]
+    if !details["verifiedIdentity"].string.isEmpty {
+      return "Connected as " + details["verifiedIdentity"].string
+    }
+    if !details["verifiedDestination"].string.isEmpty {
+      return "Connected to " + details["verifiedDestination"].string
+    }
+    if !details["configuredTarget"].string.isEmpty {
+      return "Configured · " + details["configuredTarget"].string
+    }
+    return details["method"].string
+  }
 
   var body: some View {
     FormStatus(operation: operation)
@@ -36,14 +49,17 @@ struct PluginConnectionActions: View {
     // OAuth controls can push an invisible footer offscreen on smaller iPhones.
     .task(id: scenePhase) { await monitorConnection() }
     .sheet(isPresented: $showingManualInstructions) { manualInstructions }
+    if !accountCaption.isEmpty {
+      Text(accountCaption).font(.footnote).foregroundStyle(NativePalette.muted)
+    }
     if connection["status"].string == "error", !connection["statusMessage"].string.isEmpty {
       Text(connection["statusMessage"].string).font(.footnote).foregroundStyle(NativePalette.muted)
     }
     if presentation.connected {
-      Text(
-        "This account is ready to use."
-      )
-      .font(.footnote).foregroundStyle(NativePalette.muted)
+      if connection["accountDetails"]["canCheck"] == .bool(true) {
+        Button("Check account") { Task { await command("/check-account") } }
+          .disabled(operation.busy)
+      }
     } else if !connection["deviceLink"]["sessionId"].string.isEmpty {
       Text(connection["deviceLink"]["instructions"].string).font(.subheadline)
       if let image = deviceLinkImage {

@@ -1,6 +1,7 @@
 import { ApiError } from "@openteam/contracts";
 import {
   defaultTranscriptionSettings,
+  isTranscriptionLanguageCode,
   type TranscriptionSettings,
   type TranscriptionSettingsInput,
   type TranscriptionSettingsView,
@@ -16,7 +17,7 @@ interface StoredSettings extends TranscriptionSettings {
 
 const invalid = (message: string) => new ApiError(400, "invalid_transcription_settings", message);
 
-export function parseTranscriptionSettings(input: unknown): TranscriptionSettingsInput {
+function parseTranscriptionSettings(input: unknown): TranscriptionSettingsInput {
   if (!input || typeof input !== "object" || Array.isArray(input))
     throw invalid("Transcription settings are required.");
   const value = input as Record<string, unknown>;
@@ -41,8 +42,7 @@ export function parseTranscriptionSettings(input: unknown): TranscriptionSetting
   const language = string("language", 20);
   if (
     language &&
-    !(value.provider === "deepgram" && language === "multi") &&
-    !/^[a-z]{2,3}(?:-[A-Za-z]{2,4})?$/.test(language)
+    !isTranscriptionLanguageCode(language, value.provider as TranscriptionSettings["provider"])
   )
     throw invalid(
       "Use a language code such as en, multi for Deepgram multilingual audio, or leave language blank for automatic detection."

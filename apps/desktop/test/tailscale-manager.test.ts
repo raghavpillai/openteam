@@ -43,6 +43,7 @@ test("only loopback or this installation's configured Tailscale URL is manageabl
   expect(canManageTailscale(f.status.publicUrl, installation)).toBe(true);
   for (const url of [
     "http://127.0.0.1:9000",
+    "https://127.0.0.1:8787",
     "https://other.tail123.ts.net:14443",
     "https://bot.tail123.ts.net",
     "https://example.com",
@@ -138,4 +139,79 @@ test("concurrent operations are rejected and failures release the busy state", a
   const second = manager.request(request);
   finish();
   await expect(second).rejects.toThrow("failure");
+});
+
+test("remote mutation uses verified SSH and checks the server address first", async () => {
+  const f = fixture();
+  const calls: string[][] = [];
+  const manager = new TailscaleManager({
+    cliPath: "/app/cli.js",
+    executablePath: "/app/Electron",
+    runSsh: async (args) => {
+      calls.push(args);
+      return JSON.stringify(f.status);
+    },
+  });
+  const request = {
+    serverUrl: f.status.publicUrl,
+    sshHost: "private-vps",
+    action: "enable",
+    httpsPort: "14443",
+  };
+  await expect(
+    manager.request({ ...request, serverUrl: "https://other.example.com" })
+  ).rejects.toThrow("SSH host reports");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("StrictHostKeyChecking=yes");
+  expect(calls[0]).toContain("ForwardAgent=no");
+  await expect(manager.request(request)).resolves.toMatchObject({
+    canManage: true,
+    status: f.status,
+  });
+  expect(calls[2]?.slice(-5)).toEqual(["tailscale", "enable", "--https-port", "14443", "--json"]);
+});
+
+test("Cloudflare tokens reach the CLI through stdin and cannot enter the SSH command", async () => {
+  const f = fixture();
+  const token = "synthetic-cloudflare-tunnel-token".repeat(3);
+  const tunnel = {
+    enabled: true,
+    verified: true,
+    publicUrl: "https://hooks.example.com",
+    issue: null,
+  };
+  const webhookStatus = {
+    supported: true,
+    funnel: { enabled: false, verified: false, publicUrl: null, issue: null },
+    cloudflare: tunnel,
+  };
+  let providedToken: string | undefined;
+  const manager = new TailscaleManager({
+    cliPath: "/app/cli.js",
+    executablePath: "/app/Electron",
+    runSsh: async (args, _env, stdin) => {
+      if (!args.includes("webhooks")) return JSON.stringify(f.status);
+      expect(args).toContain("--token-stdin");
+      expect(args).not.toContain(token);
+      providedToken = stdin;
+      return JSON.stringify(webhookStatus);
+    },
+  });
+  const request = {
+    serverUrl: f.status.publicUrl,
+    sshHost: "private-vps",
+    provider: "cloudflare",
+    action: "enable",
+    hostname: "hooks.example.com",
+    token,
+  };
+  await expect(manager.request(request)).resolves.toMatchObject({ status: webhookStatus });
+  expect(providedToken).toBe(token);
+  for (const invalid of [
+    { ...request, sshHost: "-oProxyCommand=anything" },
+    { ...request, hostname: "hooks.example.com;whoami" },
+    { ...request, hostname: "hooks.example.com\n" },
+    { ...request, token: "token\nwith newline" },
+  ])
+    await expect(manager.request(invalid)).rejects.toThrow();
 });

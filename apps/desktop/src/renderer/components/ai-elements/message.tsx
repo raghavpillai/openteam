@@ -12,6 +12,7 @@ import {
   useState,
 } from "react";
 import { cn } from "../../lib/cn";
+import { trimMessageSelectionForCopy } from "../../lib/message-clipboard";
 import { Button } from "../ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip";
 import {
@@ -21,6 +22,7 @@ import {
 import {
   loadAdvancedMessagePlugins,
   preloadAdvancedMessagePlugins,
+  preloadCommonMessagePlugins,
 } from "./message-response/plugins";
 
 export function Message({
@@ -66,6 +68,7 @@ export function MessageContent({
         className
       )}
       data-role={from}
+      onCopy={trimMessageSelectionForCopy}
       {...props}
     />
   );
@@ -90,14 +93,14 @@ const loadAdvancedRenderer = () =>
 const LazyMarkdownMessageResponse = lazy(loadMarkdownRenderer);
 const LazyAdvancedMessageResponse = lazy(loadAdvancedRenderer);
 
+/** Loads what most bot replies render with: Markdown, code and CJK text, not math or diagrams. */
+export const preloadMarkdownRenderers = () =>
+  Promise.all([loadMarkdownRenderer(), loadAdvancedRenderer(), preloadCommonMessagePlugins()]);
 /** Loads the Markdown, code, math and diagram renderers once the app is idle. */
 export const preloadMessageRenderers = () =>
-  Promise.all([loadMarkdownRenderer(), loadAdvancedRenderer(), preloadAdvancedMessagePlugins()]);
+  Promise.all([preloadMarkdownRenderers(), preloadAdvancedMessagePlugins()]);
 const messageContainsDesktopMarkup = (content: string) =>
   messageContainsMarkdownSyntax(content) || /<\/?[a-z][^>]*>/i.test(content);
-export const messageNeedsMarkdown = (content: string) =>
-  messageContainsDesktopMarkup(content) || messageNeedsAdvancedRenderer(content);
-
 export class MessageRendererBoundary extends Component<
   { content: string; children: ReactNode },
   { failed: boolean }

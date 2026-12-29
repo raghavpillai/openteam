@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "key": "home-assistant",
+  "version": "1.0.0",
+  "name": "Home Assistant",
+  "description": "Check and control your smart home, look into sensor history, logs and automations, and organize areas, devices and integrations in Home Assistant.",
+  "publisher": "OpenTeam",
+  "category": "Productivity",
+  "featured": false,
+  "components": [
+    "mcp",
+    "skills"
+  ],
+  "homepageUrl": "https://www.home-assistant.io/integrations/mcp_server/",
+  "icon": "assets/icon.png",
+  "setup": {
+    "kind": "token",
+    "connectionKey": "home-assistant",
+    "title": "Connect Home Assistant",
+    "description": "Paste your Home Assistant MCP URL and a long-lived access token. Home Assistant's built-in Model Context Protocol Server integration provides the tools, so nothing else needs to be installed.",
+    "documentationUrl": "https://www.home-assistant.io/integrations/mcp_server/",
+    "steps": [
+      "In Home Assistant, go to Settings → Devices & services → Add integration and add Model Context Protocol Server.",
+      "Go to Settings → System → AI and copy the URL you want. The Device control URL (ending in /api/mcp/assist) reads and controls the entities you expose to voice assistants. The main URL (ending in /api/mcp) also lets an administrator account read sensor and energy history, logs, automations and traces, call any action, and manage areas, devices, integrations and template or group helpers.",
+      "Use an address that OpenTeam's server can reach, such as your Home Assistant Cloud address (https://….ui.nabu.casa), a Tailscale address (http://100.x.y.z:8123/api/mcp), a Cloudflare tunnel, or your own reverse proxy. Plain HTTP sends the token unencrypted, so use it only on a network you trust, such as a tailnet.",
+      "Open your Home Assistant profile, choose Security, and create a long-lived access token. Bots can do what that account can do, so use an administrator account only if you want them to manage your setup.",
+      "Paste the URL and token below."
+    ],
+    "fields": [
+      {
+        "key": "mcpUrl",
+        "label": "Home Assistant MCP URL",
+        "format": "mcp-url",
+        "required": true,
+        "secret": false,
+        "placeholder": "https://your-home.ui.nabu.casa/api/mcp/assist",
+        "helpText": "Copy it from Settings → System → AI in Home Assistant. It must be an address that OpenTeam's server can reach."
+      },
+      {
+        "key": "token",
+        "label": "Long-lived access token",
+        "required": true,
+        "secret": true,
+        "helpText": "Create it in your Home Assistant profile under Security → Long-lived access tokens."
+      }
+    ],
+    "requiredScopes": []
+  },
+  "connections": [
+    {
+      "key": "home-assistant",
+      "name": "Home Assistant",
+      "transport": "http",
+      "auth": "token",
+      "endpoint": "${mcpUrl}",
+      "tools": []
+    }
+  ],
+  "skills": [
+    {
+      "name": "home-assistant-best-practices",
+      "description": "Home Assistant best practices. Use before creating, editing or troubleshooting automations, scripts, scenes, helpers, template sensors, dashboards or blueprints, renaming entities, or deleting, restoring or upgrading with backups.",
+      "path": "skills/home-assistant-best-practices",
+      "agents": [
+        "main",
+        "executor"
+      ]
+    },
+    {
+      "name": "home-assistant-device-control",
+      "description": "Read before turning Home Assistant devices on or off or changing their settings, and before telling the user whether a command worked.",
+      "path": "skills/home-assistant-device-control",
+      "agents": [
+        "main",
+        "executor"
+      ]
+    }
+  ]
+}

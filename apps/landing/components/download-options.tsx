@@ -124,6 +124,15 @@ export function DownloadOptions() {
           <a href={releaseState.release.releaseUrl}>Release {releaseState.release.version}</a>
         ) : null}
       </div>
+      {(releaseState.state !== "ready" || releaseState.release.version === "0.0.22") && (
+        <p className="dl-build-fallback">
+          <strong>OpenTeam 0.1.0 for Apple silicon Macs</strong>{" · "}
+          <a href={`${RELEASES_URL}/download/v0.1.0-mac.1/OpenTeam-0.1.0-mac-arm64.dmg`}>
+            Download the notarized preview
+          </a>{" · "}
+          <a href={`${RELEASES_URL}/tag/v0.1.0-mac.1`}>Release notes and checksums</a>
+        </p>
+      )}
       <div className="dl-builds">
         {desktopTargets.map((target) => {
           const Icon = iconFor(target.id);

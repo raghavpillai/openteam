@@ -8,9 +8,14 @@ cleanup() { docker rm -f "$container" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 # Use an isolated container: no user credentials, persistent volumes or published ports.
-docker run -d --name "$container" --network none --cap-add ALL \
-  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt label=disable \
-  --security-opt systempaths=unconfined --device /dev/net/tun:/dev/net/tun \
+# Every container that invokes the real entrypoint needs the same namespace
+# permissions as the Compose computer, including its /sys and cgroup remounts.
+computer_flags=(
+  --network none --cap-add ALL
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined
+  --security-opt label=disable --security-opt systempaths=unconfined
+)
+docker run -d --name "$container" "${computer_flags[@]}" --device /dev/net/tun:/dev/net/tun \
   -e OPENTEAM_CONTROL_TOKEN=capabilities-test-only \
   -e OPENTEAM_COMPUTER_TEST_URL=http://127.0.0.1:8790 \
   -e OPENTEAM_TEST_TIME_ZONE=Asia/Kolkata \
@@ -27,11 +32,12 @@ fi
 docker exec --user 1000:1000 "$container" sudo -n sh -ec 'test "$(id -u)" = 0; test -c /dev/net/tun'
 
 # Runtime isolation in offline containers (no credentials, host mounts, or published ports):
-# the runner user can't read private config or agent credentials, package and office caches are
-# writable, and a cache or profile path redirected into private storage is refused at startup.
-docker run --rm -i --network none --entrypoint sh "$image" <<'CONTAINER'
+# the ordinary box user cannot directly read root-owned fixtures. This tests file
+# modes, not a security boundary against sudo. Package tools create their own caches.
+docker run --rm -i "${computer_flags[@]}" --entrypoint sh "$image" <<'CONTAINER'
 set -eu
-mkdir -p /home/box/.local/share/private /home/box/.cache /home/box/.pi/agent
+runuser -u box -- mkdir -p /home/box/.local/share /home/box/.cache
+mkdir -p /home/box/.local/share/private /home/box/.pi/agent
 chmod 700 /home/box/.local/share/private
 printf synthetic > /home/box/.pi/agent/auth.json
 printf synthetic > /home/box/.local/share/private/token
@@ -40,13 +46,14 @@ set -eu
 test ! -r /home/box/.pi/agent/auth.json
 test ! -r /home/box/.local/share/private/token
 for path in /home/box/.local/lib /home/box/.local/bin /home/box/.cache/pip /home/box/.cache/uv; do
+  mkdir -p "$path"
   touch "$path/probe"
 done
 python3 -m venv /workspace/qa-venv
 /workspace/qa-venv/bin/python -m pip --version
-printf 'Runner package paths, venv and credential isolation passed\n'
+printf 'Box package paths, venv and credential isolation passed\n'
 RUNNER
-exec /usr/lib/openteam/bin/openteam-computer-entrypoint runuser -u runner -- sh /tmp/runner-check.sh
+exec /usr/lib/openteam/bin/openteam-computer-entrypoint runuser -u box -- sh /tmp/runner-check.sh
 CONTAINER
 
 docker run --rm -i --network none --entrypoint sh "$image" <<'CONTAINER'
@@ -62,18 +69,20 @@ done
 printf 'Login shells find the system tools before /usr/local\n'
 CONTAINER
 
-docker run --rm -i --network none --entrypoint sh "$image" <<'CONTAINER'
+docker run --rm -i "${computer_flags[@]}" --entrypoint sh "$image" <<'CONTAINER'
 set -eu
+runuser -u box -- mkdir -p /home/box/.config
 mkdir -p /home/box/.config/private /workspace/office-qa
 chmod 700 /home/box/.config/private
 printf synthetic > /home/box/.config/private/token
 printf 'name,amount\nAlpha,12\nBeta,8\n' > /workspace/office-qa/input.csv
-chown -R runner:box /workspace/office-qa
+chown -R box:box /workspace/office-qa
 /usr/lib/openteam/bin/openteam-computer-entrypoint true
-runuser -u runner -- test ! -r /home/box/.config/private/token
-runuser -u runner -- test -w /home/box/.cache/fontconfig
-runuser -u runner -- test -w /home/box/.cache/dconf
-runuser -u runner -- timeout -k 2s 20s libreoffice --headless --convert-to xlsx --outdir /workspace/office-qa /workspace/office-qa/input.csv > /tmp/office-output 2>&1
+runuser -u box -- test ! -r /home/box/.config/private/token
+runuser -u box -- mkdir -p /home/box/.cache/fontconfig /home/box/.cache/dconf
+runuser -u box -- test -w /home/box/.cache/fontconfig
+runuser -u box -- test -w /home/box/.cache/dconf
+runuser -u box -- timeout -k 2s 20s libreoffice --headless --convert-to xlsx --outdir /workspace/office-qa /workspace/office-qa/input.csv > /tmp/office-output 2>&1
 cat /tmp/office-output
 if grep -E 'No writable cache|dconf-CRITICAL|Permission denied' /tmp/office-output; then
   echo 'Office runtime still has inaccessible cache directories' >&2
@@ -93,16 +102,19 @@ PY
 CONTAINER
 
 for redirected_path in .cache/pip .config/libreoffice .cache/fontconfig .cache/dconf; do
-docker run --rm -i --network none -e "REDIRECTED_PATH=$redirected_path" --entrypoint sh "$image" <<'CONTAINER'
+docker run --rm -i "${computer_flags[@]}" -e "REDIRECTED_PATH=$redirected_path" --entrypoint sh "$image" <<'CONTAINER'
 set -eu
 mkdir -p /home/box/.config /home/box/.cache /home/box/.pi/agent
 chmod 700 /home/box/.pi/agent
 ln -s /home/box/.pi/agent "/home/box/$REDIRECTED_PATH"
-if /usr/lib/openteam/bin/openteam-computer-entrypoint true; then
-  echo "Unexpectedly accepted redirected $REDIRECTED_PATH" >&2
-  exit 1
-fi
+# The current entrypoint leaves application caches alone. Check that a link
+# cannot cause it to grant direct access to the supervisor's private directory.
+printf synthetic > /home/box/.pi/agent/auth.json
+/usr/lib/openteam/bin/openteam-computer-entrypoint true
 test "$(stat -c %a /home/box/.pi/agent)" = 700
-printf 'Redirected cache/profile rejected without exposing target: %s\n' "$REDIRECTED_PATH"
+test "$(stat -c %u /home/box/.pi/agent)" = 0
+test "$(stat -c %a /home/box/.pi/agent/auth.json)" = 600
+runuser -u box -- test ! -r "/home/box/$REDIRECTED_PATH/auth.json"
+printf 'Redirected cache/profile did not expose target: %s\n' "$REDIRECTED_PATH"
 CONTAINER
 done

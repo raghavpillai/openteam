@@ -19,7 +19,8 @@ import {
   usePluginOperation,
   type StatusTone,
 } from "./plugin-ui";
-import { PluginAuthorization, openAutomaticPluginSignIn } from "./plugin-authorization";
+import { PluginAuthorization } from "./plugin-authorization";
+import { openAutomaticPluginSignIn } from "./open-plugin-sign-in";
 import { pluginAuthorization } from "@openteam/product-core/plugin-authorization";
 
 export function ConnectionConfiguration({

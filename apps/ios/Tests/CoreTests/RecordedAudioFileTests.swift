@@ -102,7 +102,7 @@ final class RecordedAudioFileTests: XCTestCase {
         "moov", atom("trak", atom("mdia", atom("minf", atom("stbl", co64)))))
       return ftyp + moov + (padded ? pad : []) + atom("mdat", payload) + (padded ? pad : [])
     }
-    let moovSize = UInt64(8 * 5 + 8 + 8 + 8)
+    let moovSize: UInt64 = 5 * 8 + 24  // Five container headers and the co64 atom.
     let unpaddedOffset = UInt64(ftyp.count) + moovSize + 8
     let padded = Data(file(offset: unpaddedOffset + UInt64(pad.count), padded: true))
     XCTAssertEqual(

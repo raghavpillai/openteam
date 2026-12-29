@@ -26,7 +26,7 @@ Plugins connect your bots to services such as Gmail, GitHub, Slack, and Notion. 
 | Signal | Read collected messages and contacts, and send text through a linked Signal account |
 | WhatsApp | Search messages, send messages and files, and manage chats through a linked WhatsApp account |
 | Ramp | Analyze spend, manage expenses and approvals, and run Ramp finance workflows |
-| 1Password | Sign in to websites with saved logins and one-time codes from vaults shared with a service account |
+| 1Password | Sign in with saved logins and one-time codes, or pay with saved cards after approving the total. Only share vaults the bots need |
 | T3 Code | Start coding work on a connected T3 environment, follow progress, and continue or stop threads |
 | X | Search posts, read your timeline and mentions, look up accounts, follow news and trends, and manage bookmarks and lists. Uses your own X app; X bills calls to its API credits |
 

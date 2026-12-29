@@ -30,7 +30,7 @@ DropdownMenuTrigger,
 import { LoadingOrb } from "../ui/loading-orb";
 import { PluginPageStack } from "./plugins/plugin-page-stack";
 import { InstalledPluginsSummary, InstalledPluginsSummarySkeleton, InstalledPluginsView, MarketplaceView } from "./plugins/marketplace-browse";
-import { openAutomaticPluginSignIn } from "./plugins/plugin-authorization";
+import { openAutomaticPluginSignIn } from "./plugins/open-plugin-sign-in";
 import { SettingsRowsSkeleton } from "./plugins/plugin-ui";
 
 

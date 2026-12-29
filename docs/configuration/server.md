@@ -61,7 +61,7 @@ A fifth of the combined ceiling, at most 4 GiB, is kept for OpenTeam's own proce
 
 When a desktop hits its limit, or the desktops together use up their share, Linux kills one of their processes, usually the browser tab using the most memory. Unsaved work in it is lost, and the tab shows an error page until it is reloaded; a bot reloads it the next time it uses the browser. Other desktops and OpenTeam's own process keep running. The combined ceiling itself is reached only if OpenTeam's own process grows faster than the desktops' share can shrink; that can stall the computer or restart it.
 
-To change the limits, open **Settings → Computers → Advanced** in the desktop app:
+To change the limits, open **Settings → Server → Advanced** in the desktop app:
 
 - **Computer memory**: the combined ceiling. Automatic is 75% of the host's RAM, which is also the most it can be; a larger choice has the same effect as Automatic. Choose less to leave more room for other services on the host.
 - **Memory per desktop**: each desktop's limit. Automatic is 10 GiB.
@@ -80,7 +80,7 @@ A tab is kept loaded while it is in front, playing sound, was used in the last 1
 
 ### Closing unused browsers
 
-Bots' browsers and desktops stay open by default. To close ones left unused, open **Settings → Computers → Advanced** in the desktop app and choose a time under **Close unused browsers**. The change applies within a minute, without a restart. The bot's next browser or computer action opens the browser again with the same profile and tabs.
+Bots' browsers and desktops stay open by default. To close ones left unused, open **Settings → Server → Advanced** in the desktop app and choose a time under **Close unused browsers**. The change applies within a minute, without a restart. The bot's next browser or computer action opens the browser again with the same profile and tabs.
 
 Nothing closes while the bot or one of its helpers is working, a page is still receiving data, a form is waiting for you on its browser page, you hold control of the computer or are watching it, or a download is in progress.
 

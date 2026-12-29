@@ -1,0 +1,185 @@
+name: Release OpenTeam
+
+permissions: {}
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+jobs:
+  validate:
+    if: github.repository == 'raghavpillai/openteam' && github.event.created && !contains(github.ref_name, '-')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - id: version
+        name: Validate release version
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for package in apps/cli/package.json apps/server/package.json apps/worker/package.json apps/computer/package.json apps/desktop/package.json apps/ios/package.json; do
+            package_version="$(bun -e "console.log((await Bun.file('$package').json()).version)")"
+            test "$version" = "$package_version"
+          done
+          mobile_version="$(bun -e "console.log((await Bun.file('apps/ios/release.json').json()).version)")"
+          test "$version" = "$mobile_version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - run: bun install --frozen-lockfile --ignore-scripts --filter @openteam/cli --filter @openteam/server
+      - run: bun test ./apps/cli
+
+  images:
+    permissions:
+      contents: read
+      packages: write
+    needs: validate
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        service: [server, worker, migrate, computer]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.service == 'computer' && 'docker/computer.Dockerfile' || 'docker/app.Dockerfile' }}
+          target: ${{ matrix.service == 'computer' && 'runtime' || matrix.service }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=ghcr.io/raghavpillai/openteam-${{ matrix.service }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Verify packaged desktop capabilities
+        if: matrix.service == 'computer' && matrix.arch == 'amd64'
+        run: bash scripts/test-computer-image.sh ghcr.io/raghavpillai/openteam-computer@${{ steps.build.outputs.digest }}
+      - name: Record immutable image digest
+        shell: bash
+        run: |
+          mkdir -p image-digests
+          echo '${{ steps.build.outputs.digest }}' > 'image-digests/${{ matrix.service }}-${{ matrix.arch }}.digest'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: platform-${{ matrix.service }}-${{ matrix.arch }}
+          if-no-files-found: error
+          path: image-digests/*.digest
+
+  publish-images:
+    needs: [validate, images]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: platform-*
+          path: platforms
+          merge-multiple: true
+      - name: Publish and check both architectures
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          mkdir image-digests
+          for service in server worker migrate computer; do
+            repo="ghcr.io/raghavpillai/openteam-$service"
+            docker buildx imagetools create -t "$repo:$VERSION" \
+              "$repo@$(cat platforms/$service-amd64.digest)" \
+              "$repo@$(cat platforms/$service-arm64.digest)"
+            docker buildx imagetools inspect "$repo:$VERSION" --raw > index.json
+            jq -e '[.manifests[].platform | select(.os == "linux").architecture] | sort == ["amd64","arm64"]' index.json
+            digest=$(docker buildx imagetools inspect "$repo:$VERSION" --format '{{json .Manifest}}' | jq -er .digest)
+            docker buildx imagetools inspect "$repo@$digest" >/dev/null
+            echo "$digest" > "image-digests/openteam-$service.digest"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-digests
+          path: image-digests/*.digest
+          if-no-files-found: error
+
+  desktop-linux:
+    permissions:
+      contents: read
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run db:generate
+      - run: bun run prepare:plugins
+      - run: bun --filter @openteam/desktop package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: desktop-linux
+          if-no-files-found: error
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/latest*.yml
+
+
+  sign:
+    needs: [validate, publish-images, desktop-linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile --ignore-scripts --filter @openteam/cli
+      - run: bun --filter @openteam/cli build:release
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: image-digests
+          path: image-digests
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: desktop-linux
+          path: desktop-release
+      - name: Sign and verify the exact tagged artifacts
+        run: |
+          bun scripts/render-release-compose.ts deploy/compose.yaml openteam-compose.yaml image-digests
+          mkdir bundle
+          cp apps/cli/release/openteam-* openteam-compose.yaml bundle/
+          bun apps/cli/scripts/sign-actions-release.ts bundle/openteam-compose.yaml \
+            bundle/openteam-{darwin-arm64,darwin-x64,linux-arm64,linux-x64,windows-x64.exe} \
+            desktop-release/*.AppImage
+          (cd bundle && sha256sum openteam-* > SHA256SUMS)
+          cp desktop-release/* bundle/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: signed-release
+          if-no-files-found: error
+          compression-level: 0
+          path: bundle/

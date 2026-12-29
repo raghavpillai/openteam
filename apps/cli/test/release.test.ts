@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Metadata, MetadataKind } from "@tufjs/models";
 import { downloadRelease, verifyReleaseSignature } from "../src/release";
+import { LOCAL_RELEASE_KEY_ID, LOCAL_RELEASE_PUBLIC_KEY, localReleasePublicKey } from "../src/release-signing-key";
 import "../src/runtime-compat";
 import { RELEASE_COMPOSE, scratch } from "./fixtures/harness";
 
@@ -27,6 +28,14 @@ test("rejects a Compose release whose checksum does not match", async () => {
 });
 
 describe("local release signature trust", () => {
+  test("restricts the retired key to historical releases", () => {
+    const retired = "openteam-local-release-2026-10-03";
+    expect(localReleasePublicKey(retired, "v0.0.22")).toContain("BEGIN PUBLIC KEY");
+    for (const version of ["0.0.23", "0.1.0", "0.1.0-rc.1", "1.0.0"])
+      expect(localReleasePublicKey(retired, version)).toBeUndefined();
+    expect(localReleasePublicKey(LOCAL_RELEASE_KEY_ID, "0.1.0")).toBe(LOCAL_RELEASE_PUBLIC_KEY);
+    expect(localReleasePublicKey("unknown", "0.1.0")).toBeUndefined();
+  });
   const artifact = Bun.file(fixture("local-release-artifact.txt"));
   const signature = Bun.file(
     new URL("./fixtures/local-release-artifact.txt.sigstore.json", import.meta.url)

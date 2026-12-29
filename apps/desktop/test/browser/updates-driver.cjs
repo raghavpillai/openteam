@@ -14,25 +14,55 @@ module.exports = async (fixture) => {
   const tray = `document.querySelector('.sidebar-update-trigger')`;
   const rows = `document.querySelectorAll('.sidebar-update-tray button')`;
   await load("&plugins=6");
-  await assert(`(() => {
-    const sidebar = document.querySelector("aside");
-    const account = document.querySelector("[data-sidebar-account-trigger]");
-    const apps = document.querySelector("[data-sidebar-connect-apps]");
-    const labels = [...account.querySelectorAll(".sidebar-server-label > span")];
-    for (const width of [240, 278, 279, 280, 400]) {
-      sidebar.style.width = width + "px";
-      const trigger = ${tray}.getBoundingClientRect();
-      if (account.getBoundingClientRect().right > trigger.left ||
-          apps.getBoundingClientRect().left < trigger.right ||
-          labels.some(label => !label.clientWidth || label.scrollWidth > label.clientWidth)) return false;
+  const checkLayout = async (theme) => {
+    const failure = await js(`(() => {
+      document.documentElement.dataset.theme = "${theme}";
+      const sidebar = document.querySelector("aside");
+      const account = document.querySelector("[data-sidebar-account-trigger]");
+      const apps = document.querySelector("[data-sidebar-connect-apps]");
+      const labels = [...account.querySelectorAll(".sidebar-server-label > span")];
+      for (let width = 240; width <= 400; width++) {
+        sidebar.style.width = width + "px";
+        const trigger = ${tray}.getBoundingClientRect();
+        if (!trigger.width || account.getBoundingClientRect().right > trigger.left ||
+            apps.getBoundingClientRect().left < trigger.right ||
+            labels.length !== 2 || labels.some(label => !label.clientWidth || label.scrollWidth > label.clientWidth)) {
+          return width;
+        }
+      }
+      sidebar.style.width = "280px";
+      return null;
+    })()`);
+    if (failure !== null) throw new Error(`Footer collision or truncation at ${failure}px in ${theme} mode`);
+    reports.push(`Server and update controls fit every expanded width in ${theme} mode`);
+  };
+  await checkLayout("light");
+  await checkLayout("dark");
+
+  // Hidden Electron windows need keyboard input directed at the renderer.
+  const input = fixture.win.webContents.debugger;
+  const pressKey = async (key, code) => {
+    for (const type of ["keyDown", "keyUp"]) {
+      await input.sendCommand("Input.dispatchKeyEvent", {
+        type, key, code: key, windowsVirtualKeyCode: code, text: key === "Enter" ? "\r" : "",
+      });
     }
-    sidebar.style.width = "280px";
-    return labels.length === 2;
-  })()`, "server labels and both controls fit narrow, default and wide sidebars");
-  await click(tray);
-  await assert(`${rows}.length === 2 && ${rows}[1].textContent.includes("6 plugin updates")`, "one tray shows desktop and plugin updates");
-  await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', bubbles:true}))`);
-  await fixture.until(`!${rows}.length && document.activeElement === ${tray}`, "Escape returns focus to the trigger");
+  };
+  input.attach();
+  try {
+    await input.sendCommand("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
+    });
+    await js(`${tray}.focus()`);
+    await pressKey("Enter", 13);
+    await fixture.until(`${rows}.length === 2 && document.activeElement === ${rows}[0]`);
+    await assert(`${rows}[1].textContent.includes("6 plugin updates")`, "one tray shows desktop and plugin updates");
+    await assert(`getComputedStyle(document.querySelector('.sidebar-update-tray')).animationName === 'none'`, "tray respects reduced motion");
+    await pressKey("Escape", 27);
+    await fixture.until(`!${rows}.length && document.activeElement === ${tray}`, "Escape returns focus to the trigger");
+  } finally {
+    input.detach();
+  }
   await click(tray);
   await click(`${rows}[1]`);
   await assert(`fixture.reviews === 1 && !${rows}.length && !fixture.downloads`, "Review opens plugins without starting the desktop download");
@@ -47,6 +77,9 @@ module.exports = async (fixture) => {
   await fixture.until(`!${rows}.length && !!document.querySelector('[role=alertdialog]')`);
   await click(button("Not now"));
   await click(tray);
+  await js("fixture.emit({status:'downloaded'})");
+  await pause(200);
+  await assert(`${tray}.getAttribute("aria-expanded") === "true"`, "duplicate ready events leave the reopened tray alone");
   await click(`${rows}[0]`);
   await assert(`!fixture.installs && !!document.querySelector('[role=alertdialog]')`, "tray restart still requires confirmation");
   await load("&plugins=1");
@@ -54,6 +87,12 @@ module.exports = async (fixture) => {
   await click(tray);
   await assert(`${rows}.length === 1 && ${rows}[0].textContent.includes('1 plugin update')`, "plugin-only updates keep the tray available");
   await load();
+  await js("fixture.emit({status:'idle'})");
+  await fixture.until(`!${tray}`);
+  await click("document.querySelector('[data-sidebar-connect-apps]')");
+  await assert("fixture.reviews === 1", "no updates leaves the ordinary apps shortcut available");
+  await js("fixture.emit({status:'available'})");
+  await fixture.until(`!!${tray}`);
   await assert(`document.querySelector('[data-desktop-update-badge="available"]')?.textContent.includes('Update')`, "update badge shows before opening the account menu");
   await click(`document.querySelector('[data-sidebar-account-trigger]')`);
   await assert(`document.querySelector('[data-desktop-update-card]')?.textContent.includes('OpenTeam 0.47.0')`, "account menu card names the available release");

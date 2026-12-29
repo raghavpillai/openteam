@@ -247,21 +247,29 @@ export const SidebarAccountFooter = memo(function SidebarAccountFooter({
   useEffect(() => {
     let active = true;
     let receivedProgress = false;
-    const unsubscribe = window.openteam?.updates.onClientProgress((next) => {
-      receivedProgress = true;
+    // Match DesktopUpdateDialog's once-per-release prompt. A repeated progress
+    // event after "Not now" must not dismiss a menu the user just reopened.
+    let readyVersion: string | null = null;
+    const receive = (next: OpenTeamUpdateStatus) => {
       if (!active) return;
       setUpdate(next);
-      if (next.status === "downloaded") {
-        handoffFocus.current = true;
-        setMenuOpen(false);
-        setTrayOpen(false);
-      }
+      if (next.status !== "downloaded") return;
+      const version = next.latestVersion ?? "downloaded";
+      if (readyVersion === version) return;
+      readyVersion = version;
+      handoffFocus.current = true;
+      setMenuOpen(false);
+      setTrayOpen(false);
+    };
+    const unsubscribe = window.openteam?.updates.onClientProgress((next) => {
+      receivedProgress = true;
+      receive(next);
     });
     // The badge must be visible before the account menu has ever been opened.
     void window.openteam?.updates
       .status()
       .then((next) => {
-        if (active && !receivedProgress) setUpdate(next);
+        if (!receivedProgress) receive(next);
       })
       .catch(() => undefined);
     return () => {

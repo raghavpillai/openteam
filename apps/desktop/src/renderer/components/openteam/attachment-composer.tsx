@@ -11,6 +11,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { setToastInset } from "../../lib/toast-inset";
 import { ChannelAvatar } from "./avatar";
 import type { Flight } from "./attachment-composer-flight";
 
@@ -61,6 +62,23 @@ export function AttachmentComposerSource({
     register({ channel, botById, node, home: home.current });
     return () => register((current) => (current?.node === node ? null : current));
   }, [active, channel, botById, node, register]);
+  // Toasts rest above the composer of the chat on screen, and rise with it as a draft grows.
+  useLayoutEffect(() => {
+    const element = home.current;
+    if (!active || !element) return;
+    const place = () => {
+      // While a preview borrows the composer, its home keeps the same height without it.
+      const surface = element.querySelector("[data-prompt-surface]");
+      if (surface) setToastInset("composer", innerHeight - surface.getBoundingClientRect().top);
+    };
+    place();
+    const sized = new ResizeObserver(place);
+    sized.observe(element);
+    return () => {
+      sized.disconnect();
+      setToastInset("composer", null);
+    };
+  }, [active]);
   return (
     <div
       className="relative z-[3] w-full shrink-0"

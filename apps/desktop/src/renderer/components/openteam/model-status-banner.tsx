@@ -3,6 +3,7 @@ import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { api } from "../../client/openteam-api";
 import { requestRuntimeRefresh } from "../../lib/runtime-refresh";
+import { showNotice } from "../ui/notice";
 
 const MODEL_STATUS_TOAST_ID = "openteam-model-status";
 // Wait for the server's two-second runtime cache to expire.
@@ -29,19 +30,13 @@ const NOTICES: Record<Problem, { title: string; description: string; action: str
   },
 };
 
-/**
- * Explains why bots are silent while the server has no working model. It steps aside while
- * Settings (whose Model page shows the same state) or the Marketplace is open, instead of
- * covering the dialog.
- */
+/** Explains why bots are silent while the server has no working model. */
 export function ModelStatusBanner({
   inference,
   onOpenSettings,
-  paused = false,
 }: {
   inference: ClientSnapshot["runtime"]["inference"];
   onOpenSettings: () => void;
-  paused?: boolean;
 }) {
   const openSettings = useRef(onOpenSettings);
   openSettings.current = onOpenSettings;
@@ -55,21 +50,21 @@ export function ModelStatusBanner({
   );
 
   useEffect(() => {
-    if (inference === "ready" || paused) {
+    if (inference === "ready") {
       toast.dismiss(MODEL_STATUS_TOAST_ID);
       return;
     }
-    const showNotice = () => {
+    const present = () => {
       const notice = NOTICES[inference];
-      toast.warning(notice.title, {
-        id: MODEL_STATUS_TOAST_ID,
+      showNotice(MODEL_STATUS_TOAST_ID, {
+        stage: inference,
+        title: notice.title,
         description: notice.description,
-        duration: Number.POSITIVE_INFINITY,
         action: { label: notice.action, onClick: () => openSettings.current() },
       });
     };
     if (inference !== "unavailable") {
-      showNotice();
+      present();
       return;
     }
 
@@ -83,7 +78,7 @@ export function ModelStatusBanner({
         ]);
         const view = await api.runtime(signal);
         if (controller.signal.aborted) return;
-        if (view.runtime.inference === "unavailable") showNotice();
+        if (view.runtime.inference === "unavailable") present();
         else requestRuntimeRefresh();
       } catch {
         if (!controller.signal.aborted) {
@@ -96,7 +91,7 @@ export function ModelStatusBanner({
       clearTimeout(retry);
       controller.abort();
     };
-  }, [inference, paused]);
+  }, [inference]);
 
   return null;
 }

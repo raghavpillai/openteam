@@ -1,0 +1,96 @@
+/* A notice is a sonner toast that draws its own card (see notice.tsx). Sonner still places, stacks and swipes it. */
+.notice {
+  position: relative;
+  width: 100%;
+  overflow: clip;
+  /* Sonner won't swipe a toast away once the drag has selected some of its text. */
+  user-select: none;
+  border-radius: 14px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.14), 0 10px 28px rgb(0 0 0 / 0.1), 0 2px 6px rgb(0 0 0 / 0.05);
+}
+:root[data-theme="dark"] .notice {
+  background: #1d1d1d;
+  box-shadow: 0 0 0 0.5px rgb(255 255 255 / 0.18), 0 12px 30px rgb(0 0 0 / 0.5);
+}
+
+[data-sonner-toaster] {
+  /* Follows the details panel, which slides open at the same pace. */
+  transition: transform 400ms ease, right var(--motion-pane) var(--ease-pane);
+}
+/* Three attributes deep, to outrank the sheet sonner adds at run time. Sonner removes a toast 200ms
+   after it is dismissed, so the fade is about that long: its own 400ms one is cut off midway. */
+[data-sonner-toaster] [data-sonner-toast].notice-toast {
+  width: 100%;
+  border-radius: 14px;
+  transition: transform 400ms var(--ease-pane), opacity 220ms ease-out, height 400ms var(--ease-pane),
+    visibility 0s;
+}
+/* In a small window sonner stretches toasts like a phone's, on a list that overhangs the right edge
+   by both 16px margins. Keep the card its own size, in the corner. */
+@media (max-width: 600px) {
+  [data-sonner-toaster] [data-sonner-toast].notice-toast {
+    right: 32px;
+    left: auto;
+    width: min(var(--width), 100% - 32px);
+  }
+}
+[data-sonner-toaster] [data-sonner-toast].notice-toast:focus-visible {
+  box-shadow: 0 0 0 2px var(--ring);
+}
+/* Behind a newer toast, only the card's edge shows. Sonner does this for its own cards alone. */
+[data-sonner-toast].notice-toast[data-expanded="false"][data-front="false"] .notice {
+  height: 100%;
+}
+.notice > * {
+  transition: opacity 200ms ease-out;
+}
+[data-sonner-toast].notice-toast[data-expanded="false"][data-front="false"] .notice > * {
+  opacity: 0;
+}
+/* A dialog blocks everything under it, toasts included, so a notice steps aside until the dialog closes. */
+body:has(> .dialog-overlay[data-state="open"])
+  [data-sonner-toaster]
+  [data-sonner-toast].notice-toast[data-mounted="true"] {
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 120ms ease-out, visibility 0s 120ms;
+}
+
+.notice-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-blue-600);
+  transform-origin: left;
+  transition: transform 300ms ease-out;
+}
+:root[data-theme="dark"] .notice-progress-fill {
+  background: var(--color-blue-400);
+}
+.notice-progress-fill[data-indeterminate] {
+  width: 36%;
+  animation: notice-progress 1.4s ease-in-out infinite;
+}
+@keyframes notice-progress {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(278%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notice > * {
+    transition: none;
+  }
+  .notice-progress-fill {
+    transition: none;
+  }
+  .notice-progress-fill[data-indeterminate] {
+    width: 100%;
+    opacity: 0.4;
+    animation: none;
+  }
+}

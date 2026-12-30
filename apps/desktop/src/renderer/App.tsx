@@ -1475,7 +1475,6 @@ export default function App() {
             <ModelStatusBanner
               inference={snapshot.runtime.inference}
               onOpenSettings={() => openSettingsTarget("inference-provider")}
-              paused={settingsOpen || pluginsOpen}
             />
 
             {error && (

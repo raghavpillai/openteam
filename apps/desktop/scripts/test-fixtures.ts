@@ -10,6 +10,7 @@
 //   voiceNotes     voice notes sent with their message: staging, upload, offline, failure, restart
 //   onboarding     the first-run wizard in Chrome via Playwright, against strict setup endpoints
 //   transcription  saved keys and provider-aware language choices in Chrome
+//   notices        the version and model notices in the whole app: steps, dismissal, placement, motion
 //   modelStatus    transient runtime health failures, confirmed outages, and recovery
 //   routines       create and edit draft editable chat messages in the full desktop renderer
 // Usage: bun scripts/test-fixtures.ts [suite ...]   (default: every suite, one at a time)
@@ -350,6 +351,7 @@ const suites = {
   routines: () => runAndPrint({ name: "routines", page: "routine-authoring", timeoutMs: 60_000 }),
   webhooks: () => runAndPrint({ name: "webhook settings", page: "webhook-settings", timeoutMs: 30_000 }),
   transcription: () => import("./test-transcription-settings"),
+  notices: () => runAndPrint({ name: "notices", page: "version-notice", driver: "version-notice-driver.cjs", timeoutMs: 180_000 }),
   modelStatus: () => runAndPrint({ name: "model status", page: "model-status", timeoutMs: 60_000 }),
 };
 const selected = process.argv.slice(2);

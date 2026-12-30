@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS "SearchDocument" (
     "updatedAt" timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     "searchVector" tsvector GENERATED ALWAYS AS (
       setweight(to_tsvector('simple'::regconfig, COALESCE("title", ''::text)), 'A'::"char") ||
+      CASE WHEN "kind" = 'file' THEN setweight(to_tsvector('simple'::regconfig,
+        regexp_replace("title", '[[:punct:]]+', ' ', 'g')), 'A'::"char") ELSE ''::tsvector END ||
       setweight(to_tsvector('simple'::regconfig, COALESCE("subtitle", ''::text)), 'B'::"char") ||
       setweight(to_tsvector('simple'::regconfig, COALESCE("content", ''::text)), 'C'::"char")
     ) STORED,
@@ -34,7 +36,11 @@ CREATE TABLE IF NOT EXISTS "SearchDocument" (
 
 -- Prisma creates this table on fresh databases now that its introspected shape
 -- is declared in schema.prisma, but it cannot express the generated tsvector
--- column or the kind constraint.
+-- column or the kind constraint. deploy-schema.ts turns the generated column into a plain
+-- one before each push, so every deploy rebuilds it here with the current expression.
+--
+-- PostgreSQL parses "old-report.pdf" as a single word. A file's title is therefore also
+-- indexed with its punctuation removed, so any word of the name finds the file.
 DO $openteam$
 BEGIN
   IF EXISTS (
@@ -53,6 +59,8 @@ $openteam$;
 ALTER TABLE "SearchDocument" ADD COLUMN IF NOT EXISTS "searchVector" tsvector
   GENERATED ALWAYS AS (
     setweight(to_tsvector('simple'::regconfig, COALESCE("title", ''::text)), 'A'::"char") ||
+    CASE WHEN "kind" = 'file' THEN setweight(to_tsvector('simple'::regconfig,
+      regexp_replace("title", '[[:punct:]]+', ' ', 'g')), 'A'::"char") ELSE ''::tsvector END ||
     setweight(to_tsvector('simple'::regconfig, COALESCE("subtitle", ''::text)), 'B'::"char") ||
     setweight(to_tsvector('simple'::regconfig, COALESCE("content", ''::text)), 'C'::"char")
   ) STORED;

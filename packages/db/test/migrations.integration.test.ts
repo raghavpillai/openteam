@@ -55,6 +55,22 @@ migration("a 0.0.8 database with Auto-review settings and approval cards upgrade
   expect(await messages()).toEqual(["Hello", "Draft to Ann"]);
 });
 
+migration("files indexed by an older release become searchable by the words in their names", async (db, deploy) => {
+  await db.query(`ALTER TABLE "SearchDocument" DROP COLUMN "searchVector", ADD COLUMN "searchVector" tsvector
+    GENERATED ALWAYS AS (to_tsvector('simple'::regconfig, "title")) STORED`);
+  for (const [id, kind, title] of [["file:1", "file", "old-report.pdf"], ["file:2", "file", "sales_chart.png"], ["message:1", "message", "see old-report.pdf"]] as const)
+    await db.query(`INSERT INTO "SearchDocument" ("id", "kind", "sourceType", "sourceId", "entityId", "title")
+      VALUES ($1, $2, 'channel_message', $3, $1, $4)`, [id, kind, crypto.randomUUID(), title]);
+  const matches = async (query: string) => (await rows(db, `SELECT id FROM "SearchDocument" WHERE "searchVector" @@ to_tsquery('simple', $1) ORDER BY id`, [query])).map((row) => row.id);
+  expect(await matches("report")).toEqual([]);
+  for (let run = 0; run < 2; run++) {
+    await deploy();
+    expect(await matches("report")).toEqual(["file:1"]);
+    expect(await matches("chart")).toEqual(["file:2"]);
+    expect(await matches("old:*")).toEqual(["file:1", "message:1"]);
+  }
+});
+
 migration("retiring bot instructions clears storage, search and frozen prompts while preserving supported data", async (db, deploy) => {
   // Recreate the retired column and its search trigger, including nonempty data.
   await db.query('ALTER TABLE "Bot" ADD COLUMN "instructions" TEXT NOT NULL DEFAULT \'\'');

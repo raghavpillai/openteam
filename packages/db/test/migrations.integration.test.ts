@@ -111,3 +111,30 @@ migration("legacy deletion markers upgrade, survive event pruning, and reruns ar
   await deploy();
   expect(await ids()).toEqual([legacyId, groupId, botId].sort());
 });
+
+migration("standalone files from older releases move into attachments and become searchable, and reruns are no-ops", async (db, deploy) => {
+  const channel = crypto.randomUUID();
+  await db.query(`INSERT INTO "Channel" ("id", "kind", "name", "updatedAt") VALUES ($1, 'bot_dm', 'Ada', now())`, [channel]);
+  const file = (name: string) => ({ assetId: "a".repeat(64), fileName: name, mimeType: "application/pdf", byteSize: 4, kind: "file" });
+  const seeded = [
+    ["old.pdf", { type: "attachment", alt: "Q3", address: "a1", attachment: file("old.pdf") }],
+    ["Two files", { type: "text", attachments: [file("one.pdf"), file("two.pdf")] }],
+    ["Odd", { type: "text", attachment: "not a file" }],
+    ["Hello", { type: "text" }],
+  ] as const;
+  for (const [content, metadata] of seeded)
+    await db.query(`INSERT INTO "ChannelMessage" ("id", "channelId", "sender", "content", "metadata", "createdAt") VALUES ($1, $2, 'agent', $3, $4, '2026-01-02')`,
+      [crypto.randomUUID(), channel, content, JSON.stringify(metadata)]);
+  const messages = () => rows(db, `SELECT xmin::text, content, metadata, "createdAt"::text FROM "ChannelMessage" ORDER BY sequence`);
+  const files = async () => (await rows(db, `SELECT title FROM "SearchDocument" WHERE kind = 'file' ORDER BY title`)).map((row) => row.title);
+  const before = await messages();
+  expect(await files()).toEqual(["one.pdf", "two.pdf"]);
+  await deploy();
+  const after = await messages();
+  expect(after[0]).toMatchObject({ content: "old.pdf", createdAt: before[0].createdAt });
+  expect(after[0].metadata).toEqual({ type: "attachment", alt: "Q3", address: "a1", attachments: [file("old.pdf")] });
+  expect(after.slice(1)).toEqual(before.slice(1));
+  expect(await files()).toEqual(["old.pdf", "one.pdf", "two.pdf"]);
+  await deploy();
+  expect(await messages()).toEqual(after);
+});

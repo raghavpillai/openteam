@@ -298,3 +298,11 @@ ON CONFLICT ("id") DO NOTHING;
 INSERT INTO "RetiredAgent" ("id", "retiredAt")
 SELECT "id", "updatedAt" FROM "Bot" WHERE "status" = 'archived'
 ON CONFLICT ("id") DO NOTHING;
+
+-- Older releases stored a standalone file as a single "attachment". Move it into "attachments",
+-- which the message search trigger indexes; the update itself indexes each moved file.
+UPDATE "ChannelMessage"
+SET "metadata" = ("metadata" - 'attachment')
+  || jsonb_build_object('attachments', jsonb_build_array("metadata"->'attachment'))
+WHERE jsonb_typeof("metadata"->'attachment') = 'object'
+  AND jsonb_typeof("metadata"->'attachments') IS DISTINCT FROM 'array';

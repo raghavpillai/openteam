@@ -222,6 +222,22 @@ struct GalleryItem: Identifiable {
   let caption: String
 }
 
+extension EnvironmentValues {
+  /// Inside a card a file takes the card's width, not a share of the chat's.
+  @Entry var attachmentFillsWidth = false
+}
+
+private struct AttachmentWidth: ViewModifier {
+  @Environment(\.attachmentFillsWidth) private var fills
+  func body(content: Content) -> some View {
+    if fills {
+      content.frame(maxWidth: .infinity, alignment: .leading)
+    } else {
+      content.containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in min(width * 0.8, 340) }
+    }
+  }
+}
+
 /// Pending and accepted attachments reserve exactly the same frame and typography.
 struct AttachmentPreview: View {
   let asset: Asset
@@ -275,7 +291,7 @@ struct AttachmentPreview: View {
         Spacer(minLength: 0)
         if loading { LoadingOrb(size: 16, label: "Opening") }
       }.padding(.leading, 16).padding(.trailing, 18).padding(.vertical, 14)
-        .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in min(width * 0.8, 340) }
+        .modifier(AttachmentWidth())
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .background(NativePalette.background, in: RoundedRectangle(cornerRadius: 26))
         .overlay(RoundedRectangle(cornerRadius: 26).strokeBorder(NativePalette.separator, lineWidth: 1))

@@ -51,8 +51,22 @@ struct HomeView: View {
   private var listAnimation: Animation? { reduceMotion ? nil : .smooth(duration: 0.3) }
   @Environment(\.horizontalSizeClass) private var sizeClass
   @State private var swipedChannel: String?
-  @State private var viewportChannelIDs: Set<String> = []
+  @State private var viewportRows: [String: UUID] = [:]
   @State private var pinnedStripVisible = false
+  @State private var listHeaderHeight: CGFloat = 0
+  /// The room the bottom bar takes from the list, at one width.
+  private struct BottomBarRoom: Equatable { var width: CGFloat = 0, inset: CGFloat = 0 }
+  @State private var bottomBarRoom = BottomBarRoom()
+  @State private var listScrolled = false
+  /// What the bars' chips show, kept apart from the list's own pass so a scrolled row doesn't
+  /// lay the bars out again.
+  @State private var barUnread = InboxUnreadPosition(orderedIDs: [], visibleIDs: [], unreadIDs: [])
+  /// An unread chat the bars' chips asked the list to scroll to.
+  @State private var unreadJump: UnreadJump?
+  private struct UnreadJump: Equatable {
+    let id = UUID()
+    let channel: String
+  }
   private var pinnedChannels: [Channel] {
     store.pins.compactMap { id in visible.first { $0.id == id } }
   }
@@ -64,7 +78,7 @@ struct HomeView: View {
   }
   private var unreadPosition: InboxUnreadPosition {
     InboxUnreadPosition(orderedIDs: renderedChannels.map(\.id),
-      visibleIDs: viewportChannelIDs.subtracting(store.pins)
+      visibleIDs: Set(viewportRows.keys).subtracting(store.pins)
         .union(pinnedStripVisible ? pinnedChannels.map(\.id) : []),
       unreadIDs: Set(visible.filter { store.isUnread($0) }.map(\.id)))
   }
@@ -76,8 +90,13 @@ struct HomeView: View {
       // Keep the active navigation tree, including its presented media, intact.
       let proposedSplit = sizeClass == .regular || (barRegions.hasHinge && geometry.size.width >= 650)
       let split = scenePhase == .active ? proposedSplit : splitAvailable
+      // Measured with its insets: an upright iPhone Duo is still upright with a keyboard up,
+      // which would otherwise count as a rotation and rebuild the chat being typed in.
+      let screen = CGSize(
+        width: geometry.size.width + geometry.safeAreaInsets.leading + geometry.safeAreaInsets.trailing,
+        height: geometry.size.height + geometry.safeAreaInsets.top + geometry.safeAreaInsets.bottom)
       let portrait = scenePhase == .active
-        ? split && geometry.size.height > geometry.size.width : portraitLayout
+        ? split && screen.height > screen.width : portraitLayout
       let systemChrome = SideChrome(
         regions: barRegions, insets: geometry.safeAreaInsets, holdsAllControls: sizeClass == .compact)
       // In rotations without a right-hand system region, reserve a column so
@@ -224,6 +243,10 @@ struct HomeView: View {
         search = false
       }.referenceSheet()
     }
+    // Above the layouts too: unfolding to see the computer better must not close it.
+    .fullScreenCover(item: Bindable(store).computerScreen) { screen in
+      ComputerView(bot: screen.bot, handoffID: screen.handoffID)
+    }
     // Above the layouts rather than on a page: opening the chat covers the root
     // page, and a fold changes layout; either would cancel the task and restart it
     // (and open the chat again).
@@ -234,14 +257,17 @@ struct HomeView: View {
       settings = nil
       creation = nil
       search = false
+      store.computerScreen = nil
     }
+    // The computer belongs to the chat it was opened from.
+    .onChange(of: store.navigation.last) { _, _ in store.computerScreen = nil }
   }
   /// Compact width (a folded iPhone Duo or any iPhone in portrait) pushes chats
   /// over the list.
   private func stackLayout(hasSideInset: Bool) -> some View {
     @Bindable var store = store
     return NavigationStack(path: $store.navigation) {
-      conversationList()
+      conversationList(hasSideInset: hasSideInset)
         .inboxNavigationChrome(showsBottomBar: true)
         .toolbar { inboxToolbar(hasSideInset: hasSideInset) }
         .navigationDestination(for: String.self) { id in
@@ -357,7 +383,7 @@ struct HomeView: View {
   /// A gray column, edge to edge, beside the chat; the open chat is a card on it.
   private func listColumn(width: CGFloat, foldInset: CGFloat) -> some View {
     conversationList(isSidebar: referenceSidebar)
-      .environment(\.canvasColor, referenceSidebar ? SidebarFooterFade.canvas : NativePalette.sidebar)
+      .environment(\.canvasColor, referenceSidebar ? SidebarFooterFade.canvas : NativePalette.background)
       // The list never reaches the side region beside a chat.
       .environment(\.sideChrome, nil)
       .safeAreaPadding(.trailing, foldInset)
@@ -368,9 +394,33 @@ struct HomeView: View {
           .allowsHitTesting(false).accessibilityHidden(true)
       }
   }
-  private func conversationList(isSidebar: Bool = false) -> some View {
+  private func conversationList(isSidebar: Bool = false, hasSideInset: Bool = false) -> some View {
     GeometryReader { geometry in
       let clearance = isSidebar ? SidebarMetrics.footerBottom : 0
+      let unread = unreadPosition
+      // On its own page the list has bars, which carry the unread chips clear of the rows.
+      // Elsewhere the lower chip floats, and the fade rises behind it.
+      let chipsInBars = !splitAvailable && !toolbarOnSide && !hasSideInset
+      let hasHeader = splitAvailable && (portraitLayout || !barRegions.hasHinge)
+      let lowerChipFloats = !chipsInBars && unread.nearestBelow != nil
+      // Rows are gone by the top of the footer, or of the chip above it.
+      let footerClear = clearance + (lowerChipFloats ? SidebarMetrics.unreadClear : SidebarMetrics.footerClear)
+      let footerFade = footerClear + SidebarMetrics.footerFade
+      let list = geometry.frame(in: .global)
+      // Mid-rotation the list can be shorter than its header for a moment.
+      let readableTop = list.minY + (hasHeader ? listHeaderHeight - 10 : 0)
+      let readable = readableTop...max(
+        readableTop, list.maxY - (isSidebar ? clearance + SidebarMetrics.footerClear : 0))
+      let leading = isSidebar ? SidebarMetrics.rowLeading : 22
+      let trailing = isSidebar ? SidebarMetrics.rowTrailing : (toolbarOnSide ? 10 : 22)
+      // An open chat takes the bottom bar away. The list runs under the bar and keeps the room
+      // itself, whether or not the bar is there: if its end moved, a list scrolled to it would
+      // come back scrolled up, the last row under the bar.
+      let room = BottomBarRoom(width: geometry.size.width, inset: geometry.safeAreaInsets.bottom)
+      let barRoom = bottomBarRoom.width == room.width ? max(bottomBarRoom.inset, room.inset) : room.inset
+      // Room kept for controls on the right where iOS has no bar there.
+      let rightColumn = !isSidebar && sizeClass == .compact && barRegions.hasHinge
+        && barRegions.sideEdge != nil && barRegions.sideEdge != .trailing ? SideChrome.rightColumnWidth : 0
       ScrollViewReader { proxy in
         ZStack(alignment: .bottom) {
           ScrollView {
@@ -382,18 +432,23 @@ struct HomeView: View {
               }
               if !store.pins.isEmpty {
                 Color.clear.frame(height: 1).id("inbox-pinned-start").accessibilityHidden(true)
+                let strip = PinnedStripLayout(count: pinnedChannels.count,
+                  width: geometry.size.width - leading - trailing - rightColumn)
                 ScrollView(.horizontal) {
-                  HStack(alignment: .top, spacing: 20) {
-                    ForEach(store.pins.compactMap { id in visible.first { $0.id == id } }) { channel in
+                  HStack(alignment: .top, spacing: strip.spacing) {
+                    ForEach(pinnedChannels) { channel in
                       ConversationLink(id: channel.id, highlightsSelection: false) {
                         VStack(spacing: 7) {
                           ChannelAvatar(
-                            channel: channel, size: 80, animatesWhenInactive: true,
+                            channel: channel, size: strip.avatar, animatesWhenInactive: true,
                             showsInboxActivity: true,
                             badgeRing: isSidebar ? SidebarFooterFade.canvas : NativePalette.background)
-                          Text(channel.name).font(.subheadline).foregroundStyle(NativePalette.muted)
-                            .lineLimit(1)
-                        }.frame(width: 100).contentShape(Rectangle())
+                          Text(channel.name).font(strip.isCompact ? .caption : .subheadline)
+                            .foregroundStyle(NativePalette.muted)
+                            .lineLimit(2).multilineTextAlignment(.center)
+                            // The columns are fixed, so past this a name is all ellipsis.
+                            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                        }.frame(width: strip.item).contentShape(Rectangle())
                       }.accessibilityIdentifier("pinned-" + channel.id)
                         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 22))
                         .contextMenu {
@@ -404,6 +459,10 @@ struct HomeView: View {
                     }
                   }.padding(.vertical, 15)
                 }.scrollIndicators(.hidden)
+                  // Pins slide out at the list's edges, not at the rows' margins.
+                  .contentMargins(.leading, leading, for: .scrollContent)
+                  .contentMargins(.trailing, trailing, for: .scrollContent)
+                  .padding(.leading, -leading).padding(.trailing, -trailing)
                   .onScrollVisibilityChange(threshold: 0.001) { pinnedStripVisible = $0 }
               }
               ForEach(sections, id: \.self) { section in
@@ -438,14 +497,15 @@ struct HomeView: View {
             }
             // Clear of the display's top edge, which the enlarged robot would otherwise meet.
             .padding(.top, !isSidebar && toolbarOnSide ? 16 : 0)
-            .padding(.leading, isSidebar ? SidebarMetrics.rowLeading : 22)
-            .padding(.trailing, isSidebar ? SidebarMetrics.rowTrailing : (toolbarOnSide ? 10 : 22))
+            .padding(.leading, leading).padding(.trailing, trailing)
             .padding(.top, isSidebar && barRegions.hasHinge && !portraitLayout
               ? SidebarMetrics.landscapeTopClearance : 0)
-            .padding(.bottom, isSidebar ? 94 : 30)
-          }.background(isSidebar ? SidebarFooterFade.canvas : NativePalette.background)
+            .padding(.bottom, isSidebar ? 94 : 30 + barRoom)
+          }.ignoresSafeArea(.container, edges: isSidebar ? [] : .bottom)
+            .background(isSidebar ? SidebarFooterFade.canvas : NativePalette.background)
             .scrollIndicators(.hidden)
             .contentMargins(.top, 0, for: .scrollContent)
+            .environment(\.listReadableArea, readable)
             .accessibilityIdentifier("inbox-scroll")
             .onScrollPhaseChange { _, phase in
               if phase == .interacting { swipedChannel = nil }
@@ -455,38 +515,74 @@ struct HomeView: View {
               $0.safeAreaInsets.trailing > $0.safeAreaInsets.leading + 44
             } action: { toolbarOnSide = $0 }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
-            .padding(.trailing, !isSidebar && sizeClass == .compact && barRegions.hasHinge && barRegions.sideEdge != nil && barRegions.sideEdge != .trailing
-              ? SideChrome.rightColumnWidth : 0)
+            .padding(.trailing, rightColumn)
+            .onScrollGeometryChange(for: Bool.self) {
+              $0.contentOffset.y + $0.contentInsets.top > 4
+            } action: { _, value in listScrolled = value }
+            // At rest nothing is under the bar, and the fade would only wash out the first row.
             .fadingTopBar(canvas: isSidebar ? SidebarFooterFade.canvas : NativePalette.background,
-              showsFade: portraitLayout || !barRegions.hasHinge) {
-              if splitAvailable && (portraitLayout || !barRegions.hasHinge) { inboxHeader(isSidebar: isSidebar) }
+              showsFade: listScrolled && (portraitLayout || !barRegions.hasHinge)) {
+              if hasHeader {
+                inboxHeader(isSidebar: isSidebar)
+                  .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeaderHeight = $0 }
+              }
             }
             .mask {
               if isSidebar {
                 VStack(spacing: 0) {
                   Color.black
                   LinearGradient(stops: [
-                    .init(color: .black, location: 0), .init(color: .black, location: 0.38),
-                    .init(color: .black.opacity(0.6), location: 0.52),
-                    .init(color: .clear, location: 0.7), .init(color: .clear, location: 1),
-                  ], startPoint: .top, endPoint: .bottom).frame(height: 132 + clearance)
+                    .init(color: .black, location: 0),
+                    .init(color: .black.opacity(0.62), location: 0.4 * SidebarMetrics.footerFade / footerFade),
+                    .init(color: .black.opacity(0.16), location: 0.78 * SidebarMetrics.footerFade / footerFade),
+                    .init(color: .clear, location: SidebarMetrics.footerFade / footerFade),
+                    .init(color: .clear, location: 1),
+                  ], startPoint: .top, endPoint: .bottom).frame(height: footerFade)
                 }
-              } else { Color.black }
+              } else {
+                // Rows keep scrolling beneath the bottom bar, where the fade
+                // below hides them, rather than being cut off above it.
+                Color.black.ignoresSafeArea(.container, edges: .vertical)
+              }
             }
 
           if isSidebar {
-            SidebarFooterFade().frame(height: 132 + clearance).ignoresSafeArea(edges: .bottom)
+            SidebarFooterFade().frame(height: footerFade).ignoresSafeArea(edges: .bottom)
             accountFooter.padding(.bottom, clearance)
+          } else {
+            InboxBottomFade()
+              .frame(height: bottomFadeHeight(
+                safeArea: geometry.safeAreaInsets.bottom, chip: lowerChipFloats))
+              // Reach the display's edges, past a landscape phone's side insets.
+              .padding(.leading, -geometry.safeAreaInsets.leading)
+              .padding(.trailing, -geometry.safeAreaInsets.trailing)
+              .offset(y: geometry.safeAreaInsets.bottom)
           }
         }
+        .onChange(of: unread, initial: true) { _, value in barUnread = value }
+        .onChange(of: room, initial: true) { _, room in
+          // More than any bar takes is a keyboard on its way out.
+          guard !isSidebar, room.inset < 130 else { return }
+          if room.width != bottomBarRoom.width || room.inset > bottomBarRoom.inset { bottomBarRoom = room }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: lowerChipFloats)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: unread.nearestAbove == nil)
         .overlay {
-          InboxUnreadOverlay(position: unreadPosition, usesSideToolbar: !isSidebar && toolbarOnSide) { id in
-            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
-              proxy.scrollTo(store.pins.contains(id) ? "inbox-pinned-start" : id,
-                anchor: store.pins.contains(id) ? .top : .center)
+          if !chipsInBars {
+            InboxUnreadOverlay(position: unread, usesSideToolbar: !isSidebar && toolbarOnSide,
+              header: hasHeader ? listHeaderHeight : 0,
+              canvas: isSidebar ? SidebarFooterFade.canvas : NativePalette.background) { id in
+              unreadJump = UnreadJump(channel: id)
             }
+            .padding(.bottom, isSidebar ? SidebarMetrics.unreadBottom + clearance : 0)
           }
-          .padding(.bottom, isSidebar ? SidebarMetrics.unreadBottom + clearance : 0)
+        }
+        .onChange(of: unreadJump) { _, jump in
+          guard let id = jump?.channel else { return }
+          withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+            proxy.scrollTo(store.pins.contains(id) ? "inbox-pinned-start" : id,
+              anchor: store.pins.contains(id) ? .top : .center)
+          }
         }
         .background {
           (isSidebar ? SidebarFooterFade.canvas : NativePalette.background).ignoresSafeArea()
@@ -494,6 +590,13 @@ struct HomeView: View {
         .toolbar(.hidden, for: .navigationBar)
       }
     }.ignoresSafeArea(.container, edges: isSidebar ? .bottom : [])
+  }
+  /// The fade under the bottom bar. Behind a floating chip it is complete by the chip's top.
+  private func bottomFadeHeight(safeArea: CGFloat, chip: Bool) -> CGFloat {
+    guard chip else { return safeArea + 40 }
+    let chipTop = (toolbarOnSide ? InboxUnreadOverlay.sideBottom : InboxUnreadOverlay.bottom)
+      + InboxUnreadOverlay.chipHeight + 3
+    return (safeArea + chipTop) / (1 - InboxBottomFade.settled)
   }
   @ViewBuilder private func conversation(_ id: String) -> some View {
     if let channel = store.channel(id) {
@@ -609,11 +712,15 @@ struct HomeView: View {
       if splitAvailable { sidebarToggle }
       if !isSidebar { accountControl }
       if store.syncingState {
-        HStack(spacing: 8) {
-          LoadingOrb(size: 16).accessibilityHidden(true)
-          Text("Syncing state").font(.body.weight(.semibold)).lineLimit(1)
-        }.padding(.leading, 12).accessibilityElement(children: .combine)
-          .accessibilityIdentifier("syncing-state")
+        // Beside a narrow sidebar's buttons only the orb fits.
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: 8) {
+            LoadingOrb(size: 16)
+            Text("Syncing state").font(.body.weight(.semibold)).lineLimit(1).fixedSize()
+          }
+          LoadingOrb(size: 16)
+        }.padding(.leading, isSidebar ? 6 : 12).accessibilityElement(children: .ignore)
+          .accessibilityLabel("Syncing state").accessibilityIdentifier("syncing-state")
       }
       Spacer()
       MobileUpdateBadge()
@@ -674,6 +781,9 @@ struct HomeView: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("syncing-state")
       }.inboxHorizontalTitle()
+    } else if !hasSideInset, !toolbarOnSide, let target = barUnread.nearestAbove {
+      unreadToolbarItem(id: "inbox.unread-above", placement: .principal,
+        count: barUnread.above.count, above: true, target: target)
     }
     if mobileUpdates.availableRelease != nil {
       ToolbarItem(id: "inbox.update", placement: .topBarTrailing) { MobileUpdateBadge() }
@@ -685,7 +795,26 @@ struct HomeView: View {
     } else {
       profileToolbarItem
       ToolbarItem(id: "inbox.bottom-space", placement: .bottomBar) { Spacer() }
+      if !hasSideInset, let target = barUnread.nearestBelow {
+        unreadToolbarItem(id: "inbox.unread-below", placement: .bottomBar,
+          count: barUnread.below.count, above: false, target: target)
+        ToolbarItem(id: "inbox.bottom-space-trailing", placement: .bottomBar) { Spacer() }
+      }
       pluginsToolbarItem
+    }
+  }
+  /// The chip draws its own capsule, so the bar must not put glass behind it.
+  @ToolbarContentBuilder private func unreadToolbarItem(
+    id: String, placement: ToolbarItemPlacement, count: Int, above: Bool, target: String
+  ) -> some ToolbarContent {
+    if #available(iOS 26.0, *) {
+      ToolbarItem(id: id, placement: placement) {
+        InboxUnreadChip(count: count, above: above) { unreadJump = UnreadJump(channel: target) }
+      }.sharedBackgroundVisibility(.hidden)
+    } else {
+      ToolbarItem(id: id, placement: placement) {
+        InboxUnreadChip(count: count, above: above) { unreadJump = UnreadJump(channel: target) }
+      }
     }
   }
   private var searchToolbarItem: some ToolbarContent {
@@ -783,7 +912,7 @@ struct HomeView: View {
               }
           }
           .id(channel.id)
-          .modifier(ListViewportTracking(id: channel.id, visible: $viewportChannelIDs))
+          .modifier(ListViewportTracking(id: channel.id, visible: $viewportRows))
           .modifier(
             LandingArrival(
               active: channel.id == store.landing,
@@ -1138,23 +1267,36 @@ struct SideChromeBar<Top: View, Side: View>: ViewModifier {
   var top: Top?
   var side: Side
   func body(content: Content) -> some View {
-    if let chrome {
-      // Without a top bar, content still starts level with the clock.
-      content.safeAreaPadding(.top, top == nil ? 0 : clearance)
-        .overlay(alignment: chrome.edge == .trailing ? .topTrailing : .topLeading) {
-          // Centered where iOS centers bar controls, under the status bar's items.
-          let shift = chrome.contentInset > 0 ? 0 : chrome.width + chrome.width / 2 - chrome.center
-          side.environment(\.nativeRailControl, true)
-            .padding(.horizontal, 4).frame(width: max(52, chrome.width))
-            .padding(.top, chrome.controlsTop)
-            .padding(.bottom, chrome.controlsBottom + 8)
-            .frame(maxHeight: .infinity, alignment: .top)
-            .offset(x: chrome.edge == .trailing ? shift : -shift)
-        }
-    } else if let top {
-      content.fadingTopBar { top }
+    if let top {
+      if let chrome {
+        // Under the side controls, content still starts level with the clock.
+        content.safeAreaPadding(.top, clearance).modifier(SideChromeControls(chrome: chrome, side: side))
+      } else {
+        content.fadingTopBar { top }
+      }
     } else {
-      content
+      // One structure either way: turning iPhone Duo must not rebuild the open chat, and with
+      // it whatever is being filled in there.
+      content.modifier(SideChromeControls(chrome: chrome, side: side))
+    }
+  }
+}
+
+private struct SideChromeControls<Side: View>: ViewModifier {
+  let chrome: SideChrome?
+  let side: Side
+  func body(content: Content) -> some View {
+    content.overlay(alignment: chrome?.edge == .trailing ? .topTrailing : .topLeading) {
+      if let chrome {
+        // Centered where iOS centers bar controls, under the status bar's items.
+        let shift = chrome.contentInset > 0 ? 0 : chrome.width + chrome.width / 2 - chrome.center
+        side.environment(\.nativeRailControl, true)
+          .padding(.horizontal, 4).frame(width: max(52, chrome.width))
+          .padding(.top, chrome.controlsTop)
+          .padding(.bottom, chrome.controlsBottom + 8)
+          .frame(maxHeight: .infinity, alignment: .top)
+          .offset(x: chrome.edge == .trailing ? shift : -shift)
+      }
     }
   }
 }
@@ -1349,6 +1491,7 @@ private struct InboxQuestionGlyph: View {
 }
 
 struct CreateConversationView: View {
+  @Environment(\.colorScheme) private var scheme
   @Environment(AppStore.self) private var store
   @Environment(\.dismiss) private var dismiss
   var group = false
@@ -1364,6 +1507,8 @@ struct CreateConversationView: View {
   @State private var namingGroup = false
   @FocusState private var groupSearchFocused: Bool
   @FocusState private var groupNameFocused: Bool
+  /// The new-bot page's size before a keyboard took part of it.
+  @State private var botPage = CGSize.zero
   private let shapes = RobotShape.allCases.map(\.rawValue)
   private let colors = RobotArtwork.shared.colors
   var body: some View {
@@ -1445,15 +1590,20 @@ struct CreateConversationView: View {
       } else {
         SheetHeading(title: "Create New Bot") { dismiss() }
         GeometryReader { geo in
+          let height = botPage.width == geo.size.width ? max(botPage.height, geo.size.height) : geo.size.height
+          // On a short page, such as iPhone Duo's inner display, the preview gives up its room
+          // so every shape and color is in view.
+          let short = height < 610
+          let preview = short ? min(156, max(72, height - 370)) : 156
           ScrollView {
             VStack(spacing: 0) {
-              Spacer(minLength: 0).frame(height: max(24, geo.size.height * 0.10 - 4))
+              Spacer(minLength: 0).frame(height: short ? 10 : max(24, height * 0.10 - 4))
               BotGlyph(
-                color: Color(hex: color), kind: shape, size: 156, mode: .idle
+                color: Color(hex: color), kind: shape, size: preview, mode: .idle
               )
               .offset(y: 3).accessibilityLabel(
                 "Bot avatar")
-              Spacer(minLength: 0).frame(height: max(30, geo.size.height * 0.12))
+              Spacer(minLength: 0).frame(height: short ? 18 : max(30, height * 0.12))
               TextField("Name your Bot", text: $name).font(.system(size: 20, weight: .medium))
                 .multilineTextAlignment(.center)
                 .padding(.vertical, 14).background(
@@ -1479,13 +1629,16 @@ struct CreateConversationView: View {
                   }.buttonStyle(.plain).accessibilityLabel(value).accessibilityAddTraits(
                     shape == value ? .isSelected : [])
                 }
-              }.padding(.top, 38)
+              }.padding(.top, short ? 20 : 38)
               VStack(spacing: 13) {
                 colorRow(Array(colors.prefix(6)))
                 colorRow(Array(colors.suffix(5)))
-              }.padding(.top, 30).padding(.bottom, 24)
+              }.padding(.top, short ? 20 : 30).padding(.bottom, short ? 8 : 24)
             }.frame(maxWidth: .infinity)
           }.scrollDismissesKeyboard(.interactively)
+            .onChange(of: geo.size, initial: true) { _, size in
+              if size.width != botPage.width || size.height > botPage.height { botPage = size }
+            }
         }.padding(.horizontal, 16)
       }
       if !group || namingGroup {
@@ -1509,7 +1662,10 @@ struct CreateConversationView: View {
           if color != value { NativeHaptics.play(.selection, source: "bot.color") }
           color = value
         } label: {
-          Circle().fill(Color(hex: value)).frame(width: 25, height: 25).padding(3)
+          Circle().fill(Color(hex: value)).frame(width: 25, height: 25)
+            // Black would vanish into a dark sheet.
+            .overlay { Circle().strokeBorder(Color.white.opacity(scheme == .dark ? 0.22 : 0), lineWidth: 1) }
+            .padding(3)
             .overlay(
               Circle().stroke(
                 color == value ? NativePalette.muted.opacity(0.6) : .clear, lineWidth: 2))
@@ -1624,7 +1780,9 @@ struct SearchView: View {
             }
           } label: {
             searchRow(
-              channel: store.channel(result.channelId ?? ""), title: result.title,
+              channel: store.channel(result.channelId ?? ""),
+              // A message's first words, without its Markdown.
+              title: result.kind == "message" ? MessagePreview.text(result.title) : result.title,
               subtitle: result.subtitle, kind: result.kind.capitalized)
           }.buttonStyle(.plain)
         }
@@ -1881,17 +2039,36 @@ extension EnvironmentValues {
   /// Off for the copy of the list an edge swipe pulls in, which is not the list
   /// whose visible rows count.
   @Entry var tracksListViewport = true
+  /// The part of the screen between the list's bars. A row under one of them isn't in view.
+  @Entry var listReadableArea: ClosedRange<CGFloat> = 0...CGFloat.greatestFiniteMagnitude
 }
 
 private struct ListViewportTracking: ViewModifier {
   let id: String
-  @Binding var visible: Set<String>
+  /// The rows in view, each with the view showing it. A fold can add a chat's new row before
+  /// its old one has gone, and the old one must not take the new one out.
+  @Binding var visible: [String: UUID]
+  @State private var row = Row()
   @Environment(\.tracksListViewport) private var tracks
+  @Environment(\.listReadableArea) private var readable
   func body(content: Content) -> some View {
-    content.onScrollVisibilityChange(threshold: 0.001) { isVisible in
-      guard tracks else { return }
-      if isVisible { visible.insert(id) } else { visible.remove(id) }
+    content.onGeometryChange(for: Bool.self) { [readable] proxy in
+      readable.contains(proxy.frame(in: .global).midY)
+    } action: { isVisible in
+      row.inView = isVisible
+      report(isVisible)
     }
+    // Coming back from a chat, the row is where it was, which is no change to report.
+    .onAppear { if row.inView { report(true) } }
+    .onDisappear { report(false) }
+  }
+  private func report(_ inView: Bool) {
+    guard tracks else { return }
+    if inView { visible[id] = row.view } else if visible[id] == row.view { visible[id] = nil }
+  }
+  private final class Row {
+    let view = UUID()
+    var inView = false
   }
 }
 

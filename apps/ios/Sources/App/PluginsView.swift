@@ -454,7 +454,9 @@ struct PluginDetailView: View {
           ForEach(Array(catalog["setup"]["steps"].array.enumerated()), id: \.offset) { index, step in
             Text("\(index + 1). " + step.string)
           }
-          if let url = URL(string: catalog["setup"]["documentationUrl"].string) { Link("Provider setup guide", destination: url) }
+          if let url = URL(string: catalog["setup"]["documentationUrl"].string) {
+            Link("Provider setup guide", destination: url).foregroundStyle(NativePalette.link)
+          }
         }
       }
       if isInstalled {
@@ -497,6 +499,7 @@ struct PluginDetailView: View {
         }
         Button { Task { await install() } } label: {
           ProgressButtonLabel(title: "Install plugin", busyTitle: "Installing…", busy: operation.busy)
+            .font(.body.weight(.semibold)).foregroundStyle(NativePalette.link)
         }.busyLocked(operation.busy)
       }
     }.scrollDismissesKeyboard(.interactively).navigationTitle(plugin["name"].string)

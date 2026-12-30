@@ -81,4 +81,13 @@ final class FormValidationTests: XCTestCase {
     value["scheduleKind"] = .string("event")
     XCTAssertFalse(try value.decode(Routine.self).scheduleIsEditable)
   }
+
+  func testFormDayRoundTripsPlainDates() {
+    for day in ["2026-03-09", "2024-02-29", "1987-12-31"] {
+      XCTAssertEqual(FormDay.date(day).map(FormDay.string), day)
+    }
+    for invalid in ["", "2026-02-30", "2026-3-9", "09/03/2026", "2026-03-09T10:00", "next week"] {
+      XCTAssertNil(FormDay.date(invalid), invalid)
+    }
+  }
 }

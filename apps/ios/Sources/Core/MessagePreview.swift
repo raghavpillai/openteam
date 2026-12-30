@@ -404,6 +404,28 @@ extension Message {
     !attachments.isEmpty && MessagePreview.trim(displayContent).isEmpty
   }
 
+  /// The server gives cards a text form for previews and notifications. When the card itself
+  /// already says it, the chat shows only the card.
+  public var cardRepeatsContent: Bool {
+    let text = MessagePreview.trim(displayContent)
+    guard !text.isEmpty else { return false }
+    switch metadata["type"].string {
+    // These cards have their own titles, whatever the text says.
+    case "external-draft", "imessage-send", "user-form": return true
+    case "widget": return text == MessagePreview.trim(metadata["widget"]["prompt"].string)
+    case "computer-handoff":
+      return text == MessagePreview.trim(metadata["computerHandoff"]["reason"].string)
+    case "secret-request":
+      let request = metadata["secretRequest"] == .null ? metadata["secret"] : metadata["secretRequest"]
+      return text == MessagePreview.trim("Secret requested: " + request["label"].string)
+    case "bot-template":
+      let template = metadata["template"]
+      let shared = "Shared \(template["recipe"]["profile"]["name"].string) · version \(template["version"].int ?? 0)"
+      return text == shared || text == "Shared bot template"
+    default: return false
+    }
+  }
+
   /// The conversation list line for this message.
   public var previewText: String {
     if metadata["type"].string == "widget" {
@@ -411,6 +433,8 @@ extension Message {
       if !MessagePreview.trim(prompt).isEmpty { return MessagePreview.text(prompt) }
     }
     if liveCallLines != nil { return "Call" }
+    // Routine changes carry no text of their own.
+    if MessagePreview.trim(displayContent).isEmpty, let routine = RoutineMessageEvent(metadata) { return routine.label }
     return isAttachmentOnly ? MessagePreview.attachments(attachments) : MessagePreview.text(displayContent)
   }
 }

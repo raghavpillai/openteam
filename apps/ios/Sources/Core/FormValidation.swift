@@ -1,5 +1,29 @@
 import Foundation
 
+/// A form's date as the plain day a page's date input takes: 2026-03-09, in the calendar the
+/// web uses whatever the phone's own is.
+public enum FormDay {
+  private static var calendar: Calendar {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    return calendar
+  }
+  public static func string(_ date: Date) -> String {
+    let day = calendar.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", day.year ?? 0, day.month ?? 0, day.day ?? 0)
+  }
+  public static func date(_ text: String) -> Date? {
+    let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count == 3, parts.map(\.count) == [4, 2, 2],
+      let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2])
+    else { return nil }
+    // Noon exists on every day in every time zone; midnight does not.
+    let components = DateComponents(year: year, month: month, day: day, hour: 12)
+    guard let date = calendar.date(from: components), string(date) == text else { return nil }
+    return date
+  }
+}
+
 public enum FormValidation {
   /// An MCP endpoint is a resource URL, not the server base URL. Its query is
   /// significant and must survive validation and saving unchanged.

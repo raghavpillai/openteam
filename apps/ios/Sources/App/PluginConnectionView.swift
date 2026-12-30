@@ -61,7 +61,7 @@ struct PluginConnectionView: View {
                 Text("\(index + 1). " + step)
               }
               if let url = URL(string: configuration["setup"]["documentationUrl"].string) {
-                Link("Provider setup guide", destination: url)
+                Link("Provider setup guide", destination: url).foregroundStyle(NativePalette.link)
               }
             }
           }

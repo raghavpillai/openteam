@@ -10,6 +10,7 @@ extension JSON {
 
 struct RichMessageCard: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(MessageModalPresenter.self) private var modals
   @Environment(AppStore.self) private var store
   let message: Message
@@ -22,6 +23,8 @@ struct RichMessageCard: View {
   @State private var fromAddress = ""
   @State private var draftNotice: String?
   @State private var draftBodyExpanded = false
+  /// Whether the body is taller than the lines it shows closed, measured at the card's own width.
+  @State private var draftBodyOverflows = false
   @State private var draftSending = false
   @State private var draftSendOff = DraftSendOff.idle
   /// The send-off under way is Discard's.
@@ -57,6 +60,26 @@ struct RichMessageCard: View {
   @State private var saveToVault = false
   @State private var requestID = UUID().uuidString
   @State private var lastAction = ""
+  init(message: Message, edits: AppStore.CardEdits? = nil) {
+    self.message = message
+    let draft = message.metadata["draft"]
+    guard message.metadata["type"].string == "external-draft", draft != .null else { return }
+    // Filled before the first layout: a row measured around an empty draft keeps that height.
+    if let edits, edits.draft == draft {
+      _bodyText = State(initialValue: edits.body)
+      _subject = State(initialValue: edits.subject)
+      _to = State(initialValue: edits.to)
+      _cc = State(initialValue: edits.cc)
+      _fromAddress = State(initialValue: edits.from)
+      _draftBodyExpanded = State(initialValue: edits.expanded)
+      return
+    }
+    _bodyText = State(initialValue: draft["body"].string)
+    _subject = State(initialValue: draft["subject"].string)
+    _to = State(initialValue: draft["to"].array.map(\.string).joined(separator: ", "))
+    _cc = State(initialValue: draft["cc"].array.map(\.string).joined(separator: ", "))
+    _fromAddress = State(initialValue: draft["from"].string)
+  }
   private var meta: JSON { message.metadata }
   private var type: String { meta["type"].string }
   private var state: String {
@@ -77,13 +100,19 @@ struct RichMessageCard: View {
         .background(NativePalette.assistant, in: RoundedRectangle(cornerRadius: 22))
     } else if supported {
       VStack(alignment: .leading, spacing: isDraftLike ? 10 : 13) {
-        if let failure = failure ?? draftPressFailure { InlineFailure(message: failure) }
+        // An open form says so by its buttons: its top can be a screen away.
+        if let failure = failure ?? draftPressFailure, type != "user-form" || state != "pending" {
+          InlineFailure(message: failure)
+        }
         switch type {
         case "widget": QuestionCard(message: message)
         case "secret-request": secretRequest
         case "computer-handoff": handoff
         case "user-form": form
-        case "external-draft": externalDraft
+        case "external-draft":
+          externalDraft
+            .onChange(of: fromAddress) { _, _ in keepEdits() }
+            .onChange(of: draftBodyExpanded) { _, _ in keepEdits() }
         case "imessage-send": imessageSend
         case "bot-template": sharedTemplate
         default: EmptyView()
@@ -126,6 +155,7 @@ struct RichMessageCard: View {
       .onChange(of: formValues) { _, _ in
         requestID = UUID().uuidString
         failure = nil
+        keepEdits()
       }
       .onChange(of: secret) { _, _ in
         requestID = UUID().uuidString
@@ -134,29 +164,38 @@ struct RichMessageCard: View {
       .onChange(of: bodyText) { _, value in
         requestID = UUID().uuidString
         if value != meta["draft"]["body"].string { draftRevisionEditing = true }
+        keepEdits()
       }
       .onChange(of: to) { _, value in
         requestID = UUID().uuidString
         if value != meta["draft"]["to"].array.map(\.string).joined(separator: ", ") { draftRevisionEditing = true }
+        keepEdits()
       }
       .onChange(of: cc) { _, value in
         requestID = UUID().uuidString
         if value != meta["draft"]["cc"].array.map(\.string).joined(separator: ", ") { draftRevisionEditing = true }
+        keepEdits()
       }
-      .onChange(of: saveToVault) { _, _ in requestID = UUID().uuidString }
+      .onChange(of: saveToVault) { _, _ in
+        requestID = UUID().uuidString
+        keepEdits()
+      }
       .onChange(of: subject) { _, value in
         requestID = UUID().uuidString
         if value != meta["draft"]["subject"].string { draftRevisionEditing = true }
+        keepEdits()
       }
       .disabled(busy)
       .onAppear {
         resetDraftFields()
+        restoreEdits()
         resumeDraftSendOff()
       }
       .onChange(of: meta["draft"]) { previous, incoming in
         if type == "external-draft" { syncDraftFields(from: previous, to: incoming) }
       }
       .onChange(of: state) { _, value in
+        if value != "pending" && value != "sending" { store.cardEdits[message.id] = nil }
         if type == "external-draft" {
           if value == "dismissed" { resetDraftFields() }
           if value != "pending" && value != "sending" { draftSending = false }
@@ -174,10 +213,55 @@ struct RichMessageCard: View {
       }
       .onDisappear {
         secret = ""
+        // What isn't secret stays in the store for the card's next appearance.
         formValues = [:]
         formSeal = nil
         leaveDraftSendOff()
       }
+    }
+  }
+  /// Remembers what has been filled in, apart from secrets, until the card is answered.
+  private func keepEdits() {
+    guard state == "pending", formSeal == nil else { return }
+    var edits = store.cardEdits[message.id] ?? .init()
+    switch type {
+    case "user-form":
+      let fields: [JSON] = meta["form"]["fields"].array
+      let secrets = Set(fields.filter { Self.isSecretField($0) }.map { $0["id"].string })
+      let open = formValues.filter { !secrets.contains($0.key) }
+      // Emptied as the card goes away, not by the person.
+      guard !formValues.isEmpty else { return }
+      // Added to, not replaced: a date can be picked after its card has scrolled away and let go
+      // of the other answers.
+      edits.form.merge(open) { _, new in new }
+      edits.savesForm = saveToVault
+    case "external-draft":
+      edits.draft = meta["draft"]
+      edits.body = bodyText
+      edits.subject = subject
+      edits.to = to
+      edits.cc = cc
+      edits.from = fromAddress
+      edits.expanded = draftBodyExpanded
+    default: return
+    }
+    store.cardEdits[message.id] = edits
+  }
+  private func restoreEdits() {
+    if state != "pending", state != "sending" { store.cardEdits[message.id] = nil }
+    guard state == "pending", let edits = store.cardEdits[message.id] else { return }
+    if type == "user-form" {
+      formValues = edits.form.merging(formValues) { _, current in current }
+      saveToVault = edits.savesForm
+    } else if type == "external-draft", edits.draft != .null {
+      bodyText = edits.body
+      subject = edits.subject
+      to = edits.to
+      cc = edits.cc
+      fromAddress = edits.from
+      draftBodyExpanded = edits.expanded
+      // The draft may have been revised while the card was away.
+      if edits.draft != meta["draft"] { syncDraftFields(from: edits.draft, to: meta["draft"]) }
     }
   }
   private func resetDraftFields() {
@@ -201,8 +285,7 @@ struct RichMessageCard: View {
   private func presentComputer() {
     if let bot = store.bots.first(where: { $0.id == message.senderBotId })
       ?? store.channel(message.channelId).flatMap({ store.bot(for: $0) }) {
-      modals.fullScreen = .init(content: AnyView(ComputerView(bot: bot,
-        handoffID: type == "computer-handoff" ? message.id : nil)))
+      store.computerScreen = .init(bot: bot, handoffID: type == "computer-handoff" ? message.id : nil)
     }
   }
   @ViewBuilder var secretRequest: some View {
@@ -213,33 +296,63 @@ struct RichMessageCard: View {
       Text(request["name"].string).font(.system(.caption, design: .monospaced)).foregroundStyle(NativePalette.muted)
     }
     let botSecret = !request["name"].string.isEmpty && request["scope"].string != "personal"
-    Label(botSecret ? "Saved for all users of this Bot" : "Saved securely for you", systemImage: "lock.shield")
+    CardLabel(botSecret ? "Saved for all users of this Bot" : "Saved securely for you", symbol: "lock.shield")
       .font(.footnote).foregroundStyle(NativePalette.muted)
     if meta["secretProvided"].bool {
-      Label("Provided securely", systemImage: "checkmark.shield")
+      CardLabel("Provided securely", symbol: "checkmark.shield").font(.subheadline)
     } else {
-      SecureField("Value", text: $secret).textContentType(.password).textFieldStyle(.roundedBorder)
-      Button("Submit securely") {
-        act("secret", body: ["value": .string(secret)], clearSecrets: true)
-      }.disabled(secret.isEmpty)
+      SecureField("Value", text: $secret).textContentType(.password)
+        .focused($focusedFormField, equals: "secret")
+        .modifier(CardField(focused: focusedFormField == "secret"))
+      cardActions {
+        cardAction("Submit securely", primary: true, action: "secret::") {
+          focusedFormField = nil
+          act("secret", body: ["value": .string(secret)], clearSecrets: true)
+        }.disabled(secret.isEmpty)
+      }
     }
   }
   @ViewBuilder var handoff: some View {
-    Label("Your help is needed", systemImage: "desktopcomputer").font(.headline)
-    Text(meta["computerHandoff"]["reason"].string)
     let status = meta["computerHandoffState"].string
-    if ["", "requested"].contains(status) {
-      HStack {
-        Button("Skip") { act("computer-handoff", body: ["action": .string("skip")]) }
-        Spacer()
-        Button("Take over") { act("computer-handoff", body: ["action": .string("start")]) }
+    let finished = ["completed", "skipped", "dismissed"].contains(status)
+    CardLabel(finished ? "Computer request" : "Your help is needed", symbol: "desktopcomputer").font(.headline)
+    Text(meta["computerHandoff"]["reason"].string).fixedSize(horizontal: false, vertical: true)
+    if finished {
+      Text(status.capitalized).font(.subheadline).foregroundStyle(NativePalette.muted)
+    } else if ["active", "started"].contains(status) {
+      cardActions {
+        cardAction("Continue on computer", primary: true) { presentComputer() }
       }
     } else {
-      Text(status.capitalized).foregroundStyle(NativePalette.muted)
-      if ["active", "started"].contains(status) {
-        Button("Continue on computer") { presentComputer() }
+      cardActions {
+        cardAction("Skip", primary: false, action: "computer-handoff:skip:") {
+          act("computer-handoff", body: ["action": .string("skip")])
+        }
+        cardAction("Take over", primary: true, action: "computer-handoff:start:") {
+          act("computer-handoff", body: ["action": .string("start")])
+        }
       }
     }
+  }
+  /// A card's own actions, at its trailing edge like the form's; stacked when they don't fit.
+  private func cardActions<Actions: View>(@ViewBuilder _ actions: () -> Actions) -> some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: 8) { actions() }
+      VStack(alignment: .trailing, spacing: 8) { actions() }
+    }.frame(maxWidth: .infinity, alignment: .trailing)
+  }
+  /// `action` is the request the button makes, as `act` names it: while it is out the label
+  /// gives way to a spinner at the same width.
+  private func cardAction(
+    _ title: String, primary: Bool, action: String? = nil, perform: @escaping () -> Void
+  ) -> some View {
+    let waiting = busy && action != nil && lastAction == action
+    return Button(action: perform) {
+      Text(title).lineLimit(1).fixedSize().opacity(waiting ? 0 : 1)
+        .overlay { if waiting { ProgressView().controlSize(.small).tint(DraftPalette.quaternary) } }
+    }
+    .buttonStyle(DraftButtonStyle(primary: primary, sending: waiting && primary, pressScales: true))
+    .accessibilityLabel(waiting ? title + ", in progress" : title)
   }
   @ViewBuilder var form: some View {
     let form = meta["form"]
@@ -308,24 +421,25 @@ struct RichMessageCard: View {
       }
       if fields.contains(where: { !Self.isSecretField($0) }) {
         Toggle("Save nonsecret info for future forms", isOn: $saveToVault).font(.footnote)
-          .foregroundStyle(DraftPalette.secondary)
+          .foregroundStyle(DraftPalette.secondary).frame(minHeight: 40)
       }
       if form["submitAfterFill"].bool {
         Text("After filling, this presses Enter on \(form["domain"].string).").font(.footnote)
           .foregroundStyle(NativePalette.muted)
       }
+      if let failure { InlineFailure(message: failure) }
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 8) {
           formEscalateButton
           Spacer(minLength: 8)
           formActionButtons
         }
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+          formEscalateButton
           HStack(spacing: 8) {
             Spacer(minLength: 0)
             formActionButtons
           }
-          formEscalateButton
         }
       }.padding(.top, 2)
     }
@@ -373,7 +487,7 @@ struct RichMessageCard: View {
       Toggle(
         field["label"].string,
         isOn: Binding(get: { formValues[id]?.bool ?? false }, set: { formValues[id] = .bool($0) })
-      ).font(.subheadline)
+      ).font(.subheadline).frame(minHeight: 40)
     } else {
       VStack(alignment: .leading, spacing: 6) {
         HStack(spacing: 4) {
@@ -389,7 +503,12 @@ struct RichMessageCard: View {
               ForEach(Array(field["options"].array.enumerated()), id: \.offset) { _, option in
                 Text(option["label"].string).tag(option["value"].string)
               }
-            }.labelsHidden().tint(DraftPalette.text).frame(maxWidth: .infinity, alignment: .leading)
+            }.labelsHidden().tint(binding.wrappedValue.isEmpty ? DraftPalette.tertiary : DraftPalette.text)
+              // The menu button pads its own label; line it up with the text fields.
+              .padding(.leading, -12).frame(maxWidth: .infinity, alignment: .leading)
+          } else if field["type"].string == "date" {
+            formDate(field["label"].string, value: binding)
+              .accessibilityIdentifier("form-field-" + id)
           } else if Self.isSecretField(field) {
             SecureField(field["placeholder"].string, text: binding)
               .focused($focusedFormField, equals: id)
@@ -412,27 +531,40 @@ struct RichMessageCard: View {
         .foregroundStyle(
           formSeal.map { !$0.textBack && $0.fields.contains { $0.id == id } } ?? false
             ? AnyShapeStyle(Color.clear) : AnyShapeStyle(.primary))
-        .padding(.horizontal, 12).frame(minHeight: 44)
-        .anchorPreference(key: FormSealAnchors.self, value: .bounds) { [id: $0] }
-        .background(DraftPalette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay {
-          // The field being typed in gets a firmer edge.
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(
-              focusedFormField == id ? DraftPalette.text.opacity(0.4) : DraftPalette.outline,
-              lineWidth: focusedFormField == id ? 1.5 : 1)
-        }
-        .animation(.easeOut(duration: 0.15), value: focusedFormField == id)
+        .modifier(CardField(focused: focusedFormField == id, anchor: id))
       }
     }
+  }
+  /// A date is picked from a calendar and kept as the plain day the page expects, which is
+  /// also what the desktop's date input sends.
+  private func formDate(_ label: String, value: Binding<String>) -> some View {
+    let day = FormDay.date(value.wrappedValue)
+    let shown = day.map { $0.formatted(date: .long, time: .omitted) } ?? value.wrappedValue
+    return Button {
+      focusedFormField = nil
+      NativeHaptics.play(.light, source: "user-form.date")
+      modals.sheet = .init(content: AnyView(FormDateSheet(title: label, value: value) { modals.dismissSheet() }))
+    } label: {
+      HStack(spacing: 8) {
+        Text(shown.isEmpty ? "Choose a date" : shown)
+          .foregroundStyle(shown.isEmpty ? AnyShapeStyle(.placeholder) : AnyShapeStyle(.foreground))
+        Spacer(minLength: 0)
+        Image(systemName: "calendar").font(.system(size: 15)).foregroundStyle(DraftPalette.iconSecondary)
+      }.frame(minHeight: 44).contentShape(Rectangle())
+    }.buttonStyle(.plain).accessibilityElement(children: .ignore).accessibilityLabel(label)
+      .accessibilityValue(shown.isEmpty ? "Not set" : shown).accessibilityAddTraits(.isButton)
+      .accessibilityHint("Opens a calendar")
   }
   private var formEscalateButton: some View {
     Button {
       pressFormSeal(seals: false)
       act("user-form", body: ["action": .string("dismiss"), "mode": .string("escalated")], clearSecrets: true)
     } label: {
-      Label("Do it on the computer", systemImage: "display").font(.footnote)
-        .foregroundStyle(DraftPalette.tertiary).lineLimit(1)
+      CardLabel("Do it on the computer", symbol: "display").font(.footnote)
+        .foregroundStyle(DraftPalette.secondary)
+        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+        .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+        .frame(minHeight: 34).contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityIdentifier("form-escalate")
   }
   @ViewBuilder private var formActionButtons: some View {
@@ -577,7 +709,7 @@ struct RichMessageCard: View {
       } label: {
         HStack(spacing: 4) {
           Text(draftMode == "disable-drafts" ? "Disable drafts" : Self.modeLabels[draftMode]!)
-            .font(.system(size: 14)).kerning(-0.08)
+            .font(.system(size: 14)).kerning(-0.08).lineLimit(1).minimumScaleFactor(0.8)
           Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
             .foregroundStyle(DraftPalette.iconSecondary)
         }.foregroundStyle(DraftPalette.secondary).padding(.vertical, 4).padding(.leading, 6)
@@ -619,6 +751,7 @@ struct RichMessageCard: View {
       VStack(alignment: .leading, spacing: 8) {
         ForEach(Array(draftAssets.enumerated()), id: \.offset) { _, asset in
           AttachmentView(asset: asset, channelID: message.channelId, messageID: message.id)
+            .environment(\.attachmentFillsWidth, true)
         }
       }.padding(10).accessibilityLabel("Attachments")
     }
@@ -647,11 +780,6 @@ struct RichMessageCard: View {
   private var draftSignature: String? {
     let html = meta["draft"]["verification"]["signatures"][fromAddress.lowercased()].string
     return html.isEmpty ? nil : signatureText(html)
-  }
-  private var draftBodyOverflows: Bool {
-    bodyText.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) {
-      $0 + max(1, ($1.count + 39) / 40)
-    } > 12
   }
   private func draftField(_ prompt: String, text: Binding<String>, label: String, email: Bool = true) -> some View {
     TextField("", text: text, prompt: Text(verbatim: prompt).foregroundStyle(DraftPalette.quaternary), axis: .vertical)
@@ -739,10 +867,25 @@ struct RichMessageCard: View {
             Text(revisionBody).font(.system(size: 16)).foregroundStyle(DraftPalette.text)
               .frame(maxWidth: .infinity, alignment: .leading).padding(10)
           }.buttonStyle(.plain).accessibilityLabel("Message body, changes highlighted, tap to edit")
+        } else if draftBodyOverflows, !draftBodyExpanded, !draftBodyFocused {
+          // Shut, a long body is plain text: a field this tall would scroll inside itself and
+          // catch the swipes meant for the chat. Tapping it opens the whole thing to edit.
+          Button {
+            draftBodyExpanded = true
+            Task { draftBodyFocused = true }
+          } label: {
+            Text(verbatim: bodyText).font(.system(size: 16)).foregroundStyle(DraftPalette.text)
+              .lineLimit(12).multilineTextAlignment(.leading)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .background(alignment: .top) { DraftOverflowReader(text: bodyText, lines: 12, overflows: $draftBodyOverflows) }
+              .padding(10).contentShape(Rectangle())
+          }.buttonStyle(.plain).accessibilityLabel("Message body").accessibilityValue(bodyText)
+            .accessibilityHint("Shows all of it to edit")
         } else {
         TextField("", text: $bodyText, prompt: Text(verbatim: "Write a message").foregroundStyle(DraftPalette.quaternary), axis: .vertical)
-          .lineLimit(draftBodyExpanded || !draftBodyOverflows ? 4...10_000 : 4...12)
+          .lineLimit(draftBodyExpanded ? 4...10_000 : 4...12)
           .font(.system(size: 16)).foregroundStyle(DraftPalette.text)
+          .background(alignment: .top) { DraftOverflowReader(text: bodyText, lines: 12, overflows: $draftBodyOverflows) }
           .padding(10).accessibilityLabel("Message body")
           .focused($draftBodyFocused)
         }
@@ -1180,15 +1323,33 @@ struct RichMessageCard: View {
     Text(template["recipe"]["profile"]["name"].string).font(.headline)
     Text(template["recipe"]["profile"]["description"].string)
     DisclosureGroup("Complete template") { Text(template["recipe"].pretty).font(.system(.caption, design: .monospaced)).textSelection(.enabled) }
-    ShareLink("Export template", item: template["recipe"].pretty)
     Text(meta["outcomeText"].string.isEmpty ? (state == "draft" ? "Unpublished" : state.capitalized) : meta["outcomeText"].string)
     if state == "draft" {
       Text("Draft: only you can see it until you publish").font(.footnote).foregroundStyle(NativePalette.muted)
-      Button(busy ? "Publishing…" : "Publish") { templateAction("publish") }
     }
+    let export = ShareLink(item: template["recipe"].pretty) { Text("Export").lineLimit(1).fixedSize() }
+      .buttonStyle(DraftButtonStyle(primary: false, sending: false, pressScales: true))
+      .accessibilityLabel("Export template")
+    // Its symbol alone where the three words don't fit on a line.
+    let exportSymbol = ShareLink(item: template["recipe"].pretty) { Image(systemName: "square.and.arrow.up") }
+      .buttonStyle(DraftButtonStyle(primary: false, sending: false, pressScales: true))
+      .accessibilityLabel("Export template")
     if state == "published" {
-      Button("Create a bot from this template") { templateAction("import") }
-      Button("Unpublish") { templateAction("unpublish") }
+      let unpublish = cardAction("Unpublish", primary: false, action: "bot-template:unpublish:") { templateAction("unpublish") }
+      let create = cardAction("Create bot", primary: true, action: "bot-template:import:") { templateAction("import") }
+        .accessibilityLabel("Create a bot from this template")
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: 8) { unpublish; export; create }
+        HStack(spacing: 8) { unpublish; exportSymbol; create }
+        VStack(alignment: .trailing, spacing: 8) { unpublish; export; create }
+      }.frame(maxWidth: .infinity, alignment: .trailing)
+    } else {
+      cardActions {
+        export
+        if state == "draft" {
+          cardAction("Publish", primary: true, action: "bot-template:publish:") { templateAction("publish") }
+        }
+      }
     }
   }
   func templateAction(_ action: String) {
@@ -1411,6 +1572,107 @@ private struct DraftNote: View {
   }
 }
 
+/// A symbol and its words set as one phrase. `Label` in the transcript spaces the two like a
+/// settings row, with a gap wider than the symbol.
+private struct CardLabel: View {
+  let title: String
+  let symbol: String
+  init(_ title: String, symbol: String) {
+    self.title = title
+    self.symbol = symbol
+  }
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
+      Image(systemName: symbol).accessibilityHidden(true)
+      Text(title)
+    }.accessibilityElement(children: .combine)
+  }
+}
+
+/// The boxed field every card asks for input in; the one being typed in gets a firmer edge.
+private struct CardField: ViewModifier {
+  let focused: Bool
+  /// Publishes the field's frame for the form's seal.
+  var anchor: String?
+  func body(content: Content) -> some View {
+    content.padding(.horizontal, 12).frame(minHeight: 44)
+      .anchorPreference(key: FormSealAnchors.self, value: .bounds) { frame in anchor.map { [$0: frame] } ?? [:] }
+      .background(DraftPalette.panel, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .strokeBorder(focused ? DraftPalette.text.opacity(0.4) : DraftPalette.outline, lineWidth: focused ? 1.5 : 1)
+      }
+      .animation(.easeOut(duration: 0.15), value: focused)
+  }
+}
+
+/// A calendar for one form date. Nothing is chosen until the person chooses it.
+private struct FormDateSheet: View {
+  let title: String
+  @Binding var value: String
+  let close: () -> Void
+  @State private var day = Date()
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        DatePicker(title, selection: $day, displayedComponents: .date)
+          .datePickerStyle(.graphical).labelsHidden().padding(.horizontal, 16)
+        if !value.isEmpty {
+          Button("Clear date", role: .destructive) {
+            value = ""
+            close()
+          }.frame(minHeight: 44).accessibilityIdentifier("form-date-clear")
+        }
+      }.scrollBounceBehavior(.basedOnSize)
+        .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+          ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: close) }
+          ToolbarItem(placement: .confirmationAction) {
+            Button("Done") {
+              value = FormDay.string(day)
+              close()
+            }.accessibilityIdentifier("form-date-done")
+          }
+        }
+    }
+    .tint(NativePalette.link)
+    .presentationDetents([.height(520), .large]).presentationDragIndicator(.visible)
+    .presentationBackground(NativePalette.background)
+    .onAppear { day = FormDay.date(value) ?? Date() }
+  }
+}
+
+/// Finds out whether text needs more than some number of lines at the width it is given.
+private struct DraftOverflowReader: View {
+  let text: String
+  let lines: Int
+  @Binding var overflows: Bool
+  var body: some View {
+    Comparison {
+      Text(verbatim: text)
+      Text(verbatim: text).lineLimit(lines)
+    }
+    .onGeometryChange(for: Bool.self) { $0.size.height > 0 } action: { overflows = $0 }
+    .font(.system(size: 16)).frame(maxWidth: .infinity, alignment: .topLeading)
+    .frame(height: 0, alignment: .top).hidden().allowsHitTesting(false).accessibilityHidden(true)
+  }
+  /// One point tall when the first text is taller than the second, and nothing otherwise. Both
+  /// are measured in one pass, so a change of width never compares an old height with a new one.
+  private struct Comparison: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+      let width = proposal.width ?? 0
+      guard width > 1, subviews.count == 2 else { return CGSize(width: width, height: 0) }
+      let heights = subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
+      return CGSize(width: width, height: heights[0] > heights[1] + 1 ? 1 : 0)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+      for view in subviews {
+        view.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+      }
+    }
+  }
+}
+
 /// The draft's height, stepped frame by frame while its card closes. A row resize in the history
 /// interrupts an animated height and an animated row cannot be kept in step with the card, so this
 /// one value is laid out per frame, for the length of the close only; the timeline is paused otherwise.
@@ -1497,15 +1759,19 @@ private struct DraftButtonStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
       .font(.system(size: 15))
-      .foregroundStyle(primary ? (sending ? DraftPalette.quaternary : DraftPalette.inverted) : DraftPalette.text)
+      .foregroundStyle(primary
+        ? (sending ? DraftPalette.quaternary : isEnabled ? DraftPalette.inverted : DraftPalette.tertiary)
+        : DraftPalette.text)
       .padding(.horizontal, 14).frame(height: 34)
       .background(
         primary
-          ? (sending ? DraftPalette.primaryDisabled : configuration.isPressed ? DraftPalette.primaryPressed : DraftPalette.primary)
+          ? (sending || !isEnabled ? DraftPalette.primaryDisabled : configuration.isPressed ? DraftPalette.primaryPressed : DraftPalette.primary)
           : (configuration.isPressed ? DraftPalette.fillPressed : DraftPalette.fill),
         in: Capsule())
       .overlay { if !primary { Capsule().strokeBorder(DraftPalette.outline, lineWidth: 1) } }
-      .opacity(isEnabled || sending ? 1 : 0.56)
+      // A full-height target around the slimmer pill.
+      .padding(.vertical, 5).contentShape(Rectangle()).padding(.vertical, -5)
+      .opacity(isEnabled || primary ? 1 : 0.56)
       .scaleEffect(pressScales && !reduceMotion && configuration.isPressed ? 0.96 : 1)
       .animation(pressScales ? .spring(duration: 0.2, bounce: 0.3) : nil, value: configuration.isPressed)
   }

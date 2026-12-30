@@ -106,6 +106,8 @@ struct WizardPage<Content: View, Actions: View>: View {
   /// so it can't disturb the keyboard's own scroll to the focused field.
   @State private var scroll = ScrollOffset()
   @State private var identity = UUID()
+  /// Scrolled past the art, so words rather than the mesh run beneath the bar.
+  @State private var textUnderBar = false
   /// False while the page is still pushing in.
   @State private var settled = false
 
@@ -115,8 +117,10 @@ struct WizardPage<Content: View, Actions: View>: View {
     // Leave room for the form and its actions on short displays, including Duo's cover.
     let artHeight = viewportHeight > 0
       ? min(WizardArt.headerHeight, max(100, viewportHeight - 510)) : WizardArt.headerHeight
+    // On its side a phone has no room for art above the words and buttons.
+    let short = viewportHeight > 0 && viewportHeight < 480
     return WizardHeaderSlot(
-      minY: -scroll.value, bars: topInset, compact: typeSize.isAccessibilitySize,
+      minY: -scroll.value, bars: topInset, compact: typeSize.isAccessibilitySize || short,
       artHeight: artHeight)
   }
   private var spring: Animation? {
@@ -148,7 +152,11 @@ struct WizardPage<Content: View, Actions: View>: View {
         _, value in
         scroll.value = value
         if active { place() }
+        let past = value > slot.height - topInset
+        if past != textUnderBar { textUnderBar = past }
       }
+      // The system's fade under the bar would tint the art there and leave a seam.
+      .topScrollEdgeHidden(!textUnderBar).softTopScrollEdge()
       .onChange(of: focusAnchor) { _, anchor in reveal(anchor, proxy) }
       // Start as the keyboard starts, so the card rides up with it; check again once
       // it's fully up.
@@ -163,6 +171,17 @@ struct WizardPage<Content: View, Actions: View>: View {
           .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 6)
           .frame(maxWidth: 600).frame(maxWidth: .infinity)
           .animation(spring, value: motion)
+          // Longer pages scroll behind the buttons and fade out before them.
+          .background {
+            WizardPalette.page.padding(.top, -20)
+              .mask {
+                VStack(spacing: 0) {
+                  LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 28)
+                  Color.black
+                }
+              }
+              .ignoresSafeArea(.container, edges: [.bottom, .horizontal]).allowsHitTesting(false)
+          }
       }
     }
     .background {

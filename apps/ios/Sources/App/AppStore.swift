@@ -99,6 +99,36 @@ final class AppStore {
     openingNotification = nil
     openingNotificationChannel = nil
   }
+  /// The computer on screen, above whichever layout the chat is in.
+  struct ComputerScreen: Identifiable {
+    let id = UUID()
+    let bot: Bot
+    var handoffID: String?
+  }
+  var computerScreen: ComputerScreen?
+  /// What has been filled in on a card but not sent, so replacing the view, as a fold does,
+  /// loses none of it. Never saved, and never holds a secret.
+  struct CardEdits {
+    var form: [String: JSON] = [:]
+    var savesForm = false
+    /// The draft these edits were made to.
+    var draft: JSON = .null
+    var body = "", subject = "", to = "", cc = "", from = ""
+    var expanded = false
+  }
+  @ObservationIgnored var cardEdits: [String: CardEdits] = [:]
+  /// The view showing the open chat. A fold swaps one chat view for another, and the one
+  /// leaving must not close the chat the new one has just opened.
+  @ObservationIgnored private var activeChannelOwner: UUID?
+  func enterChannel(_ id: String, owner: UUID) {
+    activeChannelOwner = owner
+    activeChannel = id
+  }
+  func leaveChannel(_ id: String, owner: UUID) {
+    guard activeChannelOwner == owner, activeChannel == id else { return }
+    activeChannelOwner = nil
+    activeChannel = nil
+  }
   var activeChannel: String? {
     didSet {
       // The chat's first read after it opens brings what it missed, not arrivals.
@@ -738,6 +768,13 @@ final class AppStore {
     historyLoadFailures.removeAll()
     historyWindows = [:]
     historyOpenings = [:]
+    firstPages.forEach { id, page in
+      page.task?.cancel()
+      busy.remove("history-" + id)
+    }
+    firstPages = [:]
+    computerScreen = nil
+    cardEdits = [:]
     caughtUpThrough = [:]
     catchUpPending = []
     fetchedOpening = nil
@@ -1679,6 +1716,8 @@ final class AppStore {
     reportTimeZone()
     lifecycle = Task { [weak self] in
       guard let self else { return }
+      // Replaced or cancelled before it reaches the session, it is no longer syncing.
+      defer { stateSyncs.remove(sync) }
       // Uploads do not wait for the session to refresh: offline, that can take a while.
       // Those the system ran while the app was away come first, so a file it finished is
       // not uploaded again and one it still runs is not started twice.
@@ -1868,12 +1907,44 @@ final class AppStore {
     }
     return transcriptBehind(id)
   }
+  /// A chat's first page being read. It belongs to the chat, not to the view that asked for it:
+  /// a fold replaces that view mid-read, and its successor waits for this same page.
+  private struct FirstPage {
+    let token = UUID()
+    let epoch: UUID
+    let opening: UUID?
+    var task: Task<Void, Never>?
+  }
+  @ObservationIgnored private var firstPages: [String: FirstPage] = [:]
   func loadHistory(_ id: String, older: Bool = false, firstViewport: Bool = false) async {
+    // A read for an earlier opening or session will be thrown away, so it must not hold up its
+    // replacement.
+    if let page = firstPages[id], page.epoch != generation || page.opening != historyOpenings[id] {
+      page.task?.cancel()
+      firstPages[id] = nil
+      busy.remove("history-" + id)
+    }
     guard let api, !busy.contains("history-" + id),
       older || historyWindows[id]?.hasLater != true else { return }
     let epoch = generation
     busy.insert("history-" + id)
-    defer { busy.remove("history-" + id) }
+    guard firstViewport else {
+      defer { busy.remove("history-" + id) }
+      return await readHistory(id, older: older, firstViewport: false, api: api, epoch: epoch)
+    }
+    var page = FirstPage(epoch: epoch, opening: historyOpenings[id])
+    let token = page.token
+    let task = Task {
+      await readHistory(id, older: older, firstViewport: true, api: api, epoch: epoch)
+      guard firstPages[id]?.token == token else { return }
+      firstPages[id] = nil
+      busy.remove("history-" + id)
+    }
+    page.task = task
+    firstPages[id] = page
+    await task.value
+  }
+  private func readHistory(_ id: String, older: Bool, firstViewport: Bool, api: API, epoch: UUID) async {
     do {
       try await fetchHistory(
         id, before: older ? histories[id]?.beforeSequence : nil, api: api, epoch: epoch,
@@ -1953,6 +2024,10 @@ final class AppStore {
     }
     state.messages[channel] = questionAwareMerge(existing, visible, channel: channel, observed: incoming)
     confirmDelivery(incoming)
+    // Answered, here or on another device: what was typed on the card has no more use.
+    for message in incoming where cardEdits[message.id] != nil {
+      if !["", "pending", "sending"].contains(message.metadata["cardState"].string) { cardEdits[message.id] = nil }
+    }
   }
   private func confirmDelivery(_ incoming: [Message]) {
     let accepted = Set(incoming.compactMap(\.clientId))
@@ -3266,6 +3341,8 @@ final class AppStore {
           "You are signed out, but some cached files could not be removed. Restart the app and try again."
       }
       state = SavedState()
+      computerScreen = nil
+      cardEdits = [:]
       record = nil
       stateSyncs.removeAll()
       awaitingInitialSync = false
@@ -3327,6 +3404,10 @@ final class AppStore {
     pendingDeepLink = nil
     pendingCall = nil
     busy = []
+    firstPages.values.forEach { $0.task?.cancel() }
+    firstPages = [:]
+    computerScreen = nil
+    cardEdits = [:]
     sending = false
     online = false
     cancelConnectionCheck()
@@ -3393,6 +3474,8 @@ final class AppStore {
       stopPersistence()
       api = nil
       state = SavedState()
+      computerScreen = nil
+      cardEdits = [:]
       disk = nil
       phase = .signedOut
       stateSyncs.removeAll()

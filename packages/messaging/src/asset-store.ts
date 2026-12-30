@@ -222,8 +222,12 @@ const classify = (
     mimeType = "application/pdf";
     kind = "pdf";
   } else if (bytes.length >= 12 && Buffer.from(bytes.subarray(4, 8)).toString("ascii") === "ftyp") {
-    mimeType = "video/mp4";
-    kind = "video";
+    // One container carries both. Apple's audio brands tell an .m4a recording from a clip, as
+    // does an audio type from whoever sent the file, unless its name says video.
+    const audio = /^M4[AB] $/.test(Buffer.from(bytes.subarray(8, 12)).toString("ascii"))
+      || (declaredMime?.trim().toLowerCase().startsWith("audio/") === true && !videoLike(fileName));
+    mimeType = audio ? "audio/mp4" : "video/mp4";
+    kind = audio ? "audio" : "video";
   } else if (videoLike(fileName, declaredMime)) {
     mimeType = declaredMime?.toLowerCase().startsWith("video/")
       ? declaredMime.toLowerCase()

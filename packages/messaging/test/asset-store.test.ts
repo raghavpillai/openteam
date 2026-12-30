@@ -28,6 +28,26 @@ afterEach(async () => {
 });
 
 describe("content-addressed attachment store", () => {
+  test("tells an MPEG-4 recording from an MPEG-4 clip", async () => {
+    const store = new AssetStore({ root: join(await temporaryRoot(), "assets") });
+    // Named inside, as the store files the same bytes only once.
+    const container = (brand: string, name: string) => Buffer.concat([
+      Buffer.from([0, 0, 0, 0x14]), Buffer.from(`ftyp${brand}`), Buffer.alloc(8), Buffer.from(name),
+    ]);
+    const stored = async (brand: string, fileName: string, mimeType: string) => {
+      const asset = await store.ingestBytes({ fileName, mimeType, bytes: container(brand, `${fileName} ${mimeType}`) });
+      return [asset.kind, asset.mimeType];
+    };
+    const audio = ["audio", "audio/mp4"], video = ["video", "video/mp4"];
+    expect(await stored("M4A ", "memo.m4a", "application/octet-stream")).toEqual(audio);
+    expect(await stored("M4B ", "book.m4b", "application/octet-stream")).toEqual(audio);
+    expect(await stored("mp42", "memo.m4a", "audio/x-m4a")).toEqual(audio);
+    expect(await stored("mp42", "clip.mp4", "video/mp4")).toEqual(video);
+    expect(await stored("mp42", "clip.mp4", "audio/mp4")).toEqual(video);
+    expect(await stored("isom", "clip.mp4", "application/octet-stream")).toEqual(video);
+    expect(await stored("M4V ", "clip.m4v", "video/x-m4v")).toEqual(video);
+  });
+
   test("a client that drops an upload leaves no rejection without a handler", async () => {
     const store = new AssetStore({ root: join(await temporaryRoot(), "assets") });
     const unhandled: unknown[] = [];

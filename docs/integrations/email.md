@@ -14,6 +14,7 @@ Use a mailbox just for the bot, so it never sees your personal mail. Any of thes
 | A Google Workspace user on your domain, such as `bot@yourcompany.com` | The same as Gmail. Your Workspace administrator must allow app passwords. |
 | iCloud Mail, including custom domains | An [app-specific password](https://support.apple.com/102654). Custom-domain addresses sign in with the iCloud username. |
 | Fastmail, Yahoo, AOL, Purelymail, Zoho (paid plans) | An app password if the provider requires one. |
+| [Free Custom Domain Email](https://freecustomdomain.email/) | A separate mailbox on your domain and a mail app password from **Mail apps**. |
 | Your own mail server | Its IMAP and SMTP addresses. |
 | Proton Mail | A paid plan and [Proton Mail Bridge](https://proton.me/mail/bridge) running where the bot computer can reach it. |
 
@@ -26,6 +27,8 @@ Outlook.com and Microsoft 365 can't be used: Microsoft only lets mail apps sign 
 3. Leave **IMAP server** and **SMTP server** set to `auto`. OpenTeam finds them from the address, including custom domains hosted by Google, iCloud or Fastmail. For your own server or Proton Mail Bridge, enter them as `host:port`, or `imap://host:port` and `smtp://host:port` for a local bridge without TLS.
 4. Optionally, list the addresses you'll email the bot from under **Your own addresses**, separated by commas. Mail from them that passes the sender check (DMARC) is marked as coming from you, so the bot treats it as your request. All other mail is marked as outside information.
 5. Choose **Connect**. OpenTeam signs in to check the password. A wrong password or blocked app password shows as an error on the account.
+
+For Free Custom Domain Email, use the full mailbox address. OpenTeam recognizes the provider’s MX record when both server fields are set to `auto`. If you need to enter the servers manually, use `mail.freecustomdomain.email:993` for IMAP and `mail.freecustomdomain.email:465` for SMTP. Both ports use TLS.
 
 To connect more mailboxes, add another account with a new name. Every bot can use every connected mailbox.
 

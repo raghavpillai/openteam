@@ -65,6 +65,12 @@ const PROVIDERS: Array<{ name: string; domains: string[]; mx?: RegExp; servers: 
     mx: /(^|\.)purelymail\.com$/,
     servers: { imap: "imap.purelymail.com:993", smtp: "smtp.purelymail.com:465" },
   },
+  {
+    name: "Free Custom Domain Email",
+    domains: ["mail.freecustomdomain.email"],
+    mx: /^mail\.freecustomdomain\.email\.?$/,
+    servers: { imap: "mail.freecustomdomain.email:993", smtp: "mail.freecustomdomain.email:465" },
+  },
 ];
 
 /** Providers that cannot work with an address and app password. */

@@ -85,6 +85,7 @@ struct NativeForm<Content: View>: View {
     Form {
       NativeGroupedSections { content }
         .listRowInsets(rowInsets)
+        .modifier(SettingsFormMargins())
     }.modifier(NativeGroupedStyle()).scrollContentBackground(.hidden).nativeCanvas()
   }
 }
@@ -115,7 +116,8 @@ private struct NativeGroupedSections<Content: View>: View {
       ForEach(sections: content) { section in
         Section {
           ForEach(subviews: section.content) { row in
-            row.listRowBackground(SettingsRowBackground(
+            // A separator starts and ends with its row's content, so a short row needs the full width.
+            row.frame(maxWidth: .infinity, alignment: .leading).listRowBackground(SettingsRowBackground(
               first: row.id == section.content.first?.id,
               last: row.id == section.content.last?.id))
               .listRowInsets(EdgeInsets(top: 14, leading: 18, bottom: 14, trailing: 18))
@@ -141,6 +143,18 @@ private struct NativeGroupedStyle: ViewModifier {
     if settingsStyle {
       content.listStyle(.grouped).modifier(SettingsSideInsets()).listSectionSpacing(28)
         .environment(\.defaultMinListRowHeight, 51)
+        .softTopScrollEdge()
+    } else { content }
+  }
+}
+
+/// A form keeps its own section margins whatever its list style, which would set its cards
+/// further in than the list pages' beside it.
+private struct SettingsFormMargins: ViewModifier {
+  @Environment(\.settingsStyle) private var settingsStyle
+  func body(content: Content) -> some View {
+    if settingsStyle, #available(iOS 26, *) {
+      content.listSectionMargins(.horizontal, 0)
     } else { content }
   }
 }
@@ -315,6 +329,39 @@ private struct ChromeFade: View {
   }
 }
 
+/// Blurs and fades the full-width inbox beneath its floating bottom bar. The blur
+/// is complete before the bar, so names never show sharp behind its buttons, and
+/// the canvas color settles over it toward the edge of the screen.
+struct InboxBottomFade: View {
+  /// Where the blur is complete, down from the top of the fade.
+  static let settled: CGFloat = 0.46
+  @Environment(\.colorScheme) private var scheme
+  private let canvas = NativePalette.background
+  var body: some View {
+    BackdropBlur(style: scheme == .dark ? .dark : .light)
+      .overlay {
+        LinearGradient(
+          stops: [
+            .init(color: canvas.opacity(0), location: 0),
+            // Strong early, or a bright robot blurs into a colored cloud wider than itself.
+            .init(color: canvas.opacity(0.72), location: 0.28),
+            .init(color: canvas.opacity(0.93), location: Self.settled),
+            .init(color: canvas, location: 0.62),
+          ], startPoint: .top, endPoint: .bottom)
+      }
+      .mask {
+        LinearGradient(
+          stops: [
+            .init(color: .clear, location: 0),
+            .init(color: .black.opacity(0.4), location: 0.18),
+            .init(color: .black.opacity(0.9), location: 0.36),
+            .init(color: .black, location: Self.settled),
+          ], startPoint: .top, endPoint: .bottom)
+      }
+      .allowsHitTesting(false).accessibilityHidden(true)
+  }
+}
+
 private struct BackdropBlur: UIViewRepresentable {
   var style: UIBlurEffect.Style
   func makeUIView(context: Context) -> UIVisualEffectView {
@@ -355,6 +402,7 @@ private struct FadingTopBar<Bar: View>: ViewModifier {
           .overlay(alignment: .top) {
             // Match the chat's fade, measured from the top of the screen.
             ChromeFade(edge: .top, canvasOverride: canvas).opacity(showsFade ? 1 : 0)
+              .animation(.easeOut(duration: 0.18), value: showsFade)
               .frame(height: viewport.safeAreaInsets.top + 104)
               .offset(y: -viewport.safeAreaInsets.top - barHeight)
           }
@@ -488,6 +536,13 @@ extension View {
   @ViewBuilder func softTopScrollEdge() -> some View {
     if #available(iOS 26, *) {
       scrollEdgeEffectStyle(.soft, for: .top)
+    } else {
+      self
+    }
+  }
+  @ViewBuilder func topScrollEdgeHidden(_ hidden: Bool) -> some View {
+    if #available(iOS 26, *) {
+      scrollEdgeEffectHidden(hidden, for: .top)
     } else {
       self
     }

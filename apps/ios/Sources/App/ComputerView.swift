@@ -117,7 +117,7 @@ struct ComputerView: View {
           Button("Resume bot", systemImage: "play") { Task { await resumeBot() } }
             .buttonStyle(.plain).font(.subheadline.weight(.medium))
             .padding(.horizontal, 16).frame(minHeight: 44).nativeChatGlass()
-            .disabled(working).padding(.bottom, 12)
+            .disabled(working).padding(.top, 10).padding(.bottom, 12)
         }
       }
       // Reserve the tool row before the first frame so Take control never moves during a tap.
@@ -455,7 +455,7 @@ private struct ComputerControlPill: View {
     ViewThatFits(in: .horizontal) {
       HStack(spacing: 12) {
         statusLabel.fixedSize()
-        controlButton
+        controlButton.fixedSize()
       }.padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 6)
       VStack(spacing: 10) {
         statusLabel

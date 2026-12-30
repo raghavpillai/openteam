@@ -5,7 +5,7 @@ import { videoMimeForName } from "@openteam/contracts/media-input";
 // Types the server recognizes from a file's bytes, for uploads whose name has no extension.
 const EXTENSION_FROM_MIME: Readonly<Record<string, string>> = {
   "application/pdf": ".pdf", "image/gif": ".gif", "image/jpeg": ".jpg", "image/png": ".png",
-  "image/webp": ".webp", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
+  "audio/mp4": ".m4a", "image/webp": ".webp", "video/mp4": ".mp4", "video/quicktime": ".mov", "video/webm": ".webm",
 };
 
 /** The attachment's file name on the box: its own extension, else one for its detected type.

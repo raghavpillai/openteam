@@ -1,36 +1,64 @@
 import SwiftUI
 
 struct InboxUnreadOverlay: View {
+  /// How far the lower chip stands from the bottom, and how tall it is.
+  static let bottom: CGFloat = 12
+  static let sideBottom: CGFloat = 29
+  static let chipHeight: CGFloat = 38
   let position: InboxUnreadPosition
   var usesSideToolbar = false
+  /// The height of the buttons above the list, which the upper chip hangs beneath.
+  var header: CGFloat = 0
+  /// The list's own color, which rows fade into behind the upper chip.
+  var canvas: Color = NativePalette.background
   let jump: (String) -> Void
 
   var body: some View {
     VStack(spacing: 0) {
       if let target = position.nearestAbove {
-        chip(count: position.above.count, above: true, target: target)
+        InboxUnreadChip(count: position.above.count, above: true) { jump(target) }
       }
       Spacer(minLength: 0)
       if let target = position.nearestBelow {
-        chip(count: position.below.count, above: false, target: target)
+        InboxUnreadChip(count: position.below.count, above: false) { jump(target) }
       }
     }
-    .padding(.top, 12)
-    .padding(.bottom, usesSideToolbar ? 29 : 12)
+    .padding(.top, header > 0 ? header - 4 : 12)
+    .padding(.bottom, usesSideToolbar ? Self.sideBottom : Self.bottom)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(alignment: .top) {
+      if position.nearestAbove != nil {
+        LinearGradient(stops: [
+          // Solid behind the chip, then clear over the next row.
+          .init(color: canvas.opacity(header > 0 ? 0 : 1), location: 0),
+          .init(color: canvas, location: 0.16),
+          .init(color: canvas, location: 0.62),
+          .init(color: canvas.opacity(0), location: 1),
+        ], startPoint: .top, endPoint: .bottom)
+        .frame(height: 78).padding(.top, max(0, header - 14))
+        .allowsHitTesting(false).transition(.opacity)
+      }
+    }
   }
+}
 
-  private func chip(count: Int, above: Bool, target: String) -> some View {
-    Button { jump(target) } label: {
+/// "3 unread", pointing at the nearest unread chat out of view. With a bottom bar it sits in it,
+/// between the buttons; elsewhere it floats over the list.
+struct InboxUnreadChip: View {
+  let count: Int
+  let above: Bool
+  let jump: () -> Void
+  var body: some View {
+    Button(action: jump) {
       HStack(spacing: 8) {
-        Text("\(count) unread")
+        Text("\(count) unread").monospacedDigit()
         Image(systemName: above ? "chevron.up" : "chevron.down")
           .font(.system(size: 13, weight: .semibold))
       }
       .font(.system(size: 15, weight: .medium))
-      .foregroundStyle(.white)
+      .foregroundStyle(.white).lineLimit(1).fixedSize()
       .padding(.horizontal, 16)
-      .frame(height: 38)
+      .frame(height: InboxUnreadOverlay.chipHeight)
       .background(NativePalette.color("106ED3", "106ED3"), in: Capsule())
       .overlay {
         Capsule().strokeBorder(

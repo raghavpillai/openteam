@@ -34,8 +34,9 @@ const ascii = (bytes: Uint8Array, start: number, end: number) =>
   String.fromCharCode(...bytes.subarray(start, end));
 
 /**
- * A stored voice note's format, read from its bytes: the asset store files any `ftyp`
- * container as video and names WebM by extension, neither of which a provider should see.
+ * A stored voice note's format, read from its bytes: the asset store files an
+ * undeclared `ftyp` container as video and names WebM by extension, neither of which a
+ * provider should see.
  */
 export function sniffAudioFormat(bytes: Uint8Array): string | null {
   if (bytes.length < 12) return null;

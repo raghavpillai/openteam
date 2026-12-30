@@ -32,7 +32,12 @@ enum SidebarMetrics {
   static let toolbarTrailing: CGFloat = 19
   static let toolbarTop: CGFloat = 2
   static let footerBottom: CGFloat = 18
-  static let unreadBottom: CGFloat = 76
+  static let unreadBottom: CGFloat = 40
+  /// How far up from the footer's base rows are fully gone: the footer's own top, or the top of
+  /// the unread chip floating above it. Then the distance they take to go.
+  static let footerClear: CGFloat = 50
+  static let unreadClear: CGFloat = 97
+  static let footerFade: CGFloat = 64
 }
 
 /// The same unread affordance is used on the full inbox and the persistent sidebar.

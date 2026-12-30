@@ -55,6 +55,7 @@ private struct RobotSurface: UIViewRepresentable {
   private var inkLayers: [(CAShapeLayer, String, String, CGFloat)] = []
   private var link: CADisplayLink?, lastFrame: CFTimeInterval?
   private var active = true
+  private var repaint: (() -> Void)?
   private var sampleTime: Double?
   private var sampled: (RobotShape, RobotAvatarMode, Double)?
   private var pokes = 0
@@ -71,6 +72,11 @@ private struct RobotSurface: UIViewRepresentable {
     // Hops and leans reach past the avatar's own box.
     clipsToBounds = false
     layer.addSublayer(root)
+    // Layers keep the color they were painted with. Built before joining a window, or while the
+    // appearance changes, a robot in the text color would otherwise blend into the page.
+    registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: NativeRobotView, _: UITraitCollection) in
+      view.repaint?()
+    }
     root.anchorPoint = .zero
     root.bounds = CGRect(x: 0, y: 0, width: 108, height: 108)
     buildArtwork()
@@ -94,6 +100,12 @@ private struct RobotSurface: UIViewRepresentable {
     isUserInteractionEnabled = pokeable
     if pokeable, tap.view == nil { addGestureRecognizer(tap) }
     syncMode()
+    repaint = { [weak self] in self?.paint(color: color, faceColor: faceColor, outline: outline) }
+    paint(color: color, faceColor: faceColor, outline: outline)
+    applyPose()
+    updateClock()
+  }
+  private func paint(color: UIColor, faceColor: UIColor?, outline: CGFloat?) {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     let resolved = color.resolvedColor(with: traitCollection)
@@ -105,20 +117,18 @@ private struct RobotSurface: UIViewRepresentable {
     let rgb =
       (Int((r * 255).rounded()) << 16) | (Int((g * 255).rounded()) << 8) | Int((b * 255).rounded())
     let face = faceColor ?? UIColor(Color(hex: rgb == 0 || rgb == 0x242424 ? "F2F2F2" : "1B1B1D"))
-    func paint(_ key: String) -> CGColor? {
+    func ink(_ key: String) -> CGColor? {
       if key == "none" { return nil }
       if key == "currentColor" { return resolved.cgColor }
       if key.hasPrefix("#") { return UIColor(Color(hex: String(key.dropFirst()))).cgColor }
       return face.cgColor
     }
     for (layer, fill, stroke, width) in inkLayers {
-      layer.fillColor = outline != nil && fill != "none" ? UIColor.black.cgColor : paint(fill)
-      layer.strokeColor = outline != nil ? UIColor.black.cgColor : paint(stroke)
+      layer.fillColor = outline != nil && fill != "none" ? UIColor.black.cgColor : ink(fill)
+      layer.strokeColor = outline != nil ? UIColor.black.cgColor : ink(stroke)
       layer.lineWidth = outline.map { (stroke == "none" ? 0 : width) + 2 * $0 } ?? width
     }
     CATransaction.commit()
-    applyPose()
-    updateClock()
   }
   /// A stable phase for a seed: one of four quarter-breaths, as on the desktop.
   private static func phase(_ seed: String) -> Double {

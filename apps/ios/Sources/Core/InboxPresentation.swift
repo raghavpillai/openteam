@@ -6,6 +6,37 @@ public enum InboxActivity: Equatable, Sendable {
   case needsAnswer
 }
 
+/// How pinned chats share the top of the list. Where three don't fit at full size, as in a
+/// sidebar, they shrink to fit; more than three leave the next one showing at the edge, so it
+/// is clear the strip scrolls.
+public struct PinnedStripLayout: Equatable, Sendable {
+  public let item: Double
+  public let spacing: Double
+  public let avatar: Double
+  /// Names wrap under the smaller pictures.
+  public let isCompact: Bool
+
+  public init(count: Int, width: Double) {
+    let full = (item: 100.0, spacing: 20.0)
+    let count = max(1, count)
+    let whole = Double(count) * (full.item + full.spacing) - full.spacing
+    let peeking = 3.3 * full.item + 3 * full.spacing
+    if whole <= width || (count > 3 && width >= peeking) {
+      item = full.item
+      spacing = full.spacing
+      avatar = 80
+      isCompact = false
+      return
+    }
+    spacing = 12
+    let gaps = Double(min(count, 4) - 1) * spacing
+    let shown = count > 3 ? 3.35 : Double(count)
+    item = min(full.item, max(56, ((width - gaps) / shown).rounded(.down)))
+    avatar = min(80, item - 12)
+    isCompact = true
+  }
+}
+
 public enum InboxPresentation {
   /// Runs and current history must already be scoped to the row's bot or channel,
   /// including background work. Latest supplies previews independently of pending cards

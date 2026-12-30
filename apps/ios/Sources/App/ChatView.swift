@@ -17,10 +17,11 @@ struct ChatView: View {
   @Environment(\.topBarTrailingInset) private var topBarTrailingInset
   let channel: Channel
   private var usesNativeInboxChrome: Bool { leadingControl == nil && sideChrome == nil }
+  /// Tells this view of the chat from another that replaces it, as when iPhone Duo unfolds.
+  @State private var presence = UUID()
   @State private var details = false
   @State private var replyFocusRequest = UUID()
   @State private var focusRoutineDraftOnReturn = false
-  @State private var computerBot: Bot?
   @State private var timelineCache = ChatTimelineCache()
   @State private var modals = MessageModalPresenter()
   @State private var timestamps = MessageTimestampReveal()
@@ -53,6 +54,13 @@ struct ChatView: View {
   private var showsLoadError: Bool {
     store.historyLoadFailures.contains(channel.id) && !store.hasCachedHistory(channel.id)
       && pendingMessages.isEmpty
+  }
+  /// A chat nobody has written in yet, once its history has said so. A new bot that is already
+  /// writing its greeting has the working robot instead.
+  private var showsIntroduction: Bool {
+    didPositionHistory && !showsLoadError && store.histories[channel.id] != nil
+      && store.visibleMessages(channel.id).isEmpty && pendingMessages.isEmpty
+      && store.activeRuns(channel.id).isEmpty && store.landing == nil
   }
   private var showsLatestButton: Bool {
     didPositionHistory && (hasLater || (!bottomVisible && !followsLatest))
@@ -115,6 +123,7 @@ struct ChatView: View {
         .allowsHitTesting(didPositionHistory)
         .accessibilityHidden(!didPositionHistory)
         .overlay(alignment: .bottomTrailing) { latestButton }
+        if showsIntroduction { ChatIntroduction(channel: channel).transition(.opacity) }
       }
       if !didPositionHistory && !showsLoadError && !positioningNotification {
         if transcriptMissingAtOpen == true {
@@ -126,6 +135,7 @@ struct ChatView: View {
         }
       }
     }
+    .animation(.easeOut(duration: 0.2), value: showsIntroduction)
     .onAppear {
       if transcriptMissingAtOpen == nil { transcriptMissingAtOpen = !store.hasCachedHistory(channel.id) }
     }
@@ -168,7 +178,7 @@ struct ChatView: View {
       if let last = new.last, !old.contains(last) { Task { await jumpToLatest() } }
     }
     .task(id: "\(channel.id):\(positioningNotification)") {
-      store.activeChannel = channel.id
+      store.enterChannel(channel.id, owner: presence)
       if !didCaptureBoundary {
         // Freeze the entry cursor before viewing marks the channel read. The
         // bootstrap preview is not the full page and cannot locate its boundary.
@@ -214,9 +224,7 @@ struct ChatView: View {
       store.flushPersistence()
       // Both destinations continue reading this channel. Clearing it on an
       // exchange push stops history reconciliation and loses non-preview replies.
-      if thread == nil && exchange == nil && store.activeChannel == channel.id {
-        store.activeChannel = nil
-      }
+      if thread == nil && exchange == nil { store.leaveChannel(channel.id, owner: presence) }
     }
     .nativeCanvas()
     // A call's bar stands on the composer; the messages make room for it.
@@ -254,7 +262,6 @@ struct ChatView: View {
     }
     .navigationDestination(item: $exchange) { peer in BotExchangeView(channel: channel, peer: peer) }
     .messageModalHost(modals)
-    .fullScreenCover(item: $computerBot) { bot in ComputerView(bot: bot) }
     .navigationDestination(item: $thread) { message in
       ThreadView(root: message, channel: channel, initialFocus: threadFocus, branchesReplies: branchesReplies,
         onRoutinePrompt: draftRoutinePrompt)
@@ -498,7 +505,7 @@ struct ChatView: View {
         Button("Call", systemImage: "waveform") { LiveCallEngine.shared.start(bot, api: api) }
       }
       if let bot = store.computerBot(for: channel) {
-        Button("Computer", systemImage: "display") { computerBot = bot }
+        Button("Computer", systemImage: "display") { store.computerScreen = .init(bot: bot) }
       }
     } label: { Image(systemName: "ellipsis").font(.system(size: 20, weight: .regular)) }
       .accessibilityLabel("More").accessibilityIdentifier("chat-more")
@@ -507,7 +514,7 @@ struct ChatView: View {
     if let bot = store.computerBot(for: channel) {
       ChatChromeButton(title: "Computer", symbol: "display", symbolSize: 16) {
         // Freeze the target for this presentation even if another bot replies.
-        computerBot = bot
+        store.computerScreen = .init(bot: bot)
       }.accessibilityValue(bot.name)
     }
   }
@@ -524,6 +531,13 @@ struct ChatView: View {
         .frame(minHeight: 44).nativeChatGlass()
     }.buttonStyle(.plain).accessibilityIdentifier("conversation-details")
   }
+  /// Beside the list on an upright iPhone Duo the status cluster takes a third of this bar.
+  /// Call is in More there too, so the name gets its room; on a call the button is back as
+  /// the call's mark.
+  private func callsFromMenu(_ bot: Bot) -> Bool {
+    let call = LiveCallEngine.shared.state
+    return topBarTrailingInset > 0 && conversationListVisible && !(call.active && call.botId == bot.id)
+  }
   @ViewBuilder var header: some View {
     if leadingChatTitle {
       HStack(spacing: 8) {
@@ -531,8 +545,10 @@ struct ChatView: View {
           leadingButton.frame(width: 44, height: 44)
         }
         titleButton.frame(maxWidth: .infinity)
-        if let bot = store.bot(for: channel) { LiveCallButton(bot: bot) }
-        moreMenu.frame(width: 44, height: 44)
+        HStack(spacing: 0) {
+          if let bot = store.bot(for: channel), !callsFromMenu(bot) { LiveCallButton(bot: bot) }
+          moreMenu.frame(width: 44, height: 44)
+        }.nativeChatGlass()
       }.padding(.horizontal, 14).padding(.trailing, topBarTrailingInset)
         .modifier(TopBarClearance(SideChrome.topBarPadding)).padding(.bottom, 6)
         .foregroundStyle(NativePalette.text)
@@ -623,6 +639,47 @@ struct ChatView: View {
       value = MessageTimeline(messages, includeBranched: includeBranched)
     }
     return value
+  }
+}
+
+/// Who the chat is with, in place of a blank page, until its first message.
+private struct ChatIntroduction: View {
+  @Environment(AppStore.self) private var store
+  @Environment(\.dynamicTypeSize) private var typeSize
+  let channel: Channel
+  private var detail: String {
+    let bot = store.bot(for: channel)
+    let text = (bot?.description ?? channel.description).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !text.isEmpty { return text }
+    return channel.isGroup ? "Send a message to start the group." : "Send a message to get started."
+  }
+  var body: some View {
+    // The keyboard can leave little room; the words matter more than the picture.
+    ViewThatFits(in: .vertical) {
+      introduction(portrait: true)
+      introduction(portrait: false)
+      Color.clear.frame(height: 0)
+    }
+    .padding(.horizontal, 32).padding(.vertical, 12)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // Taps and drags still reach the transcript, which puts the keyboard away.
+    .allowsHitTesting(false)
+    .accessibilityElement(children: .combine)
+    .accessibilityIdentifier("chat-introduction")
+  }
+  private func introduction(portrait: Bool) -> some View {
+    VStack(spacing: 6) {
+      if portrait {
+        ChannelAvatar(channel: channel, size: 88, animatesWhenInactive: true)
+          .padding(.bottom, 10).accessibilityHidden(true)
+      }
+      Text(store.channel(channel.id)?.name ?? channel.name).font(.title3.weight(.semibold))
+        .foregroundStyle(NativePalette.text).lineLimit(2)
+      Text(detail).font(.subheadline).foregroundStyle(NativePalette.muted)
+        .lineLimit(typeSize.isAccessibilitySize ? 3 : 4)
+    }
+    .multilineTextAlignment(.center).frame(maxWidth: 320)
+    .fixedSize(horizontal: false, vertical: true)
   }
 }
 
@@ -786,8 +843,7 @@ struct MessageRow: View {
             MessageReplyQuote(replyID: reply, channelID: channel.id, ownerID: message.id,
               onOpen: onReplyContext.map { action in { action(reply) } })
           }
-          // Draft, approval and form cards show their own title; their text is only the chat-list preview.
-          if !message.displayContent.isEmpty, !["external-draft", "imessage-send", "user-form"].contains(message.metadata["type"].string),
+          if !message.displayContent.isEmpty, !message.cardRepeatsContent,
             !(message.metadata["type"].string == "presentation" && PresentationPayload.parse(message.metadata["presentation"]) != nil) {
             Group {
               if RichMarkdownView.required(message.displayContent) {
@@ -820,7 +876,7 @@ struct MessageRow: View {
         .gesture(replyGesture)
         // Native form controls own their taps, drags and text-selection holds.
         // A system context menu supplies message actions on the card itself.
-        RichMessageCard(message: message).allowsHitTesting(!viewOnly).contextMenu {
+        RichMessageCard(message: message, edits: store.cardEdits[message.id]).allowsHitTesting(!viewOnly).contextMenu {
           if !viewOnly {
           Button("Reply", systemImage: "arrow.uturn.backward") {
             NativeHaptics.play(.light, source: "message.reply-action")
@@ -834,7 +890,7 @@ struct MessageRow: View {
           Button("Mark as unread", systemImage: "bubble.left") { Task { await markUnread() } }
           }
         } preview: {
-          RichMessageCard(message: message).environment(store).environment(modals)
+          RichMessageCard(message: message, edits: store.cardEdits[message.id]).environment(store).environment(modals)
             .allowsHitTesting(false)
             .onAppear { NativeHaptics.play(.medium, source: "message.long-press") }
         }

@@ -123,7 +123,7 @@
 
 /* Links as in the reference (Grok Bot): the message's own text color, a
    faint underline under the label that turns solid on hover, and the site's
-   icon in an 18px slot before it. */
+   icon before it. */
 .bot-markdown [data-streamdown="link"],
 .bot-markdown a {
   color: inherit;
@@ -141,15 +141,15 @@
   text-decoration-color: currentColor;
 }
 
-/* The site icon: 14px in an 18px slot, a pulsing skeleton while it loads and
+/* The site icon: 14px, a pulsing skeleton while it loads and
    a globe when the site has none. Every state fills the same slot, so the line
    never reflows. */
 .bot-markdown .link-favicon {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 14px;
+  height: 14px;
   margin-right: 4px;
-  vertical-align: -4px;
+  vertical-align: -2px;
   align-items: center;
   justify-content: center;
   position: relative;

@@ -129,6 +129,13 @@
   color: inherit;
   text-decoration: none;
 }
+/* Keep the icon with the first word while allowing longer labels to wrap. */
+.bot-markdown a:has(> .link-favicon) {
+  white-space: nowrap;
+}
+.bot-markdown .link-favicon + .link-label {
+  white-space: normal;
+}
 .bot-markdown .link-label {
   text-decoration-line: underline;
   text-decoration-color: color-mix(in srgb, currentColor 10%, transparent);

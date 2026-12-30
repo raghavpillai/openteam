@@ -185,7 +185,8 @@ module.exports = async (fixture) => {
   await start();
   await click(inNotice("Details"));
   await until("!!document.querySelector('[role=dialog]')");
-  await pause(400);
+  await until("document.querySelector('[role=dialog]').innerText.includes('Desktop app 0.0.22')");
+  await until(`!(${shown})`);
   await assert(`!(${shown}) && document.querySelector('[role=dialog]').innerText.includes('Desktop app 0.0.22')`, "Details opens Updates with the notice out of the way");
   await js("fixture.toast.success('Copied')");
   await pause(600);
@@ -222,7 +223,9 @@ module.exports = async (fixture) => {
   const editor = "document.querySelector('[data-prompt-editor] [contenteditable=true]')";
   const composerTop = await js(`[...document.querySelectorAll('[data-prompt-surface]')].find(e=>e.offsetParent).getBoundingClientRect().top`);
   await js(`${editor}.focus(); document.execCommand('insertText',false,'one\\ntwo\\nthree\\nfour\\nfive\\nsix')`);
-  const gaps = await js(`new Promise(done=>{const all=[];const s=performance.now();const f=()=>{all.push(${gap});performance.now()-s<700?requestAnimationFrame(f):done(all)};f()})`);
+  // Sampled after each frame is laid out: the composer's size is reported between a frame's
+  // callbacks and its paint, so a callback would see the composer grown and the notice not yet moved.
+  const gaps = await js(`new Promise(done=>{const all=[];const s=performance.now();const f=()=>{const painted=new MessageChannel();painted.port1.onmessage=()=>all.push(${gap});painted.port2.postMessage(0);performance.now()-s<700?requestAnimationFrame(f):setTimeout(()=>done(all))};requestAnimationFrame(f)})`);
   await assert(`[...document.querySelectorAll('[data-prompt-surface]')].find(e=>e.offsetParent).getBoundingClientRect().top<${composerTop}-40 && Math.abs(${gap}-16)<1.5`, "a longer draft lifts the notice with the composer");
   if (Math.min(...gaps) < 0) throw new Error(`The growing composer ran under the notice: ${gaps.map(Math.round)}`);
   reports.push("the notice never overlaps the composer while it grows");

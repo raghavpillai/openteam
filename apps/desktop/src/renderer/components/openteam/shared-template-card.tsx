@@ -1,16 +1,18 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
 import { type BotRecipe, type ChannelMessageView } from "@openteam/contracts";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { Ellipsis } from "lucide-react";
 import { api } from "../../client/openteam-api";
 import { BotAvatar } from "./avatar";
-import { TemplateDetails } from "./template-details";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
+
+const TemplateDetails = lazy(() => import("./template-details").then(({ TemplateDetails }) => ({ default: TemplateDetails })));
+
 export function SharedTemplateCard({ message }: { message: ChannelMessageView }) {
   const inFlight = useRef(false);
   const metadata = message.metadata as Record<string, unknown>;
@@ -151,17 +153,19 @@ export function SharedTemplateCard({ message }: { message: ChannelMessageView })
             </p>
           )}
         </div>
-        <TemplateDetails
-          recipe={recipe}
-          version={Number(template.version)}
-          open={detailsOpen}
-          onOpenChange={setDetailsOpen}
-          action={primaryLabel}
-          busy={busy}
-          onAction={primaryAction}
-          updatedAt={message.createdAt}
-          error={error}
-        />
+        <Suspense fallback={null}>
+          <TemplateDetails
+            recipe={recipe}
+            version={Number(template.version)}
+            open={detailsOpen}
+            onOpenChange={setDetailsOpen}
+            action={primaryLabel}
+            busy={busy}
+            onAction={primaryAction}
+            updatedAt={message.createdAt}
+            error={error}
+          />
+        </Suspense>
       </>
     );
   }

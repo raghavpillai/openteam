@@ -1,4 +1,4 @@
-// Random walks of save, correct, forget and panel delete on one bot, checking the storage
+// Random walks of save, correct, forget and deletion by ID on one bot, checking the storage
 // invariants after every step.
 import { expect } from "bun:test";
 import { memoryLocation, type MemoryKind } from "@openteam/contracts";
@@ -68,10 +68,10 @@ dbIt("random save/correct/forget walks keep one live copy per sentence per file 
           const live = rows.filter((row) => !row.supersededAt && row.scope === "agent");
           if (!live.length) continue;
           const row = pick(live);
-          op = `panel-delete "${row.fact}" ${fileOf(row)}`;
+          op = `delete-by-id "${row.fact}" ${fileOf(row)}`;
           await store.deleteBotMemories(bot.id, row.logicalId);
           outcome = "deleted";
-          if (await db.memoryFact.count({ where: { namespace: `agent:${bot.id}`, logicalId: row.logicalId } })) note("panel delete left a copy", [...trace, op].join("\n"));
+          if (await db.memoryFact.count({ where: { namespace: `agent:${bot.id}`, logicalId: row.logicalId } })) note("deletion by ID left a copy", [...trace, op].join("\n"));
         }
       } catch (error) {
         const message = String((error as Error).message ?? error);

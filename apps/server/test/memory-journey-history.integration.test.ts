@@ -1,5 +1,5 @@
 // Memory history under removal: forgetting a value that was corrected away deletes its
-// historical copy, and clearing all memories in the panel leaves no earlier versions.
+// historical copy, and clearing all bot memories leaves no earlier versions.
 import { expect } from "bun:test";
 import { dbIt } from "./harness";
 import { idOf, kit, lines } from "./memory-journey-kit";
@@ -29,7 +29,7 @@ dbIt(
 );
 
 dbIt(
-  "Clear all memories in the panel leaves no earlier versions behind",
+  "Clearing all bot memories leaves no earlier versions behind",
   async (h) => {
     const { db, store } = h;
     const bot = await h.bot("Clear all bot"), other = await h.bot("Clear all peer");
@@ -44,7 +44,7 @@ dbIt(
       const id = idOf(await call("RecallMemory", { query: before }), before.slice(0, 20));
       expect(await call("UpdateMemory", { action: "replace", type, id, fact: after })).toStartWith("Corrected");
     }
-    const panel = await store.listBotMemories(bot.id);
+    const botFacts = await store.listBotMemories(bot.id);
     await store.deleteBotMemories(bot.id);
     const left = await db.memoryFact.findMany({ where: { writtenByBotId: bot.id }, select: { fact: true, scope: true, supersededAt: true } });
     const own = left.filter((row) => row.scope === "agent");
@@ -52,8 +52,8 @@ dbIt(
     expect(own).toEqual([]);
     const history = lines(await call("RecallMemory", { action: "list", includeHistory: true }));
     expect(history.filter((line) => /CLEAR-[12]/.test(line))).toEqual([]);
-    // What the panel listed is what it cleared: no listed fact is still recalled by any bot.
-    const listed = (panel.memories as Array<{ content: string }>).map((entry) => entry.content);
+    // No bot can recall any of the previously listed facts.
+    const listed = (botFacts.memories as Array<{ content: string }>).map((entry) => entry.content);
     const seenByPeer = lines(await (await typed(other))("RecallMemory", { action: "list", includeHistory: true })).join("\n");
     expect(listed.filter((content) => history.join("\n").includes(content) || seenByPeer.includes(content))).toEqual([]);
   },

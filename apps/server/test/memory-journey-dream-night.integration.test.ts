@@ -146,12 +146,12 @@ dbIt(
     const history = lines(await call("RecallMemory", { action: "list", includeHistory: true }));
     expect(history.find((line) => line.includes("jade")) ?? "").toMatch(/superseded/i);
     expect(history.find((line) => line.includes("Begin reports")) ?? "").toMatch(/superseded/i);
-    // The Memories panel: paths for filed facts, and which ones a dream saved.
-    const panel = (await store.listBotMemories(bot.id)).memories as Array<{ content: string; path?: string; origin?: string }>;
-    expect(panel.map((entry) => entry.content).sort()).toEqual(["Alder Grove hosts the launch.", "Launch colour is amber.", "Start reports with dates."]);
-    expect(panel.find((entry) => entry.content.includes("amber"))).toMatchObject({ path: "/bot/workstream/green-finch", origin: "dream" });
-    expect(panel.find((entry) => entry.content.includes("Alder"))).toMatchObject({ path: "/bot/place/alder-grove", origin: "dream" });
-    expect(panel.find((entry) => entry.content.includes("Start reports"))?.origin).not.toBe("dream");
+    // Listed facts include their paths and dream attribution.
+    const listedFacts = (await store.listBotMemories(bot.id)).memories as Array<{ content: string; path?: string; origin?: string }>;
+    expect(listedFacts.map((entry) => entry.content).sort()).toEqual(["Alder Grove hosts the launch.", "Launch colour is amber.", "Start reports with dates."]);
+    expect(listedFacts.find((entry) => entry.content.includes("amber"))).toMatchObject({ path: "/bot/workstream/green-finch", origin: "dream" });
+    expect(listedFacts.find((entry) => entry.content.includes("Alder"))).toMatchObject({ path: "/bot/place/alder-grove", origin: "dream" });
+    expect(listedFacts.find((entry) => entry.content.includes("Start reports"))?.origin).not.toBe("dream");
 
     // The owner's turn above is over; the bot is idle again.
     await db.run.updateMany({ where: { botId: bot.id, status: "running" }, data: { status: "completed", completedAt: at("2032-06-02T04:00:00Z") } });

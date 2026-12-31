@@ -133,8 +133,8 @@ test.skipIf(!databaseUrl)(
         const view = await j.say(bot, "What do you remember about me?", async (call, input) => ({ prompt: promptOf(input), pages: await everything(call) }));
         check(`6 ${bot.name} prompt is clean`, !/Assam|Darjeeling/.test(view.result.prompt));
         check(`6 ${bot.name} recall is clean`, !/Assam|Darjeeling/.test(lines(view.result.pages).join("\n")), lines(view.result.pages).filter((line) => /Assam|Darjeeling/.test(line)).join(" | "));
-        const panel = JSON.stringify(await j.stack.app.agentData.listBotMemories(bot.id));
-        check(`6 ${bot.name} Memories panel is clean`, !/Assam|Darjeeling/.test(panel), panel);
+        const botFacts = JSON.stringify(await j.stack.app.agentData.listBotMemories(bot.id));
+        check(`6 ${bot.name} has no tea preferences in its own memory`, !/Assam|Darjeeling/.test(botFacts), botFacts);
       }
       check("6 no stored row keeps either value", (await db.memoryFact.count({ where: { OR: [{ fact: { contains: "Assam" } }, { fact: { contains: "Darjeeling" } }] } })) === 0);
 

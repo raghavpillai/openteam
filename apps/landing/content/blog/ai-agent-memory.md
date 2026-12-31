@@ -197,7 +197,7 @@ Every prompt gets a memory section: user memory (in direct chats), up to three p
 
 ![Table of OpenTeam's four memory scopes, bot, user, project and legacy room memory, with their folders, readers, writers and group-chat access.](/blog/images/memory-design-four-scopes.png "Group chats get the bot's own and project memory, never your user memory. Diagram: OpenTeam.")
 
-In the desktop app, open a bot's details and choose **Memories** to search, delete one fact or clear them all. The panel lists up to 1,000 facts and labels new ones; clearing keeps shared user and project memory. You can also ask a bot to forget something, or edit the files.
+In v0.0.3, the desktop app listed up to 1,000 saved facts in a bot's details. Clearing that list kept shared user and project memory. You could also ask a bot to forget something or edit the files. Today, you manage saved facts in chat.
 
 ### Synthesis and compaction
 
@@ -242,7 +242,7 @@ Yes. Ask it to remember the fact for all your bots, and it saves it as user memo
 
 ### Can I edit or delete what a bot remembers?
 
-Yes. Ask the bot what it remembers and tell it what to forget or correct, or use a bot's **Memories** panel in the desktop app. You can also edit the Markdown files on the server; the next turn picks up the change. See [memory](/docs/usage/memory).
+Yes. Ask the bot in chat what it remembers, then tell it what to forget or correct. For facts shared across bots, use a direct chat. See the [memory guide](/docs/usage/memory).
 
 ### Do bots share memory?
 

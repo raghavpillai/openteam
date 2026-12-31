@@ -1,4 +1,4 @@
-// Concurrent memory writers: racing saves, corrections, forgets and panel deletes keep
+// Concurrent memory writers: racing saves, corrections, forgets and deletions by ID keep
 // the storage invariants the rest of the code relies on.
 import { expect } from "bun:test";
 import { DurableStateService } from "../src/update-state";

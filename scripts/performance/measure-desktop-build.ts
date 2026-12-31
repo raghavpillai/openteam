@@ -454,7 +454,6 @@ const readLazyClosures = async () => {
       richPresentation: ["src/renderer/components/openteam/presentation/presentation-message.tsx"],
       mapRenderer: ["node_modules/maplibre-gl/dist/maplibre-gl.js"],
       inspector: ["src/renderer/components/openteam/inspector.tsx"],
-      botMemory: ["src/renderer/components/openteam/bot-memory.tsx"],
       channelLibrary: ["src/renderer/components/openteam/channel-library.tsx"],
       avatarPicker: ["src/renderer/components/openteam/avatar-picker.tsx"],
       screenBotBridge: ["src/renderer/lib/screenbot-bridge.ts"],

@@ -16,11 +16,11 @@ async function utc(h: Harness) {
 }
 
 dbIt(
-  "a correction, a forget or a panel deletion makes older queued exchanges stale for the overnight review; a plain save does not",
+  "a correction, a forget or a deletion by ID makes older queued exchanges stale for the overnight review; a plain save does not",
   async (h) => {
     await utc(h);
     const { db, store } = h;
-    const names = ["control", "own plain save", "another bot's plain shared save", "own correction", "another bot's shared correction", "own forget", "deleted in the panel"] as const;
+    const names = ["control", "own plain save", "another bot's plain shared save", "own correction", "another bot's shared correction", "own forget", "deleted by ID"] as const;
     const bots: Record<string, SeededBot> = {};
     for (const name of names) bots[name] = await h.bot(name);
     const helper = await h.bot("Helper bot");
@@ -46,8 +46,8 @@ dbIt(
     await finish(correctionBot);
     expect(await tool(correctionBot, { action: "replace", type: "behavior", id: correctionId, fact: "Seed fact for own correction, corrected." })).toStartWith("Corrected");
     expect(await tool(bots["own forget"]!, { action: "forget", type: "behavior", fact: "Seed fact for own forget." })).toStartWith("Forgot");
-    const panel = await store.listBotMemories(bots["deleted in the panel"]!.id);
-    await store.deleteBotMemories(bots["deleted in the panel"]!.id, (panel.memories as Array<{ id: string }>)[0]!.id);
+    const listedFacts = await store.listBotMemories(bots["deleted by ID"]!.id);
+    await store.deleteBotMemories(bots["deleted by ID"]!.id, (listedFacts.memories as Array<{ id: string }>)[0]!.id);
     // A second exchange after the change.
     for (const name of names) await exchange(h, bots[name]!, `Second exchange for ${name} EVIDENCE-TWO.`, { completedAt: at("2032-03-10T14:00:00Z"), reply: "Noted." });
 
@@ -73,7 +73,7 @@ dbIt(
         "own correction": "two",
         "another bot's shared correction": "one+two",
         "own forget": "two",
-        "deleted in the panel": "two",
+        "deleted by ID": "two",
       },
       // Shared memory is every bot's: a correction there makes older evidence stale for all of them.
       afterSharedCorrection: {},

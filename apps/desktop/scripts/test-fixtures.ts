@@ -347,7 +347,6 @@ async function onboarding() {
 }
 
 const suites = {
-  memory: () => runAndPrint({ name: "memory", page: "memory", timeoutMs: 60_000 }),
   chat, updates, notifications, downloads, pastedImages, voiceNotes, onboarding,
   routines: () => runAndPrint({ name: "routines", page: "routine-authoring", timeoutMs: 60_000 }),
   webhooks: () => runAndPrint({ name: "webhook settings", page: "webhook-settings", timeoutMs: 30_000 }),

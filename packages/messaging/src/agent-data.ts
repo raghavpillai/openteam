@@ -2437,7 +2437,7 @@ export class AgentDataStore {
     if (!bot) throw new ApiError(404, "bot_not_found", "Bot not found");
   }
 
-  /** The Memories panel lists the bot's own facts, the same rows RecallMemory and the prompt read. */
+  /** List the bot's active facts, excluding shared user memory and superseded versions. */
   private async managedMemoryList(tx: Tx, botId: string): Promise<BotMemoryList> {
     const facts = await tx.memoryFact.findMany({
       where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null },

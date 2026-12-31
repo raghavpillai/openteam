@@ -16,7 +16,7 @@ Both reviews can save your name, time zone and lasting personal preferences to t
 
 ## Rules, projects and people
 
-A bot keeps standing instructions in `/bot/rules`. Your current request takes priority over those defaults. It can look up a project, person, organization or place by name when a task needs that context. These are virtual memory paths. They do not refer to files on the computer. On desktop, open a bot’s conversation details and choose **Activity → Memories** to see each saved fact’s path and which facts came from a dream. It lists the bot's own memory. Shared profile facts are not shown there, so ask a bot for them.
+A bot keeps standing instructions in `/bot/rules`. Your current request takes priority over those defaults. It can look up a project, person, organization or place by name when a task needs that context. These are virtual memory paths. They do not refer to files on the computer. Ask the bot in chat to see what it remembers. Use a direct chat to ask about your shared profile.
 
 > Remember for Project Green Finch that the print run uses recycled paper.
 
@@ -51,7 +51,7 @@ Ask the bot what it remembers, then tell it what to change:
 
 > Forget that I prefer PDF reports. I now want Markdown.
 
-Corrections replace the old fact atomically. The previous version stays in memory history and is excluded from normal recall, the Memories panel, and future memory prompts. Corrections also refresh cached memory in ongoing conversations and take precedence over automatic learning already in progress. A correction stays in the same file. Ask for memory history when you want to know what was recorded before a change.
+Corrections replace the old fact atomically. The previous version stays in memory history and is excluded from normal recall and future memory prompts. Corrections also refresh cached memory in ongoing conversations and take precedence over automatic learning already in progress. A correction stays in the same file. Ask for memory history when you want to know what was recorded before a change.
 
 A bot can replace only its own copy of a shared fact. When another bot saved the fact you are correcting, the bot removes that copy (see below) and saves the corrected fact itself. If it cannot remove the other copy in that turn, it tells you the old one remains.
 

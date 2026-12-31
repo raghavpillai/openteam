@@ -37,7 +37,7 @@ test.skipIf(!databaseUrl)(
       const resumed = j.reviews.filter((review) => review.kind === "extraction").at(-1)!;
       expect(resumed.prompt).toContain("I moved to Lyon last month");
 
-      // Again, with a deletion in the Memories panel while the review is outstanding.
+      // Again, with a deletion by ID while the review is outstanding.
       j.outage.status = 503;
       const cedar = await j.say(bot!, "My badge is cedar. I still live in Lyon, as you know.", async () => undefined, { wait: false });
       await Bun.sleep(1500);

@@ -1,5 +1,4 @@
-// When a running conversation's pinned memory reflects a change, and the Memories panel
-// acting on exactly the row it shows.
+// Check when pinned memory reflects a change and which rows a deletion affects.
 import { expect } from "bun:test";
 import { AgentDataStore } from "@openteam/messaging";
 import { Effect } from "effect";
@@ -82,12 +81,12 @@ dbIt(
     await peer("UpdateMemory", { action: "replace", type: "user_profile", id: preference.id, fact: "Peer shared profile zeta." });
     expect(await see("peer replace (old)", "Peer shared profile epsilon.")).toMatchObject({ dm: false, room: false });
     expect((await see("peer replace (new)", "Peer shared profile zeta.")).dm).toBe(true);
-    // The owner deletes a rule in the desktop panel.
+    // The owner deletes a rule by ID.
     const listed = await h.store.listBotMemories(a.id);
     const rule = listed.memories.find((memory) => memory.content === "Own rule gamma.")!;
     expect(rule.path).toBe("/bot/rules");
     await h.store.deleteBotMemories(a.id, rule.id);
-    expect(await see("owner deletes in panel", "Own rule gamma.")).toMatchObject({ dm: false, room: false });
+    expect(await see("owner deletes by ID", "Own rule gamma.")).toMatchObject({ dm: false, room: false });
 
     // The automatic learner adds two rules and then corrects one.
     const learner = (reply: string) => new AgentDataStore(h.db, { root: h.dir, workspaceRoot: h.dir, memoryInference: async () => reply });
@@ -107,7 +106,7 @@ dbIt(
 );
 
 dbIt(
-  "the Memories panel lists one row per file and deletes exactly the row it shows",
+  "the memory API lists one row per file and deletes exactly the requested row",
   async (h) => {
     const a = await h.bot("Panel A"),
       b = await h.bot("Panel B");
@@ -126,7 +125,7 @@ dbIt(
     const list = await h.store.listBotMemories(a.id);
     expect(list.total).toBe(5);
     expect(new Set(list.memories.map((memory) => memory.id)).size).toBe(5);
-    // Shared user memory is not in the panel at all (the dialog says it stays).
+    // Shared user memory is excluded from the list of bot facts.
     expect(list.memories.some((memory) => memory.content.startsWith("Shared"))).toBe(false);
     // Deleting the green-finch row leaves the same sentence in the other files.
     const finch = list.memories.find((memory) => memory.path === "/bot/workstream/green-finch")!;

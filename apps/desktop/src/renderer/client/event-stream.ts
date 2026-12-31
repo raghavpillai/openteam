@@ -4,7 +4,6 @@ import {
   shouldRefreshForEvent,
 } from "@openteam/client-core";
 import { openTeamClient } from "./openteam-api";
-import { refreshMemoryViews } from "../lib/memory-events";
 import { PLUGIN_CATALOG_CHANGED } from "../lib/plugin-settings-scale";
 
 const pluginCatalogTopics = new Set([
@@ -24,11 +23,10 @@ export const createDesktopLiveSyncController = (
     listen: (cursor, eventHandlers, signal) =>
       openTeamClient.listenForEvents(cursor, {
         ...eventHandlers,
-        onOpen: () => { eventHandlers.onOpen?.(); refreshMemoryViews(); },
         onEvent: (event) => {
           if (event.topic === "notification.presence.changed") window.dispatchEvent(new Event("openteam:notification-preferences-changed"));
           if (pluginCatalogTopics.has(event.topic)) window.dispatchEvent(new Event(PLUGIN_CATALOG_CHANGED));
-          eventHandlers.onEvent(event); refreshMemoryViews(event);
+          eventHandlers.onEvent(event);
         },
       }, signal),
   });

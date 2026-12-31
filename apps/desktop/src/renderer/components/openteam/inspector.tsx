@@ -42,9 +42,6 @@ const AvatarPicker = lazy(() =>
 const BotScreen = lazy(() =>
   import("./bot-screen").then((module) => ({ default: module.BotScreen }))
 );
-const BotMemoryButton = lazy(() =>
-  import("./bot-memory").then((module) => ({ default: module.BotMemoryButton }))
-);
 const RoutinesSummary = lazy(() =>
   import("./routine-summary").then((module) => ({ default: module.RoutinesSummary }))
 );
@@ -700,7 +697,6 @@ export const Inspector = memo(function Inspector({
                     onRetry={() => onRetryBot(bot.id)}
                   />
                 </section>
-                <BotMemoryButton key={bot.id} bot={bot} active={active} />
               </>
             )}
           </div>

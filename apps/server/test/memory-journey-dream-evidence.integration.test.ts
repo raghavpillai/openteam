@@ -15,7 +15,7 @@ async function utc(h: Harness) {
   await db.userTimeZoneSettings.upsert({ where: { id: "global" }, create: { id: "global", detected: "UTC" }, update: { detected: "UTC", override: null } });
 }
 
-const changes = ["nothing", "the owner's message is deleted", "the owner's message is edited", "the bot's reply is deleted", "the bot's reply is edited", "a fact is corrected", "a fact is forgotten", "a fact is deleted in the panel"] as const;
+const changes = ["nothing", "the owner's message is deleted", "the owner's message is edited", "the bot's reply is deleted", "the bot's reply is edited", "a fact is corrected", "a fact is forgotten", "a fact is deleted by ID"] as const;
 
 dbIt(
   "a dream that was thinking while its evidence or the bot's memory changed saves nothing",
@@ -40,7 +40,7 @@ dbIt(
         if (change === "the bot's reply is edited") await db.channelMessage.update({ where: { id: reply.id }, data: { content: "Confirmed." } });
         if (change === "a fact is corrected") await store.replaceMemory(bot.id, { scope: "agent", tier: "profile", id: seed.id!, fact: "The owner's desk is by the door." });
         if (change === "a fact is forgotten") await store.forgetMemory(bot.id, { scope: "agent", fact: "The owner's desk is by the window." });
-        if (change === "a fact is deleted in the panel") {
+        if (change === "a fact is deleted by ID") {
           const listed = await store.listBotMemories(bot.id);
           await store.deleteBotMemories(bot.id, (listed.memories as Array<{ id: string }>)[0]!.id);
         }

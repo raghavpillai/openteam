@@ -75,7 +75,7 @@ dbIt("ids that are malformed or belong to another bot never change that bot's fa
     await call(a, "UpdateMemory", attempt);
   expect(await db.memoryFact.findMany({ where: { writtenByBotId: b.id }, orderBy: { id: "asc" } })).toEqual(before);
   expect(await db.memoryFact.count({ where: { fact: "IDS hijacked." } })).toBe(0);
-  // The panel route: another bot's or a malformed id.
+  // Delete by ID with another bot's ID or a malformed one.
   await expect(store.deleteBotMemories(a.id, "zz")).rejects.toThrow("Invalid memory id");
   expect((await store.deleteBotMemories(a.id, privateB.logicalId)).total).toBe(0);
   expect(await db.memoryFact.count({ where: { id: privateB.id } })).toBe(1);

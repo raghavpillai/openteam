@@ -236,6 +236,7 @@ try {
     return list?.textContent?.includes("Every hour") && list.textContent.includes("Paused · Email to agent@example.test") && list;
   });
   await waitFor("the Activity section focused by the chat link", () => document.activeElement === list);
+  if (findButton("Memories")) throw new Error("Bot memory should be managed in chat, outside the Activity panel");
   if (findButton("Create a routine")) throw new Error("Create should be suggested only in the empty Activity view");
   const resume = await waitFor("a paused row with its own switch", () => findButton("Resume Vendor replies"));
   if (!resume.matches('[role="switch"][aria-checked="false"]'))

@@ -18,7 +18,7 @@ async function pages(call: Tool, request: Record<string, unknown>) {
 }
 
 dbIt(
-  "a chain of corrections: only the newest version is recalled, prompted or shown in the panel; history is labeled; forget removes every version",
+  "a chain of corrections: only the newest version is recalled, prompted or listed; history is labeled; forget removes every version",
   async (h) => {
     const { store, db } = h;
     const bot = await h.bot("Chain bot");
@@ -47,13 +47,13 @@ dbIt(
     expect(/superseded/i.test(history.find((entry) => entry.includes(current)) ?? "superseded")).toBe(false);
     const searchedHistory = await pages(call, { query: "PDF", includeHistory: true });
     expect(searchedHistory.some((line) => line.includes(versions[0]!) && /superseded/i.test(line))).toBe(true);
-    // Future memory prompts and the Memories panel exclude the earlier versions.
+    // Future memory prompts and the list of bot facts exclude the earlier versions.
     const prompt = await promptFacts(h, bot);
     expect(prompt).toContain(current);
     for (const old of versions.slice(0, -1)) expect(prompt).not.toContain(old);
-    const panel = JSON.stringify(await store.listBotMemories(bot.id));
-    expect(panel).toContain(current);
-    for (const old of versions.slice(0, -1)) expect(panel).not.toContain(old);
+    const listedFacts = JSON.stringify(await store.listBotMemories(bot.id));
+    expect(listedFacts).toContain(current);
+    for (const old of versions.slice(0, -1)) expect(listedFacts).not.toContain(old);
     // A superseded id cannot be corrected again.
     const stale = await db.memoryFact.findFirstOrThrow({ where: { writtenByBotId: bot.id, fact: versions[1] } });
     expect(await call("UpdateMemory", { action: "replace", type: "behavior", id: stale.id, fact: "Reports are sent by fax." })).toMatch(/^THROW|Not saved/);

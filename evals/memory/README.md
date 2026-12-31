@@ -118,7 +118,7 @@ These tests check our implementation. They provide no additional evidence about 
 | [Two bots learn, correct and forget profile facts](../../apps/server/test/memory-profile-learning.integration.test.ts) | Allow automatic sharing from typed direct messages. Reject stale work, cross-writer edits and batches containing labeled credentials. |
 | [An automatic retry answers a typed request](../../apps/worker/test/memory-learning-origins.integration.test.ts) | Attribute the reply to the original typed message. Exclude internal recovery text. |
 | [A bot is deleted](../../apps/server/test/memory-lifecycle-retire.integration.test.ts) | Remove that writer’s records, history and review state while preserving the other bots’ copies. |
-| [Desktop Memories dialog](../../apps/desktop/test/browser/memory.tsx) | Show dream provenance, filter results, cancel a removal, recover from a failed removal and clear memory. |
+| [Conversation details](../../apps/desktop/test/browser/routine-authoring.tsx) | Verify that the Activity tab has no Memories button. |
 | [Ranked search changes between pages](../../packages/messaging/test/memory-retrieval.test.ts) | Reject a stale search cursor. A new leading fact can still be added during an ordinary listing. |
 | [Two bots save the same shared text](../../apps/server/test/memory-retrieval.integration.test.ts) | Apply file, type and date filters before combining copies. Preserve the writer's editable ID. |
 | [A peer sends a direct message](../../apps/worker/test/memory-peer.integration.test.ts) | Reuse that sender's session, exclude owner memory and handoffs from learning, and cancel queued delivery after retirement. |

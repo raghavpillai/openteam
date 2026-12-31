@@ -392,8 +392,6 @@ const lazyBudgets: Record<string, number> = {
   richPresentation: 219_000,
   mapRenderer: 925_000,
   inspector: 150_000,
-  // Saved facts and their search, detail and deletion dialogs open from the inspector.
-  botMemory: 11_000,
   // Conversation attachment index; document parsers remain separately lazy.
   // Main at f17447de (#315): 6,725, unchanged by this branch. Voice notes in the shared
   // delivery payload: 7,013.

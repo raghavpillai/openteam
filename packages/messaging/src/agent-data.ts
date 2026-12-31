@@ -59,7 +59,7 @@ import {
   parseAutomationFile,
   writeAutomationFiles,
 } from "./automation-files";
-import { triggerIdentity } from "./automation-trigger";
+import { iMessageActivations, triggerIdentity } from "./automation-trigger";
 import { nextRoutineTriggerRun, inferRoutineScheduleAnchor } from "./routines";
 import {
   atomicWrite,
@@ -2094,6 +2094,8 @@ export class AgentDataStore {
             ? asInputJson(parsed.triggerPresentation) : Prisma.JsonNull,
           provenance: parsed.provenance, ...schedule, enabled: parsed.enabled, revision, validationError: null,
           pausedAt: parsed.enabled ? null : (existing?.pausedAt ?? now), deletedAt: null,
+          imessageActivations: iMessageActivations(parsed.trigger, now,
+            existing?.enabled && !existing.deletedAt ? existing.imessageActivations : undefined),
           ...(!existing ? {
             nextRunAt, scheduleAnchorAt, lastRunAt: parsed.lastRunAt,
             pendingNotices: parsed.pendingNotices, raisedNotices: parsed.raisedNotices,

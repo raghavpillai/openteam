@@ -116,4 +116,18 @@ describe("routine wakes", () => {
     expect(two.split("<webhook_event>").length - 1).toBe(2);
     expect(two.split("What woke you:").length - 1).toBe(1);
   });
+
+  test("an iMessage wake summary keeps its JSON well formed at an emoji boundary", () => {
+    const prefix = "a".repeat(118);
+    const text = `${prefix}🍎 two more words`;
+    const wake = eventRoutineWakeContent({
+      name: "Message summary", folder: "message-summary", schedule: "Event: imessage",
+      trigger: { type: "imessage", machineId: "mac" }, firedAt: new Date("2026-10-23T15:00:00Z"),
+      prompt: "Summarize the message.", provenance: "user",
+      events: [{ id: "message", source: "imessage", kind: "received", text }],
+    });
+    expect(wake).toContain(`iMessage from an unknown sender: "${prefix}…"`);
+    expect(wake).toContain(text);
+    expect(wake).not.toMatch(/[\uD800-\uDFFF]/u);
+  });
 });

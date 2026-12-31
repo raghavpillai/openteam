@@ -1,12 +1,13 @@
 import { routineExecutionStatusPresentation } from "@openteam/product-core/routines";
 import { isTransientRoutineExecutionStatus } from "@openteam/product-core/statuses";
-import { Check, ChevronDown, LoaderCircle, Pause, Pencil, Play, Trash2, X } from "lucide-react";
+import { Check, ChevronDown, LoaderCircle, MessageCircle, Pause, Pencil, Play, Trash2, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../client/openteam-api";
 import { cn } from "../../lib/cn";
 import {
   describeRoutineNextRun,
-  describeRoutineTriggers,
+  iMessageTriggerFields,
+  routineOtherTriggerLabels,
   formatRoutineExecutionTime,
   routineEditPrompt,
   routineIsRunning,
@@ -23,7 +24,7 @@ import { Dialog, DialogClose, DialogContent, DialogTitle } from "../ui/dialog";
 import { LoadingOrb } from "../ui/loading-orb";
 import { RoutineDefinitionError } from "./routine-definition-error";
 import { RoutineWebhook } from "./routine-webhook";
-import { routineWebhookTriggers } from "@openteam/contracts/routine-types";
+import { routineIMessageTriggers, routineWebhookTriggers } from "@openteam/contracts/routine-types";
 
 const executionStatus = (execution: RoutineExecutionView): string =>
   routineExecutionStatusPresentation(execution.status, "activity").label;
@@ -42,7 +43,7 @@ function RunHistory({
         const running = isTransientRoutineExecutionStatus(execution.status);
         return (
           <li
-            aria-label={execution.kind === "test" ? "Manual run" : "Scheduled run"}
+            aria-label={execution.kind === "test" ? "Manual run" : "Automatic run"}
             className="flex min-h-8 items-center gap-2 py-1 text-[12px]"
             data-routine-execution-status={execution.status}
             key={execution.id}
@@ -143,6 +144,8 @@ export function RoutineDialog({
     routine && routineIsRunning({ ...routine, latestExecution: executions[0] ?? routine.latestExecution })
   );
   const status = routine?.validationError ? "Needs attention" : running ? "Running" : routine?.enabled ? "Active" : "Paused";
+  const messageTriggers = routineIMessageTriggers(routine?.trigger);
+  const otherTriggers = routine ? routineOtherTriggerLabels(routine) : [];
   const body = !routine ? (
     <div className="grid min-h-32 place-items-center">
       <DialogTitle className="sr-only">Routine</DialogTitle>
@@ -170,8 +173,49 @@ export function RoutineDialog({
       </header>
       <dl className="mt-4 divide-y divide-border rounded-lg border border-border bg-muted/30 text-[13px]">
         <div className="grid gap-1 px-3 py-2.5">
-          <dt className="text-xs text-muted-foreground">Trigger</dt>
-          <dd className="break-words">{describeRoutineTriggers(routine)}</dd>
+          <dt className="text-xs text-muted-foreground">{messageTriggers.length + otherTriggers.length > 1 ? "Triggers" : "Trigger"}</dt>
+          <dd className="min-w-0 space-y-2.5 [overflow-wrap:anywhere]">
+            {messageTriggers.map((trigger, index) => {
+              const machine = routine.iMessageMachines?.find(source => source.machineId === trigger.machineId);
+              const filters = iMessageTriggerFields(trigger);
+              const fields = [{ label: "Mac", value: machine?.label ?? trigger.machineId }, ...filters];
+              return (
+                <div className="space-y-1.5" key={index}>
+                  <div className="flex items-center gap-1.5 font-medium">
+                    <MessageCircle aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+                    {filters.length || trigger.chatGuid ? "Incoming iMessage" : "Any incoming iMessage"}
+                  </div>
+                  <div className="space-y-2 border-l border-border pl-2.5">
+                    <dl className="space-y-1.5">
+                      {fields.map(({ label, value }) => (
+                        <div key={label} className="grid gap-0.5">
+                          <dt className="text-xs text-muted-foreground">{label}</dt>
+                          <dd className="whitespace-pre-wrap">{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    {machine && !machine.supportsIncomingIMessages && (
+                      <p className="text-xs text-muted-foreground">Update OpenTeam on this Mac to receive iMessages.</p>
+                    )}
+                    {routine.iMessageMachines && !machine && (
+                      <p className="text-xs text-muted-foreground">This Mac isn’t registered on this server.</p>
+                    )}
+                    {trigger.chatGuid && (
+                      <details className="group/chat">
+                        <summary className="flex w-fit cursor-pointer list-none items-center gap-1 rounded-sm text-xs text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+                          <ChevronDown aria-hidden="true" className="size-3 -rotate-90 group-open/chat:rotate-0" />
+                          Chat identifier
+                        </summary>
+                        <p className="mt-1 select-text font-mono text-xs text-muted-foreground">{trigger.chatGuid}</p>
+                      </details>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+            {otherTriggers.length > 0 && <div>{otherTriggers.join(" · ")}</div>}
+            {!messageTriggers.length && !otherTriggers.length && "On an event"}
+          </dd>
         </div>
         <div className="grid gap-1 px-3 py-2.5">
           <dt className="text-xs text-muted-foreground">Next run</dt>

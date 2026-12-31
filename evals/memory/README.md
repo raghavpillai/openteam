@@ -6,6 +6,8 @@ December 29, 2026 · Grok Bot desktop 1.15.1 · OpenTeam `3c6d3088`
 
 This directory contains an independent offline model, captured rankings and a regression suite for the [production implementation](../../packages/messaging/src/recall-memory.ts). The [memory guide](../../docs/usage/memory.md) covers the implementation and the scheduling decisions specific to OpenTeam. The baseline below predates this implementation. The reference outcomes are answers the bots gave after requests to use native memory. We could inspect the displayed answers and client metadata. We could not inspect raw backend results or verify the internal algorithm.
 
+The [December 31 follow-up](drift.md) records 17 further search comparisons, the controls for group requests and the changes made after the audit.
+
 ## Replay
 
 Run from the repository root with Bun. These commands use synthetic records only. They need no Grok account, network, database or model.
@@ -14,6 +16,7 @@ Run from the repository root with Bun. These commands use synthetic records only
 bun evals/memory/compare.ts --strict-model
 bun evals/memory/bounds.ts
 bun evals/memory/compare.ts --strict  # production must match all 457 cases
+bun evals/memory/drift.ts             # 17 follow-up comparisons
 bun test evals/memory/replay.test.ts packages/messaging/test/memory.test.ts
 ```
 
@@ -98,14 +101,14 @@ The four normalization checks call OpenTeam's actual identity functions, for fil
 
 ## Automatic sharing and deletion
 
-The foreground and overnight reviewers can add durable personal facts from an owner’s direct messages to `/me/profile` without confirmation. A bot can revise or merge only records it wrote. Its standing instructions, workstreams and named entities stay local to it. Writes accept only the four observed types. Deleting a bot removes its own memory, including the shared facts it wrote, as described in [Grok’s deletion guide](https://docs.grok.com/grok-bot/bots#delete-a-bot). Hiding it preserves those facts.
+The foreground and overnight reviewers can add durable personal facts from an owner’s direct messages to `/me/profile` without confirmation. An automatic reviewer can correct another writer’s shared profile entry when the owner supplies evidence of a change. It can merge only its own records. Its standing instructions, workstreams and named entities stay local to it. Writes accept only the four observed types. Deleting a bot removes its own memory, including the shared facts it wrote, as described in [Grok’s deletion guide](https://docs.grok.com/grok-bot/bots#delete-a-bot). Hiding it preserves those facts.
+
+In groups the profile is available on demand in the first round of a typed owner message. The owner can request removal of a shared fact there. Groups never preload the profile or publish writes to it. The [history tool](../../packages/contracts/src/read-agent-activity.ts) provides timing and status of turns, helpers, routines and dreams in direct chat.
 
 ## Where OpenTeam differs on purpose
 
 | Reference | OpenTeam | Why |
 | --- | --- | --- |
-| A bot removed another bot's shared fact from a room | Rooms cannot read or change the shared profile. Removing another bot's copy needs its id and exact text on a message the owner typed in a direct chat | The lab did not establish who may authorize this when several people share a room |
-| A history lookup accepted the kinds routine, helper, turn and dream and a separate trigger filter | `RecallMemory` with `action: "dreams"` lists dream reviews only | Run history is outside the memory rebuild |
 | Removal and save appeared as separate recorded actions | `replace` is one atomic step and keeps the old version in history | A failure between the two steps cannot lose the fact |
 | Unknown | A fact is at most 500 characters and the tool refuses a longer one | A silent cut changed the meaning of long rules |
 
@@ -115,7 +118,7 @@ These tests check our implementation. They provide no additional evidence about 
 
 | Scenario | Expected behavior |
 | --- | --- |
-| [Two bots learn, correct and forget profile facts](../../apps/server/test/memory-profile-learning.integration.test.ts) | Allow automatic sharing from typed direct messages. Reject stale work, cross-writer edits and batches containing labeled credentials. |
+| [Two bots learn, correct and forget profile facts](../../apps/server/test/memory-profile-learning.integration.test.ts) | Allow automatic sharing from typed direct messages. Require evidence for a correction across writers. Reject stale work and batches containing labeled credentials. |
 | [An automatic retry answers a typed request](../../apps/worker/test/memory-learning-origins.integration.test.ts) | Attribute the reply to the original typed message. Exclude internal recovery text. |
 | [A bot is deleted](../../apps/server/test/memory-lifecycle-retire.integration.test.ts) | Remove that writer’s records, history and review state while preserving the other bots’ copies. |
 | [Conversation details](../../apps/desktop/test/browser/routine-authoring.tsx) | Verify that the Activity tab has no Memories button. |
@@ -129,7 +132,7 @@ These tests check our implementation. They provide no additional evidence about 
 | [The model keeps answering a review badly](../../apps/server/test/memory-learning-failures.integration.test.ts) | Release the exchange after three unusable answers so later turns and newer batches are read. Never re-add retired text or overwrite a record newer than the evidence. |
 | [Work started by a peer message resumes later](../../apps/worker/test/memory-peer-continuations.integration.test.ts) | Keep a finished Task or shell command in the sender's session, without the shared profile or dream log. |
 | [A reviewer's plan is malformed](../../packages/messaging/test/memory-plan-parser.test.ts) | Accept only `NONE` or one valid array. Reject hidden ids, cross-scope writes, cycles and a retired value re-added in any file. |
-| [Bots forget each other's shared facts](../../apps/server/test/memory-access.integration.test.ts) | Allow it only on a typed owner message in direct chat. Remove earlier versions with the forgotten fact. |
+| [Bots forget each other's shared facts](../../apps/server/test/memory-access.integration.test.ts) | Require a typed owner message in a direct chat or the [first round of an owner group message](../../apps/worker/test/memory-journey-forget-attempt.integration.test.ts). Remove the earlier versions too. |
 | [Peer-started work continues by another route](../../apps/worker/test/memory-access-peer-laundering.integration.test.ts) | Keep the sender's limits for a progress check, a task tied to another request, the owner's answer to a card that turn posted, and a routine that turn wrote, including one [written as a file](../../apps/worker/test/memory-access-routine-files.integration.test.ts). |
 | [Something other than a typed owner message starts a turn](../../apps/worker/test/memory-learning-origins.integration.test.ts) | Review nothing. Card answers, hidden prompts and group rounds started by a bot or a routine are never read as the owner's words. |
 | [The provider keeps failing on one exchange](../../apps/server/test/memory-learning-queue.integration.test.ts) | Give the turn up after eight failed tries and release a dream batch on the third failed night in a row. Keep the dream backlog across the learner's own corrections. |

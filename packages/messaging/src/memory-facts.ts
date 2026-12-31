@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { MAX_MEMORY_CONTENT } from "@openteam/contracts/memory-management";
 
-/** The longest text one fact holds, in characters after tidying. */
-export const MAX_MEMORY_CONTENT = 500;
+export { MAX_MEMORY_CONTENT };
 
 /** How a fact was saved, stored in MemoryFact.origin with the run that saved it. */
 export type MemoryProvenance = {

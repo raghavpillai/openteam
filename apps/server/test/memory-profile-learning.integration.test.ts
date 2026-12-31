@@ -247,3 +247,87 @@ dbIt(
     }
   }
 );
+
+for (const mode of ["turn", "dream"] as const) {
+  dbIt(
+    `a ${mode} corrects another bot's profile from the owner's move and forgets its prior value`,
+    async (h) => {
+      const { a, b, learn } = await setup(h);
+      const home = "The owner lives in Austin.";
+      const office = "The owner's office is in Austin.";
+      const next = "The owner lives in Denver.";
+      const input = "I recently moved to Denver and now live there.";
+      const saved = await h.store.writeMemory(a.id, {
+        scope: "user",
+        tier: "profile",
+        path,
+        fact: home,
+      });
+      await h.store.writeMemory(a.id, { scope: "user", tier: "profile", path, fact: office });
+      const infer = (prompt: string) => {
+        expect(prompt).toContain(saved.id!);
+        expect(prompt).toContain(home);
+        // The turn reviewer may mistakenly propose an addition for a changed address.
+        return mode === "turn" ? [add(next)] : [{ action: "replace", id: saved.id, fact: next }];
+      };
+      if (mode === "turn") {
+        expect(await learn(b, input, infer)).toBe(true);
+      } else {
+        await exchange(h, b, input);
+        await reviewer(h, ({ prompt }) => JSON.stringify(infer(prompt))).reviewMemoryDreams(night);
+        expect(await h.db.memoryDream.findFirst({ where: { botId: b.id } })).toMatchObject({
+          status: "completed",
+          corrected: 1,
+          added: 0,
+        });
+      }
+      for (const bot of [a, b]) {
+        const facts = await promptFacts(h, bot);
+        expect(facts).toContain(office);
+        expect(facts).toContain(next);
+        expect(facts).not.toContain(home);
+      }
+      const replacement = await h.db.memoryFact.findFirstOrThrow({
+        where: { writtenByBotId: b.id, fact: next },
+      });
+      expect(await h.db.memoryFact.findUnique({ where: { id: saved.id! } })).toMatchObject({
+        supersededById: replacement.id,
+      });
+      expect(await h.store.forgetMemory(b.id, { scope: "user", path, fact: next })).toMatchObject({
+        forgotten: true,
+      });
+      expect(
+        await h.db.memoryFact.count({
+          where: { writtenByBotId: { in: [a.id, b.id] }, fact: { in: [home, next] } },
+        })
+      ).toBe(0);
+      expect(await promptFacts(h, b)).toContain(office);
+    }
+  );
+}
+
+dbIt("a delayed dream cannot retire a second copy learned after its evidence", async (h) => {
+  const { a, b } = await setup(h);
+  const home = "The owner lives in Austin.";
+  const old = { scope: "user", tier: "profile", path, fact: home } as const;
+  const hoursBefore = (hours: number) => new Date(+night - hours * 3_600_000);
+  const saved = await h.store.writeMemory(a.id, { ...old, at: hoursBefore(5) });
+  await h.store.writeMemory(b.id, { ...old, at: hoursBefore(3) });
+  // This older turn was queued before the second copy, but processed after it.
+  await exchange(h, b, "I moved to Denver.", { completedAt: hoursBefore(4) });
+  await reviewer(h, ({ prompt }) => {
+    expect(prompt).toContain(saved.id!);
+    return JSON.stringify([
+      { action: "replace", id: saved.id, fact: "The owner lives in Denver." },
+    ]);
+  }).reviewMemoryDreams(night);
+  expect(await h.db.memoryDream.findFirst({ where: { botId: b.id } })).toMatchObject({
+    status: "completed",
+    corrected: 0,
+    added: 0,
+  });
+  const active = await h.db.memoryFact.findMany({
+    where: { writtenByBotId: { in: [a.id, b.id] }, path, supersededAt: null },
+  });
+  expect(active.map((row) => row.fact)).toEqual([home, home]);
+});

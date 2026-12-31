@@ -285,7 +285,7 @@ dbIt(
     const fact = "The owner's shoe size is 44.";
     await (await tools(h, a))("UpdateMemory", { action: "write", type: "user_profile", fact });
     const peer = await tools(h, b);
-    const recalled = await peer("RecallMemory", { action: "open", path: "/me/profile" });
+    const recalled = await peer("RecallMemory", { action: "list", path: "/me/profile" });
     const id = recalled.match(/\[id: ([0-9a-f-]{36}); active/)![1];
     // The line gives an id and no sign that this bot cannot edit it.
     const reply = await peer("UpdateMemory", { action: "replace", type: "user_profile", id, fact: "The owner's shoe size is 45." }).catch((error: Error) => `ERROR ${error.message}`);
@@ -310,7 +310,7 @@ dbIt(
     // An older install: the fact was saved as shared_profile before user_profile existed.
     expect((await h.store.writeMemory(bot.id, { scope: "user", tier: "profile", fact: "The owner's time zone is Pacific." })).saved).toBe(true);
     expect(await home("UpdateMemory", { action: "write", type: "user_profile", fact: "The owner lives in PST." })).toContain("Remembered");
-    const recalled = await home("RecallMemory", { action: "open", path: "/me/profile" });
+    const recalled = await home("RecallMemory", { action: "list", path: "/me/profile" });
     const id = recalled.match(/lives in PST\. \[id: ([0-9a-f-]{36})/)![1];
     const reply = await home("UpdateMemory", { action: "replace", type: "user_profile", id, fact: "The owner's time zone is Pacific." }).catch((error: Error) => `ERROR ${error.message}`);
     // A clear outcome: corrected (merged into the existing fact) or a message that says the wording already exists.

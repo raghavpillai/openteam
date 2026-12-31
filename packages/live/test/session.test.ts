@@ -1375,6 +1375,20 @@ describe("call notes", () => {
     expect(parseLiveCallNotes("hello")).toBeNull();
   });
 
+  test("long call records keep the first and last exchanges and the full text between them", () => {
+    const text = "many words ".repeat(2000).trim();
+    const notes = liveCallNotes([
+      { who: "caller", text: "The first question" },
+      { who: "assistant", text },
+      { who: "caller", text: "The last question" },
+    ], "Relay")!;
+    expect(parseLiveCallNotes(notes)).toEqual([
+      { who: "Caller", text: "The first question" },
+      { who: "Relay", text },
+      { who: "Caller", text: "The last question" },
+    ]);
+  });
+
   test("a call record is titled with the caller's first real request", () => {
     expect(
       liveCallTitle([
@@ -1584,11 +1598,17 @@ describe("config", () => {
     expect(text.length / 4).toBeLessThan(16_384);
   });
 
-  test("saved facts go in, newest kept when they're too long", () => {
-    const memories = Array.from({ length: 30 }, (_, i) => `fact ${i} ${"z".repeat(120)}`);
-    const text = liveInstructions({ ...ctx, memories });
-    expect(text).toContain("fact 29");
-    expect(text).not.toContain("fact 0 ");
+  test("voice budgets rules and profile separately and keeps the newest whole records in each", () => {
+    const list = (name: string) => Array.from({ length: 12 }, (_, i) => `${name} ${i} ${"z".repeat(400)} END`);
+    const memory = { rules: list("rule"), profile: list("profile") };
+    const text = liveInstructions({ ...ctx, memory });
+    for (const name of ["rule", "profile"]) {
+      expect(text).toContain(`${name} 0 ${"z".repeat(400)} END`);
+      expect(text).not.toContain(`${name} 11 `);
+      expect(text.indexOf(`${name} 0 `)).toBeLessThan(text.indexOf(`${name} 1 `));
+    }
+    expect(text.indexOf("rule 0 ")).toBeLessThan(text.indexOf("Saved facts about the caller"));
+    expect(text.indexOf("profile 0 ")).toBeGreaterThan(text.indexOf("Saved facts about the caller"));
   });
 });
 

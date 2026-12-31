@@ -226,21 +226,20 @@ export function liveCallTitle(lines: { who: string; text: string }[], maxChars =
 
 /**
  * The chat message that records a finished call, or null when the caller never spoke. Everything in it was handled on
- * the call, so it tells the agent not to act on it; long calls keep their most recent part.
+ * the call, so it tells the agent not to act on it. Keep the full dialogue for the call record.
  */
 export function liveCallNotes(
   lines: LiveTranscriptLine[],
   botName: string,
-  options: { maxChars?: number; durationMs?: number } = {}
+  options: { durationMs?: number } = {}
 ): string | null {
-  const { maxChars = 6000, durationMs } = options;
+  const { durationMs } = options;
   const length = durationMs && durationMs >= 1000 ? ` (${liveCallLength(durationMs)})` : "";
   const spoken = lines.filter((l) => l.text.trim());
   if (!spoken.some((l) => l.who === "caller")) return null;
-  let body = spoken
+  const body = spoken
     .map((l) => `${l.who === "caller" ? "Caller" : botName}: ${l.text.replace(/\s+/g, " ").trim()}`)
     .join("\n");
-  if (body.length > maxChars) body = `…${body.slice(-maxChars)}`;
   return `${LIVE_NOTES_PREFIX}${length}, for the record. Everything the caller asked for was already handed to you during the call, so don't redo any of it. Check what ${botName} told the caller against this chat. Only if it told them something false (a different value: other words or digits, not the same value written or spelled another way; or that something was done, or someone replied, when that hadn't happened), reply with one short correction for the caller ("One correction from the call: …"). If they asked something on the call that went unanswered, answer it there. Otherwise send no reply: react to this message with 👍 (ReactToMessage) to show you have it, so the chat only gets messages worth reading.\n\n${body}`;
 }
 

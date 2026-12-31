@@ -129,18 +129,26 @@ test("with static data every walk visits each matching fact once, at any page si
     const rows = corpus(r, 1 + Math.floor(r() * 45));
     for (const userVisible of [true, false])
       for (const request of requests) {
-        const walk = (limitOf: () => number) => {
+        if (request.action === "open" && request.path === "/bot/workstream/a" &&
+            !rows.some((row) => row.path === request.path && !row.supersededAt)) {
+          expect(() => recallMemoryResult(request, rows, { userVisible })).toThrow("Memory file not found");
+          walks++;
+          continue;
+        }
+        const walk = (limitOf: () => number, args = request) => {
           const pages: string[][] = [];
           let cursor: string | undefined;
           let total: number | undefined;
           for (let guard = 0; ; guard++) {
             if (guard > 400) throw new Error(`Paging never ended: seed ${seed} ${JSON.stringify(request)}`);
             const text = recallMemoryResult(
-              { ...request, ...(cursor ? { cursor } : {}), limit: limitOf() },
+              { ...args, ...(cursor ? { cursor } : {}), limit: limitOf() },
               rows,
               { audience: "a", userVisible }
             );
-            const ids = idsOf(text);
+            const ids = args.action === "open"
+              ? text.split("\n").filter((line) => line.startsWith("- ("))
+              : idsOf(text);
             const header = text.match(/\((\d+) facts?, showing (\d+)\)/);
             if (header) {
               total = Number(header[1]);
@@ -159,13 +167,23 @@ test("with static data every walk visits each matching fact once, at any page si
         };
         const one = walk(() => 1);
         const order = one.pages.flat();
-        expect(new Set(order).size).toBe(order.length);
+        if (request.action !== "open") expect(new Set(order).size).toBe(order.length);
         if (one.total !== undefined) expect(one.total).toBe(order.length);
         const many = walk(() => 1 + Math.floor(r() * 50));
         const flat =
           request.action === "open" ? many.pages.flatMap((page) => [...page].reverse()) : many.pages.flat();
         expect(flat).toEqual(order);
-        for (const id of order) {
+        // Open has the same rows as a listing, minus the editing metadata.
+        const ids = request.action === "open"
+          ? walk(() => 1, { ...request, action: "list" }).pages.flat()
+          : order;
+        if (request.action === "open") {
+          expect(order).toEqual(ids.map((id) => {
+            const row = rows.find((item) => item.id === id)!;
+            return recallMemoryResult({ action: "list" }, [row]).split("\n")[1]!.replace(/ \[id: .+\]$/, "");
+          }));
+        }
+        for (const id of ids) {
           const row = rows.find((candidate) => candidate.id === id)!;
           if (!request.includeHistory) expect(row.supersededAt ?? null).toBeNull();
           if (!userVisible) expect(row.scope).toBe("agent");
@@ -194,6 +212,10 @@ test("own facts added or removed between pages never make a walk skip or repeat 
     let rows = Array.from({ length: 3 + Math.floor(r() * 12) }, make);
     const action = r() < 0.5 ? "list" : "open";
     const request = action === "open" ? { action, path: "/bot/workstream/a" } : { action, path: "/bot/workstream" };
+    if (action === "open" && !rows.some((row) => row.path === request.path)) {
+      expect(() => recallMemoryResult(request, rows)).toThrow("Memory file not found");
+      continue;
+    }
     const original = new Set(rows.map((row) => row.id));
     const deleted = new Set<string>();
     const seen: string[] = [];
@@ -208,7 +230,11 @@ test("own facts added or removed between pages never make a walk skip or repeat 
         expect((error as Error).message).toContain("Restart the listing");
         break;
       }
-      seen.push(...idsOf(text));
+      const shown = action === "open"
+        ? text.split("\n").filter((line) => line.startsWith("- ("))
+            .map((line) => rows.find((row) => line.endsWith(` ${row.path} ${row.content}`))!.id)
+        : idsOf(text);
+      seen.push(...shown);
       cursor = cursorOf(text);
       if (!cursor) {
         ended = true;
@@ -315,7 +341,10 @@ test("a fact longer than the page budget is shown alone and the walk still ends"
     let cursor: string | undefined;
     for (let guard = 0; guard < 20; guard++) {
       const text = recallMemoryResult({ action, path: "/bot/workstream/a", limit: 50, ...(cursor ? { cursor } : {}) }, rows);
-      pages.push(idsOf(text));
+      pages.push(action === "open"
+        ? text.split("\n").filter((line) => line.startsWith("- ("))
+            .map((line) => rows.find((row) => line.endsWith(` ${row.path} ${row.content}`))!.id!)
+        : idsOf(text));
       cursor = cursorOf(text);
       if (!cursor) break;
     }

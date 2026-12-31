@@ -1969,7 +1969,7 @@ export class WakeWorker {
       const draftSnapshot = claimed.inboxType === "draft.response"
         ? await this.messaging.draftReplySnapshot(claimed) : null;
       const platformPrompt = await this.messaging.platformPrompt(claimed.botId, claimed.contextSessionId,
-        pluginContext.skillInstructions, claimed.runChannelId, taskConfiguration, claimed.origin, claimed.peerBotId);
+        pluginContext.skillInstructions, claimed.runChannelId, taskConfiguration, claimed.origin, claimed.peerBotId, claimed.runId);
       // Replay failed user inputs whose durable-session delivery was never
       // acknowledged, including a turn a typed message superseded before its input
       // reached the model. Runtime message IDs prevent duplication after a lost ack.

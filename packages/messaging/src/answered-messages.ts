@@ -24,14 +24,20 @@ const MAX_EARLIER_TURNS = 20;
 /** A turn that ended without completing was never reviewed for memory on its own. */
 const UNFINISHED = ["failed", "cancelled", "interrupted"];
 
+// Voice handoffs and call records are posted as user messages but include assistant words
+// and generated instructions. Neither review can use those as statements by the owner.
+const liveCallMessage = /^(?:Notes from a live call(?: \([\d:]+\))?, for the record\.)|\n\n\((?:From the live call\.|The caller's own words, from speech-to-text)/u;
+
 /** A peer handoff can be projected into a DM with the same sender label as a user. */
 export const isOwnerText = (message: {
   sender: string;
   senderBotId: string | null;
+  content: string;
   metadata: unknown;
 }) =>
   message.sender === "user" &&
   message.senderBotId === null &&
+  !liveCallMessage.test(message.content) &&
   !(message.metadata && typeof message.metadata === "object" && "fromAgent" in message.metadata);
 
 export const replyRetryTypes = ["ack.redrive", "runtime.reconcile"];

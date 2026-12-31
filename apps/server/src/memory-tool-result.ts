@@ -15,9 +15,9 @@ export function formatMemoryToolResult(result: Record<string, unknown>): string 
   }
   if (result.action === "write") {
     if (result.saved) return `Remembered in ${label} (${result.type}${result.path ? ` ${result.path}` : ""}): ${result.fact}`;
-    // A duplicate names the fact that holds the text, so it can be changed or removed.
+    // The short reference is for display only. A mutation still needs the full ID.
     return typeof result.existing_id === "string"
-      ? `Not saved: that fact is already recorded in ${label} [id: ${result.existing_id}]. To change it, call replace with that id. To remove it, call forget with its exact text.`
+      ? `Not saved: that fact is already recorded in ${label} [id: ${result.existing_id.slice(0, 4)}]. Use RecallMemory list or search for its full id before replacing it. To remove it, call forget with its exact text.`
       : `Not saved: nothing was saved to ${label}. Call RecallMemory to see what is already there.`;
   }
   return result.forgotten

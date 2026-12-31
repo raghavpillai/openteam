@@ -7,9 +7,9 @@ import { InternalToolService } from "../src/services/internal-tool-service";
 import { DurableStateService } from "../src/update-state";
 import { dbIt, gate, interceptTransactions, type Db } from "./harness";
 
-const SHARED_REFUSAL = "Not saved: Only the owner's direct chat can change the shared user profile.";
+const SHARED_REFUSAL = "Not saved: Shared profile edits require the owner's direct chat. A group allows only forgetting on the owner's own turn.";
 
-dbIt("memory tools save by type, report the reference outcomes, and keep shared memory out of group rooms", async h => {
+dbIt("memory tools save by type and withhold shared memory in rooms without an owner delivery", async h => {
   const { db: prisma, store } = h;
   const bot = await h.bot("Memory tool route"), peer = await h.bot("Peer", {}, { dm: false });
   const botId = bot.id, conversationId = bot.conversationId;
@@ -38,7 +38,7 @@ dbIt("memory tools save by type, report the reference outcomes, and keep shared 
       // A duplicate names the fact that already holds the text.
       const recorded = await prisma.memoryFact.findFirstOrThrow({ where: { namespace: `agent:${botId}`, fact: request.fact } });
       expect(await room.call("UpdateMemory", { ...request, fact: "cobalt  DELIVERY uses amber." })).toBe(
-        `Not saved: that fact is already recorded in your memory [id: ${recorded.id}]. To change it, call replace with that id. To remove it, call forget with its exact text.`
+        `Not saved: that fact is already recorded in your memory [id: ${recorded.id.slice(0, 4)}]. Use RecallMemory list or search for its full id before replacing it. To remove it, call forget with its exact text.`
       );
       expect(await room.call("UpdateMemory", { action: "write", type: "workstream", path: "/bot/workstream/rollout", fact: "Shipped the COBALT beta." })).toBe(
         "Remembered in your memory (workstream /bot/workstream/rollout): Shipped the COBALT beta."
@@ -87,7 +87,7 @@ dbIt("memory tools save by type, report the reference outcomes, and keep shared 
       expect(await home.call("UpdateMemory", shared)).toBe("Remembered in shared user memory (user_profile /me/profile): Lives in Lyon.");
       const lyon = await prisma.memoryFact.findFirstOrThrow({ where: { namespace: `user:agent:${botId}`, fact: shared.fact } });
       expect(await home.call("UpdateMemory", shared)).toBe(
-        `Not saved: that fact is already recorded in shared user memory [id: ${lyon.id}]. To change it, call replace with that id. To remove it, call forget with its exact text.`
+        `Not saved: that fact is already recorded in shared user memory [id: ${lyon.id.slice(0, 4)}]. Use RecallMemory list or search for its full id before replacing it. To remove it, call forget with its exact text.`
       );
       expect(await home.call("UpdateMemory", { action: "write", type: "user_profile", fact: "Started at Acme." })).toBe(
         "Remembered in shared user memory (user_profile /me/profile): Started at Acme."

@@ -49,6 +49,7 @@ dbIt(
     const opened = await call("RecallMemory", { action: "open", path: "/bot/workstream/green-finch" });
     expect(lines(opened)).toHaveLength(1);
     expect(opened).toContain("Print on recycled paper.");
+    expect(opened).not.toMatch(/\[id:|; active|editable id:/);
 
     // Search by date (no action: search is the default)
     const today = new Date();
@@ -59,7 +60,7 @@ dbIt(
     expect(lines(searched)).toHaveLength(1);
 
     // Correct a fact: id from RecallMemory, no path.
-    const id = idOf(opened, "Print on recycled paper.");
+    const id = idOf(searched, "Print on recycled paper.");
     expect(id).toBeTruthy();
     const corrected = await call("UpdateMemory", {
       action: "replace",
@@ -83,9 +84,9 @@ dbIt(
     });
     expect(forgot).not.toContain("THROW");
     expect(forgot).not.toContain("Not saved");
-    // A file with no facts opens as empty.
+    // Forgetting the last fact removes the named file.
     const empty = await call("RecallMemory", { action: "open", path: "/bot/workstream/green-finch" });
-    expect(empty).not.toContain("THROW");
+    expect(empty).toContain("Memory file not found");
     expect(lines(empty)).toHaveLength(0);
     // A forget permanently deletes the matching fact and the earlier versions it replaced.
     const history = await call("RecallMemory", { query: "paper", includeHistory: true });
@@ -131,8 +132,12 @@ dbIt(
       expect([type, path, /^THROW|Not saved/.test(written)]).toEqual([type, path, true]);
     }
     expect(await h.db.memoryFact.count({ where: { writtenByBotId: bot.id } })).toBe(0);
-    // A file with no facts opens as empty, in every folder.
-    for (const path of ["/bot/rules", "/bot/workstream/none", "/bot/person/none", "/bot/organization/none", "/bot/place/none", "/me/profile"]) {
+    for (const path of ["/bot/workstream/none", "/bot/person/none", "/bot/organization/none", "/bot/place/none"]) {
+      const result = await call("RecallMemory", { action: "open", path });
+      expect(result).toContain(`Memory file not found: ${path}`);
+    }
+    // Built-in files retain their name when empty.
+    for (const path of ["/bot/rules", "/me/profile"]) {
       const opened = await call("RecallMemory", { action: "open", path });
       expect([path, opened.startsWith("THROW"), lines(opened).length]).toEqual([path, false, 0]);
     }

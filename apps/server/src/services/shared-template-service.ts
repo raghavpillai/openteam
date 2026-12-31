@@ -11,6 +11,13 @@ import { toChannelMessageView } from "./view-mappers";
 const unavailable = (message: string): never => {
   throw new ApiError(409, "template_unavailable", message);
 };
+function validatedRecipe(raw: unknown): BotRecipe {
+  try {
+    return parseBotRecipe(raw);
+  } catch (error) {
+    throw new ApiError(400, "invalid_template", error instanceof Error ? error.message : "Invalid template");
+  }
+}
 export class SharedTemplateService {
   constructor(
     private readonly prisma: PrismaClient,
@@ -25,7 +32,7 @@ export class SharedTemplateService {
       (await this.prisma.channel.findUnique({ where: { id: context.channelId } }));
     if (!channel || channel.kind !== "bot_dm")
       return unavailable("Publish a template from the bot’s direct chat");
-    const recipe = parseBotRecipe(raw);
+    const recipe = validatedRecipe(raw);
     if (recipe.visibility === "public" && process.env.OPENTEAM_PUBLIC_TEMPLATES !== "true")
       return unavailable("Public templates are disabled. Choose team visibility");
     const installations = await this.prisma.pluginInstallation.findMany({
@@ -108,7 +115,7 @@ export class SharedTemplateService {
   private async publishDraft(tx: import("@openteam/db").Prisma.TransactionClient, message: { id: string; channelId: string; senderBotId: string | null; metadata: unknown }) {
     const metadata = metadataRecord(message.metadata);
     const template = metadataRecord(metadata.template);
-    const recipe = metadataRecord(template.recipe);
+    const recipe = validatedRecipe(template.recipe);
     const older = await tx.channelMessage.findMany({ where: {
       senderBotId: message.senderBotId, id: { not: message.id },
       AND: [{ metadata: { path: ["type"], equals: "bot-template" } }, { metadata: { path: ["cardState"], equals: "published" } }],
@@ -158,7 +165,7 @@ export class SharedTemplateService {
     });
     if (input.action === "import") {
       if (!this.bots || typeof input.clientId !== "string" || input.clientId.length < 8 || input.clientId.length > 120) return unavailable("An import request ID is required");
-      const recipe = parseBotRecipe(metadataRecord(metadataRecord(message.metadata).template).recipe);
+      const recipe = validatedRecipe(metadataRecord(metadataRecord(message.metadata).template).recipe);
       const bot = await Effect.runPromise(this.bots.create({
         clientRequestId: `template:${messageId}:${input.clientId}`, name: recipe.profile.name,
         description: recipe.profile.description,
@@ -181,7 +188,7 @@ export class SharedTemplateService {
           metadataRecord(template.recipe).visibility !== "public"))
     )
       throw new ApiError(404, "template_not_found", "Template not found");
-    return parseBotRecipe(template.recipe);
+    return validatedRecipe(template.recipe);
   }
   private async wake(
     tx: import("@openteam/db").Prisma.TransactionClient,

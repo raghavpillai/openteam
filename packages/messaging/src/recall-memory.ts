@@ -83,6 +83,7 @@ const SEARCHED_LABEL = "your memory and the shared user memory";
 const files = ["/bot/rules", "/bot/profile", "/bot/journal", "/me/profile", "/me/journal"];
 const folders = ["/", "/bot", "/me", "/bot/workstream", "/bot/person", "/bot/place", "/bot/organization"];
 const namedFile = /^\/bot\/(?:workstream|person|place|organization)\/[^/]+$/;
+export const isNamedMemoryFile = (path: string) => namedFile.test(path);
 const modes = ["search", "open", "list", "dreams"] as const;
 type Mode = (typeof modes)[number];
 
@@ -128,7 +129,7 @@ export function parseRecallInput(input: unknown) {
   if (action === "open" && !path) throw invalid("Open requires a file path");
   if (path !== undefined) {
     // A mistyped folder would otherwise read as an empty one.
-    const file = files.includes(path) || namedFile.test(path);
+    const file = files.includes(path) || isNamedMemoryFile(path);
     if (!file && !folders.includes(path))
       throw invalid(
         `Unknown memory path ${path}. Use /bot/rules, /me/profile, /bot/workstream/<name> or /bot/{person,place,organization}/<name>, or list a folder such as /bot/workstream.`,
@@ -285,16 +286,17 @@ const formatDate = (date: Date) =>
     ? date.toISOString().slice(0, 10)
     : "unknown date";
 
-function factLine(fact: RecallCandidate, showPath: boolean) {
+function factLine(fact: RecallCandidate, args: Filters) {
   const status = fact.supersededAt
     ? `superseded ${formatDate(fact.supersededAt)}${fact.supersededById ? ` by ${fact.supersededById}` : ""}`
     : "active";
   const editable =
     fact.editableId && fact.editableId !== fact.id ? `; editable id: ${fact.editableId}` : "";
-  const metadata = fact.id ? ` [id: ${fact.id}; ${status}${editable}]` : "";
+  const showId = args.action !== "open" || args.includeHistory;
+  const metadata = showId && fact.id ? ` [id: ${fact.id}; ${status}${editable}]` : "";
   const writer = fact.scope === "user" && fact.via ? memoryWriterLabel(fact.via) : "";
   const via = writer ? ` via ${writer}` : "";
-  const location = showPath || fact.path ? ` ${pathOf(fact)}` : "";
+  const location = args.action || fact.path ? ` ${pathOf(fact)}` : "";
   const origin = fact.origin === "dream" ? " [saved by a dream]" : "";
   return `- (${formatDate(fact.createdAt)}) [${kind(fact)}${via}]${location}${origin} ${fact.content}${metadata}`;
 }
@@ -389,7 +391,7 @@ function page<T>(
 }
 
 const SHARED_MEMORY_UNAVAILABLE =
-  "The shared user profile (/me) is available only in the owner's direct chat with you. In a group chat, or in a turn another assistant started, only your own memory under /bot can be read.";
+  "The shared user profile (/me) is unavailable in this turn. Only your own memory under /bot can be read. Ask the owner to request shared facts directly in chat.";
 
 const counted = (count: number) => `${count} ${count === 1 ? "fact" : "facts"}`;
 
@@ -416,6 +418,11 @@ export function recallMemoryResult(
     (path === "/me" || path?.startsWith("/me/") || args.type === "user_profile")
   )
     return SHARED_MEMORY_UNAVAILABLE;
+  // Named files come into existence with their first fact. Test existence
+  // before applying the date and type filters, and preserve stale cursor errors.
+  if (args.action === "open" && path && isNamedMemoryFile(path) && !args.cursor &&
+      !candidates.some((f) => f.scope === "agent" && f.path === path && (args.includeHistory || !f.supersededAt)))
+    throw new ApiError(404, "memory_file_not_found", `Memory file not found: ${path}. Use list to see available files.`);
   const filtered = candidates.filter((f) => {
     if (!userVisible && f.scope === "user") return false;
     if ((!args.includeHistory && f.supersededAt) || (args.type && kind(f) !== args.type))
@@ -487,7 +494,7 @@ export function recallMemoryResult(
       start = unmoved >= 0 ? unmoved + 1 : later >= 0 ? later : matches.length;
     }
   }
-  const { lines, next } = page(args, matches, start, token, (f) => factLine(f, !!args.action));
+  const { lines, next } = page(args, matches, start, token, (f) => factLine(f, args));
   const label = path ?? (userVisible ? SEARCHED_LABEL : "your memory");
   if (!lines.length && args.cursor) return `No more facts in ${label}.`;
   if (!lines.length)

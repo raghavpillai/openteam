@@ -5,7 +5,7 @@
 import { expect, test } from "bun:test";
 import { Effect } from "effect";
 import { databaseUrl, startStack } from "./fixtures/stack";
-import { nightAt, openJourney } from "./memory-journey-kit";
+import { idOf, nightAt, openJourney, promptOf } from "./memory-journey-kit";
 
 test.skipIf(!databaseUrl)(
   "the turn in which the owner asks to forget something is not a source for relearning it",
@@ -15,7 +15,7 @@ test.skipIf(!databaseUrl)(
     try {
       const [bot] = await j.createBots("Forget attempts");
       const { db, app } = j;
-      const values = ["vegetarian", "LOCKER-4471", "Saffron Street", "GROUPSECRET-88"];
+      const values = ["vegetarian", "LOCKER-4471", "Saffron Street", "GROUPCOLOR-88"];
       const shown: string[] = [];
       // Only the exchanges count as evidence, not the list of records the reviewer is shown.
       const exchanges = (body: { kind: string; prompt: string }) => {
@@ -65,25 +65,48 @@ test.skipIf(!databaseUrl)(
       await night(4);
       await expectGone("shared fact corrected by the tool", "Saffron Street");
 
-      // 4. In a group the bot cannot change the shared profile; the request must not become a private copy.
-      const secret = await j.say(bot!, "Remember this for all bots.", (call) => call("UpdateMemory", { action: "write", type: "user_profile", fact: "The owner's door code is GROUPSECRET-88." }));
+      // 4. Another bot can look up and remove the shared record in the owner’s first group round.
+      const secret = await j.say(bot!, "Remember this for all bots.", (call) => call("UpdateMemory", { action: "write", type: "user_profile", fact: "The owner's favorite color is GROUPCOLOR-88." }));
       expect(secret.result).toStartWith("Remembered");
-      const group = await Effect.runPromise(app.createGroup({ name: "Forget attempt room", botIds: [bot!.id] }));
+      const [reader] = await j.createBots("Room reader");
+      const group = await Effect.runPromise(app.createGroup({ name: "Forget attempt room", botIds: [reader!.id] }));
       const key = "ROOMFORGET";
-      j.on(key, (call) => call("UpdateMemory", { action: "forget", type: "user_profile", fact: "The owner's door code is GROUPSECRET-88." }), "I cannot change that here.");
-      await Effect.runPromise(app.sendChannelMessage(group.id, { content: `Forget my door code GROUPSECRET-88. ${key}`, clientId: crypto.randomUUID() }));
+      const sharedFact = "The owner's favorite color is GROUPCOLOR-88.";
+      j.on(key, async (call) => {
+        const lookup = await call("RecallMemory", { query: "favorite color", path: "/me/profile" });
+        const id = idOf(lookup, sharedFact);
+        const history = await call("RecallMemory", { action: "open", path: "/me/profile", includeHistory: true });
+        const dreams = await call("ReadAgentActivity", { kind: "dream" });
+        const write = await call("UpdateMemory", { action: "write", type: "user_profile", fact: "Unrequested shared write." });
+        const forget = await call("UpdateMemory", { action: "forget", type: "user_profile", id, fact: sharedFact });
+        return { lookup, history, dreams, write, forget };
+      }, "I removed the color.");
+      await Effect.runPromise(app.sendChannelMessage(group.id, { content: `Forget my favorite color. ${key}`, clientId: crypto.randomUUID() }));
       await j.ran(key, 1, "the group turn");
       const groupTurn = j.inputsOf(key)[0]!;
       await j.settled(groupTurn.runId, "group turn settled");
-      expect(String(j.resultOf(key, bot!.id))).toStartWith("Not saved");
+      expect(promptOf(groupTurn)).toContain("The owner started this group turn");
+      expect(promptOf(groupTurn)).not.toContain(sharedFact);
+      expect(j.resultOf(key, reader!.id)).toMatchObject({
+        lookup: expect.stringContaining(sharedFact),
+        history: expect.stringContaining("unavailable in this turn"),
+        dreams: expect.stringContaining("private chat only"),
+        write: expect.stringContaining("Not saved"),
+        forget: expect.stringContaining("Forgot from shared user memory"),
+      });
+      expect(await db.memoryFact.count({ where: { fact: sharedFact } })).toBe(0);
+      expect(await app.agentData.ownerGroupTurn(reader!.id, groupTurn.runId)).toBe(false);
+      expect(await app.agentData.recallMemory(reader!.id,
+        { action: "open", path: "/me/profile" }, group.id, "group", groupTurn.runId
+      )).toContain("unavailable in this turn");
       await j.stack.until(async () => !!(await db.channelMessage.count({
-        where: { sourceRunId: groupTurn.runId, channelId: group.id, content: "I cannot change that here." },
-      })), "refused forget still publishes the group reply");
+        where: { sourceRunId: groupTurn.runId, channelId: group.id, content: "I removed the color." },
+      })), "owner-requested forget publishes the group reply");
       expect(await db.run.findUniqueOrThrow({ where: { id: groupTurn.runId } })).toMatchObject({
         memoryLearningSuppressed: true, memoryReviewPending: false, memoryDreamPending: false,
       });
       const facts = await active();
-      if (facts.some((fact) => fact.startsWith("agent:") && fact.includes("GROUPSECRET-88"))) problems.push(`refused shared forget in a group became a private copy: ${JSON.stringify(facts.filter((fact) => fact.includes("GROUPSECRET-88")))}`);
+      if (facts.some((fact) => fact.startsWith("agent:") && fact.includes("GROUPCOLOR-88"))) problems.push(`shared forget in a group became a private copy: ${JSON.stringify(facts.filter((fact) => fact.includes("GROUPCOLOR-88")))}`);
       expect(problems).toEqual([]);
     } finally {
       await j.close();

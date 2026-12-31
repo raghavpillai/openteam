@@ -18,9 +18,21 @@ import { ROBOT_AVATAR_LABELS, ROBOT_AVATAR_SHAPES, normalizeRobotAvatarShape } f
 import { parentOnlyDispatchNotice } from "../src/subagent-dispatch";
 import { parseTaskConfiguration, taskInference, taskUserInfo } from "../src/task-configuration";
 import { referenceTool, taskToolContract } from "../src/tool-contracts";
+import { parseBotRecipe } from "../src/bot-recipe";
 import { parseUserForm, userFormPreparationRefusal } from "../src/user-forms";
 
 describe("API contracts", () => {
+  test("template staging and import agree on the memory limit", () => {
+    const recipe = (length: number) => ({
+      profile: { name: "Scout", description: "Find sources." },
+      memory: [{ content: "a".repeat(length) }], skills: [], routines: [], plugins: [],
+    });
+    const limit = referenceTool("CreateBotShareJson").inputSchema.properties.memory.items.properties.content.maxLength;
+    expect(limit).toBe(500);
+    expect(parseBotRecipe(recipe(limit)).memory[0]?.content).toHaveLength(limit);
+    expect(() => parseBotRecipe(recipe(limit + 1))).toThrow("at most 500 characters");
+  });
+
   test("gives an attachment upload two minutes plus a second per 64 KiB", () => {
     expect(attachmentUploadBudgetMs(0)).toBe(120_000);
     expect(attachmentUploadBudgetMs(1)).toBe(121_000);

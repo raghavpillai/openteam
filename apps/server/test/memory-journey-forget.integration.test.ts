@@ -7,7 +7,7 @@ import { idOf, kit, lines, promptFacts } from "./memory-journey-kit";
 const shared = { scope: "user" as const, tier: "profile" as const, path: "/me/profile" };
 
 dbIt(
-  "another bot's shared copy is removed only in a turn the owner typed in the direct chat, by active id and exact text",
+  "a direct chat requires an owner turn, active id and exact text to forget another bot's shared copy",
   async (h) => {
     const { store, db } = h;
     const a = await h.bot("Matrix A"), b = await h.bot("Matrix B");
@@ -81,35 +81,35 @@ dbIt(
     const a = await h.bot("Versions A"), b = await h.bot("Versions B"), c = await h.bot("Versions C");
     const { typed } = kit(h, [a, b, c]);
     const callA = await typed(a), callB = await typed(b);
-    const v1 = await store.writeMemory(b.id, { ...shared, fact: "The owner's address is 1 Elm Road." });
-    const v2 = await store.replaceMemory(b.id, { ...shared, id: v1.id!, fact: "The owner's address is 2 Oak Lane." });
-    await store.replaceMemory(b.id, { ...shared, id: v2.id!, fact: "The owner's address is 3 Ash Court." });
-    await store.writeMemory(c.id, { ...shared, fact: "The owner's address is 3 Ash Court." });
+    const v1 = await store.writeMemory(b.id, { ...shared, fact: "The owner's hometown is Roswell." });
+    const v2 = await store.replaceMemory(b.id, { ...shared, id: v1.id!, fact: "The owner's hometown is Miami." });
+    await store.replaceMemory(b.id, { ...shared, id: v2.id!, fact: "The owner's hometown is Juneau." });
+    await store.writeMemory(c.id, { ...shared, fact: "The owner's hometown is Juneau." });
     // A superseded id with its old text is not an active id.
-    const stale = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: v1.id, fact: "The owner's address is 1 Elm Road." });
+    const stale = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: v1.id, fact: "The owner's hometown is Roswell." });
     expect(stale.startsWith("Forgot")).toBe(false);
     expect(await db.memoryFact.count({ where: { writtenByBotId: b.id } })).toBe(3);
-    const seen = await callA("RecallMemory", { query: "address" });
+    const seen = await callA("RecallMemory", { query: "hometown" });
     expect(lines(seen)).toHaveLength(1);
-    const first = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: idOf(seen, "Ash Court"), fact: "The owner's address is 3 Ash Court." });
+    const first = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: idOf(seen, "Juneau"), fact: "The owner's hometown is Juneau." });
     expect(first).toStartWith("Forgot");
     // Other copies may remain: the copy shown was C's, so B's is recalled next.
-    const again = await callA("RecallMemory", { query: "address" });
+    const again = await callA("RecallMemory", { query: "hometown" });
     expect(lines(again)).toHaveLength(1);
     expect(lines(again)[0]).toContain("via Versions B");
-    const second = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: idOf(again, "Ash Court"), fact: "The owner's address is 3 Ash Court." });
+    const second = await callA("UpdateMemory", { action: "forget", type: "user_profile", id: idOf(again, "Juneau"), fact: "The owner's hometown is Juneau." });
     expect(second).toStartWith("Forgot");
     // B's earlier versions went with it.
-    expect(lines(await callA("RecallMemory", { query: "address", includeHistory: true }))).toHaveLength(0);
+    expect(lines(await callA("RecallMemory", { query: "hometown", includeHistory: true }))).toHaveLength(0);
     expect(lines(await callB("RecallMemory", { action: "open", path: "/me/profile", includeHistory: true }))).toHaveLength(0);
-    expect(await db.memoryFact.count({ where: { fact: { contains: "The owner's address is" } } })).toBe(0);
-    expect(await promptFacts(h, b)).not.toContain("address");
+    expect(await db.memoryFact.count({ where: { fact: { contains: "The owner's hometown is" } } })).toBe(0);
+    expect(await promptFacts(h, b)).not.toContain("hometown");
   },
   300_000
 );
 
 dbIt(
-  "group chats can't read or change user memory; the bot's own memory, including what it learned in direct chats, still works there",
+  "a group turn without an owner delivery sees only the bot's own memory",
   async (h) => {
     const { db } = h;
     const a = await h.bot("Room A"), b = await h.bot("Room B");
@@ -121,7 +121,7 @@ dbIt(
     expect(await home("UpdateMemory", { action: "write", type: "user_profile", fact: "The owner renewed passport ROOM-9041 in May." })).toStartWith("Remembered");
     expect(await home("UpdateMemory", { action: "write", type: "behavior", fact: "Use a dateline ROOM-RULE." })).toStartWith("Remembered");
     expect(await home("UpdateMemory", { action: "write", type: "workstream", path: "/bot/workstream/room-project", fact: "Room project uses cobalt ROOM-PROJ." })).toStartWith("Remembered");
-    const profileId = idOf(await home("RecallMemory", { action: "open", path: "/me/profile" }), "ROOM-9041")!;
+    const profileId = idOf(await home("RecallMemory", { action: "list", path: "/me/profile" }), "ROOM-9041")!;
     const homeCursor = (await home("RecallMemory", { action: "list", limit: 1 })).match(/Next cursor: (\S+)/)?.[1];
 
     for (const room of [await typed(a, group.id), await started(a, { origin: "group", type: "group.message", channelId: group.id })]) {

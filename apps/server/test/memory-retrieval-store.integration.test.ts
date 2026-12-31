@@ -31,7 +31,8 @@ async function clean(h: Harness, ids: string[]) {
 async function walk(
   recall: (input: Record<string, unknown>) => Promise<string>,
   request: Record<string, unknown>,
-  limitOf: () => number
+  limitOf: () => number,
+  identify = idsOf
 ) {
   const pages: string[][] = [];
   const texts: string[] = [];
@@ -39,7 +40,7 @@ async function walk(
   for (let guard = 0; guard < 400; guard++) {
     const text = await recall({ ...request, ...(cursor ? { cursor } : {}), limit: limitOf() });
     texts.push(text);
-    const ids = idsOf(text);
+    const ids = identify(text);
     pages.push(ids);
     cursor = cursorOf(text);
     if (!cursor) return { pages, texts };
@@ -173,7 +174,14 @@ dbIt(
     }
     for (const { request, keep } of cases) {
       const want = expected(keep);
-      const one = await walk(dm, request, () => 1);
+      // Ordinary open shows the fact and its date without the editing metadata.
+      const identify = request.action === "open" ? (page: string) => {
+        expect(page).not.toContain("[id:");
+        return page.split("\n").filter((line) => line.startsWith("- (")).map((line) =>
+          active.find((row) => keep(row) && line.endsWith(` ${pathOf(row)} ${row.fact}`))!.id
+        );
+      } : idsOf;
+      const one = await walk(dm, request, () => 1, identify);
       const order = one.pages.flat();
       expect({ request, visited: order.map(identity).sort() }).toEqual({ request, visited: want });
       expect(new Set(order).size).toBe(order.length);
@@ -186,7 +194,7 @@ dbIt(
       if (total !== undefined) expect(Number(total)).toBe(want.length);
       // Any page size reaches the same facts in the same order.
       for (const limitOf of [() => 3, () => 50, () => 1 + Math.floor(r() * 9)]) {
-        const many = await walk(dm, request, limitOf);
+        const many = await walk(dm, request, limitOf, identify);
         const flat =
           request.action === "open" ? many.pages.flatMap((page) => [...page].reverse()) : many.pages.flat();
         expect({ request, flat }).toEqual({ request, flat: order });
@@ -327,7 +335,7 @@ dbIt(
     // sentence as user_profile. /me/profile shows one line for both.
     const mine = await store.writeMemory(a.id, { scope: "user", tier: "profile", fact, at: new Date("2026-01-01") });
     const theirs = await store.writeMemory(b.id, { ...memoryLocation("user_profile"), fact, at: new Date("2026-01-03") });
-    const shown = await store.recallMemory(a.id, { action: "open", path: "/me/profile" }, a.channel.id);
+    const shown = await store.recallMemory(a.id, { action: "list", path: "/me/profile" }, a.channel.id);
     const line = shown.split("\n").find((l) => l.includes(fact))!;
     expect(line).toContain(`[id: ${theirs.id}; active; editable id: ${mine.id}]`);
     const type = line.match(/\) \[(\w+)/)![1] as "user_profile";
@@ -376,6 +384,7 @@ dbIt(
     await store.writeMemory(a.id, { ...file, fact: "Last instant of the 29th.", at: new Date("2026-12-29T23:59:59.999Z") });
     await store.writeMemory(a.id, { ...file, fact: "Midnight of the 30th.", at: new Date("2026-12-30T00:00:00.000Z") });
     const recall = (input: Record<string, unknown>) => store.recallMemory(a.id, input, a.channel.id);
+    expect(await recall({ action: "open", path: file.path, before: "2026-12-01" })).toBe(`No facts in ${file.path}.`);
     const only = await recall({ action: "open", path: file.path, after: "2026-12-29", before: "2026-12-30" });
     expect(only).toContain("(2 facts, showing 2)");
     expect(only).toContain("Midnight of the 29th.");

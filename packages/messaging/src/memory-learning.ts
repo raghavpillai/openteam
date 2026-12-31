@@ -16,15 +16,47 @@ export const learningTokens = (text: string) =>
       .filter((token) => !COMMON_WORDS.has(token))
   );
 
-// Reject clear opt-outs and labelled secrets before holding or sending a
-// conversation to the reviewer. Model instructions are only a second defence.
-const optedOut = /\b(?:(?:do\s+not|don['’]?t|never)\s+(?:ever\s+)?(?:remember|memorize|save|store|record|retain|log|share)\b|(?:keep|leave)\s+(?:this|that|it)\s+(?:off the record|out of (?:your )?memory|private|between us)\b)/iu;
+// An instruction about sharing work can itself be worth remembering. Leave
+// ambiguous opt-outs ("don't share this", "never share my name") private.
+const optedOut = /\b(?:(?:do\s+not|don['’]?t|never)\s+(?:ever\s+)?(?:remember|memorize|save|store|record|retain|log)\b|(?:keep|leave)\s+(?:this|that|it)\s+(?:off the record|out of (?:your )?memory|private|between us)\b)/iu;
+const noSharing = /\b(?:do\s+not|don['’]?t|never)\s+(?:ever\s+)?share\b/giu;
+const sharingRule = /^\s+(?:(?:my|our|the|any|external|internal|private|confidential|client|customer|project|draft|financial)\s+){0,4}(?:files?|documents?|drafts?|estimates?|proposals?|reports?|quotes?|invoices?|emails|spreadsheets?|presentations?|links?|attachments?|results?|work)\b/iu;
+function requestsPrivacy(text: string) {
+  if (optedOut.test(text)) return true;
+  for (const match of text.matchAll(noSharing)) {
+    const rest = text.slice(match.index + match[0].length);
+    if (!sharingRule.test(rest)) return true;
+  }
+  return false;
+}
 const forgetRequest = /(?:^|[.!?]\s+)(?:please[ ,]+)?forget\s+(?:this|that|my|what I)\b/iu;
-const secretAssignment = /\b(?:password|passcode|api[ _-]?key|access[ _-]?token|private[ _-]?key|recovery[ _-]?phrase|card number|security code)\s*(?::|=|\bis\b)\s*\S|-----BEGIN (?:\w+ )?PRIVATE KEY-----/iu;
-export const containsMemorySecret = (text: string) => secretAssignment.test(text);
+const secretAssignment = /\b(?:password|passcode|api[ _-]?key|access[ _-]?token|private[ _-]?key|recovery[ _-]?phrase|card number|security code|cvv|cvc)\s*(?::|=|\bis\b)\s*\S|-----BEGIN (?:\w+ )?PRIVATE KEY-----/iu;
+const emailAddress = /[\p{L}\d.!#$%&'*+/=?^_`{|}~-]{1,64}@[\p{L}\d-]+(?:\.[\p{L}\d-]+)+/iu;
+const streetAddress = /\b(?:p\.?\s*o\.?\s+box\s+\d+|\d{1,6}[a-z]?\s+(?:[\p{L}\d.'’]+\s+){1,6}(?:street|st|road|rd|avenue|ave|lane|ln|court|ct|drive|dr|boulevard|blvd|plaza|place|pl|way|terrace|circle|highway|parkway|pkwy|square|sq))\b/iu;
+const phoneLabel = /\b(?:phone|telephone|mobile|cell|fax|tel|call me|text me)(?:\s+(?:number|is|at|on))*(?:\s*[:=#-])?\s*$/iu;
+const cardDetails = /\b(?:card|visa|mastercard|amex)\s+(?:ending (?:in )?|ends (?:in )?|last four (?:digits )?(?:are )?|expires? )\d{2,4}\b/iu;
+
+/** Check both sides of the exchange, tool writes and inferred plans. Keep
+ * preferences like "call me in the afternoon" and ordinary dates usable. */
+export function containsMemorySecret(text: string) {
+  const value = text.normalize("NFKC").replace(/[\u200b-\u200d\ufeff]/gu, "");
+  if (secretAssignment.test(value) || cardDetails.test(value) || emailAddress.test(value) ||
+      streetAddress.test(value.replace(/[-_]/g, " "))) return true;
+  // Bounded separators also match common international phone and card formats.
+  const undated = value.replace(/\b\d{4}-\d\d-\d\d(?=\s+\d\d?:)/gu, " ");
+  for (const match of undated.matchAll(/(?<![\p{L}\d])\+?\(?\d(?:[ ().\t-]{0,4}\d){6,18}(?![\p{L}\d])/gu)) {
+    const prefix = undated.slice(Math.max(0, match.index - 48), match.index);
+    if (phoneLabel.test(prefix) || match[0].startsWith("+")) return true;
+    const digits = match[0].replace(/\D/g, "");
+    if (digits.length < 10) continue;
+    if (/\b(?:order|invoice|tracking|ticket|receipt|reference)(?:\s+(?:number|id))?\s*[:#-]?\s*$/iu.test(prefix)) continue;
+    return true;
+  }
+  return false;
+}
 export function excludeReviewEvidence(user: string, assistant: string): boolean {
   if (
-    optedOut.test(user) ||
+    requestsPrivacy(user) ||
     forgetRequest.test(user.trim()) ||
     containsMemorySecret(user) ||
     containsMemorySecret(assistant)

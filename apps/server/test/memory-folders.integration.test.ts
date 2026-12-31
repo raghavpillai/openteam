@@ -148,7 +148,7 @@ dbItInUTC(
     expect(prompt.memory.facts).toContain("Use a dateline.");
     expect(prompt.memory.facts).toContain("OPAL-819");
     expect(prompt.memory.facts).not.toContain("Amber bolt.");
-    const result = await peer("RecallMemory", { action: "open", path: "/me/profile" });
+    const result = await peer("RecallMemory", { action: "list", path: "/me/profile" });
     expect(result).toContain(shared.fact);
     const sharedId = result.match(/OPAL-819\. \[id: ([^;]+)/)?.[1];
     expect(sharedId).toBeTruthy();
@@ -160,7 +160,7 @@ dbItInUTC(
       { action: "list", type: "user_profile" },
     ])
       expect(await room("RecallMemory", request)).toBe(
-        "The shared user profile (/me) is available only in the owner's direct chat with you. In a group chat, or in a turn another assistant started, only your own memory under /bot can be read."
+        "The shared user profile (/me) is unavailable in this turn. Only your own memory under /bot can be read. Ask the owner to request shared facts directly in chat."
       );
     // A search that only leaves shared facts out answers as before.
     expect(await room("RecallMemory", { query: "OPAL" })).toStartWith("No facts in your memory match");

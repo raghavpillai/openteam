@@ -162,9 +162,9 @@ test.skipIf(!databaseUrl)(
         12000
       );
       expect(extractions).toBe(before);
-      expect(
-        await memory.recallMemory(botId, { action: "open", path: "/bot/place/alder-grove" })
-      ).toContain("No facts");
+      await expect(
+        memory.recallMemory(botId, { action: "open", path: "/bot/place/alder-grove" })
+      ).rejects.toThrow("Memory file not found");
     } finally {
       await stack.close();
     }

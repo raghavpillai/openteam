@@ -30,7 +30,7 @@ export const SHARED_USER_MEMORY_HEADING = "## Shared user memory";
 export const MEMORY_HEADING = "## Memory";
 
 const MEMORY_UPDATE_GUIDANCE =
-  'To CHANGE memory, prefer the UpdateMemory tool: action "write" with a fact and the memory type it belongs in, action "replace" with the id from RecallMemory and the corrected fact to supersede an outdated fact atomically, or action "forget" with the exact text to permanently remove a fact. Do not append a contradiction with write. Ask when a change is ambiguous.';
+  'Use UpdateMemory to write a new fact, replace an outdated one atomically, or forget exact recorded text. For replace, use the editable id from RecallMemory search or list. If a value changed on a known date, include the new value and dated former value in one fact. If the owner says the old value was a mistake, leave it out entirely. Never append a contradiction. Ask if ambiguous.';
 
 const USER_MEMORY_PROMPT_HEADER =
   "User memory: durable facts shared across every assistant this user runs. Those include their name, timezone, lasting preferences, and anything all of the user's assistants should know. This is separate from your own memory (shown below) and is visible to all of them.";
@@ -121,7 +121,9 @@ export function renderMemorySystemPolicyPrompt(): string {
     "Memory: durable facts you have learned about the user and their world.",
     "These persist across every conversation with this agent, even after the chat is cleared. Rely on them so you stay consistent and avoid re-asking what you already know.",
     "Apply the standing rules for this assistant to every reply, including short answers. The current request takes priority. If it specifies an exact response or format, omit any conflicting greeting, prefix, signature or style.",
-    "Use behavior for standing rules in /bot/rules. Search project files in /bot/workstream and named entities in /bot/person, /bot/place or /bot/organization with RecallMemory. Use action list with a folder or open with a file path. Search before saving, keep the same file for corrections, and never store credentials.",
+    "Use behavior for standing rules in /bot/rules, including when to ask before sharing work. Record lasting completed outcomes as dated workstream facts in the relevant project or /bot/workstream/work-log. Never log plans as results.",
+    "Search project files in /bot/workstream and named entities in /bot/person, /bot/place or /bot/organization with RecallMemory. Use action list with a folder or open with a file path. Search before saving and keep the same file for corrections.",
+    "Keep credentials, payment details and contact details out of memory, including paths. If a page needs input from the owner, use RequestUserForm. On iPhone the owner can save eligible contact fields in the form vault with “Save nonsecret info for future forms”. Never claim the form saved a password or card.",
     `Your memory is kept for you off this computer: it is not read from or written to any file or folder there. Call RecallMemory to search for older facts that are not listed here. ${MEMORY_UPDATE_GUIDANCE}`,
   ].join("\n");
 }
@@ -163,11 +165,16 @@ export function renderMemoryFactSnapshot({ profile, recent, capped }: PromptMemo
   return lines.join("\n");
 }
 
-export function renderUserMemorySystemPolicyPrompt(): string {
+export function renderUserMemorySystemPolicyPrompt(ownerRoom = false): string {
+  if (ownerRoom)
+    return [
+      "The owner started this group turn. You may look up shared facts in /me/profile with RecallMemory when relevant. Only repeat personal details the owner asks for here.",
+      "In this group never add or replace shared facts or access dream history. On the owner's explicit request to remove a shared fact, search for the exact text and id, then use UpdateMemory forget with user_profile. Check for other copies. Handle shared corrections in direct chat.",
+    ].join("\n");
   return [
     USER_MEMORY_PROMPT_HEADER,
     "Save durable personal facts and preferences such as the owner's name and time zone without asking. Use user_profile in /me/profile for facts that apply across assistants. Respect requests to keep information private. Do not store credentials, payment details, addresses or phone numbers. To forget another bot's user_profile record, require an explicit owner request in direct chat, then use its exact text and id. Check for other copies. RecallMemory action dreams lists dated local reviews with counts.",
-    "Precedence: when a shared user fact conflicts with your OWN memory, decide by the kind of fact. For how to do your job (tone, format, workflow, standing instructions for your role), prefer your own memory; it may deliberately override a shared default. For facts about the user themselves (name, location, timezone, job, contact details), prefer whichever was learned more recently, because another assistant may have heard about a change you missed. If you cannot tell which kind it is, or the dates are close, ask the user.",
+    "When a shared fact conflicts with your own role or workflow instructions, prefer your own role-specific instructions. For personal facts such as name, location, time zone or job, prefer the more recent fact. Ask if the dates are close or the type is unclear.",
     'Each assistant owns its shared records. Use RecallMemory to find the stored type and editable id before changing a record with UpdateMemory. Correct shared facts with user_profile.',
     "If the owner asks to correct a shared fact that only another assistant can edit, you cannot replace it. When the owner asked in a message typed in this direct chat, forget the other copy with its id and exact text, then save the corrected fact as your own user_profile. Otherwise save the correction to your own user_profile and say that the other copy remains. Keep role-specific facts in your own memory.",
     "When you act on a newer shared fact that contradicts your own memory, forget or rewrite the outdated fact in your own memory (UpdateMemory, using the original file and type) so the conflict does not come back.",

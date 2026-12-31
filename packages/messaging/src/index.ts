@@ -2052,7 +2052,7 @@ export class AgentMessaging {
   /** channelId is the run's channel (null for a home run); undefined renders no pending automation results. */
   /** peerBotId: the sender whose work this turn continues (the wake's recorded peer). Such a turn
    * is assembled as a peer turn whatever its origin or session, routine runs included. */
-  async platformPrompt(botId: string, contextSessionId: string, connectorInstructions = "", channelId?: string | null, taskConfigurationSnapshot?: TaskConfiguration, wakeOrigin?: string, peerBotId?: string): Promise<PlatformPrompt> {
+  async platformPrompt(botId: string, contextSessionId: string, connectorInstructions = "", channelId?: string | null, taskConfigurationSnapshot?: TaskConfiguration, wakeOrigin?: string, peerBotId?: string, runId?: string): Promise<PlatformPrompt> {
     const timeZone = await this.userTimeZone();
     const bot = await this.prisma.bot.findUniqueOrThrow({
       where: { id: botId },
@@ -2112,7 +2112,7 @@ export class AgentMessaging {
     const lineage = peer ? (peerBotId ?? null) : undefined;
     const includeOwnerReminders = !automation && !peer;
     const [agentPrompt, taskConfiguration] = await Promise.all([
-      this.agentData.promptContext(botId, contextSessionId, channelId, peer ? "agent" : wakeOrigin),
+      this.agentData.promptContext(botId, contextSessionId, channelId, peer ? "agent" : wakeOrigin, runId),
       taskConfigurationSnapshot ?? this.agentData.loadTaskConfiguration(),
     ]);
     const [recentPeers, groupRows, disconnected, routines, pendingRichMessages] = await Promise.all(

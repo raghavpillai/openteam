@@ -91,7 +91,7 @@ import { deleteSkillFolder, parseSkillFile, renderSkillFile, writeSkillFile } fr
 import type { AgentTimelineEvent } from "./timeline-events";
 import { acknowledgeAutomationStatus, acknowledgeMemoryContext, acknowledgePromptSections, prepareAutomationStatus, prepareMemoryContext, preparePromptSections, type AutomationStatusReceipt, type MemoryContextLive, type MemoryContextReceipt, type PromptSectionReceipt } from "./prompt-sections";
 import { AUTOMATION_STATUS_CLEARED } from "./automation-status";
-import { dreamHistory, parseRecallInput, recallMemoryResult } from "./recall-memory";
+import { dreamHistory, isNamedMemoryFile, parseRecallInput, recallMemoryResult } from "./recall-memory";
 import { canonicalAgentId, lockAgentLifecycle } from "./agent-lifecycle";
 import { peerOfRun } from "./peer-runs";
 import {
@@ -99,6 +99,7 @@ import {
   gatherExtractionMemories,
   holdMemoryExchange,
   isMemorableExchange,
+  containsMemorySecret,
   excludeReviewEvidence,
   isProfileIntroduction,
   parseHeldMemoryExchanges,
@@ -110,7 +111,7 @@ import { readUserTimeZone } from "./user-time-zone";
 import { memoryExtractionPrompt, MEMORY_DREAM_SYSTEM_PROMPT } from "./memory-prompts";
 import { MemoryPlanRejected, parseMemoryPlan, reviewRecords } from "./memory-plan";
 import { reviewDreams } from "./memory-dream";
-import { directMemoryRunFilter, privateInputScope } from "./answered-messages";
+import { directMemoryRunFilter, isOwnerText, privateInputScope } from "./answered-messages";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_SIZE_REFUSAL = "the image must be under 5 MB and non-empty.";
@@ -629,7 +630,7 @@ type MemoryInsertResult = {
   content: string;
   id?: string;
   /** Why nothing was saved, and for a duplicate the fact that already holds the text. */
-  reason?: "empty" | "duplicate" | "retired";
+  reason?: "empty" | "duplicate" | "retired" | "private";
   existingId?: string;
 };
 type MemoryReplaceResult = {
@@ -1082,7 +1083,37 @@ export class AgentDataStore {
     });
   }
 
-  /** Only the bot's direct chat can use shared user memory. */
+  /** Only the live first round started by the owner can look up and forget profile facts.
+   * A session, a room id or an origin string alone is insufficient. Never inherit this
+   * exception in a follow-up round, routine, peer wake or background continuation. */
+  async ownerGroupTurn(botId: string, runId?: string | null, db: Tx = this.prisma): Promise<boolean> {
+    if (!runId || !UUID_FOLDER.test(runId)) return false;
+    const run = await db.run.findFirst({
+      where: {
+        id: runId, botId, status: "running", origin: "group",
+        channel: { kind: "group", archivedAt: null, members: { some: { botId } } },
+        delivery: { botId, round: { roundIndex: 0 } },
+        inboxEvents: { some: { type: "group.message" } },
+      },
+      select: {
+        channelId: true,
+        delivery: { select: { round: { select: {
+          channelId: true, rootMessageId: true,
+          triggerMessage: { select: {
+            id: true, channelId: true, sender: true, senderBotId: true, content: true,
+            metadata: true, routineExecution: { select: { id: true } },
+          } },
+        } } } },
+      },
+    });
+    const round = run?.delivery?.round;
+    return !!round && round.channelId === run?.channelId &&
+      round.triggerMessage.channelId === round.channelId && round.rootMessageId === round.triggerMessage.id &&
+      !round.triggerMessage.routineExecution && isOwnerText(round.triggerMessage) &&
+      !(await peerOfRun(db, botId, runId));
+  }
+
+  /** Outside a direct chat, never preload the owner's shared facts. */
   async isSharedConversation(botId: string, channelId?: string | null, origin?: string, db: Tx = this.prisma): Promise<boolean> {
     // Direct peer messages are routed through the recipient's owner DM. The
     // channel by itself does not identify who initiated the wake.
@@ -1143,32 +1174,38 @@ export class AgentDataStore {
           const date = memory.createdAt && Number.isFinite(Date.parse(memory.createdAt)) ? new Date(memory.createdAt) : bot.createdAt;
           await this.insertMemoryFact(tx, botId, {
             scope: "agent", tier: memory.kind ?? "profile", fact: memory.content, at: date,
+            path: memory.kind === "log" ? "/bot/workstream/template-import" : "/bot/rules",
           }, { source: "template" });
         }
+        // Keep quoted names to at most two characters per input unit. JSON
+        // escapes for controls alone could otherwise crowd out the setup steps.
+        const quotedName = (name: string) => JSON.stringify(name.replace(/[\p{Cc}\p{Cs}]/gu, " "));
         const setupFacts: string[] = [];
         for (const [index, skill] of recipe.skills.entries()) {
           const slug = `template-${botId}-${index}`;
           const input = { slug, name: skill.name, description: skill.description || `Reusable ${skill.name} workflow`, body: skill.content };
           await writeSkillFile(this.workflowsDirectory(), input);
           await tx.savedSkill.upsert({ where: { slug }, create: { ...input, botId: null }, update: {} });
-          setupFacts.push(`Imported skill ${JSON.stringify(skill.name)} is available in the shared skills library.`);
+          setupFacts.push(`Imported skill ${quotedName(skill.name)} is available in the shared skills library.`);
         }
         for (const [index, routine] of recipe.routines.entries()) {
-          const path = join(directory, "template-routines", `${index}-${slugify(routine.slug, "routine")}.md`);
-          await atomicWrite(path, `# ${routine.name || routine.slug}\n\n${routine.description}\n\n${routine.content}\n`);
-          setupFacts.push(`Proposed routine ${JSON.stringify(routine.name || routine.slug)} is in this Bot's template-routines/${index}-${slugify(routine.slug, "routine")}.md. It is not scheduled; configure its destinations and trigger with the user before enabling it.`);
+          // Include the ordinal when slugifying so a non-Latin name never
+          // falls back to a timestamp or changes its filename on retry.
+          const file = `template-routines/${slugify(`${index}-${routine.slug}`, "routine")}.md`;
+          await atomicWrite(join(directory, file), `# ${routine.name || routine.slug}\n\n${routine.description}\n\n${routine.content}\n`);
+          setupFacts.push(`Proposed routine ${quotedName(routine.name || routine.slug)} is in this Bot's ${file}. It is not scheduled. Configure its destinations and trigger with the user before enabling it.`);
         }
         for (const plugin of recipe.plugins) {
           setupFacts.push(`Template plugin requirement: ${plugin.pluginId}. Import grants no account access.`);
         }
         if (recipe.gettingStarted) {
-          setupFacts.push(`On the first conversation, read the imported skill ${JSON.stringify(recipe.gettingStarted.skill)} and use it to guide setup with the user.`);
+          setupFacts.push(`On the first conversation, read the imported skill ${quotedName(recipe.gettingStarted.skill)} and use it to guide setup with the user.`);
         }
         // Template setup uses the existing memory path, not a private bot-instructions field.
         // Keep each bounded recipe item separate so memory normalization cannot truncate later notes.
         for (const fact of setupFacts) {
           await this.insertMemoryFact(tx, botId, {
-            scope: "agent", tier: "profile", fact, at: bot.createdAt,
+            scope: "agent", tier: "profile", path: "/bot/rules", fact, at: bot.createdAt,
           }, { source: "template" });
         }
         await tx.bot.update({ where: { id: botId }, data: { templateRecipe: Prisma.DbNull } });
@@ -2429,6 +2466,34 @@ export class AgentDataStore {
     }
   }
 
+  /** A call takes the same active rules and shared profile as the owner's direct chat. */
+  async liveCallMemory(botId: string): Promise<{ rules: string[]; profile: string[] }> {
+    botId = canonicalMemoryBotId(botId);
+    await this.requireManagedMemoryBot(this.prisma, botId);
+    const rows = await this.prisma.memoryFact.findMany({
+      where: {
+        supersededAt: null, tier: "profile",
+        OR: [
+          { namespace: memoryNamespace(botId, "agent"), path: { in: ["", "/bot/rules"] } },
+          { namespace: { startsWith: "user:agent:" }, scope: "user", path: { in: ["", "/me/profile"] } },
+        ],
+      },
+      select: { path: true, fact: true },
+      orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }, { id: "desc" }],
+    });
+    const rules: string[] = [], profile: string[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (row.path === "/bot/rules") rules.push(row.fact);
+      else {
+        const key = normalizeMemoryContent(row.fact).toLowerCase();
+        if (!seen.has(key)) profile.push(row.fact);
+        seen.add(key);
+      }
+    }
+    return { rules, profile };
+  }
+
   private async requireManagedMemoryBot(tx: Tx, botId: string): Promise<void> {
     if (!UUID_FOLDER.test(botId)) throw new ApiError(404, "bot_not_found", "Bot not found");
     const bot = await tx.bot.findFirst({
@@ -2497,6 +2562,10 @@ export class AgentDataStore {
     const logicalId = memoryFileId(content, path);
     const namespace = memoryNamespace(botId, input.scope);
     if (!content) return { saved: false, logicalId, content, reason: "empty" };
+    if (containsMemorySecret(input.fact) || containsMemorySecret(input.path ?? "")) {
+      if (provenance.source === "template") return { saved: false, logicalId, content, reason: "private" };
+      throw new ApiError(400, "memory_private", "Keep contact, payment and sign-in details out of memory.");
+    }
     await lockMemoryNamespace(tx, namespace);
     // /me/profile shows user_profile facts beside older shared_profile ones. The
     // same sentence is one fact there, whichever type first recorded it.
@@ -2598,17 +2667,22 @@ export class AgentDataStore {
    * Returns how many facts matched directly. The caller holds the namespace lock. */
   private async deleteFactVersions(tx: Tx, namespace: string, where: { path?: string; logicalId: string; tier?: "profile" }): Promise<number> {
     const matched = await tx.memoryFact.findMany({ where: { namespace, ...where }, select: { id: true } });
+    // An owner correction made through another bot can have predecessors in
+    // other user shards. Only follow explicit version links in that shared scope.
+    const lineage = namespace.startsWith("user:agent:")
+      ? { scope: "user" as const, namespace: { startsWith: "user:agent:" } }
+      : { namespace };
     const ids = new Set(matched.map((row) => row.id));
     let frontier = [...ids];
     while (frontier.length) {
       const earlier = await tx.memoryFact.findMany({
-        where: { namespace, supersededById: { in: frontier }, id: { notIn: [...ids] } },
+        where: { ...lineage, supersededById: { in: frontier }, id: { notIn: [...ids] } },
         select: { id: true },
       });
       frontier = earlier.map((row) => row.id);
       for (const id of frontier) ids.add(id);
     }
-    if (ids.size) await tx.memoryFact.deleteMany({ where: { namespace, id: { in: [...ids] } } });
+    if (ids.size) await tx.memoryFact.deleteMany({ where: { ...lineage, id: { in: [...ids] } } });
     return matched.length;
   }
 
@@ -2735,8 +2809,7 @@ export class AgentDataStore {
         await lockMemoryNamespace(tx, namespace);
       const other = async () => {
         if (!foreign) return false;
-        // Removing another writer's record is deliberately narrower than reading
-        // shared memory: a message the owner typed, in this bot's direct chat.
+        // An owner-authored message is required even when the record id and text match.
         const direct = input.ownerRunId && await tx.run.findFirst({
           where: {
             id: input.ownerRunId,
@@ -2748,7 +2821,7 @@ export class AgentDataStore {
           },
           select: { id: true },
         });
-        if (!direct) {
+        if (!direct && !await this.ownerGroupTurn(botId, input.ownerRunId, tx)) {
           reason = "owner_turn_required";
           return false;
         }
@@ -2900,6 +2973,8 @@ export class AgentDataStore {
     provenance: MemoryProvenance
   ): Promise<MemoryReplaceResult> {
     const content = normalizeMemoryContent(input.fact);
+    if (containsMemorySecret(input.fact) || containsMemorySecret(input.path ?? ""))
+      throw new ApiError(400, "memory_private", "Keep contact, payment and sign-in details out of memory.");
     const requested = checkedPath(input);
     const namespace = memoryNamespace(botId, input.scope);
     await lockMemoryNamespace(tx, namespace);
@@ -3147,7 +3222,7 @@ export class AgentDataStore {
     await this.withFileMutation(botId, `routine:${id}`, remove);
   }
 
-  async promptContext(botId: string, contextSessionId: string, channelId?: string | null, origin?: string): Promise<AgentPromptContext> {
+  async promptContext(botId: string, contextSessionId: string, channelId?: string | null, origin?: string, runId?: string): Promise<AgentPromptContext> {
     const reconciliation = await this.reconcileBot(botId);
     const bot = await this.prisma.bot.findUniqueOrThrow({ where: { id: botId } });
     const contextSession = await this.prisma.contextSession.findFirstOrThrow({
@@ -3207,6 +3282,8 @@ export class AgentDataStore {
 
     const sharedConversation = await this.isSharedConversation(botId, channelId, origin);
     const memory = await this.renderMemory(botId, sharedConversation);
+    if (origin === "group" && await this.ownerGroupTurn(botId, runId))
+      memory.policy += "\n\n" + renderUserMemorySystemPolicyPrompt(true);
 
     let skillRender: string;
     if (snapshot.skillEpoch === epoch) {
@@ -3329,10 +3406,13 @@ export class AgentDataStore {
     }
   }
 
-  async recallMemory(botId: string, input: unknown, channelId?: string | null, origin?: string): Promise<string> {
+  async recallMemory(botId: string, input: unknown, channelId?: string | null, origin?: string, runId?: string): Promise<string> {
     botId = canonicalMemoryBotId(botId);
     const args = parseRecallInput(input);
-    const userVisible = !(await this.isSharedConversation(botId, channelId, origin));
+    const direct = !(await this.isSharedConversation(botId, channelId, origin));
+    const ownerRoom = origin === "group" && !args.includeHistory && args.action !== "dreams" &&
+      await this.ownerGroupTurn(botId, runId);
+    const userVisible = direct || ownerRoom;
     const audience = JSON.stringify([botId, channelId ?? null, userVisible]);
     if (args.action === "dreams") {
       if (!userVisible)
@@ -3352,16 +3432,21 @@ export class AgentDataStore {
     // Read the revision before the facts. A correction that lands between the
     // two reads then makes the next page ask for a restart, never skip a fact.
     const revision = await this.visibleMemoryRevision(botId);
+    // A named file can exist even when no fact falls within the requested dates.
+    // Read that one file and let recallMemoryResult apply dates after checking existence.
+    const opened = args.action === "open" && args.path && isNamedMemoryFile(args.path) ? args.path : undefined;
     const facts = await this.prisma.memoryFact.findMany({
       where: {
         ...(args.includeHistory ? {} : { supersededAt: null }),
-        createdAt: {
+        path: opened,
+        createdAt: opened ? undefined : {
           gte: args.after ? new Date(args.after) : undefined,
           lt: args.before ? new Date(args.before) : undefined,
         },
         OR: [
           { namespace: memoryNamespace(botId, "agent") },
-          ...(userVisible ? [{ namespace: { startsWith: "user:agent:" } }] : []),
+          ...(userVisible ? [{ namespace: { startsWith: "user:agent:" },
+            ...(ownerRoom ? { path: "/me/profile", scope: "user" as const } : {}) }] : []),
         ],
       },
       orderBy: [
@@ -3419,7 +3504,7 @@ export class AgentDataStore {
     });
   }
 
-  /** The memory policy for the system prompt, and the facts for <memory_context>. A group room sees no shared user memory. */
+  /** The memory policy for the system prompt, and the facts for <memory_context>. Rooms never preload the shared profile. */
   private async renderMemory(botId: string, sharedConversation: boolean): Promise<LiveMemory> {
     botId = canonicalMemoryBotId(botId);
     const userVisible = !sharedConversation;
@@ -3918,13 +4003,52 @@ export class AgentDataStore {
     throw lastError instanceof Error ? lastError : new Error("Memory inference failed");
   }
 
-  /** The caller holds the bot lifecycle and private namespace locks. */
+  /** Shared profile corrections are owner evidence from verified direct turns.
+   * Under the shared lock, recheck the exact source, retire identical copies and
+   * attribute the new fact to the reviewing bot. Never edit another bot's private data. */
+  private async correctReviewedProfile(
+    tx: Tx, botId: string, change: Extract<ReturnType<typeof parseMemoryPlan>[number], { action: "replace" }>,
+    provenance: MemoryProvenance, at: Date, asOf: Date
+  ): Promise<boolean> {
+    const { source, fact } = change;
+    const path = "/me/profile";
+    const oldId = memoryFileId(source.fact, path), newId = memoryFileId(fact, path);
+    const rows = await tx.memoryFact.findMany({
+      where: {
+        scope: "user", tier: "profile", path, namespace: { startsWith: "user:agent:" },
+        logicalId: { in: [oldId, newId] },
+      },
+      select: { id: true, logicalId: true, fact: true, supersededAt: true, createdAt: true },
+    });
+    const sources = rows.filter(row => row.logicalId === oldId && !row.supersededAt);
+    // Do not overwrite a newer correction, or revive a retired value.
+    if (!sources.some(row => row.id === source.id && row.fact === source.fact) ||
+        sources.some(row => row.createdAt > asOf)) return false;
+    const targets = rows.filter(row => row.logicalId === newId);
+    let successor = targets.find(row => !row.supersededAt)?.id;
+    if (!successor) {
+      if (targets.length) return false;
+      const inserted = await this.insertMemoryFact(tx, botId,
+        { scope: "user", tier: "profile", path, fact, at }, provenance, { skipRetired: true });
+      successor = inserted.id;
+    }
+    if (!successor) return false;
+    await tx.memoryFact.updateMany({
+      where: { id: { in: sources.map(row => row.id) }, supersededAt: null },
+      data: { supersededAt: at, supersededById: successor },
+    });
+    await this.invalidateMemory(tx, botId, "user", true);
+    return true;
+  }
+
+  /** The caller holds the bot lifecycle, shared profile and private namespace locks. */
   private async applyMemoryPlan(
     tx: Tx,
     botId: string,
     plan: ReturnType<typeof parseMemoryPlan>,
     provenance: MemoryProvenance,
-    at: Date
+    at: Date,
+    asOf = at
   ) {
     const counts = { added: 0, corrected: 0, retired: 0 };
     const privateNamespace = memoryNamespace(botId, "agent");
@@ -3949,14 +4073,10 @@ export class AgentDataStore {
         // sentence back into a private file. Retired values stay retired even
         // when a different assistant or file is proposed as the destination.
         const content = change.fact;
-        const shared = await tx.memoryFact.findFirst({
-          where: {
-            scope: "user", path: "/me/profile", logicalId: memoryFileId(content, "/me/profile"),
-            ...(scope === "user" && change.action === "replace" ? { namespace: { not: namespace } } : {}),
-          },
+        if ((scope !== "user" || change.action !== "replace") && await tx.memoryFact.findFirst({
+          where: { scope: "user", path: "/me/profile", logicalId: memoryFileId(content, "/me/profile") },
           select: { id: true },
-        });
-        if (shared) continue;
+        })) continue;
         if (scope === "user" && (
           (await this.sameMemoryText(tx, privateNamespace, content, false)).length ||
           (await this.sameMemoryText(tx, privateNamespace, content, true)).length
@@ -3978,6 +4098,13 @@ export class AgentDataStore {
         ));
         if (result.saved) counts.added++;
       } else if (change.action === "replace") {
+        if (scope === "user") {
+          if (await checked(this.correctReviewedProfile(tx, botId, change, provenance, at, asOf))) {
+            counts.corrected++;
+            corrected.add(scope);
+          }
+          continue;
+        }
         const { source } = change;
         const result = await checked(this.replaceMemoryFact(
           tx,
@@ -4028,9 +4155,9 @@ export class AgentDataStore {
           { kind: "dream", instructions: MEMORY_DREAM_SYSTEM_PROMPT, prompt },
           current
         ),
-      apply: async (tx, id, plan, dreamId, at) => {
+      apply: async (tx, id, plan, dreamId, at, asOf) => {
         await lockMemoryNamespace(tx, memoryNamespace(id, "agent"));
-        return this.applyMemoryPlan(tx, id, plan, { source: "dream", turnId: dreamId }, at);
+        return this.applyMemoryPlan(tx, id, plan, { source: "dream", turnId: dreamId }, at, asOf);
       },
     }, this.dreamCursor);
   }
@@ -4060,10 +4187,10 @@ export class AgentDataStore {
     const records = await this.prisma.memoryFact.findMany({
       where: { OR: [
         { namespace: memoryNamespace(botId, "agent") },
-        ...(allowUserProfile ? [{ namespace: memoryNamespace(botId, "user"), path: "/me/profile" }] : []),
+        ...(allowUserProfile ? [{ namespace: { startsWith: "user:agent:" }, scope: "user" as const, path: "/me/profile" }] : []),
       ], supersededAt: null },
       orderBy: { sourceOrdinal: "asc" },
-      select: { id: true, path: true, fact: true, tier: true, createdAt: true, importance: true },
+      select: { id: true, path: true, fact: true, tier: true, createdAt: true, importance: true, writtenByBotId: true },
     });
     // Do not carry a pre-correction exchange into a later inference after an outage.
     const earlier = input.earlier.filter(held =>
@@ -4075,7 +4202,9 @@ export class AgentDataStore {
       [...earlier, input.exchange].map((held) => `${held.user}\n${held.agent}`).join("\n")
     );
     const chosen = new Set(selected);
-    const shown = records.filter(row => chosen.has(row.fact)).slice(-140);
+    const shown = records.filter(row => chosen.has(row.fact)).slice(-140).map(row => ({
+      ...row, peer: row.path === "/me/profile" && row.writtenByBotId !== botId,
+    }));
     const current = async () =>
       (await this.ownsMemoryReview(this.prisma, botId, input.ownerId)) &&
       (await this.currentMemoryRevision(this.prisma, botId)) === observed &&
@@ -4096,7 +4225,10 @@ export class AgentDataStore {
     if (!response) return true;
     // The only accepted replies are NONE or one JSON array. Anything else,
     // including a tagged line such as "note: nothing to save", is refused whole.
-    const plan = parseMemoryPlan(response, shown, { asOf: new Date(input.occurredAt), allowUserProfile });
+    const plan = parseMemoryPlan(response, shown, {
+      asOf: new Date(input.occurredAt), allowUserProfile,
+      ownerEvidence: [...earlier.map(exchange => exchange.user), input.exchange.user],
+    });
     if (!plan.length) return true;
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);

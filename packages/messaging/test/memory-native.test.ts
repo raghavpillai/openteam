@@ -55,10 +55,11 @@ test("filters precede ranking and literal fallback, dates use half-open UTC rang
   expect(recallMemoryResult({ query: "ridge", path: "/bot/workstream/finch" }, rows)).toContain(
     "2 facts searched"
   );
-  // A missing file reads as empty; a folder or a path outside the layout is an error.
-  expect(recallMemoryResult({ action: "open", path: "/bot/workstream/missing" }, rows)).toContain(
-    "No facts"
+  expect(() => recallMemoryResult({ action: "open", path: "/bot/workstream/missing" }, rows)).toThrow(
+    "Memory file not found"
   );
+  expect(recallMemoryResult({ action: "open", path: "/bot/workstream/finch", after: "2026-12-31" }, rows))
+    .toBe("No facts in /bot/workstream/finch.");
   expect(() => recallMemoryResult({ action: "open", path: "/bot/workstream" }, rows)).toThrow(
     "/bot/workstream is a folder. Use action list to see its files."
   );

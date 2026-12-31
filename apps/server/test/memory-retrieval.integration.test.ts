@@ -14,11 +14,11 @@ dbIt(
     const fact = "The Juniper badge is blue.";
     const legacyA = await store.writeMemory(a.id, { ...first, fact });
     const legacyB = await store.writeMemory(b.id, { ...second, tier: "log", fact });
-    const profile = await recall({ action: "open", path: "/me/profile" });
+    const profile = await recall({ action: "list", path: "/me/profile" });
     expect(profile).toContain(`[id: ${legacyA.id}; active]`);
     expect(profile).not.toContain(legacyB.id ?? "");
     await expect(recall({ action: "list", type: "shared_profile" })).rejects.toThrow("Unknown memory type");
-    const log = await recall({ action: "open", path: "/me/journal" });
+    const log = await recall({ action: "list", path: "/me/journal" });
     expect(log).toContain(`[id: ${legacyB.id}; active]`);
     expect(log).not.toContain("editable id:");
 

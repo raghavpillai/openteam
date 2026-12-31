@@ -68,8 +68,16 @@ Bun.serve({
       const auth = request.headers.get("authorization");
       const app = {
         listBots: () => Effect.promise(() => upstreamJson("/api/bots", auth)),
-        listBotMemories: (botId: string) =>
-          Effect.promise(() => upstreamJson(`/api/bots/${botId}/memories`, auth)),
+        agentData: {
+          // This development proxy has the bot-local list only. Never forward a journal as caller facts.
+          liveCallMemory: async (botId: string) => {
+            const { memories } = await upstreamJson(`/api/bots/${botId}/memories`, auth) as import("@openteam/contracts").BotMemoryList;
+            return {
+              rules: memories.filter(m => m.path === "/bot/rules").map(m => m.content),
+              profile: memories.filter(m => m.kind === "profile" && !m.path).map(m => m.content),
+            };
+          },
+        },
         transcription: { store: { credentials: async () => ({ provider: "openai", apiKey }) } },
         live: {
           provider: async () => provider,

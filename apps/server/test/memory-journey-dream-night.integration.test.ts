@@ -181,7 +181,7 @@ dbIt(
 );
 
 dbIt(
-  "a dream reads at most 100 of the bot's own active facts and none of another bot's",
+  "a dream reads at most 100 active facts including shared profile facts but no peer-private records",
   async (h) => {
     await utc(h);
     const { store } = h;
@@ -209,7 +209,9 @@ dbIt(
     expect(shown).toBeLessThanOrEqual(100);
     expect(texts).toBeLessThanOrEqual(100);
     expect(prompt).not.toContain("OTHERPRIVATE");
-    expect(prompt).not.toContain("OTHERSHARED");
+    expect(prompt).toContain("OTHERSHARED");
+    expect(prompt).toContain('"peer":true');
+    expect(shown).toBeLessThanOrEqual(99);
   },
   900_000
 );

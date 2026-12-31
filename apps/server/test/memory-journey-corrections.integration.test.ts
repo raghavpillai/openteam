@@ -27,7 +27,7 @@ dbIt(
     const versions = ["Reports are sent as PDF.", "Reports are sent as Markdown.", "Reports are sent as HTML.", "Reports are sent as plain text."];
     expect(await call("UpdateMemory", { action: "write", type: "behavior", fact: versions[0] })).toStartWith("Remembered");
     for (let i = 1; i < versions.length; i++) {
-      const found = await call("RecallMemory", { action: "open", path: "/bot/rules" });
+      const found = await call("RecallMemory", { action: "list", path: "/bot/rules" });
       const id = idOf(found, versions[i - 1]!);
       expect(id).toBeTruthy();
       expect(await call("UpdateMemory", { action: "replace", type: "behavior", id, fact: versions[i] })).toStartWith("Corrected");
@@ -99,11 +99,11 @@ dbIt(
     const path = "/bot/workstream/marker";
     for (const fact of ["The marker colour is amber.", "The marker colour is violet."])
       expect(await call("UpdateMemory", { action: "write", type: "workstream", path, fact })).toStartWith("Remembered");
-    const opened = lines(await call("RecallMemory", { action: "open", path }));
-    expect(opened).toHaveLength(2);
-    expect(opened.every((line) => line.includes("active") && !/superseded/i.test(line))).toBe(true);
+    const listed = lines(await call("RecallMemory", { action: "list", path }));
+    expect(listed).toHaveLength(2);
+    expect(listed.every((line) => line.includes("active") && !/superseded/i.test(line))).toBe(true);
     // Correct amber by id: violet stays, amber leaves normal recall.
-    const id = idOf(opened.join("\n"), "amber");
+    const id = idOf(listed.join("\n"), "amber");
     expect(await call("UpdateMemory", { action: "replace", type: "workstream", id, fact: "The marker colour is teal." })).toStartWith("Corrected");
     const after = lines(await call("RecallMemory", { action: "open", path })).map((line) => line.match(/colour is (\w+)\./)?.[1]);
     expect(after.sort()).toEqual(["teal", "violet"]);
@@ -156,7 +156,7 @@ dbIt(
     const text = "The owner's office is on Alder Street.";
     const mine = await store.writeMemory(a.id, { scope: "user", tier: "profile", path: "/me/profile", fact: text, at: new Date("2026-11-02T10:00:00Z") });
     const theirs = await store.writeMemory(b.id, { scope: "user", tier: "profile", path: "/me/profile", fact: text, at: new Date("2026-11-20T10:00:00Z") });
-    const seen = await callA("RecallMemory", { action: "open", path: "/me/profile" });
+    const seen = await callA("RecallMemory", { action: "list", path: "/me/profile" });
     const line = lines(seen).find((entry) => entry.includes("Alder Street"))!;
     expect(lines(seen)).toHaveLength(1);
     expect(line).toContain("(2026-11-20)");
@@ -164,7 +164,7 @@ dbIt(
     expect(line).toContain(`[id: ${theirs.id}`);
     expect(line).toContain(`editable id: ${mine.id}`);
     // B owns the newest copy: no separate editable id is needed.
-    const seenByB = lines(await callB("RecallMemory", { action: "open", path: "/me/profile" }));
+    const seenByB = lines(await callB("RecallMemory", { action: "list", path: "/me/profile" }));
     expect(seenByB).toHaveLength(1);
     expect(seenByB[0]).toContain(`[id: ${theirs.id}`);
     // A corrects with the editable id it was shown.
@@ -175,11 +175,11 @@ dbIt(
     expect(corrected).toContain("another assistant's copy of it remains and is still recalled");
     expect(corrected).not.toContain("excluded from current recall");
     // The owner asked in this direct chat, so A removes B's copy with its id and exact text.
-    const between = await callA("RecallMemory", { action: "open", path: "/me/profile" });
+    const between = await callA("RecallMemory", { action: "list", path: "/me/profile" });
     expect(idOf(between, "Alder Street")).toBe(theirs.id);
     expect(await callA("UpdateMemory", { action: "forget", type: "user_profile", id: theirs.id, fact: text })).toBe(`Forgot from shared user memory: ${text}`);
     // The previous version is now excluded from normal recall and from both bots' future memory prompts.
-    const after = await callA("RecallMemory", { action: "open", path: "/me/profile" });
+    const after = await callA("RecallMemory", { action: "list", path: "/me/profile" });
     const problems: string[] = [];
     if (!after.includes("Birch Street")) problems.push("recall lacks the corrected value");
     if (lines(after).some((entry) => entry.includes("Alder Street"))) problems.push(`normal recall still shows the old value: ${lines(after).filter((entry) => entry.includes("Alder")).join(" | ")}`);

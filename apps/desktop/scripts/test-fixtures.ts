@@ -347,8 +347,10 @@ async function onboarding() {
 }
 
 const suites = {
+  memoryImport: () => runAndPrint({ name: "memory import", page: "memory-import", timeoutMs: 30_000 }),
   chat, updates, notifications, downloads, pastedImages, voiceNotes, onboarding,
   routines: () => runAndPrint({ name: "routines", page: "routine-authoring", timeoutMs: 60_000 }),
+  templates: () => runAndPrint({ name: "templates", page: "template-import", timeoutMs: 30_000 }),
   webhooks: () => runAndPrint({ name: "webhook settings", page: "webhook-settings", timeoutMs: 30_000 }),
   transcription: () => import("./test-transcription-settings"),
   notices: () => runAndPrint({ name: "notices", page: "version-notice", driver: "version-notice-driver.cjs", timeoutMs: 180_000 }),

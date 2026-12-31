@@ -100,8 +100,8 @@ dbIt(
     for (const [folder, name] of [["person", "Rin Vale"], ["place", "Alder Grove"], ["organization", "Paperworks"]] as const) {
       const path = `/bot/${folder}/${name}`;
       expect(await call("UpdateMemory", { action: "write", type: "world", path, fact: `${name} was first noted in March.` })).toStartWith("Remembered");
-      const opened = await call("RecallMemory", { action: "open", path });
-      expect(await call("UpdateMemory", { action: "replace", type: "world", id: idOf(opened, name), fact: `${name} was first noted in April.` })).toStartWith("Corrected");
+      const listed = await call("RecallMemory", { action: "list", path });
+      expect(await call("UpdateMemory", { action: "replace", type: "world", id: idOf(listed, name), fact: `${name} was first noted in April.` })).toStartWith("Corrected");
       const after = lines(await call("RecallMemory", { action: "open", path }));
       expect(after).toHaveLength(1);
       expect(after[0]).toContain("April");

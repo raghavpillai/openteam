@@ -3,6 +3,7 @@
 import { expect } from "bun:test";
 import { Effect } from "effect";
 import { cases } from "../../../evals/memory/cases";
+import { probes } from "../../../evals/memory/drift";
 import { folder, folderSearches } from "../../../evals/memory/folder";
 import { InternalToolService } from "../src/services/internal-tool-service";
 import { DurableStateService } from "../src/update-state";
@@ -68,7 +69,7 @@ dbIt(
         const page: string[] = [];
         for (const line of text.split("\n")) {
           const match = line.match(
-            /^- \(\d{4}-\d\d-\d\d\) \[workstream\] (\/bot\/workstream\/\S+) (.*) \[id: [^\]]+\]$/
+            /^- \(\d{4}-\d\d-\d\d\) \[workstream\] (\/bot\/workstream\/\S+) (.*?)(?: \[id: [^\]]+\])?$/
           );
           if (!match) continue;
           const letter = letters.get(`${bot.id}\n${match[1]}\n${match[2]}`);
@@ -129,6 +130,12 @@ dbIt(
       }
     }
     expect(total).toBe(457);
+    // Only the top two hits were recorded for the two order-sensitive probes.
+    for (const [path, query, expected, limit] of probes) {
+      const pages = await ids(onControl, control, { path, query, limit: limit ?? 50 });
+      const actual = (limit ? pages[0]! : pages.flat()).join(" ");
+      if (actual !== expected) misses.push(`follow-up ${path} ${JSON.stringify(query)}: ${expected} != ${actual}`);
+    }
     expect(misses).toEqual([]);
   },
   600000

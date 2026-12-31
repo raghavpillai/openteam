@@ -230,8 +230,8 @@ dbIt(
 
     const path = "/bot/workstream/green-finch";
     await save({ type: "workstream", path, fact: "Print on recycled paper." });
-    const opened = await call(a, await turn(h, a), "RecallMemory", { action: "open", path });
-    const id = opened.match(/id: ([0-9a-f-]{36}); active/)![1];
+    const listed = await call(a, await turn(h, a), "RecallMemory", { action: "list", path });
+    const id = listed.match(/id: ([0-9a-f-]{36}); active/)![1];
     expect(
       await call(a, await turn(h, a), "UpdateMemory", { action: "replace", type: "workstream", id, fact: "Print on FSC paper." })
     ).toContain("Corrected");

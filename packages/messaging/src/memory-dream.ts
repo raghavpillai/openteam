@@ -20,7 +20,8 @@ type Effects = {
     botId: string,
     plan: ReturnType<typeof parseMemoryPlan>,
     dreamId: string,
-    at: Date
+    at: Date,
+    asOf: Date
   ): Promise<{ added: number; corrected: number; retired: number }>;
 };
 
@@ -279,12 +280,12 @@ async function selectDreamRecords(db: PrismaClient, botId: string, text: string)
     db.memoryFact.findMany({
       where: { ...where, supersededAt: null },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
-      select: { id: true, fact: true, tier: true, path: true, createdAt: true },
+      select: { id: true, fact: true, tier: true, path: true, createdAt: true, writtenByBotId: true },
       take,
     });
   const [rules, profile, notes] = await Promise.all([
     candidates({ ...own, path: "/bot/rules" }, limit),
-    candidates({ namespace: `user:agent:${botId}`, scope: "user", path: "/me/profile" }, limit),
+    candidates({ namespace: { startsWith: "user:agent:" }, scope: "user", path: "/me/profile" }, limit),
     candidates({ ...own, path: { not: "/bot/rules" } }, 500),
   ]);
   const terms = learningTokens(text);
@@ -303,7 +304,9 @@ async function selectDreamRecords(db: PrismaClient, botId: string, text: string)
     if (selected.size === limit) break;
     selected.add(row);
   }
-  return ranked.filter((row) => selected.has(row));
+  return ranked.filter((row) => selected.has(row)).map(row => ({
+    ...row, peer: row.path === "/me/profile" && row.writtenByBotId !== botId,
+  }));
 }
 
 async function review(db: PrismaClient, botId: string, day: string, now: Date, effects: Effects) {
@@ -374,11 +377,13 @@ async function review(db: PrismaClient, botId: string, day: string, now: Date, e
         // Stale output belongs to a discarded attempt even if it would conflict
         // with records shown before an owner edit. Only validate current output.
         // A backlog can be days old. It must not rewrite a record learned since.
+        const asOf = new Date(Math.max(...turns.map((turn) => turn.at.getTime())));
         const plan = parseMemoryPlan(response, shown, {
           allowUserProfile: true,
-          asOf: new Date(Math.max(...turns.map((turn) => turn.at.getTime()))),
+          ownerEvidence: excerpts.map(turn => turn.user),
+          asOf,
         });
-        const counts = await effects.apply(tx, botId, plan, job.id, now);
+        const counts = await effects.apply(tx, botId, plan, job.id, now, asOf);
         await tx.run.updateMany({
           where: { botId, id: { in: ids } },
           data: { memoryDreamPending: false },

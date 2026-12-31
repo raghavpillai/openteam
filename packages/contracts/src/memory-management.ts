@@ -16,6 +16,8 @@ export interface BotMemoryList {
 }
 
 export const BOT_MEMORY_LIST_LIMIT = 1_000;
+/** Maximum length of one saved fact, including a fact supplied by a template. */
+export const MAX_MEMORY_CONTENT = 500;
 
 export const MEMORY_TYPES = ["behavior", "user_profile", "workstream", "world"] as const;
 export type MemoryKind = (typeof MEMORY_TYPES)[number];
@@ -86,11 +88,7 @@ export function memoryLocation(type: MemoryKind, requested?: string) {
   return { scope, tier, path };
 }
 
-/** Search folds character width and dotted i, while preserving accents and the saved text. */
+/** Search is case-insensitive. Keep accents, dotted i and character width distinct. */
 export function normalizeMemorySearchText(text: string): string {
-  return text
-    .replace(/[\uFF01-\uFFEF]+/gu, (run) => run.normalize("NFKC"))
-    .toLowerCase()
-    .replaceAll("i\u0307", "i")
-    .normalize("NFC");
+  return text.toLowerCase().normalize("NFC");
 }

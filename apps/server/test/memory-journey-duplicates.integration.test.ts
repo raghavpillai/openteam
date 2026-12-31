@@ -30,10 +30,10 @@ dbIt(
     expect(await call("UpdateMemory", { action: "forget", type: "workstream", path, fact })).toStartWith("Forgot");
     const left = lines(await call("RecallMemory", { query: "KEL-371." }));
     expect(left.filter((line) => line.includes(fact))).toHaveLength(4);
-    expect(lines(await call("RecallMemory", { action: "open", path })).map((line) => line.includes("KEL-371 ["))).toEqual([true]);
+    expect(lines(await call("RecallMemory", { action: "open", path })).map((line) => line.endsWith("KEL-371"))).toEqual([true]);
     // Forgetting a file's only fact by its lowercased text leaves the file with no facts.
     expect(await call("UpdateMemory", { action: "forget", type: "workstream", path: "/bot/workstream/maple", fact: fact.toLowerCase() })).toStartWith("Forgot");
-    expect(lines(await call("RecallMemory", { action: "open", path: "/bot/workstream/maple" }))).toHaveLength(0);
+    expect(await call("RecallMemory", { action: "open", path: "/bot/workstream/maple" })).toContain("Memory file not found");
     expect(lines(await call("RecallMemory", { action: "list", path: "/bot/workstream" })).some((line) => line.includes("/bot/workstream/maple"))).toBe(false);
   },
   300_000
@@ -129,11 +129,12 @@ dbIt(
     const path = "/bot/workstream/larch";
     const fact = "The Larch ticket is KEL-371.";
     expect(await call("UpdateMemory", { action: "write", type: "workstream", path, fact })).toStartWith("Remembered");
-    const id = idOf(await call("RecallMemory", { action: "open", path }), "KEL-371")!;
+    const id = idOf(await call("RecallMemory", { action: "list", path }), "KEL-371")!;
     const again = await call("UpdateMemory", { action: "write", type: "workstream", path, fact });
     expect(again).toStartWith("Not saved");
-    // Any identifier of the existing record would do: the full id or a prefix of it.
-    expect({ reply: again, namesTheRecord: again.includes(id) || again.includes(id.slice(0, 8)) }).toEqual({ reply: again, namesTheRecord: true });
+    expect(again).toContain(`[id: ${id.slice(0, 4)}]`);
+    expect(again).not.toContain(id);
+    expect(again).toContain("full id");
   },
   120_000
 );

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { recallMemoryResult } from "../../packages/messaging/src/recall-memory";
 import { cases } from "./cases";
+import { probes, replayProbe } from "./drift";
 import { folder, folderSearches } from "./folder";
 import { observed, queries } from "./holdout";
 import { fileRows, paginate, predict, rank } from "./hypothesis";
@@ -47,7 +48,13 @@ function production(rows: ReturnType<typeof fileRows>, request: Record<string, u
   let cursor: string | undefined;
   do {
     const text = recallMemoryResult({ ...request, cursor }, candidates);
-    const ids = [...text.matchAll(/\[id: (\w+); active\]/g)].map((match) => match[1]);
+    const ids = request.action === "open"
+      ? text.split("\n").filter((line) => line.startsWith("- ")).map((line) => {
+          const row = rows.find(({ path, content }) => line.endsWith(` ${path} ${content}`));
+          if (!row) throw new Error(`Unexpected file entry: ${line}`);
+          return row.id;
+        })
+      : [...text.matchAll(/\[id: (\w+); active\]/g)].map((match) => match[1]);
     if (!ids.length && !text.startsWith("No facts")) throw new Error(text);
     pages.push(ids.join(""));
     cursor = text.match(/Next cursor: (\S+)/)?.[1];
@@ -72,3 +79,9 @@ test("production folder searches with continuations", () => {
     );
   }
 });
+
+for (const [path, query, observed, limit] of probes) {
+  test(`follow-up search in ${path}: ${query}`, () => {
+    expect(replayProbe(path, query, limit)).toBe(observed);
+  });
+}

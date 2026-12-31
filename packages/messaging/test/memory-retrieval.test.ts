@@ -45,7 +45,7 @@ test("list and open accept new leading rows and report an exhausted cursor after
   for (const action of ["open", "list"]) {
     const request = { action, path, limit: 1 };
     const cursor = cursorFor(recallMemoryResult(request, [a, b]));
-    expect(recallMemoryResult({ ...request, cursor }, [a, b, c])).toContain("[id: B;");
+    expect(recallMemoryResult({ ...request, cursor }, [a, b, c])).toContain(" beta");
     expect(recallMemoryResult({ ...request, cursor }, [a, c])).toContain("No more facts");
     expect(() => recallMemoryResult({ ...request, cursor }, [b, c])).toThrow("stale");
   }
@@ -71,17 +71,12 @@ test("path folding preserves kana voicing, Indic vowel marks and equivalent Unic
   }
 });
 
-test("unspaced words and width variants match alongside an unrelated hit", () => {
+test("unspaced words match alongside an unrelated hit", () => {
   for (const [text, term] of [
     ["ฉันชอบกาแฟตอนเช้า", "กาแฟ"],
     ["ຂ້ອຍມັກກາເຟຕອນເຊົ້າ", "ກາເຟ"],
     ["ខ្ញុំចូលចិត្តកាហ្វេពេលព្រឹក", "កាហ្វេ"],
     ["မနက်တိုင်းကော်ဖီသောက်တယ်", "ကော်ဖီ"],
-    ["İstanbul", "istanbul"],
-    ["island", "İSLAND"],
-    ["Ｐａｒｉｓ", "paris"],
-    ["ガイド", "ｶﾞｲﾄﾞ"],
-    ["ｺｰﾋｰ", "コーヒー"],
   ] as const) {
     const result = recallMemoryResult({ query: `${term} quartz` }, [
       row("target", 1, text),
@@ -92,12 +87,30 @@ test("unspaced words and width variants match alongside an unrelated hit", () =>
   }
 });
 
-test("literal fallback folds width and dotted i but retains accents and voicing", () => {
+test("search distinguishes dotted i and character widths", () => {
+  for (const [text, term] of [
+    ["İstanbul", "istanbul"],
+    ["island", "İSLAND"],
+    ["Ｐａｒｉｓ", "paris"],
+    ["ガイド", "ｶﾞｲﾄﾞ"],
+    ["ｺｰﾋｰ", "コーヒー"],
+  ] as const) {
+    const result = recallMemoryResult({ query: `${term} quartz` }, [
+      row("target", 1, text),
+      row("other", 2, "Quartz"),
+    ]);
+    expect(result).not.toContain("[id: target;");
+    expect(recallMemoryResult({ query: text }, [row("target", 1, text)])).toContain("[id: target;");
+    expect(result).toContain("[id: other;");
+  }
+});
+
+test("literal fallback respects width, dotted i, accents and voicing", () => {
   const rows = [row("a", 1, "Ａ５＠İstanbul"), row("b", 2, "Café バン")];
-  for (const query of ["5@", "@i", "＠ｉ"]) {
+  for (const query of ["５＠", "＠İ", "＠i\u0307"]) {
     expect(recallMemoryResult({ query }, rows)).toContain("[id: a;");
   }
-  for (const query of ["cafe", "パン"])
+  for (const query of ["cafe", "パン", "5@", "@i", "＠ｉ", "istan"])
     expect(recallMemoryResult({ query }, rows)).toStartWith("No facts");
 });
 

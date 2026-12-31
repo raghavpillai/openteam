@@ -205,11 +205,14 @@ export class InternalToolService {
         return readUserLocation(this.prisma);
       }
       if (request.tool === "ReadTranscript") return readTranscript(this.prisma, context, request.arguments);
-      if (request.tool === "ReadAgentActivity") return readAgentActivity(this.prisma, { botId: childIdentity?.parentBotId ?? request.botId }, request.arguments);
+      if (request.tool === "ReadAgentActivity") return readAgentActivity(this.prisma, {
+        botId: request.botId,
+        restricted: await this.messaging.agentData.isSharedConversation(request.botId, run.channelId, run.origin),
+      }, request.arguments);
       if (request.tool === "RecallMemory") {
         // Work a peer turn started keeps that peer's limits when it resumes.
         return this.messaging.agentData.recallMemory(request.botId, request.arguments, run.channelId,
-          (await peerOfRun(this.prisma, request.botId, request.runId)) ? "agent" : run.origin);
+          (await peerOfRun(this.prisma, request.botId, request.runId)) ? "agent" : run.origin, request.runId);
       }
       if (request.tool === "CreateBotShareJson") {
         if (!this.richMessages) throw new Error("Review service unavailable");

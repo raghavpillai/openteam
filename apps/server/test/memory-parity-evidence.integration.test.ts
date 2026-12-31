@@ -53,6 +53,8 @@ dbIt(
     const file = "/bot/workstream/project-larch";
     const write = { action: "write", type: "workstream", path: file, fact: "KEL-371 uses cobalt." };
 
+    const openSecond = { action: "open", path: "/bot/workstream/second" };
+    expect(await home("RecallMemory", openSecond)).toContain("Memory file not found");
     const first = await home("UpdateMemory", write);
     expect(first).toContain(file);
 
@@ -85,6 +87,7 @@ dbIt(
       fact: "kel-371 uses cobalt.",
     });
     expect(forgot).toContain("Forgot");
+    expect(await home("RecallMemory", openSecond)).toContain("Memory file not found");
     expect(await home("RecallMemory", { action: "open", path: "/bot/place/kel" })).toContain(
       "KEL-371 uses cobalt."
     );
@@ -100,7 +103,7 @@ dbIt(
     });
     const failures: string[] = [];
     // The identifier a duplicate rejection carries in the reference.
-    if (!/[0-9a-f]{8}/.test(duplicate)) failures.push("duplicate rejection carries no identifier");
+    if (!/\[id: [0-9a-f]{4}\]/.test(duplicate)) failures.push("duplicate rejection carries no identifier");
     if (!legacy.includes("pick the memory type")) failures.push("a journal write was not refused");
     expect(failures).toEqual([]);
   },

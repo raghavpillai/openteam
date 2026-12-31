@@ -46,7 +46,7 @@ const CONTEXTS: Context[] = [
 const yes = (value: boolean) => (value ? "ALLOW" : "deny");
 
 dbIt(
-  "across every run origin, only an owner-typed direct message forgets another bot's shared record, and peer and group turns cannot read or change shared memory",
+  "without an owner room delivery, only a typed owner DM can forget another bot's shared record",
   async (h: Harness) => {
     const { db, store } = h;
     const bot = await h.bot("Matrix bot");
@@ -156,7 +156,7 @@ dbIt(
     }
 
     const cell = (name: string, column: string) => rows[name]![column];
-    // Forgetting another bot's shared record works only in a turn the owner typed in the direct chat.
+    // There is no owner-triggered room delivery in this matrix.
     const forgetters = Object.entries(rows).filter(([, row]) => row["forget other's shared"] === "ALLOW").map(([name]) => name);
     expect(forgetters).toEqual(["owner typed message (DM)"]);
     // That permission never reaches another bot's private records.
@@ -165,7 +165,7 @@ dbIt(
     for (const name of ["peer bot message", "peer bot message, no sender field", "revival of peer work (task)", "revival of peer work (shell)"])
       for (const column of ["preload shared", "recall shared", "dream log", "write shared", "correct own shared", "forget own shared"])
         expect(`${name}/${column}=${cell(name, column)}`).toBe(`${name}/${column}=deny`);
-    // A group chat cannot read or change shared user memory.
+    // An origin without an owner delivery and a revived room turn have no shared access.
     for (const name of ["group chat turn", "revival of group work"])
       for (const column of ["preload shared", "recall shared", "dream log", "write shared", "correct own shared", "forget own shared"])
         expect(`${name}/${column}=${cell(name, column)}`).toBe(`${name}/${column}=deny`);

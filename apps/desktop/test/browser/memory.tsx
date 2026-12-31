@@ -2,7 +2,7 @@ import type { BotMemoryEntry } from "@openteam/contracts";
 import { createRoot } from "react-dom/client";
 import { mobileFixture } from "../../../ios/scripts/fixtures/snapshot";
 import { api } from "../../src/renderer/client/openteam-api";
-import { BotMemoryButton } from "../../src/renderer/components/openteam/bot-memory";
+import { Inspector } from "../../src/renderer/components/openteam/inspector";
 import "../../src/renderer/styles.css";
 
 const report = (result: object) => console.log(`FIXTURE_RESULT ${JSON.stringify(result)}`);
@@ -21,6 +21,7 @@ let entries: BotMemoryEntry[] = [
 const list = () => ({ botId: bot.id, memories: entries, limit: 1000, total: entries.length });
 let attempts = 0;
 Object.assign(api, {
+  routines: async () => [],
   botMemories: async () => list(),
   deleteBotMemory: async (id: string, fact: string) => {
     if (id !== bot.id || fact !== "first") throw new Error("Unexpected memory");
@@ -59,16 +60,45 @@ const alert = '[role="alertdialog"]';
 async function run() {
   const root = document.getElementById("root");
   if (!root) throw new Error("Missing fixture root");
-  createRoot(root).render(<BotMemoryButton active bot={bot} />);
-  await click("Memories");
+  const channel = mobileFixture.channels.find(
+    (room) => room.kind === "bot_dm" && room.members.some((member) => member.botId === bot.id)
+  );
+  if (!channel) throw new Error("The fixture needs the bot's direct chat");
+  const unused = () => {
+    throw new Error("Unexpected inspector action");
+  };
+  createRoot(root).render(
+    <Inspector
+      channel={channel}
+      botById={new Map([[bot.id, bot]])}
+      active
+      screenEnabled={false}
+      mode="summary"
+      onEnableScreen={unused}
+      onModeChange={unused}
+      onUpdateBot={unused}
+      onRetryBot={unused}
+      onOpenTeam={unused}
+      onSetGroupAvatar={unused}
+      onSetMembers={unused}
+      onUpdateGroupProfile={unused}
+      onOpenRoutine={unused}
+      onRoutineSectionFocused={unused}
+      onDraftRoutinePrompt={unused}
+    />
+  );
+  await click("Memories", '[aria-label="Conversation details"]');
   await text("2 saved memories");
   const input = document.querySelector<HTMLInputElement>('input[aria-label="Search memories"]');
   const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
   if (!input || !set) throw new Error("Missing memory search");
   set.call(input, "istanbul");
   input.dispatchEvent(new Event("input", { bubbles: true }));
-  await waitFor(() => document.querySelectorAll("li").length === 1, "filtered list");
-  const item = document.querySelector<HTMLButtonElement>("li button");
+  await waitFor(
+    () => document.querySelectorAll('[role="dialog"] li').length === 1,
+    "filtered list"
+  );
+  const item = document.querySelector<HTMLButtonElement>('[role="dialog"] li button');
   if (!item) throw new Error("Missing detail link");
   item.click();
   await text("All memories");

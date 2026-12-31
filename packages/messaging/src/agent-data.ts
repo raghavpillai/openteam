@@ -110,7 +110,7 @@ import { readUserTimeZone } from "./user-time-zone";
 import { memoryExtractionPrompt, MEMORY_DREAM_SYSTEM_PROMPT } from "./memory-prompts";
 import { MemoryPlanRejected, parseMemoryPlan, reviewRecords } from "./memory-plan";
 import { reviewDreams } from "./memory-dream";
-import { directMemoryRunFilter } from "./answered-messages";
+import { directMemoryRunFilter, privateInputScope } from "./answered-messages";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_SIZE_REFUSAL = "the image must be under 5 MB and non-empty.";
@@ -2087,18 +2087,28 @@ export class AgentDataStore {
     return { warnings: warnings.slice(0, MAX_FILE_WARNINGS) };
   }
 
-  /** The run a routine file change belongs to: the bot's run at work as the change is picked
-   * up, which is one holding a lease or the run that launched a task holding one. A run that
-   * continues a peer's work is preferred. Null while none of the bot's runs is at work. */
-  private async routineFileWriter(tx: Tx, botId: string): Promise<{ runId: string; peer: boolean } | null> {
+  /** A delayed watcher can observe an edit during an unrelated turn. Only a
+   * lease already held at the file change can own it. If several runs overlap,
+   * prefer the restricted sender or room over a direct-chat turn. */
+  private async routineFileWriter(tx: Tx, botId: string, changedAt: Date | undefined): Promise<string | null> {
+    if (!changedAt) return null;
     const leases = await tx.botRunLease.findMany({
-      where: { OR: [{ botId }, { bot: { subagentIdentity: { is: { parentBotId: botId } } } }] },
+      where: {
+        createdAt: { lt: changedAt },
+        OR: [{ botId }, { bot: { subagentIdentity: { is: { parentBotId: botId } } } }],
+      },
       orderBy: { createdAt: "desc" },
       select: { runId: true, bot: { select: { subagentIdentity: { select: { parentRunId: true } } } } },
     });
     const runIds = leases.map((lease) => lease.bot.subagentIdentity?.parentRunId ?? lease.runId);
-    for (const runId of runIds) if (await peerOfRun(tx, botId, runId)) return { runId, peer: true };
-    return runIds[0] ? { runId: runIds[0], peer: false } : null;
+    for (const runId of runIds) if (await peerOfRun(tx, botId, runId)) return runId;
+    if (runIds.length > 1) {
+      const group = await tx.run.findFirst({
+        where: { id: { in: runIds }, botId, channel: { kind: "group" } }, select: { id: true },
+      });
+      if (group) return group.id;
+    }
+    return runIds[0] ?? null;
   }
 
   private async reconcileAutomations(tx: Tx, botId: string, warnings: string[], creationCallId?: string): Promise<void> {
@@ -2106,10 +2116,16 @@ export class AgentDataStore {
     const slugs = await listDirectories(root);
     const seen = new Set<string>();
     const snapshots = new Map<string, string>();
+    const changedAt = new Map<string, Date>();
     const projectedFolders = new Map<string, string[]>();
     for (const slug of slugs) {
       try {
-        const text = await readText(join(root, slug, "automation.json"), Number.MAX_SAFE_INTEGER);
+        const path = join(root, slug, "automation.json");
+        // Capture before reading: a later edit must never make an older snapshot
+        // look like it was written during the new lease.
+        const info = await lstat(path);
+        if (info.isFile()) changedAt.set(slug, new Date(Math.min(info.mtimeMs, info.ctimeMs)));
+        const text = await readText(path, Number.MAX_SAFE_INTEGER);
         if (text === null) continue;
         snapshots.set(slug, text);
         const projection = JSON.parse(text)?.projection;
@@ -2238,13 +2254,8 @@ export class AgentDataStore {
         const routine = existing
           ? await tx.routine.update({ where: { id: existing.id }, data: common })
           : await tx.routine.create({ data: { ...(parsed.projection ? { id: parsed.projection.routineId } : {}), botId, slug, ...common } });
-        // Nothing records which run wrote a file, so a new or changed definition belongs to the
-        // run at work as it is picked up. A peer's run wins over what the file claims, so the
-        // routine keeps that peer's limits when it fires.
-        const writer = !existing || changed ? await this.routineFileWriter(tx, botId) : null;
-        // A projection's creationRunId is file content, not proof of who made
-        // this edit. A detached writer cannot grant its routine owner access.
-        const revisionRunId = writer?.runId ?? null;
+        // A projection's creationRunId is file content, not proof of who made this edit.
+        const revisionRunId = !existing || changed ? await this.routineFileWriter(tx, botId, changedAt.get(slug)) : null;
         if (clonedProjection || !parsed.projection || changed || !parsed.projectionUnchanged) {
           // Acknowledge imported edits without stripping authored extension
           // fields. Later runtime projections can recognize this valid baseline.
@@ -2843,6 +2854,10 @@ export class AgentDataStore {
     // ensures the next turn cannot keep that stale snapshot pinned indefinitely.
     if (scope === "agent") {
       await tx.bot.updateMany({ where: { id: botId }, data: { memoryRevision: { increment: 1 } } });
+      if (!automatic) {
+        const key = privateInputScope(botId);
+        await tx.memoryRevision.upsert({ where: { scope: key }, create: { scope: key, revision: 1 }, update: { revision: { increment: 1 } } });
+      }
     } else {
       // Shared invalidation must not update every Bot row: archival locks a
       // parent's children before the parent and can otherwise deadlock here.
@@ -2962,6 +2977,17 @@ export class AgentDataStore {
     await tx.memoryFact.updateMany({ where: { id: { in: copies.filter(copy => copy.id !== successor).map(copy => copy.id) } },
       data: { supersededAt: retiredAt, supersededById: successor } });
     await this.invalidateMemory(tx, botId, input.scope, automatic);
+    if (input.scope === "agent" && !automatic && provenance.turnId && UUID_FOLDER.test(provenance.turnId)) {
+      // A private correction supersedes previous inputs, but the typed turn making
+      // the correction is still reviewable. Advance only by its own change: never
+      // jump over an intervening deletion or another turn's correction.
+      await tx.$executeRaw`
+        UPDATE "InboxEvent"
+        SET "payload" = jsonb_set("payload", '{memoryInputRevision}',
+          to_jsonb(("payload"->>'memoryInputRevision')::bigint + 1))
+        WHERE "botId" = ${botId}::uuid AND "runId" = ${provenance.turnId}::uuid
+          AND type = 'user.message' AND "payload" ? 'memoryInputRevision'`;
+    }
     return { saved: true, logicalId: replacement.logicalId, content: replacement.fact, id: successor, supersededId: previous.id, ...(await remains()) };
   }
 

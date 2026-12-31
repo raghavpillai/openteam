@@ -1,8 +1,7 @@
 // A routine a bot writes straight to its automations folder, without the routine tool,
 // keeps the memory limits of the turn that wrote it (docs/usage/memory.md, "Who can see a
-// memory"). Nothing records which run wrote a file, so the file sync attributes it to the
-// bot's run at work when it is picked up, and every turn picks its bot's routine files up
-// before it gives up its lease.
+// memory"). File sync only attributes an edit to a run whose lease predates the edit.
+// Every turn imports its bot's routine files before releasing its lease.
 import { expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -188,6 +187,9 @@ for (const { writer, limited } of KINDS)
         await stack.until(() => fired.length >= 1, "the routine run", 300_000);
 
         const { input, payloadPeer, recall, dreams } = fired[0]!;
+        // The tool observations arrive before the worker commits the routine and
+        // queues its result. Let that transaction finish before tearing down the bots.
+        await stack.until(settled(input.runId), "routine settlement", 240_000);
         const report = {
           carriesPeer: payloadPeer !== null,
           sharedProfilePreloaded:

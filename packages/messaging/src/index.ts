@@ -34,10 +34,11 @@ export { parseAutomationEvent, matchesAutomationEvent, type AutomationEvent } fr
 export { appendWebhookReceipt, type StoredWebhookReceipt } from "./routine-webhook-history";
 export { wakeAutomationParent, saveSilentAutomationResult, automationBackgroundWorkRunning, automationContinuationRoute, automationContextRunId, reconcileRoutineExecution } from "./automation-results";
 import { AUTOMATION_RUN_INSTRUCTIONS, automationContinuationRoute } from "./automation-results";
-import { payloadPeerBotId, peerOfRun, peersOfRuns } from "./peer-runs";
-export { peerOfRun, peersOfRuns, payloadPeerBotId, wakePeerBotId } from "./peer-runs";
+import { cardLineage, payloadPeerBotId, peerOfRun } from "./peer-runs";
+export { inRunLineage, peerOfRun, peersOfRuns, payloadPeerBotId, wakePeerBotId } from "./peer-runs";
 export { normalizeMemoryContent, tidyMemoryContent, unescapeMemoryText } from "./memory-facts";
-export { earlierTypedMessagesAnswered, isOwnerText, replyRetryTypes, retryTypedSource } from "./answered-messages";
+import { memoryInputRevision } from "./answered-messages";
+export { memoryInputRevision, inputRevision, earlierTypedMessagesAnswered, isOwnerText, replyRetryTypes, retryTypedSource } from "./answered-messages";
 import { join } from "node:path";
 import { publishChannelNotification, publishMessageNotification } from "./notifications";
 export { publishChannelNotification, publishMessageNotification, channelNotificationStates } from "./notifications";
@@ -1005,6 +1006,7 @@ export class AgentMessaging {
     if (!acceptsWake || !bot?.conversation) {
       throw new Error(`Runnable target bot ${input.botId} was not found`);
     }
+    const inputRevision = input.type === "user.message" ? await memoryInputRevision(tx, bot.id) : undefined;
     const messageId = crypto.randomUUID();
     const runId = crypto.randomUUID();
     const attachments = await this.attachmentsForWake(input);
@@ -1069,6 +1071,7 @@ export class AgentMessaging {
           // Work a peer turn started reports back to that peer's session. A typed
           // owner message never inherits a sender, whatever it replies to.
           peerBotId: await this.wakePeer(tx, bot.id, input),
+          memoryInputRevision: inputRevision,
           automationContextRunId: input.automationContextRunId,
           taskContextRunId: input.taskContextRunId,
           revival: input.revival,
@@ -1143,7 +1146,7 @@ export class AgentMessaging {
     });
   }
 
-  async draftReplySnapshot(context: Pick<ToolContext, "botId" | "channelId">) {
+  async draftReplySnapshot(context: Pick<ToolContext, "botId" | "channelId" | "runId">) {
     return this.prisma.$transaction(async tx => {
       await lockDraftNotifications(tx, context.botId, context.channelId);
       return draftReplySnapshot(tx, context);
@@ -2112,7 +2115,7 @@ export class AgentMessaging {
       this.agentData.promptContext(botId, contextSessionId, channelId, peer ? "agent" : wakeOrigin),
       taskConfigurationSnapshot ?? this.agentData.loadTaskConfiguration(),
     ]);
-    const [recentPeers, groupRows, disconnected, routines, postedRichMessages] = await Promise.all(
+    const [recentPeers, groupRows, disconnected, routines, pendingRichMessages] = await Promise.all(
       [
         this.prisma.bot.findMany({
           where: {
@@ -2160,47 +2163,41 @@ export class AgentMessaging {
           orderBy: [{ createdAt: "asc" }, { id: "asc" }],
           take: 50,
         }),
-        this.prisma.$queryRaw<Array<{ id: string; content: string; metadata: Prisma.JsonValue; sourceRunId?: string | null }>>(
+        this.prisma.$queryRaw<Array<{ id: string; content: string; metadata: Prisma.JsonValue }>>(
           Prisma.sql`
-          SELECT message."id", message."content", message."metadata", message."sourceRunId"
-          FROM "ChannelMessage" AS message
-          WHERE message."senderBotId" = ${botId}::uuid
-            ${peer ? Prisma.sql`AND message."channelId" = ${channelId ?? null}::uuid` : Prisma.empty}
-            AND message."sender" = 'agent'::"ChannelMessageSender"
-            AND message."metadata"->>'type' IN ('widget', 'secret-request', 'computer-handoff', 'user-form', 'external-draft', 'imessage-send', 'bot-template')
+          SELECT card."id", card."content", card."metadata"
+          FROM "ChannelMessage" AS card
+          WHERE card."senderBotId" = ${botId}::uuid
+            ${peer ? Prisma.sql`AND card."channelId" = ${channelId ?? null}::uuid` : Prisma.empty}
+            AND ${automation ? Prisma.sql`FALSE` : cardLineage(lineage)}
+            AND card."sender" = 'agent'::"ChannelMessageSender"
+            AND card."metadata"->>'type' IN ('widget', 'secret-request', 'computer-handoff', 'user-form', 'external-draft', 'imessage-send', 'bot-template')
             AND (
               (
-                message."metadata"->>'type' = 'widget'
-                AND NOT (message."metadata" ? 'respondedValue')
-                AND coalesce((message."metadata"->>'widgetDismissedEchoed')::boolean, false) = false
+                card."metadata"->>'type' = 'widget'
+                AND NOT (card."metadata" ? 'respondedValue')
+                AND coalesce((card."metadata"->>'widgetDismissedEchoed')::boolean, false) = false
                 AND (
-                  coalesce((message."metadata"->>'widgetDismissed')::boolean, false)
-                  OR coalesce((message."metadata"->>'widgetUnansweredEchoed')::boolean, false) = false
+                  coalesce((card."metadata"->>'widgetDismissed')::boolean, false)
+                  OR coalesce((card."metadata"->>'widgetUnansweredEchoed')::boolean, false) = false
                 )
               )
               OR (
-                message."metadata"->>'type' = 'secret-request'
-                AND coalesce((message."metadata"->>'secretProvided')::boolean, false) = false
+                card."metadata"->>'type' = 'secret-request'
+                AND coalesce((card."metadata"->>'secretProvided')::boolean, false) = false
               )
-              OR (message."metadata" ? 'outcomeId' AND coalesce((message."metadata"->>'outcomeEchoed')::boolean, false) = false)
+              OR (card."metadata" ? 'outcomeId' AND coalesce((card."metadata"->>'outcomeEchoed')::boolean, false) = false)
               OR (
-                message."metadata"->>'type' IN ('user-form', 'external-draft', 'imessage-send', 'bot-template')
-                AND (message."metadata"->>'cardState' = 'pending' OR coalesce((message."metadata"->>'outcomeEchoed')::boolean, false) = false)
+                card."metadata"->>'type' IN ('user-form', 'external-draft', 'imessage-send', 'bot-template')
+                AND (card."metadata"->>'cardState' = 'pending' OR coalesce((card."metadata"->>'outcomeEchoed')::boolean, false) = false)
               )
             )
-          ORDER BY (message."metadata" ? 'outcomeId') DESC, message."sequence" ASC
+          ORDER BY (card."metadata" ? 'outcomeId') DESC, card."sequence" ASC
           LIMIT 50
         `
         ),
       ]
     );
-    // A card belongs to the lineage of the run that posted it. Its question, outcome and receipt
-    // reach only that lineage: the owner's sessions never see a card a peer's work posted, and a
-    // peer's session sees only the cards its own sender's work posted.
-    const cardPeers = automation ? new Map<string, string>()
-      : await peersOfRuns(this.prisma, botId, postedRichMessages.map((message) => message.sourceRunId));
-    const pendingRichMessages = automation ? [] : postedRichMessages.filter((message) =>
-      (message.sourceRunId ? cardPeers.get(message.sourceRunId) : undefined) === lineage);
     const groups = groupRows.slice(0, PLATFORM_PROMPT_GROUP_LIMIT);
     const relatedPeers = groups.flatMap((group) => group.members.map((member) => member.bot));
     const peers = selectPlatformPromptPeers(relatedPeers, recentPeers, botId);

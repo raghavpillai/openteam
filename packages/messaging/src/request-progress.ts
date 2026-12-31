@@ -9,7 +9,7 @@ import { Prisma, type PrismaClient } from "@openteam/db";
 import type { AgentMessaging, ToolContext } from "./index";
 import { taskProgress } from "./task-progress";
 import { requestIsStopped } from "./request-state";
-import { peerOfRun, wakePeerBotId } from "./peer-runs";
+import { inRunLineage, peerOfRun, wakePeerBotId } from "./peer-runs";
 export { requestIsStopped } from "./request-state";
 
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -508,7 +508,8 @@ export async function dispatchRequestChecks(
 export async function stopRequestProgress(
   tx: Prisma.TransactionClient,
   botId: string,
-  runId?: string
+  runId?: string,
+  lineage?: { peer: string | undefined }
 ) {
   await lock(tx, botId);
   const source = runId
@@ -546,7 +547,7 @@ export async function stopRequestProgress(
       return payload?.taskContextRunId ?? payload?.automationContextRunId ?? handoffRoots.get(run.id) ?? run.id;
     });
   }
-  const roots = await tx.run.findMany({
+  const candidates = await tx.run.findMany({
     where: {
       botId,
       ...(context ? { id: context } : { OR: [
@@ -557,6 +558,7 @@ export async function stopRequestProgress(
     },
     select: { id: true },
   });
+  const roots = lineage ? await inRunLineage(tx, botId, candidates, root => root.id, lineage.peer) : candidates;
   for (const root of roots) {
     await tx.run.update({
       where: { id: root.id },

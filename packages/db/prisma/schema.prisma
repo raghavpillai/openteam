@@ -892,6 +892,7 @@ model InboxEvent {
   updatedAt      DateTime     @updatedAt
 
   @@index([botId, status, priority, availableAt, createdAt])
+  @@index([runId, createdAt, id])
   @@index([botId, status])
 }
 

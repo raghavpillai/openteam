@@ -1,10 +1,12 @@
 import type { Prisma } from "@openteam/db";
+import { privateInputScope } from "./answered-messages";
 
 // Called in the archive transaction after the bots can no longer take work.
 // A retry of archive is harmless. Hiding a bot never calls this function.
 export async function retireMemory(tx: Prisma.TransactionClient, ids: string[]) {
   const botId = { in: ids };
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('memory:shared-profile'))`;
+  await tx.memoryRevision.deleteMany({ where: { scope: { in: ids.map(privateInputScope) } } });
   await tx.memoryReviewLease.deleteMany({ where: { botId } });
   await tx.memoryDream.deleteMany({ where: { botId } });
   await tx.run.updateMany({

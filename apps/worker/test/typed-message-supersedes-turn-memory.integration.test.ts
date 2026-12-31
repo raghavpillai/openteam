@@ -87,14 +87,14 @@ test.skipIf(!databaseUrl)(
       });
 
       const earlier = await earlierTypedMessagesAnswered(db, bot.id, own);
-      expect(earlier.map((message) => message.content)).toEqual([
+      expect(earlier.messages.map((message) => message.content)).toEqual([
         "first typed",
         "second typed",
         "typed during an outage",
       ]);
       // A turn that took over nothing has no earlier text, and a turn nobody typed has none.
-      expect(await earlierTypedMessagesAnswered(db, bot.id, finished)).toEqual([]);
-      expect(await earlierTypedMessagesAnswered(db, bot.id, card)).toEqual([]);
+      expect((await earlierTypedMessagesAnswered(db, bot.id, finished)).messages).toEqual([]);
+      expect((await earlierTypedMessagesAnswered(db, bot.id, card)).messages).toEqual([]);
     } finally {
       await db.bot.deleteMany({ where: { id: bot.id } });
       await db.channel.deleteMany({ where: { id: { in: [dm, other] } } });
@@ -214,19 +214,24 @@ test.skipIf(!databaseUrl)(
   900_000
 );
 
-test.skipIf(!databaseUrl)(
-  "a typed message whose turn failed before delivery is learned with the turn that replays it",
+for (const forget of [false, true]) test.skipIf(!databaseUrl)(
+  forget
+    ? "deleting a fact before replay keeps its failed input out of extraction and dreams"
+    : "a typed message whose turn failed before delivery is learned with the turn that replays it",
   async () => {
     const first = "My dentist is Dr. Okafor on Elm Street. FACT-C-318";
     const second = "Please book me a cleaning for next week. ASK-D-642";
-    const reply = "I will book a cleaning with Dr. Okafor. REPLY-D-175";
+    // Even a reply that quotes the old message must not reintroduce it into learning.
+    const reply = `You said "${first}" I will check availability. REPLY-D-175`;
     const prompts: Array<{ kind: string; prompt: string }> = [];
     const replayed: string[] = [];
     const stack = await startStack({
       streaming: true,
       infer(body) {
         prompts.push(body);
-        return "NONE";
+        return body.kind === "dream" && body.prompt.includes(first)
+          ? JSON.stringify([{ action: "add", type: "behavior", fact: first }])
+          : "NONE";
       },
       async turn(input, call) {
         const answers = input.content.includes("ASK-D-642");
@@ -252,10 +257,12 @@ test.skipIf(!databaseUrl)(
         ) as Promise<{ run: { id: string } }>;
 
       // With no worker running, the first message's turn ends failed before the model ever
-      // received it, as after an outage, and the second message is already waiting.
+      // received it, as after an outage.
       await stack.stopWorker();
+      const saved = forget ? await app.agentData.writeMemory(bot.id, {
+        scope: "agent", tier: "profile", path: "/bot/rules", fact: first,
+      }) : null;
       const earlier = await send(first);
-      const later = await send(second);
       const failedAt = new Date();
       await db.inboxEvent.updateMany({
         where: { runId: earlier.run.id },
@@ -265,6 +272,8 @@ test.skipIf(!databaseUrl)(
         where: { id: earlier.run.id },
         data: { status: "failed", completedAt: failedAt, error: { code: "runtime_interrupted" } },
       });
+      if (saved) expect((await app.agentData.deleteBotMemories(bot.id, saved.logicalId)).total).toBe(0);
+      const later = await send(second);
       await stack.startWorker();
       await stack.until(
         async () =>
@@ -284,10 +293,22 @@ test.skipIf(!databaseUrl)(
       const extractions = prompts.filter((entry) => entry.kind === "extraction").map((entry) => entry.prompt);
       expect(extractions).toHaveLength(1);
       const latest = extractions[0]!.slice(extractions[0]!.indexOf("Latest exchange:"));
-      expect(latest).toContain(`${first}\n${second}`);
-      expect(latest).toContain(reply);
+      expect(latest).toContain(second);
+      expect(latest.includes(first)).toBe(!forget);
+      expect(latest.includes(reply)).toBe(!forget);
       expect(extractions[0]).not.toContain("SAND_HIDDEN_PROMPT");
       expect(extractions[0]).not.toContain("Earlier user input whose delivery was interrupted");
+      if (forget) {
+        if (!stack.worker) throw new Error("Expected a running worker");
+        const night = new Date(Date.now() + 2 * 86_400_000);
+        night.setUTCHours(3, 0, 0, 0);
+        await stack.worker.agentData.reviewMemoryDreams(night);
+        const dreams = prompts.filter(entry => entry.kind === "dream");
+        expect(dreams).toHaveLength(1);
+        expect(dreams[0]!.prompt).toContain(second);
+        expect(dreams[0]!.prompt).not.toContain(first);
+        expect((await app.agentData.listBotMemories(bot.id)).total).toBe(0);
+      }
     } finally {
       await stack.close();
     }

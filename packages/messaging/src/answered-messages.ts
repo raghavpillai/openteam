@@ -3,6 +3,21 @@ import { wakePeerBotId } from "./peer-runs";
 
 type Db = Pick<Prisma.TransactionClient | PrismaClient, "inboxEvent" | "channelMessage">;
 
+// A review receipt is stamped at completion. Inputs also need a stamp at acceptance:
+// a failed message can be answered by a much later turn, after the owner erased it.
+// Only explicit changes advance these counters. Automatic corrections keep queued evidence.
+export const privateInputScope = (botId: string) => `input:${botId}`;
+export async function memoryInputRevision(db: Pick<Prisma.TransactionClient, "memoryRevision">, botId: string) {
+  const revisions = await db.memoryRevision.findMany({
+    where: { scope: { in: ["user", privateInputScope(botId)] } },
+    select: { revision: true },
+  });
+  return revisions.reduce((sum, row) => sum + row.revision, 0);
+}
+
+export const inputRevision = (payload: unknown) =>
+  (payload as { memoryInputRevision?: number } | null)?.memoryInputRevision;
+
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 /** How many earlier turns one turn is followed back through. */
 const MAX_EARLIER_TURNS = 20;
@@ -82,7 +97,7 @@ export async function retryTypedSource(db: Db, botId: string, runId: string) {
     if (wake.run.origin === "user" && wake.type === "user.message" && id !== runId) {
       const clientId = wake.run.messages.find((m) => m.id === wake.run.userMessageId)?.clientId;
       if (!clientId || payload?.clientId !== clientId) return null;
-      return { runId: id, clientId, replayed: [...replayed] };
+      return { runId: id, clientId, replayed: [...replayed], inputRevision: inputRevision(wake.payload) };
     }
     if (wake.run.origin !== "handoff_resume" || !replyRetryTypes.includes(wake.type)) return null;
     for (const earlier of takenOverRunIds(wake.payload)) replayed.add(earlier);
@@ -121,7 +136,7 @@ export async function earlierTypedMessagesAnswered(
   botId: string,
   runId: string,
   replayed: string[] = []
-): Promise<Array<{ id: string; content: string; createdAt: Date }>> {
+): Promise<{ messages: Array<{ id: string; content: string; createdAt: Date }>; omitReply: boolean }> {
   const typedTurn = (id: string) =>
     db.inboxEvent.findFirst({
       where: { runId: id, botId, type: "user.message", run: { origin: "user", deliveryId: null } },
@@ -137,7 +152,8 @@ export async function earlierTypedMessagesAnswered(
   };
   const own = await typedTurn(runId);
   const channelId = own && channelOf(own);
-  if (!own || !channelId) return [];
+  let omitReply = false;
+  if (!own || !channelId) return { messages: [], omitReply };
   const seen = new Set([runId]);
   const clientIds: string[] = [];
   const pending = [...takenOverRunIds(own.payload), ...replayed];
@@ -146,18 +162,18 @@ export async function earlierTypedMessagesAnswered(
     if (!id || seen.has(id)) continue;
     seen.add(id);
     const turn = await typedTurn(id);
-    if (
-      !turn ||
-      channelOf(turn) !== channelId ||
-      !UNFINISHED.includes(turn.run.status) ||
-      turn.run.memoryLearningSuppressed
-    )
+    if (!turn || channelOf(turn) !== channelId || !UNFINISHED.includes(turn.run.status)) continue;
+    if (turn.run.memoryLearningSuppressed || inputRevision(turn.payload) !== inputRevision(own.payload)) {
+      // A single reply can quote both messages. Its old and new parts cannot be
+      // separated reliably, so review only the still-eligible typed text.
+      omitReply = true;
       continue;
+    }
     const clientId = (turn.payload as { clientId?: unknown } | null)?.clientId;
     if (typeof clientId === "string") clientIds.push(clientId);
     pending.push(...takenOverRunIds(turn.payload));
   }
-  if (!clientIds.length) return [];
+  if (!clientIds.length) return { messages: [], omitReply };
   const messages = await db.channelMessage.findMany({
     where: { channelId, sender: "user", senderBotId: null, clientId: { in: clientIds } },
     orderBy: { sequence: "asc" },
@@ -171,7 +187,10 @@ export async function earlierTypedMessagesAnswered(
     },
   });
   // Only text the owner typed and the chat still shows. A deleted message supplies nothing.
-  return messages
-    .filter((message) => message.content.trim() && isOwnerText(message))
-    .map(({ id, content, createdAt }) => ({ id, content, createdAt }));
+  return {
+    messages: messages
+      .filter((message) => message.content.trim() && isOwnerText(message))
+      .map(({ id, content, createdAt }) => ({ id, content, createdAt })),
+    omitReply,
+  };
 }

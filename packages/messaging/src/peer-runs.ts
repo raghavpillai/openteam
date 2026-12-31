@@ -1,4 +1,4 @@
-import type { Prisma, PrismaClient } from "@openteam/db";
+import { Prisma, type PrismaClient } from "@openteam/db";
 
 const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
@@ -27,10 +27,34 @@ export async function peerOfRun(
   if (!runId || !UUID.test(runId)) return undefined;
   const event = await db.inboxEvent.findFirst({
     where: { runId, botId },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     select: { type: true, payload: true },
   });
   return wakePeerBotId(event?.type, event?.payload);
+}
+
+/** SQL equivalent of peerOfRun for ChannelMessage AS card. Apply this before
+ * limits, aggregation and receipt selection. A peer with no identity sees no cards. */
+export function cardLineage(peer: string | null | undefined) {
+  if (peer === null) return Prisma.sql`FALSE`;
+  return Prisma.sql`(
+    SELECT CASE WHEN event."type" <> 'user.message' THEN event."payload"->>'peerBotId' END
+    FROM "InboxEvent" AS event
+    WHERE event."runId" = card."sourceRunId" AND event."botId" = card."senderBotId"
+    ORDER BY event."createdAt", event."id" LIMIT 1
+  ) IS NOT DISTINCT FROM ${peer ?? null}::text`;
+}
+
+/** Keep list, fallback suggestions and bulk actions within the same sender's work. */
+export async function inRunLineage<T>(
+  db: InboxReader,
+  botId: string,
+  rows: T[],
+  source: (row: T) => string | null,
+  peer: string | undefined
+): Promise<T[]> {
+  const peers = await peersOfRuns(db, botId, rows.map(source));
+  return rows.filter(row => peers.get(source(row) ?? "") === peer);
 }
 
 /** peerOfRun for several runs of one bot. Runs without a peer are absent from the map. */
@@ -44,7 +68,7 @@ export async function peersOfRuns(
   if (!ids.length) return peers;
   const events = await db.inboxEvent.findMany({
     where: { botId, runId: { in: ids } },
-    orderBy: { createdAt: "asc" },
+    orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     select: { runId: true, type: true, payload: true },
   });
   const seen = new Set<string>();

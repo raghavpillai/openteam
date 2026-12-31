@@ -144,21 +144,17 @@ async function loadExchanges(tx: Tx, botId: string, where: Prisma.RunWhereInput,
     : [];
   // A turn that took over from typed turns which never finished answered their messages
   // too. Those turns are never read on their own, so their text belongs to this exchange.
-  const earlier = new Map<string, string[]>();
+  const earlier = new Map<string, Awaited<ReturnType<typeof earlierTypedMessagesAnswered>>>();
   for (const { run, retry } of refs)
-    earlier.set(
-      run.id,
-      (await earlierTypedMessagesAnswered(tx, botId, retry?.runId ?? run.id, retry?.replayed)).map(
-        (m) => m.content
-      )
-    );
+    earlier.set(run.id, await earlierTypedMessagesAnswered(tx, botId, retry?.runId ?? run.id, retry?.replayed));
   const turns = refs.flatMap(({ clientId, channelId, run }) => {
     const user = messages.find((m) => m.clientId === clientId && m.channelId === channelId);
     if (!user || !isOwnerText(user)) return [];
-    const typed = [...(earlier.get(run.id) ?? []), user.content]
+    const history = earlier.get(run.id);
+    const typed = [...(history?.messages.map(m => m.content) ?? []), user.content]
       .filter((text) => text.trim())
       .join("\n");
-    const assistant = run.visibleMessages
+    const assistant = history?.omitReply ? "" : run.visibleMessages
       // A direct SendToAgent also projects a sender copy onto the bot's home channel.
       .filter(
         (m) =>

@@ -135,7 +135,7 @@ export class InternalToolService {
           where: { parentBotId: request.botId, parentRunId: { in: woken.automation_run_ids }, status: { in: ["provisioning", "queued", "running", "waiting"] } },
           select: { id: true },
         });
-        await Promise.allSettled(children.map((child) => this.subagents.stop(request.botId, request.callId, { subagent_id: botSubagentId(child.id) })));
+        await Promise.allSettled(children.map((child) => this.subagents.stop(request.botId, request.callId, { subagent_id: botSubagentId(child.id) }, request.runId)));
         return woken;
       }
       if (run.origin === "routine" && request.tool !== "AcknowledgeCardOutcomes" &&
@@ -336,7 +336,8 @@ export class InternalToolService {
       if (request.tool === "CheckSubagent") {
         return this.subagents.check(
           request.botId,
-          Schema.decodeUnknownSync(CheckSubagentInput)(request.arguments)
+          Schema.decodeUnknownSync(CheckSubagentInput)(request.arguments),
+          request.runId
         );
       }
       if (request.tool === "MessageSubagent") {
@@ -349,7 +350,8 @@ export class InternalToolService {
         return this.subagents.stop(
           request.botId,
           request.callId,
-          Schema.decodeUnknownSync(StopSubagentInput)(request.arguments)
+          Schema.decodeUnknownSync(StopSubagentInput)(request.arguments),
+          request.runId
         );
       }
       if (request.tool === "CreateAgent") {

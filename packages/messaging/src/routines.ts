@@ -217,7 +217,17 @@ const routineRevisionPeer = async (
     select: { runId: true, source: true },
   });
   for (const entry of written) {
-    if (entry.runId) return peerOfRun(tx, botId, entry.runId);
+    if (entry.runId) {
+      const peer = await peerOfRun(tx, botId, entry.runId);
+      if (peer) return peer;
+      // A person can start a group round without a peer sender. Only a known
+      // direct-chat writer can grant a routine access to the shared profile.
+      const direct = await tx.run.findFirst({
+        where: { id: entry.runId, botId, deliveryId: null, channel: { kind: "bot_dm" } },
+        select: { id: true },
+      });
+      return direct ? undefined : botId;
+    }
     if (entry.source === "filesystem") return botId;
     if (entry.source === "ui") return undefined;
   }

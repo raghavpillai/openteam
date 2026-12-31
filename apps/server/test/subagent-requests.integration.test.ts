@@ -581,3 +581,25 @@ dbIt("a blocked worker's request is raised with the parent after its own report,
   expect(checks).toHaveLength(1);
   expect((checks[0]!.payload as { content: string }).content).toContain(`sand-subagent-${f.child.id}`);
 });
+
+dbIt("a peer cannot discover, resume or stop a private task, including by id or StopSubagent all", async h => {
+  const f = await blocked(h);
+  const peer = await h.bot("Another assistant");
+  const incoming = await h.turn(f.bot, "Inspect a separate case", { origin: "agent", type: "agent.message", peerBotId: peer.id });
+  const tools = new InternalToolService(h.db, h.messaging, {} as never, async () => {}, {} as never, f.service, {} as never, {} as never);
+  const call = (tool: string, args: object) => Effect.runPromise(tools.execute({
+    ...incoming, tool, callId: crypto.randomUUID(), arguments: args,
+  } as never));
+  const id = `sand-subagent-${f.child.id}`;
+  const before = await f.read();
+  expect(await call("CheckSubagent", {})).toBe("No background subagents are running right now.");
+  expect(await call("CheckSubagent", { subagent_id: id })).toContain("No subagent");
+  expect(await call("CheckSubagent", { subagent_id: crypto.randomUUID() })).not.toContain(f.child.id);
+  expect(await call("MessageSubagent", { subagent_id: id, message: "Continue my task." })).toContain("No subagent");
+  await expect(call("Task", { resume: id, description: "Continue", prompt: "Continue my task." })).rejects.toThrow("Subagent not found");
+  expect(await call("StopSubagent", { subagent_id: id })).toContain("No subagent");
+  expect(await call("StopSubagent", { all: true })).toMatchObject({ stopped: [], failed: [] });
+  expect(await f.read()).toEqual(before);
+  expect((await h.db.run.findUniqueOrThrow({ where: { id: f.parent.runId } })).requestStoppedAt).toBeNull();
+  expect(JSON.stringify(await f.service.check(f.bot.id, {}, f.parent.runId))).toContain(id);
+});

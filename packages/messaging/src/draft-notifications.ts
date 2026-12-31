@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Prisma } from "@openteam/db";
+import { cardLineage, payloadPeerBotId, peerOfRun } from "./peer-runs";
 import { nextMessageAddress } from "./message-address";
 import { publishMessageNotification, refreshMessageNotification } from "./notifications";
 import type { AgentSendToUserInput } from "@openteam/contracts";
@@ -50,14 +51,14 @@ async function draftRunActive(tx: DB, context: DraftNotificationContext) {
 }
 
 type Outcome = { id: string; metadata: Prisma.JsonValue };
-export async function pendingDraftNotifications(tx: DB, botId: string, channelId: string, variant: DraftNotificationVariant = "treatment"): Promise<Outcome[]> {
+export async function pendingDraftNotifications(tx: DB, botId: string, channelId: string, variant: DraftNotificationVariant, peer: string | undefined): Promise<Outcome[]> {
   return tx.$queryRaw<Outcome[]>`SELECT "id", jsonb_build_object(
       'outcomeId', "metadata"->'outcomeId', 'cardState', "metadata"->'cardState',
       'draftNotification', "metadata"->'draftNotification', 'draft', jsonb_build_object(
         'platform', "metadata"#>'{draft,platform}', 'to', "metadata"#>'{draft,to}',
         'target', "metadata"#>'{draft,target}', 'subject', "metadata"#>'{draft,subject}')) AS "metadata"
-    FROM "ChannelMessage"
-    WHERE "senderBotId" = ${botId}::uuid AND "channelId" = ${channelId}::uuid
+    FROM "ChannelMessage" AS card
+    WHERE ${cardLineage(peer)} AND "senderBotId" = ${botId}::uuid AND "channelId" = ${channelId}::uuid
       AND "metadata"->>'type' = 'external-draft' AND "metadata" ? 'outcomeId'
       AND "metadata"#>>'{draftNotification,variant}' = ${variant}
       AND "metadata"#>>'{draftNotification,messageId}' IS NULL
@@ -72,7 +73,7 @@ export async function prepareDraftNotification(tx: DB, wake: { id: string; botId
   const previous = object(payload.draftNotification);
   const variant = previous.variant;
   if (variant !== "control" && variant !== "treatment") return null;
-  const rows = await pendingDraftNotifications(tx, wake.botId, wake.run.channelId, variant);
+  const rows = await pendingDraftNotifications(tx, wake.botId, wake.run.channelId, variant, payloadPeerBotId(wake.payload));
   const recovering = typeof payload.interruptedRunId === "string" && Array.isArray(previous.outcomeIds) && previous.outcomeIds.length > 0;
   if (!rows.length && wake.status === "pending" && !recovering) return null;
   // Fresh queued work may absorb new outcomes. Interrupted work keeps its
@@ -88,10 +89,11 @@ export async function prepareDraftNotification(tx: DB, wake: { id: string; botId
 
 type Counts = Record<"sent" | "dismissed" | "pending" | "sending" | "unknown" | "failed", number>;
 /** Current card identities and delivery states for a draft-outcome turn. */
-export async function draftReplySnapshot(tx: DB, context: Pick<DraftNotificationContext, "botId" | "channelId">) {
+export async function draftReplySnapshot(tx: DB, context: DraftNotificationContext) {
+  const peer = await peerOfRun(tx, context.botId, context.runId);
   const cards = await tx.$queryRaw<Array<{ id: string; state: string; outcomeId: string | null }>>`SELECT
     "id", coalesce("metadata"->>'cardState', 'pending') AS "state", "metadata"->>'outcomeId' AS "outcomeId"
-    FROM "ChannelMessage" WHERE "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
+    FROM "ChannelMessage" AS card WHERE ${cardLineage(peer)} AND "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
       AND "metadata"->>'type' = 'external-draft' ORDER BY "id"`;
   const totals = counts([]);
   for (const card of cards) totals[Object.hasOwn(totals, card.state) ? card.state as keyof Counts : "failed"]++;
@@ -157,6 +159,7 @@ interface DraftNotificationContext { botId: string; channelId: string; runId: st
 export async function publishDraftNotification(tx: DB, context: DraftNotificationContext) {
   const event = await tx.inboxEvent.findFirst({ where: { runId: context.runId, botId: context.botId, type: "draft.response" }, include: { run: true } });
   if (!event || !isManagedDraftWake(event) || event.run.channelId !== context.channelId) return null;
+  const peer = payloadPeerBotId(event.payload);
   const variant = object(object(event.payload).draftNotification).variant as DraftNotificationVariant;
   const quiet = { acknowledgement: { sent: false, silent: true }, interruptRunId: null };
   if (!["queued", "running"].includes(event.run.status)) return { result: quiet, created: false, updated: false };
@@ -176,8 +179,8 @@ export async function publishDraftNotification(tx: DB, context: DraftNotificatio
   // A replay with a new run/tool-call ID must not consume a later, unrelated outcome.
   if (outcomeIds.length) {
     const covered = await tx.$queryRaw<Outcome[]>`SELECT "id", jsonb_build_object(
-      'outcomeId', "metadata"->'outcomeId', 'draftNotification', "metadata"->'draftNotification') AS "metadata" FROM "ChannelMessage"
-      WHERE "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
+      'outcomeId', "metadata"->'outcomeId', 'draftNotification', "metadata"->'draftNotification') AS "metadata" FROM "ChannelMessage" AS card
+      WHERE ${cardLineage(peer)} AND "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
       AND "metadata"->>'outcomeId' IN (${Prisma.join(outcomeIds)})`;
     if (!covered.some(row => !object(object(row.metadata).draftNotification).messageId)) {
       const id = covered.map(row => object(object(row.metadata).draftNotification).messageId).find(id => typeof id === "string");
@@ -185,11 +188,11 @@ export async function publishDraftNotification(tx: DB, context: DraftNotificatio
       return { result: previous ? acknowledgement(previous, true) : quiet, created: false, updated: false };
     }
   }
-  const rows = await pendingDraftNotifications(tx, context.botId, context.channelId, variant);
+  const rows = await pendingDraftNotifications(tx, context.botId, context.channelId, variant, peer);
   if (!rows.length) return { result: quiet, created: false, updated: false };
   const totals = await tx.$queryRaw<Array<{ state: string; count: bigint }>>`SELECT
-    coalesce("metadata"->>'cardState', 'pending') AS "state", count(*) AS "count" FROM "ChannelMessage"
-    WHERE "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
+    coalesce("metadata"->>'cardState', 'pending') AS "state", count(*) AS "count" FROM "ChannelMessage" AS card
+    WHERE ${cardLineage(peer)} AND "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
       AND "metadata"->>'type' = 'external-draft' GROUP BY 1`;
   const batchCounts = counts([]);
   for (const row of totals) batchCounts[Object.hasOwn(batchCounts, row.state) ? row.state as keyof Counts : "failed"] += Number(row.count);
@@ -198,6 +201,7 @@ export async function publishDraftNotification(tx: DB, context: DraftNotificatio
   const prior = object(object(last?.metadata).draftOutcomeNotification);
   const progressAt = Date.parse(String(prior.updatedAt ?? last?.createdAt.toISOString() ?? ""));
   const reuse = variant === "treatment" && last?.senderBotId === context.botId && prior.variant === "treatment" &&
+    (await peerOfRun(tx, context.botId, last.sourceRunId)) === peer &&
     (object(prior.counts).pending > 0 || object(prior.counts).sending > 0) &&
     Date.now() >= progressAt && Date.now() - progressAt <= DRAFT_NOTIFICATION_PROGRESS_IDLE_MS &&
     Array.isArray(prior.outcomeIds) && prior.outcomeIds.length > 0;
@@ -207,7 +211,7 @@ export async function publishDraftNotification(tx: DB, context: DraftNotificatio
       'outcomeId', "metadata"->'outcomeId', 'cardState', "metadata"->'cardState', 'draft', jsonb_build_object(
         'platform', "metadata"#>'{draft,platform}', 'to', "metadata"#>'{draft,to}',
         'target', "metadata"#>'{draft,target}', 'subject', "metadata"#>'{draft,subject}')) AS "metadata"
-      FROM "ChannelMessage" WHERE "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
+      FROM "ChannelMessage" AS card WHERE ${cardLineage(peer)} AND "channelId" = ${context.channelId}::uuid AND "senderBotId" = ${context.botId}::uuid
         AND "metadata"->>'outcomeId' IN (${Prisma.join(prior.outcomeIds)}) ORDER BY "sequence"`;
     combined = [...previousRows, ...rows];
   }

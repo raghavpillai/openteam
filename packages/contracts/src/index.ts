@@ -1,3 +1,4 @@
+import { MEMORY_TYPES } from "./memory-management";
 export type { ServerUpdateView, ServerUpdateRequest, ServerUpdateHeartbeat } from "./server-updates";
 export { updateBusyMessage } from "./server-updates";
 import { DeviceLocation } from "./user-location";
@@ -1131,8 +1132,7 @@ export const RequestBoxHelpInput = Schema.Struct({
 });
 export type RequestBoxHelpInput = typeof RequestBoxHelpInput.Type;
 
-/** profile and journal are the bot's own memory; shared_profile and shared_journal are its shard of shared user memory. */
-const MemoryType = Schema.Literal("profile", "journal", "shared_profile", "shared_journal");
+const MemoryType = Schema.Literal(...MEMORY_TYPES);
 type MemoryType = typeof MemoryType.Type;
 
 /** The shared durable-state handler's input. Each state tool is one fixed target of it. */
@@ -1187,6 +1187,7 @@ export const UpdateMemoryToolInput = Schema.Struct({
   id: Schema.optional(Schema.UUID),
   fact: Schema.String.pipe(Schema.minLength(1)),
   type: MemoryType,
+  path: optionalText,
 });
 export type UpdateMemoryToolInput = typeof UpdateMemoryToolInput.Type;
 
@@ -1318,6 +1319,8 @@ export interface UserTimeZoneView {
 
 export const ShellCompletionInput = Schema.Struct({
   automationRunId: Schema.optional(Schema.String),
+  /** The run that started the shell, so its completion resumes where that run belonged. */
+  sourceRunId: Schema.optional(Schema.String),
   machineId: Schema.optional(Schema.String),
   hostShellId: Schema.optional(Schema.String),
   id: Schema.String.pipe(Schema.pattern(/^[a-zA-Z0-9_-]+$/)),
@@ -1343,6 +1346,7 @@ export type ComputerEvent =
     }
   | { type: "turn.started"; turnId: string }
   | { type: "prompt.delivered"; turnId: string }
+  | { type: "memory.suppress"; turnId: string }
   | { type: "item.started"; turnId: string; item: unknown }
   | { type: "agent.delta"; turnId: string; itemId: string; delta: string }
   | { type: "item.completed"; turnId: string; item: unknown }

@@ -96,11 +96,13 @@ dbTest("replacement enforces bot, scope and id ownership and canonical bot ids",
   const old = await write(store, botId.toUpperCase());
   expect((await prisma.memoryFact.findUniqueOrThrow({ where: { id: old.id } })).namespace).toBe(`agent:${botId}`);
   const input = { scope: "agent" as const, tier: "profile" as const, id: old.id!, fact: newFact };
-  await expect(store.replaceMemory(peerId, input)).rejects.toThrow("unavailable");
-  await expect(store.replaceMemory(botId, { ...input, scope: "user" })).rejects.toThrow("unavailable");
+  // Another bot's private fact is never confirmed; the bot's own fact under the wrong type names the right one.
+  await expect(store.replaceMemory(peerId, input)).rejects.toThrow("No fact with that id is recorded in your memory");
+  await expect(store.replaceMemory(botId, { ...input, scope: "user" })).rejects.toThrow("That id names a profile fact. Repeat the correction with type profile.");
   await expect(store.replaceMemory(botId, { ...input, id: "not-an-id" })).rejects.toThrow("fact id");
   await expect(store.replaceMemory(botId, { ...input, fact: "   " })).rejects.toThrow("empty");
-  await expect(store.replaceMemory(botId, { ...input, fact: "invalid" + String.fromCharCode(0) + "text" })).rejects.toThrow();
+  // The database cannot hold a NUL character, so it is dropped before saving. Text made only of it is empty.
+  await expect(store.replaceMemory(botId, { ...input, fact: ` ${String.fromCharCode(0)} ` })).rejects.toThrow("empty");
   for (const alias of [botId.replaceAll("-", ""), `{${botId}}`]) {
     await expect(write(store, alias)).rejects.toThrow("Bot not found");
     await expect(store.recallMemory(alias, { query })).rejects.toThrow("Bot not found");
@@ -177,43 +179,47 @@ dbTest("a correction refreshes the same-epoch prompt even after a late stale pre
   expect(extractionPrompt).not.toContain("Ronaldo");
 }));
 
-dbTest("extraction applies merges, retirements and additions in one batch, dated by the exchange, without resurrecting a source", fixture(async ({ prisma, store, botId, learner }) => {
+dbTest("extraction applies merges and additions in one batch, dated by the exchange; it cannot delete, and a plan that re-adds a source is refused whole", fixture(async ({ prisma, store, botId, learner }) => {
   const previous = ["Lives in Boston.", "Works from Boston."];
-  const removed = "The temporary office access code is 1234.";
+  const kept = "The temporary office access code is 1234.";
   const current = "Lives and works in Lisbon.";
-  for (const fact of [...previous, removed]) await store.writeMemory(botId, { scope: "agent", tier: "profile", fact, at: new Date("2020-01-01") });
+  const ids: Record<string, string> = {};
+  for (const fact of [...previous, kept]) ids[fact] = (await store.writeMemory(botId, { scope: "agent", tier: "profile", fact, at: new Date("2020-01-01") })).id!;
   const occurredAt = new Date("2024-07-09T12:34:56Z");
-  await learner(async request => {
-    expect(request.instructions).toContain("Additional preferences are not replacements");
-    for (const fact of [...previous, removed]) expect(request.prompt).toContain(fact);
-    return [
-      ...previous.map(old => `replace: ${JSON.stringify({ old, fact: current })}`),
-      `remove: ${removed}`,
-      "profile: Prefers afternoon meetings.",
-      `profile: ${previous[0]}`,
-    ].join("\n");
-  }).recordTurnMemory(botId, { user: "I moved home and work to Lisbon; forget the old office code. I prefer afternoon meetings.",
-    assistant: "Updated.", runId: "merged-extraction", occurredAt: occurredAt.getTime() });
-  const active = await prisma.memoryFact.findMany({ where: { writtenByBotId: botId, supersededAt: null } });
-  expect(active.map(row => row.fact).sort()).toEqual([current, "Prefers afternoon meetings."].sort());
-  const replacement = active.find(row => row.fact === current)!;
+  const merge = previous.map(old => ({ action: "replace", id: ids[old], fact: current }));
+  const addition = { action: "add", type: "behavior", fact: "Prefers afternoon meetings." };
+  const turn = { user: "I moved home and work to Lisbon; forget the old office code. I prefer afternoon meetings.",
+    assistant: "Updated.", runId: "merged-extraction", occurredAt: occurredAt.getTime() };
+  const requests: Array<{ prompt: string; instructions: string }> = [];
+  const review = (plan: unknown[]) => learner(async request => { requests.push(request); return JSON.stringify(plan); }).recordTurnMemory(botId, turn);
+  const activeFacts = async () => (await prisma.memoryFact.findMany({ where: { writtenByBotId: botId, supersededAt: null } })).map(row => row.fact).sort();
+  // A review has no way to delete a fact, and one change that is refused refuses the whole batch.
+  for (const refused of [{ action: "remove", id: ids[kept] }, { action: "add", type: "behavior", fact: previous[0] }]) {
+    expect(await review([...merge, addition, refused])).toBe(false);
+    expect(await activeFacts()).toEqual([...previous, kept].sort());
+  }
+  expect(await review([...merge, addition])).toBe(true);
+  expect(requests[0]!.instructions).toContain("Additional preferences are not replacements");
+  for (const fact of [...previous, kept]) expect(requests[0]!.prompt).toContain(fact);
+  expect(await activeFacts()).toEqual([current, kept, "Prefers afternoon meetings."].sort());
+  const replacement = await prisma.memoryFact.findFirstOrThrow({ where: { writtenByBotId: botId, supersededAt: null, fact: current } });
   expect(replacement).toMatchObject({ turnId: "merged-extraction", origin: "extract", createdAt: occurredAt });
   const history = await prisma.memoryFact.findMany({ where: { writtenByBotId: botId, supersededAt: { not: null } } });
-  expect(history.filter(row => previous.includes(row.fact)).map(row => row.supersededById)).toEqual([replacement.id, replacement.id]);
-  expect(history.find(row => row.fact === removed)!.supersededById).toBeNull();
+  expect(history.map(row => row.fact).sort()).toEqual([...previous].sort());
+  expect(history.map(row => row.supersededById)).toEqual([replacement.id, replacement.id]);
 }));
 
 dbTest("overlapping extraction sources and targets are rejected atomically in either order", fixture(async ({ prisma, store, botId, learner }) => {
   for (const reverse of [false, true]) {
     await store.deleteBotMemories(botId);
-    await write(store, botId, "Lives in Boston.");
-    await write(store, botId, "Lives in Lisbon.");
-    const lines = [
-      `replace: ${JSON.stringify({ old: "Lives in Boston.", fact: "Lives in Lisbon." })}`,
-      `replace: ${JSON.stringify({ old: "Lives in Lisbon.", fact: "Lives in Tokyo." })}`,
+    const boston = await write(store, botId, "Lives in Boston.");
+    const lisbon = await write(store, botId, "Lives in Lisbon.");
+    const changes = [
+      { action: "replace", id: boston.id, fact: "Lives in Lisbon." },
+      { action: "replace", id: lisbon.id, fact: "Lives in Tokyo." },
     ];
-    if (reverse) lines.reverse();
-    await learner(async () => lines.join("\n")).recordTurnMemory(botId, { user: "I changed where I live; please update my saved address.", assistant: "Understood." });
+    if (reverse) changes.reverse();
+    await learner(async () => JSON.stringify(changes)).recordTurnMemory(botId, { user: "I changed where I live; please update my saved address.", assistant: "Understood." });
     expect(await prisma.memoryFact.findMany({ where: { writtenByBotId: botId }, orderBy: { sourceOrdinal: "asc" }, select: { fact: true, supersededAt: true } }))
       .toEqual([{ fact: "Lives in Boston.", supersededAt: null }, { fact: "Lives in Lisbon.", supersededAt: null }]);
   }
@@ -223,7 +229,7 @@ for (const intervening of ["replace", "clear"] as const) {
   dbTest(`a review whose inference outlives a ${intervening} is discarded, even when it only adds facts`, fixture(async ({ prisma, store, botId, learner }) => {
     if (intervening === "clear") await write(store, botId);
     const entered = gate(), release = gate();
-    const learning = learner(async () => { entered.resolve(); await release.promise; return `profile: ${oldFact}\nprofile: A stale review must not add this.`; })
+    const learning = learner(async () => { entered.resolve(); await release.promise; return JSON.stringify([oldFact, "A stale review must not add this."].map(fact => ({ action: "add", type: "behavior", fact }))); })
       .recordTurnMemory(botId, { user: oldFact, assistant: "Remembered." });
     try {
       await entered.promise;
@@ -299,7 +305,7 @@ dbTest("deletion or a full clear racing a correction never restores the old fact
     const corrected = order === "correction-first" ? first! : second!;
     expect(await prisma.memoryFact.findMany({ where: { writtenByBotId: botId }, select: { fact: true, supersededAt: true } }))
       .toEqual(corrected.status === "fulfilled" ? [{ fact: newFact, supersededAt: null }] : []);
-    await expect(correction()).rejects.toThrow("unavailable");
+    await expect(correction()).rejects.toThrow("No fact with that id is recorded in your memory");
   }
   const old = await write(store, botId, "Cleared calibration fact.");
   await Promise.allSettled([

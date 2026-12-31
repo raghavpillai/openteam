@@ -34,10 +34,21 @@ export async function cleanupRetiredAgent(
     request(COMPUTER_API_PATHS.turnCancel(runId), "POST", { reason: "stop", recovery: true }, true)
   )));
   const contexts = await prisma.contextSession.findMany({
-    where: { OR: [{ botId: id }, { scope: "channel", scopeId: id }] },
-    select: { id: true, runtimeSessionPath: true },
+    // Restricted sessions are keyed by the sender in DMs and by the room in groups.
+    where: { OR: [{ botId: id }, { scope: "channel", scopeId: id }, { scope: "peer", scopeId: id }] },
+    select: { id: true, runtimeSessionPath: true, scope: true, botId: true },
   });
   await Promise.all(contexts.map((context) => attempt(`context session ${context.id}`, async () => {
+    // A claim commits before the computer opens the session. During that gap
+    // the runtime cannot yet tell us the session is busy.
+    if (context.scope === "peer" && context.botId !== id && await prisma.inboxEvent.findFirst({
+      where: {
+        botId: context.botId, status: "processing",
+        run: { status: "running" },
+        OR: [{ payload: { path: ["peerBotId"], equals: id } }, { run: { channelId: id } }],
+      },
+      select: { id: true },
+    })) throw new Error("Peer delivery is still running");
     await request(`/v1/context-sessions/${context.id}`, "DELETE", { sessionPath: context.runtimeSessionPath });
     // Keep bookkeeping until the runtime has released the context and discarded its file.
     await prisma.contextSession.deleteMany({ where: { id: context.id } });

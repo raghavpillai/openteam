@@ -1,4 +1,19 @@
-import type { BotMemoryList } from "@openteam/contracts";
+import type { BotMemoryEntry, BotMemoryList } from "@openteam/contracts";
+import { normalizeMemorySearchText } from "@openteam/contracts/memory-management";
+
+export function memoryCaption(memory: BotMemoryEntry): string {
+  const path = memory.path ?? (memory.kind === "profile" ? "Profile" : "Journal");
+  const dream = memory.origin === "dream" ? "Saved by a dream · " : "";
+  return `${path} · ${dream}${new Date(memory.createdAt).toISOString().slice(0, 10)}`;
+}
+
+/** Search the same text and metadata that the panel displays. */
+export function matchesMemoryQuery(memory: BotMemoryEntry, query: string): boolean {
+  if (!query.trim()) return true;
+  return normalizeMemorySearchText(`${memory.content} ${memoryCaption(memory)}`).includes(
+    normalizeMemorySearchText(query.trim())
+  );
+}
 
 export interface MemoryViewState {
   data: BotMemoryList | null;

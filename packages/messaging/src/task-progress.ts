@@ -238,6 +238,9 @@ async function notifyTaskProgress(
     channelId: subagent.parentChannelId,
     origin: "background_revival",
     taskContextRunId: subagent.requestRunId ?? sourceContext ?? subagent.parentRunId,
+    // The run that launched the task decides whose limits its news resumes under,
+    // whichever request the task was attached to.
+    continuesRunId: subagent.parentRunId,
     type: "subagent.progress",
     clientId: `task-progress:${subagent.id}:${key}`,
     priority: 260,

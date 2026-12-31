@@ -1,6 +1,6 @@
 import { TaskProgressInput, RequestProgressInput } from "@openteam/contracts/task-progress";
 import { reportTaskProgress, reportRequestProgress, requestProgressSnapshot, assertBackgroundRequestDeliveryAllowed } from "@openteam/messaging";
-import { readAgentActivity, readTranscript } from "@openteam/messaging";
+import { peerOfRun, readAgentActivity, readTranscript } from "@openteam/messaging";
 import { normalizeMainToolArguments } from "@openteam/contracts/reference-main-parsers";
 import { subagentUsesParentConnectors } from "@openteam/contracts/task-configuration";
 import {
@@ -101,7 +101,16 @@ export class InternalToolService {
       if (run.origin === "routine" && AUTOMATION_PARENT_ONLY_TOOLS.has(request.tool)) {
         throw new ApiError(403, "automation_tool_forbidden", AUTOMATION_RUN_VISIBLE_TRANSCRIPT_BLOCKED);
       }
-      request={...request,arguments:normalizeMainToolArguments(request.tool,request.arguments)};
+      try {
+        // DurableStateService records sensitive memory attempts before parsing them.
+        if (request.tool !== "UpdateMemory")
+          request = { ...request, arguments: normalizeMainToolArguments(request.tool, request.arguments) };
+      } catch (error) {
+        // Every mistake in a RecallMemory request is the caller's to correct, whichever check finds it.
+        if (request.tool === "RecallMemory" && error instanceof Error && !(error instanceof ApiError))
+          throw new ApiError(400, "invalid_memory_request", error.message);
+        throw error;
+      }
       // Places and routes named by id are filled in from this conversation's tool results.
       const sent = request.arguments as Record<string, unknown> | undefined;
       if (request.tool === "SendToUser" && sent?.type === "presentation")
@@ -110,7 +119,9 @@ export class InternalToolService {
         if (childIdentity || run.origin === "routine") throw new ApiError(403, "request_progress_unavailable", "Only the user-facing parent may track a request");
         const result = await reportRequestProgress(this.prisma, context, Schema.decodeUnknownSync(RequestProgressInput)(request.arguments)) as { ended?: boolean; request_run_id?: string };
         if (result.ended && result.request_run_id) await this.subagents.stopParked(request.botId, request.callId, result.request_run_id);
-        return { ...(result as Record<string, unknown>), requests: await requestProgressSnapshot(this.prisma, request.botId, request.channelId) };
+        // The list shows only requests of this run's own lineage: the owner's, or one peer's.
+        return { ...(result as Record<string, unknown>), requests: await requestProgressSnapshot(this.prisma, request.botId, request.channelId,
+          await peerOfRun(this.prisma, request.botId, request.runId)) };
       }
       if (request.tool === "ReportTaskProgress") {
         if (!childIdentity) throw new ApiError(403, "task_progress_unavailable", "Only a delegated worker may report task progress");
@@ -149,6 +160,7 @@ export class InternalToolService {
         "RequestUserForm",
         "RemapUserFormTargets",
         "RecallMemory",
+        "UpdateMemory",
         "ReadTranscript",
         "ReadAgentActivity",
         "ListSections",
@@ -178,6 +190,16 @@ export class InternalToolService {
       if (childIdentity && parentOnlyTools.has(request.tool)) {
         throw new ApiError(403, "subagent_tool_forbidden", "This tool is parent-agent only");
       }
+      if (request.tool === "ReadTranscript" || request.tool === "ReadAgentActivity") {
+        // Check the actual room trigger as well as the peer carried by continuations.
+        const fromBot = run.origin === "agent" || await peerOfRun(this.prisma, request.botId, request.runId) ||
+          (run.deliveryId && await this.prisma.channelDelivery.findFirst({
+            where: { id: run.deliveryId, round: { triggerMessage: { sender: "agent" } } },
+            select: { id: true },
+          }));
+        if (fromBot)
+          throw new ApiError(403, "peer_history_unavailable", "A message from another assistant cannot read the owner's conversation history.");
+      }
       if (request.tool === "GetUserLocation") {
         if (childIdentity) throw new ApiError(403, "user_location_unavailable", "Only the user's bot can read their location");
         return readUserLocation(this.prisma);
@@ -185,7 +207,9 @@ export class InternalToolService {
       if (request.tool === "ReadTranscript") return readTranscript(this.prisma, context, request.arguments);
       if (request.tool === "ReadAgentActivity") return readAgentActivity(this.prisma, { botId: childIdentity?.parentBotId ?? request.botId }, request.arguments);
       if (request.tool === "RecallMemory") {
-        return this.messaging.agentData.recallMemory(request.botId, request.arguments, run.channelId);
+        // Work a peer turn started keeps that peer's limits when it resumes.
+        return this.messaging.agentData.recallMemory(request.botId, request.arguments, run.channelId,
+          (await peerOfRun(this.prisma, request.botId, request.runId)) ? "agent" : run.origin);
       }
       if (request.tool === "CreateBotShareJson") {
         if (!this.richMessages) throw new Error("Review service unavailable");

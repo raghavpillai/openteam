@@ -9,6 +9,7 @@ import { Prisma, type PrismaClient } from "@openteam/db";
 import type { AgentMessaging, ToolContext } from "./index";
 import { taskProgress } from "./task-progress";
 import { requestIsStopped } from "./request-state";
+import { peerOfRun, wakePeerBotId } from "./peer-runs";
 export { requestIsStopped } from "./request-state";
 
 const json = (value: unknown) => JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
@@ -61,9 +62,21 @@ async function requestForRun(
   if (!source || source.botId !== botId || source.status === "cancelled")
     throw new ApiError(409, "request_context_inactive", "The request context is no longer active");
   if (source.origin === "routine") return null;
-  const context = (source.inboxEvents[0]?.payload as { taskContextRunId?: string } | undefined)
+  const recorded = (source.inboxEvents[0]?.payload as { taskContextRunId?: string } | undefined)
     ?.taskContextRunId;
-  const root = await tx.run.findUnique({ where: { id: requestedId ?? context ?? runId } });
+  // A request belongs to the lineage of the run that opened it: the owner's own work, or the
+  // work one peer's message started. A run may adopt and update only requests of its own
+  // lineage. One of another lineage is treated as if it were not there, so the call applies
+  // to the request this run does belong to and never reaches the other one.
+  const lineage = await peerOfRun(tx, botId, runId);
+  const ofLineage = async (id: string | undefined) => {
+    if (!id || id === runId) return id;
+    const other = await tx.run.findUnique({ where: { id }, select: { botId: true } });
+    return other?.botId === botId && (await peerOfRun(tx, botId, id)) !== lineage ? undefined : id;
+  };
+  const named = await ofLineage(requestedId);
+  const context = await ofLineage(recorded);
+  const root = await tx.run.findUnique({ where: { id: named ?? context ?? runId } });
   if (!root || root.botId !== botId || root.channelId !== source.channelId)
     throw new ApiError(
       403,
@@ -87,9 +100,11 @@ async function requestForRun(
   // Naming another open request is allowed: one turn may resume or close earlier work.
   // Say so, because a stale ID otherwise looks like an update to this continuation's request.
   const mismatch =
-    context && root.id !== context
-      ? ` This is about request ${root.id}, but this continuation belongs to request ${context}. Omit request_run_id to update that one.`
-      : "";
+    requestedId && !named
+      ? ` Request ${requestedId} was not found in this conversation's work, so this applies to request ${root.id} instead.`
+      : context && root.id !== context
+        ? ` This is about request ${root.id}, but this continuation belongs to request ${context}. Omit request_run_id to update that one.`
+        : "";
   return { root, mismatch };
 }
 
@@ -302,6 +317,9 @@ async function enqueueCheck(
     clientId: `request-check:${root.id}:${progress.revision}`,
     priority: 250,
     taskContextRunId: root.id,
+    // Only runs of the request's own lineage can have saved its progress, so the check
+    // resumes under the limits of the run that opened it.
+    continuesRunId: root.id,
     content: `[Unfinished user request: ${root.id}]\nOriginal message: ${root.userMessageId}; received ${root.createdAt.toISOString()}.\n${JSON.stringify(progress)}\nReconcile the original requested outcome against the completed scoped steps. Read the original request with ReadTranscript if needed, paging back to its timestamp. Continue authorized work, or save waiting with its next check, or ask the concrete missing decision and save blocked. Complete only after verifying and delivering the requested outcome. A narrowly approved message does not authorize another send. Ownership grants no new permission. Apply newer instructions and cancellations; reconcile prior external actions before repeating them. Do not announce unchanged checks or ask whether to continue work the user already requested. Use ReportRequestProgress without request_run_id to update this request.${parked.length ? ` Blocked tasks waiting for your decision: ${parked.map((id) => `sand-subagent-${id}`).join(", ")}. MessageSubagent resumes one with your instruction; completing the request stops them. If the user has not been told about the blocker, tell them.` : ""}`,
   });
 }
@@ -550,12 +568,15 @@ export async function stopRequestProgress(
   return roots.length;
 }
 
+/** The open requests of one lineage: the owner's own work when peerBotId is omitted, else the
+ * work that peer's message started. No lineage is shown another's requests. */
 export async function requestProgressSnapshot(
   tx: Prisma.TransactionClient | PrismaClient,
   botId: string,
-  channelId: string | null
+  channelId: string | null,
+  peerBotId?: string
 ) {
-  const rows = await tx.run.findMany({
+  const found = await tx.run.findMany({
     where: {
       botId,
       channelId,
@@ -569,8 +590,15 @@ export async function requestProgressSnapshot(
     },
     orderBy: { createdAt: "asc" },
     take: 50,
-    select: { id: true, userMessageId: true, createdAt: true, requestProgress: true, requestNextCheckAt: true },
+    select: {
+      id: true, userMessageId: true, createdAt: true, requestProgress: true, requestNextCheckAt: true,
+      // The same event peerOfRun reads.
+      inboxEvents: { where: { botId }, orderBy: { createdAt: "asc" }, take: 1, select: { type: true, payload: true } },
+    },
   });
+  const rows = found.filter(
+    (r) => wakePeerBotId(r.inboxEvents?.[0]?.type, r.inboxEvents?.[0]?.payload) === peerBotId
+  );
   return rows.map((r) => ({
     request_run_id: r.id,
     request_message_id: r.userMessageId,

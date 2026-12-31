@@ -120,3 +120,21 @@ export async function withHarness<T>(body: (h: Harness) => Promise<T>): Promise<
 /** A database test whose body receives a fresh harness. */
 export const dbIt = (name: string, body: (h: Harness) => Promise<unknown>, timeout?: number) =>
   dbTest(name, () => withHarness(body).then(() => {}), timeout);
+
+/** Isolate the global setting for tests which change or assume the owner's time zone. */
+export async function isolateTimeZone(h: Harness, zone?: string) {
+  const settings = h.db.userTimeZoneSettings;
+  const where = { id: "global" };
+  const previous = await settings.findUnique({ where });
+  h.onClose(async () => {
+    if (previous) await settings.upsert({ where, create: previous, update: previous });
+    else await settings.deleteMany({ where });
+  });
+  if (zone) await settings.upsert({ where, create: { ...where, detected: zone }, update: { detected: zone, override: null } });
+}
+
+/** A fixed UTC instant in the dream window is only a night in the intended zone. */
+export const dbItInUTC: typeof dbIt = (name, body, timeout) => dbIt(name, async h => {
+  await isolateTimeZone(h, "UTC");
+  return body(h);
+}, timeout);

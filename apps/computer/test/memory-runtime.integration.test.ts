@@ -20,8 +20,9 @@ const dbTest = databaseUrl ? test : test.skip;
 const oldFact = "My favourite football player is Ronaldo.";
 const newFact = "My favourite player is now Messi.";
 
-// The type-to-scope mapping is covered by the server's memory tool tests; one type proves the runtime path.
-for (const type of ["shared_journal"] as const) {
+// Exercise both the old query-only contract and a path carried through the provider.
+for (const type of ["user_profile", "workstream"] as const) {
+  const file = type === "workstream" ? { path: "/bot/workstream/league" } : {};
   dbTest(`real computer/Pi memory tools serialize write, correction and history for ${type}`, async () => {
     const root = await mkdtemp(join(tmpdir(), "memory-runtime-"));
     const token = "memory-runtime-test-control";
@@ -111,25 +112,31 @@ for (const type of ["shared_journal"] as const) {
           if (step === 0) {
             const recall = request.tools.find((tool: any) => tool.function.name === "RecallMemory").function;
             expect(recall.parameters.properties.includeHistory.type).toBe("boolean");
+            expect(recall.parameters.properties.action.enum).toContain("open");
+            expect(recall.parameters.properties.action.enum).toContain("dreams");
             expect(recall.description).toContain("superseded");
             const update = request.tools.find((tool: any) => tool.function.name === "UpdateMemory").function;
             expect(update.parameters.properties.action.enum).toContain("replace");
+            expect(update.parameters.properties.type.enum).toContain("workstream");
+            expect(update.parameters.properties.path.type).toBe("string");
             expect(update.parameters.properties.id.type).toBe("string");
             expect(update.description).toContain("RecallMemory");
             call = { id: "discover", name: "GetDynamicTools", args: { namespace: "cursor", toolName: "UpdateMemory" } };
           } else if (step === 1) {
             const discovery = resultFor(request, "discover");
             expect(discovery).toContain("already available directly");
-            call = dynamic("write", { action: "write", type, fact: oldFact });
+            call = dynamic("write", { action: "write", type, ...file, fact: oldFact });
           } else if (step === 2) {
             expect(resultFor(request, "write")).toContain("Remembered");
-            call = { id: "recallold", name: "RecallMemory", args: { query: "favourite football player" } };
+            call = { id: "recallold", name: "RecallMemory", args: file.path
+              ? { action: "open", ...file }
+              : { query: "favourite football player" } };
           } else if (step === 3) {
             const recalled = resultFor(request, "recallold");
             expect(recalled).toContain("Ronaldo");
             recalledId = recalled.match(/id: ([0-9a-f-]{36}); active/)?.[1] ?? "";
             expect(recalledId).toHaveLength(36);
-            call = { id: "replace", name: "UpdateMemory", args: { action: "replace", type, id: recalledId, fact: newFact } };
+            call = { id: "replace", name: "UpdateMemory", args: { action: "replace", type, ...file, id: recalledId, fact: newFact } };
           } else if (step === 4) {
             expect(resultFor(request, "replace")).toContain("Corrected");
             call = { id: "recallactive", name: "RecallMemory", args: { query: "favourite football player", limit: 1 } };
@@ -138,12 +145,17 @@ for (const type of ["shared_journal"] as const) {
             expect(active).toContain("Messi");
             expect(active).not.toContain("Ronaldo");
             call = { id: "recallhistory", name: "RecallMemory", args: { query: "favourite player", includeHistory: true } };
-          } else {
-            expect(step).toBe(6);
+          } else if (step === 6) {
             const history = resultFor(request, "recallhistory");
             expect(history).toContain("Ronaldo");
             expect(history).toContain("Messi");
             expect(history).toContain(`id: ${recalledId}; superseded`);
+            // Pi rejects this before the HTTP call. The worker still needs to
+            // exclude the turn, including when its earlier edits were private.
+            call = { id: "invalidforget", name: "UpdateMemory", args: { action: "forget", fact: oldFact } };
+          } else {
+            expect(step).toBe(7);
+            expect(resultFor(request, "invalidforget")).toContain("type");
           }
           const delta = call ? {
             role: "assistant", tool_calls: [{ index: 0, id: callId(call.id), type: "function", function: {
@@ -174,7 +186,9 @@ for (const type of ["shared_journal"] as const) {
       });
       let sessionPath: string | undefined;
       let completed = false;
+      const suppressions = [];
       for await (const event of events) {
+        if (event.type === "memory.suppress") suppressions.push(event);
         if (event.type === "session.attached") sessionPath = event.sessionPath;
         if (event.type === "turn.completed") {
           expect(event.status).toBe("completed");
@@ -182,23 +196,26 @@ for (const type of ["shared_journal"] as const) {
         }
       }
       expect(completed).toBe(true);
-      expect(requests).toHaveLength(7);
+      expect(requests).toHaveLength(8);
+      expect(suppressions).toHaveLength(type === "user_profile" ? 3 : 1);
+      for (const event of suppressions) expect(Object.keys(event).sort()).toEqual(["turnId", "type"]);
       const calls = httpCalls.filter(call => ["UpdateMemory", "RecallMemory"].includes(call.tool));
       expect(calls.map(call => call.tool)).toEqual(["UpdateMemory", "RecallMemory", "UpdateMemory", "RecallMemory", "RecallMemory"]);
-      expect(calls[2].arguments).toEqual({ action: "replace", type, id: recalledId, fact: newFact });
+      expect(calls[2].arguments).toEqual({ action: "replace", type, ...file, id: recalledId, fact: newFact });
       expect(calls[4].arguments.includeHistory).toBe(true);
       const facts = await app.prisma.memoryFact.findMany({ where: { writtenByBotId: botId } });
       expect(facts).toHaveLength(2);
       const current = facts.find(fact => !fact.supersededAt)!;
       expect(current.fact).toBe(newFact);
-      expect(current.scope).toBe(type.startsWith("shared_") ? "user" : "agent");
+      expect(current.path).toBe(file.path ?? "/me/profile");
+      expect(current.scope).toBe(type === "user_profile" ? "user" : "agent");
       expect(current.tier).toBe(type.endsWith("profile") ? "profile" : "log");
       expect(facts.find(fact => fact.id === recalledId)!.supersededById).toBe(current.id);
       const persisted = SessionManager.open(sessionPath!, join(root, "pi", "sessions", "openteam"), root).buildSessionContext().messages;
       const persistedResults = persisted.filter((message: any) => message.role === "toolResult");
-      expect(persistedResults).toHaveLength(6);
+      expect(persistedResults).toHaveLength(7);
       expect(JSON.stringify(persistedResults)).toContain("superseded");
-      expect(persistedResults.filter((message: any) => message.isError).map((message: any) => message.toolName)).toEqual(["GetDynamicTools"]);
+      expect(persistedResults.filter((message: any) => message.isError).map((message: any) => message.toolName)).toEqual(["GetDynamicTools", "UpdateMemory"]);
     } finally {
       runtime?.closeIdleProviderConnections();
       server.stop(true);

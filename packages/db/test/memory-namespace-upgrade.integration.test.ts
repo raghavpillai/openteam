@@ -41,6 +41,9 @@ dbTest(`namespace upgrade from ${legacyColumns ? "pre-versioned" : "current"} sc
       supersededById: i === 1 && !legacyColumns ? crypto.randomUUID() : null,
     } }));
     if (legacyColumns) {
+      await prisma.$executeRawUnsafe('DROP TABLE "MemoryDream"');
+      await prisma.$executeRawUnsafe('ALTER TABLE "MemoryFact" DROP COLUMN "path"');
+      await prisma.$executeRawUnsafe('ALTER TABLE "Run" DROP COLUMN "memoryDreamPending", DROP COLUMN "memoryLearningSuppressed"');
       await prisma.$executeRawUnsafe('DROP TABLE "MemoryRevision"');
       await prisma.$executeRawUnsafe('ALTER TABLE "Bot" DROP COLUMN "memoryRevision"');
       await prisma.$executeRawUnsafe('ALTER TABLE "MemoryFact" DROP COLUMN "supersededAt", DROP COLUMN "supersededById"');

@@ -9,8 +9,8 @@ if (pauseAt === "before-publication") {
   worker.messaging.completeDelivery = pause;
 }
 if (pauseAt === "before-ack") {
-  const store = worker.agentData as unknown as { releaseMemoryExchanges(): Promise<void> };
-  store.releaseMemoryExchanges = pause;
+  const store = worker.agentData as unknown as { settleMemoryExchanges(): Promise<void> };
+  store.settleMemoryExchanges = pause;
 }
 await worker.start();
 await Bun.write(process.env.MEMORY_WORKER_READY!, String(process.pid));

@@ -16,7 +16,12 @@ import {
   subscribeMemoryChanges,
   subscribeMemoryRefresh,
 } from "../../lib/memory-events";
-import { createMemoryView, type MemoryViewState } from "../../lib/memory-view";
+import {
+  createMemoryView,
+  matchesMemoryQuery,
+  memoryCaption,
+  type MemoryViewState,
+} from "../../lib/memory-view";
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -81,10 +86,7 @@ export function BotMemoryPanel({ bot }: { bot: Pick<BotView, "id" | "name"> }) {
       window.removeEventListener("focus", focus);
     };
   }, [bot.id]);
-  const filtered =
-    state.data?.memories.filter((memory) =>
-      memory.content.toLocaleLowerCase().includes(query.toLocaleLowerCase().trim())
-    ) ?? [];
+  const filtered = state.data?.memories.filter((memory) => matchesMemoryQuery(memory, query)) ?? [];
   const confirm = async () => {
     if (!target) return;
     if (await controller.current?.remove(target === "all" ? undefined : target.id)) setTarget(null);
@@ -107,9 +109,8 @@ export function BotMemoryPanel({ bot }: { bot: Pick<BotView, "id" | "name"> }) {
             <p className="whitespace-pre-wrap break-words rounded-xl bg-subtle p-3 text-[14px] leading-5">
               {entry.content}
             </p>
-            <p className="mt-2 px-2 text-[12px] text-foreground-secondary">
-              {entry.kind === "profile" ? "Profile" : "Journal"} ·{" "}
-              {new Date(entry.createdAt).toISOString().slice(0, 10)}
+            <p className="mt-2 break-all px-2 text-[12px] text-foreground-secondary">
+              {memoryCaption(entry)}
             </p>
             <ButtonPrimitive
               type="button"
@@ -172,9 +173,8 @@ export function BotMemoryPanel({ bot }: { bot: Pick<BotView, "id" | "name"> }) {
                           <span className="block truncate text-[13px] leading-[18px]">
                             {memory.content}
                           </span>
-                          <span className="mt-0.5 block text-[11px] leading-4 text-foreground-secondary">
-                            {memory.kind === "profile" ? "Profile" : "Journal"} ·{" "}
-                            {new Date(memory.createdAt).toISOString().slice(0, 10)}
+                          <span className="mt-0.5 block truncate text-[11px] leading-4 text-foreground-secondary">
+                            {memoryCaption(memory)}
                           </span>
                         </span>
                         {newIds.has(memory.id) && (
@@ -250,12 +250,13 @@ export function BotMemoryPanel({ bot }: { bot: Pick<BotView, "id" | "name"> }) {
             </AlertDialogTitle>
             <AlertDialogDescription>
               {target === "all"
-                ? "This removes this bot’s saved facts across its chats. Earlier messages and pending learning remain, so facts may be learned again. Shared user memories stay. This cannot be undone."
+                ? "This removes this bot’s saved facts across its chats. Earlier messages remain in chat history. Shared user memories stay. This cannot be undone."
                 : "This removes the saved fact. Earlier messages and other memories may still mention it. This cannot be undone."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           {target && target !== "all" && (
             <p className="max-h-48 overflow-y-auto break-words rounded-md bg-muted p-3 text-sm">
+              {target.path && <span className="block break-all text-xs text-foreground-secondary">{target.path}</span>}
               {target.content}
             </p>
           )}
@@ -291,6 +292,7 @@ export function BotMemoryButton({ bot, active }: { bot: BotView; active: boolean
   useEffect(() => {
     if (!active) setOpen(false);
   }, [active]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A change arriving while the panel is open is acknowledged at once.
   useEffect(() => {
     if (open) acknowledgeMemoryChanges(bot.id);
   }, [bot.id, open, updated]);

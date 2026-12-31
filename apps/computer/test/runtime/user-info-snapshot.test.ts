@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { pinUserInfo } from "../../src/runtime/user-info-snapshot";
-import { enrichUserInfo, renderDynamicToolCatalog } from "../../src/runtime/prompt-context";
 import { pinDynamicToolCatalog } from "../../src/runtime/catalog-snapshot";
+import { enrichUserInfo, renderDynamicToolCatalog } from "../../src/runtime/prompt-context";
+import { pinUserInfo, refreshLegacyCatalogMessage } from "../../src/runtime/user-info-snapshot";
 
 const log = () => {
   const entries: Array<{ type: string; customType: string; data: unknown }> = [];
@@ -97,4 +97,46 @@ test("contexts with the same epoch keep independent opening snapshots", () => {
   pinUserInfo(b, 0, "B", null);
   expect(pinUserInfo(a, 0, "current", null).content).toBe("A");
   expect(pinUserInfo(b, 0, "current", null).content).toBe("B");
+});
+
+test("memory refreshes and clears independently of the epoch without persisting in catalog notes", () => {
+  const session = log();
+  const base = "<user_info>date</user_info>";
+  const fact = (s: string) => base + "\n\n<memory_context>" + s + "</memory_context>";
+  const first = pinUserInfo(session, 0, fact("retired"), "catalog");
+  expect(first.content).toContain("retired");
+  expect(JSON.stringify(session.getEntries())).not.toContain("retired");
+  const next = pinUserInfo(
+    session,
+    0,
+    fact("new $& $1") + "\n\n<teammates>one</teammates>",
+    "catalog"
+  );
+  expect(next.content).toBe(fact("new $& $1") + "\n\ncatalog");
+  expect(next.update).not.toContain("memory_context");
+  expect(next.update).not.toContain("new $& $1");
+  next.acknowledge();
+  const cleared = pinUserInfo(session, 0, base, null);
+  expect(cleared.content).toBe(base + "\n\ncatalog");
+  expect(cleared.update).not.toContain("memory_context");
+
+  const legacy = log();
+  legacy.appendCustomEntry("openteam-user-info-snapshot", {
+    epoch: 0,
+    base: fact("retired"),
+    announced: fact("retired"),
+    catalog: null,
+  });
+  expect(pinUserInfo(legacy, 0, base, null)).toMatchObject({ content: base, update: null });
+  const note = {
+    role: "custom",
+    customType: "openteam-user-info-update",
+    content:
+      '<user_info_catalog_update sections="user_info memory_context available_subagent_types">\n' +
+      fact("retired") +
+      "\n\n<teammates>one</teammates>",
+  };
+  expect(refreshLegacyCatalogMessage(note).content).not.toContain("retired");
+  expect(refreshLegacyCatalogMessage(note).content).toContain("<teammates>one</teammates>");
+  expect(refreshLegacyCatalogMessage({ ...note, role: "user" }).content).toContain("retired");
 });

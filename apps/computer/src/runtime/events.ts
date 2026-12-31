@@ -1,9 +1,24 @@
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
+import { suppressesMemoryLearning } from "@openteam/contracts";
+import { decodeDynamicArguments } from "../dynamic-tool-gateway";
 import { existsSync } from "node:fs";
 import type { BotAgentStore } from "../bot-agent-store";
 import { safeToolResult, textFromContent, thinkingFromContent, toolItem } from "./content";
 import { observeGraphicalToolResult } from "./graphical-completion";
 import type { ActiveTurn } from "./types";
+
+function excludesTurnFromMemory(part: { type?: string; name?: string; arguments?: unknown } | null): boolean {
+  if (part?.type !== "toolCall") return false;
+  if (part.name === "UpdateMemory") return suppressesMemoryLearning(part.arguments);
+  if (part.name !== "CallDynamicTool") return false;
+  const call = part.arguments as { namespace?: string; toolName?: string; arguments?: unknown } | null;
+  if (call?.namespace !== "cursor" || call.toolName !== "UpdateMemory") return false;
+  try {
+    return suppressesMemoryLearning(decodeDynamicArguments(call.arguments));
+  } catch {
+    return true;
+  }
+}
 
 /** Any delivered send/tapback counts as output; only text or a tapback acknowledges the user. */
 export function markDelivered(active: ActiveTurn, acknowledgesUser: boolean): void {
@@ -107,6 +122,10 @@ export function routeEvent(
       return;
     }
     if (message.role !== "assistant") return;
+    // Pi may reject the call before execution, so signal intent from the
+    // model response. The worker needs neither the fact nor its arguments.
+    if (Array.isArray(message.content) && message.content.some(excludesTurnFromMemory))
+      active.queue.push({ type: "memory.suppress", turnId: active.turnId });
     // Capture the response's calls before any executes. A send that ends the
     // turn still runs the calls emitted with it, once each; later responses get none.
     active.pendingResponseCalls = new Map();

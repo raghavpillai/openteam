@@ -4,9 +4,10 @@ import { Effect } from "effect";
 import type { ToolContext } from "@openteam/messaging";
 import { ChannelService } from "../src/services/channel-service";
 import { InternalToolService } from "../src/services/internal-tool-service";
-import { dbIt, type Harness } from "./harness";
+import { dbIt, isolateTimeZone, type Harness } from "./harness";
 
 async function setup(h: Harness) {
+  await isolateTimeZone(h);
   const bot = await h.bot("Reaction probe");
   const message = await h.db.channelMessage.create({ data: { channelId: bot.channelId!, sender: "agent", senderBotId: bot.id, content: "The deployment finished." } });
   const service = new ChannelService(h.db, h.messaging, h.dir, async () => new Response(null, { status: 204 }), h.store, h.messaging.assets);

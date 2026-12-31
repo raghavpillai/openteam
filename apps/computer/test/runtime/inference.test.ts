@@ -1,4 +1,5 @@
 import { describe, expect, test, spyOn } from "bun:test";
+import { parseComputerInferenceRequest } from "@openteam/contracts/service-protocol";
 import { ComputerRuntime } from "../../src/runtime";
 
 const inferenceRequest = {
@@ -28,6 +29,19 @@ const runtimeWithResult = (result: unknown) => {
 };
 
 describe("memory inference", () => {
+  test("dreams use text-only inference without tools or screen capture", async () => {
+    const input = { ...inferenceRequest, kind: "dream", prompt: "Private exchange." };
+    expect(() => parseComputerInferenceRequest({ ...input, screenBotId: crypto.randomUUID() })).toThrow("screen");
+    const request = parseComputerInferenceRequest(input);
+    const runtime = runtimeWithResult(null);
+    (runtime as any).modelRuntime.completeSimple = async (_model: unknown, context: any) => {
+      expect(context.tools).toEqual([]);
+      expect(context.messages).toHaveLength(1);
+      expect(context.messages[0].content).toEqual([{ type: "text", text: input.prompt }]);
+      return { stopReason: "stop", content: [{ type: "text", text: "NONE" }] };
+    };
+    await expect(runtime.infer({ ...request, cwd: inferenceRequest.cwd })).resolves.toBe("NONE");
+  });
 
   test("visual review sends the observation as an image without changing text or tool access", async () => {
     const runtime = runtimeWithResult(null);

@@ -149,3 +149,13 @@ test("delayed memory preparations cannot replace a newer revision or compaction 
   expect(prepareMemoryContext(snapshots, 0, { revision: 1, facts: "old epoch" }).facts).toBe("Messi after summary");
   expect(snapshots.memory!.compactionEpoch).toBe(1);
 });
+
+test("a rule addition refreshes pinned memory and a room never inherits an owner snapshot", () => {
+  const snapshots:Record<string,PromptSectionSnapshot>={};
+  const owner={audience:"owner" as const,priorityKey:"one",revision:3,facts:"owner private profile"};
+  prepareMemoryContext(snapshots,2,owner);
+  const restored=parsePromptSections(snapshots);
+  expect(prepareMemoryContext(restored,2,{...owner,priorityKey:"two",facts:"new rule"}).facts).toBe("new rule");
+  expect(prepareMemoryContext(restored,1,{audience:"room",revision:2,facts:"room"}).facts).toBe("room");
+  expect(prepareMemoryContext(restored,2,owner).facts).toBe(owner.facts);
+});

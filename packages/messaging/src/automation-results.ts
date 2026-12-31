@@ -454,6 +454,8 @@ export async function wakeAutomationParent(
       channelId: context.channelId,
       origin: "background_revival",
       type: "automation.wake_parent",
+      // A routine a peer's work wrote hands off to that peer's session, not the owner's.
+      continuesRunId: run.id,
       content: renderAutomationHandoffPrompt(input.message),
       handoff: input.message,
       clientId: `automation:${rootId}:wake-parent`,

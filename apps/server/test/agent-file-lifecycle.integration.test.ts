@@ -8,7 +8,7 @@ import { BotService } from "../src/services/bot-service";
 import { ScreenService } from "../src/services/screen-service";
 import { dbIt, fakeBoss } from "./harness";
 
-dbIt("canonical avatars serve safely and sidebar deletion preserves global memory shards", async h => {
+dbIt("canonical avatars serve safely and sidebar deletion clears the deleted writer’s memory", async h => {
   const { db: prisma, store, dir: workspace } = h;
   const imageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   const bot = await h.bot("File lifecycle", { defaultDirectory: join(workspace, "bots", "owner") }), botId = bot.id;
@@ -54,7 +54,7 @@ dbIt("canonical avatars serve safely and sidebar deletion preserves global memor
   expect(paths.map(path => basename(path))).toEqual([`${a2aImage.assetId}.png`]);
   expect(new Uint8Array(await readFile(paths[0]!))).toEqual(imageBytes);
   expect(await store.materializeAttachments(botId, "same-bytes-second-message", [a2aImage])).toEqual(paths);
-  await store.writeMemory(botId, { scope: "user", tier: "profile", fact: "Keep user memory." }, { source: "tool" });
+  await store.writeMemory(botId, { scope: "user", tier: "profile", fact: "Shared by deleted writer." }, { source: "tool" });
 
   const bots = new BotService(prisma, fakeBoss(), workspace, async () => new Response(null, { status: 204 }), store);
   expect(await Effect.runPromise(bots.archive(botId))).toEqual({ ok: true });
@@ -72,5 +72,5 @@ dbIt("canonical avatars serve safely and sidebar deletion preserves global memor
   const successor = await store.loadActiveAgentId();
   expect(successor).not.toBe(botId);
   if (successor) expect((await prisma.bot.findUniqueOrThrow({ where: { id: successor } })).status).toBe("active");
-  expect(await prisma.memoryFact.count({ where: { namespace: `user:agent:${botId}`, fact: "Keep user memory." } })).toBe(1);
+  expect(await prisma.memoryFact.count({ where: { namespace: `user:agent:${botId}`, fact: "Shared by deleted writer." } })).toBe(0);
 });

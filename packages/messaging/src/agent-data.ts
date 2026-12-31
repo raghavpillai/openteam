@@ -2,6 +2,7 @@ import {
   MEMORY_HEADING,
   MEMORY_PROFILE_PROMPT_LIMIT,
   MEMORY_RECENT_PROMPT_LIMIT,
+  MEMORY_RULES_PROMPT_LIMIT,
   MEMORY_USER_PROFILE_PROMPT_LIMIT,
   MEMORY_USER_RECENT_PROMPT_LIMIT,
   SHARED_USER_MEMORY_HEADING,
@@ -39,6 +40,7 @@ import { basename, dirname, extname, join, relative, resolve, sep } from "node:p
 import {
   ApiError,
   BOT_MEMORY_LIST_LIMIT,
+  memoryLocation,
   type BotMemoryEntry,
   type BotMemoryList,
   parseBotRecipe,
@@ -75,31 +77,40 @@ import {
   uniqueSlug,
 } from "./file-state";
 import {
+  memoryFileId,
   memoryImportance,
   memoryLogicalId,
   memoryTier,
   normalizeMemoryContent,
+  MAX_MEMORY_CONTENT,
+  tidyMemoryContent,
+  unescapeMemoryText,
   type MemoryProvenance,
 } from "./memory-facts";
 import { deleteSkillFolder, parseSkillFile, renderSkillFile, writeSkillFile } from "./skill-files";
 import type { AgentTimelineEvent } from "./timeline-events";
 import { acknowledgeAutomationStatus, acknowledgeMemoryContext, acknowledgePromptSections, prepareAutomationStatus, prepareMemoryContext, preparePromptSections, type AutomationStatusReceipt, type MemoryContextLive, type MemoryContextReceipt, type PromptSectionReceipt } from "./prompt-sections";
 import { AUTOMATION_STATUS_CLEARED } from "./automation-status";
-import { parseRecallInput, recallMemoryResult } from "./recall-memory";
+import { dreamHistory, parseRecallInput, recallMemoryResult } from "./recall-memory";
 import { canonicalAgentId, lockAgentLifecycle } from "./agent-lifecycle";
+import { peerOfRun } from "./peer-runs";
 import {
   buildExtractionUserPrompt,
   gatherExtractionMemories,
   holdMemoryExchange,
   isMemorableExchange,
-  parseExtractedMemories,
+  excludeReviewEvidence,
+  isProfileIntroduction,
   parseHeldMemoryExchanges,
   renderTurnMemoryDate,
   type HeldMemoryExchange,
   type MemoryExchange,
 } from "./memory-learning";
 import { readUserTimeZone } from "./user-time-zone";
-import { MEMORY_EXTRACTION_SYSTEM_PROMPT } from "./memory-prompts";
+import { memoryExtractionPrompt, MEMORY_DREAM_SYSTEM_PROMPT } from "./memory-prompts";
+import { MemoryPlanRejected, parseMemoryPlan, reviewRecords } from "./memory-plan";
+import { reviewDreams } from "./memory-dream";
+import { directMemoryRunFilter } from "./answered-messages";
 
 const MAX_AVATAR_BYTES = 5 * 1024 * 1024;
 const AVATAR_SIZE_REFUSAL = "the image must be under 5 MB and non-empty.";
@@ -258,6 +269,7 @@ const sniffAvatarExtension = (bytes: Uint8Array): (typeof AVATAR_EXTENSIONS)[num
 };
 
 type Tx = Prisma.TransactionClient;
+type ConfirmMemorySource = (db: Tx) => Promise<boolean>;
 
 interface ReconcileResult {
   warnings: string[];
@@ -604,6 +616,60 @@ const parseRootSettings = (value: Record<string, unknown>): RootSettings => {
 };
 
 type MemoryScope = "agent" | "user";
+type MemoryWrite = {
+  scope: MemoryScope;
+  tier: "profile" | "log";
+  fact: string;
+  path?: string;
+  at?: Date;
+};
+type MemoryInsertResult = {
+  saved: boolean;
+  logicalId: string;
+  content: string;
+  id?: string;
+  /** Why nothing was saved, and for a duplicate the fact that already holds the text. */
+  reason?: "empty" | "duplicate" | "retired";
+  existingId?: string;
+};
+type MemoryReplaceResult = {
+  saved: boolean;
+  logicalId: string;
+  content: string;
+  id: string;
+  supersededId: string;
+  /** Another assistant's shard still holds an active copy of the old shared sentence. */
+  otherCopy?: boolean;
+};
+
+function checkedPath(input: { scope: MemoryScope; path?: string; tier?: string }) {
+  if (!input.path) return "";
+  const type =
+    input.path === "/bot/rules"
+      ? "behavior"
+      : input.path === "/me/profile"
+        ? "user_profile"
+        : input.path.startsWith("/bot/workstream/")
+          ? "workstream"
+          : "world";
+  const location = memoryLocation(type, input.path);
+  if (input.scope !== location.scope || (input.tier && input.tier !== location.tier))
+    throw new ApiError(400, "memory_scope_mismatch", "Memory type and file do not agree");
+  return location.path;
+}
+
+/** Overnight review is on unless the setting says otherwise in any common spelling. */
+export const memoryDreamingEnabled = (value = process.env.OPENTEAM_MEMORY_DREAMING): boolean =>
+  !["false", "0", "off", "no"].includes((value ?? "").trim().toLowerCase());
+
+/** A reply that fails validation this many times for one turn is dropped, not retried forever. */
+const MEMORY_REVIEW_REJECT_LIMIT = 3;
+
+/**
+ * Provider calls that may fail in a row for one turn before its per-turn review
+ * is given up. A try makes up to three calls, so this is reached on the third try.
+ */
+const MEMORY_REVIEW_PROVIDER_FAILURE_LIMIT = 8;
 
 /** First wait before background recovery retries a failed memory review; it doubles up to the maximum. */
 export const MEMORY_REVIEW_RETRY_BASE_MS = 30_000;
@@ -618,8 +684,35 @@ const canonicalMemoryBotId = (value: string): string => {
 const memoryNamespace = (botId: string, scope: MemoryScope): string =>
   scope === "agent" ? `agent:${canonicalAgentId(botId)}` : `user:agent:${canonicalAgentId(botId)}`;
 
-const lockMemoryNamespace = (tx: Tx, namespace: string) =>
-  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`memory:${namespace}`}))`;
+// A review may write to both files. Serialize publication (never inference)
+// with all writers of the shared profile, including cross-writer forget.
+const lockSharedMemory = (tx: Tx) =>
+  tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('memory:shared-profile'))`;
+const lockMemoryNamespace = async (tx: Tx, namespace: string) => {
+  if (namespace.startsWith("user:agent:")) await lockSharedMemory(tx);
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`memory:${namespace}`}))`;
+};
+
+/** /me/profile lists user_profile facts beside older shared_profile ones. The
+ * same sentence is one fact there, so each address has a twin at the other. */
+const profileTwinPath = (scope: MemoryScope, tier: string, path: string): string | undefined =>
+  scope === "user" && tier === "profile" && (path === "/me/profile" || !path) ? (path ? "" : "/me/profile") : undefined;
+
+/** The type name a stored fact is changed under. */
+const storedMemoryType = (row: { scope: string; tier: string; path: string }): string =>
+  row.path === "/bot/rules" ? "behavior"
+  : row.path === "/me/profile" ? "user_profile"
+  : row.path.startsWith("/bot/workstream/") ? "workstream"
+  : row.path ? "world"
+  : `${row.scope === "user" ? "shared_" : ""}${row.tier === "profile" ? "profile" : "journal"}`;
+
+/** A save or correction the bot asked for is refused when over the limit, never cut short. */
+const refuseOverlongFact = (fact: string, provenance: MemoryProvenance): void => {
+  const length = tidyMemoryContent(fact).length;
+  if (provenance.source === "tool" && length > MAX_MEMORY_CONTENT)
+    throw new ApiError(400, "memory_fact_too_long",
+      `the fact is ${length} characters and the limit is ${MAX_MEMORY_CONTENT}. Split it into shorter facts that each make sense alone, then save each one.`);
+};
 
 const scoreFact = (fact: { importance: number; createdAt: Date; sourceOrdinal: number }): number =>
   Math.log2(Math.max(fact.importance, 0.01)) +
@@ -733,9 +826,9 @@ export class AgentDataStore {
   private readonly agentAttachmentPaths = new Map<string, string>();
   private readonly agentAttachmentPathLookups = new Map<string, Promise<string | null>>();
   private readonly memoryInference: MemoryInference | null;
+  private dreamCursor?: string;
   /** Bots whose last memory review failed, and when background recovery may try again. */
   private readonly memoryReviewBackoff = new Map<string, { failures: number; retryAt: number }>();
-  /** Held exchanges whose review is running in this process; the rest were left by one that stopped. */
   private timelineEventSink:
     | ((
         tx: Tx,
@@ -989,15 +1082,18 @@ export class AgentDataStore {
     });
   }
 
-  /** A group room is a shared conversation: it neither reads nor writes the owner's shared user memory. */
-  async isSharedConversation(botId: string, channelId?: string | null): Promise<boolean> {
-    if (!channelId) return false;
-    const channel = await this.prisma.channel.findFirst({
-      where: { id: channelId, members: { some: { botId } } },
+  /** Only the bot's direct chat can use shared user memory. */
+  async isSharedConversation(botId: string, channelId?: string | null, origin?: string, db: Tx = this.prisma): Promise<boolean> {
+    // Direct peer messages are routed through the recipient's owner DM. The
+    // channel by itself does not identify who initiated the wake.
+    const peer = origin === "agent" || origin === "group";
+    if (!channelId) return peer;
+    const channel = await db.channel.findFirst({
+      where: { id: channelId, archivedAt: null, members: { some: { botId } } },
       select: { kind: true },
     });
     if (!channel) throw new ApiError(403, "memory_context_unavailable", "Bot is not a member of this conversation");
-    return channel.kind === "group";
+    return peer || channel.kind !== "bot_dm";
   }
 
   async projectBot(botId: string): Promise<void> {
@@ -1976,6 +2072,35 @@ export class AgentDataStore {
     if (!recovered && warnings.length) throw new Error(`Cannot recover routine creation: ${warnings.join("; ")}`);
   }
 
+  /** Import one bot's routine files now. A turn does this before it gives up its lease, so a
+   * routine file it wrote is attributed to it and not to whatever runs next. */
+  async reconcileAutomationFiles(botId: string): Promise<ReconcileResult> {
+    const warnings: string[] = [];
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`agent-files:${botId}`}))`;
+        const active = await tx.bot.count({ where: { id: botId, status: "active", subagentIdentity: { is: null } } });
+        if (active) await this.reconcileAutomations(tx, botId, warnings);
+      },
+      { maxWait: 10_000, timeout: 60_000 }
+    );
+    return { warnings: warnings.slice(0, MAX_FILE_WARNINGS) };
+  }
+
+  /** The run a routine file change belongs to: the bot's run at work as the change is picked
+   * up, which is one holding a lease or the run that launched a task holding one. A run that
+   * continues a peer's work is preferred. Null while none of the bot's runs is at work. */
+  private async routineFileWriter(tx: Tx, botId: string): Promise<{ runId: string; peer: boolean } | null> {
+    const leases = await tx.botRunLease.findMany({
+      where: { OR: [{ botId }, { bot: { subagentIdentity: { is: { parentBotId: botId } } } }] },
+      orderBy: { createdAt: "desc" },
+      select: { runId: true, bot: { select: { subagentIdentity: { select: { parentRunId: true } } } } },
+    });
+    const runIds = leases.map((lease) => lease.bot.subagentIdentity?.parentRunId ?? lease.runId);
+    for (const runId of runIds) if (await peerOfRun(tx, botId, runId)) return { runId, peer: true };
+    return runIds[0] ? { runId: runIds[0], peer: false } : null;
+  }
+
   private async reconcileAutomations(tx: Tx, botId: string, warnings: string[], creationCallId?: string): Promise<void> {
     const root = join(this.botDirectory(botId), "automations");
     const slugs = await listDirectories(root);
@@ -2113,6 +2238,13 @@ export class AgentDataStore {
         const routine = existing
           ? await tx.routine.update({ where: { id: existing.id }, data: common })
           : await tx.routine.create({ data: { ...(parsed.projection ? { id: parsed.projection.routineId } : {}), botId, slug, ...common } });
+        // Nothing records which run wrote a file, so a new or changed definition belongs to the
+        // run at work as it is picked up. A peer's run wins over what the file claims, so the
+        // routine keeps that peer's limits when it fires.
+        const writer = !existing || changed ? await this.routineFileWriter(tx, botId) : null;
+        // A projection's creationRunId is file content, not proof of who made
+        // this edit. A detached writer cannot grant its routine owner access.
+        const revisionRunId = writer?.runId ?? null;
         if (clonedProjection || !parsed.projection || changed || !parsed.projectionUnchanged) {
           // Acknowledge imported edits without stripping authored extension
           // fields. Later runtime projections can recognize this valid baseline.
@@ -2124,8 +2256,8 @@ export class AgentDataStore {
             // Recovery itself may roll back after this file is acknowledged.
             // Keep the durable receipt until its database revision commits.
             callId: parsed.projection.creationCallId,
-            runId: parsed.projection.creationRunId,
-          } : null;
+            runId: revisionRunId,
+          } : { callId: null, runId: revisionRunId };
           const acknowledged = jsonFile({ ...document, projection: {
             routineId: routine.id, revision, definitionDigest: automationDefinitionDigest(document),
             scheduleAnchorAt: scheduleAnchorAt?.getTime() ?? null,
@@ -2143,7 +2275,8 @@ export class AgentDataStore {
           await tx.routineRevision.create({ data: {
             routineId: routine.id, revision, name: parsed.name, prompt: parsed.prompt,
             ...schedule, enabled: parsed.enabled, source: "filesystem",
-            ...(!existing && parsed.projection ? { callId: parsed.projection.creationCallId, runId: parsed.projection.creationRunId } : {}),
+            ...(!existing && parsed.projection ? { callId: parsed.projection.creationCallId } : {}),
+            runId: revisionRunId,
           } });
         }
         if (changed && this.timelineEventSink) {
@@ -2298,12 +2431,14 @@ export class AgentDataStore {
     const facts = await tx.memoryFact.findMany({
       where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null },
       orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
-      select: { logicalId: true, fact: true, tier: true, createdAt: true },
+      select: { logicalId: true, fact: true, tier: true, path: true, origin: true, createdAt: true },
     });
     const unique = new Map<string, BotMemoryEntry>();
     for (const fact of [...facts].sort((a, b) => Number(b.tier === "profile") - Number(a.tier === "profile"))) {
       if (!unique.has(fact.logicalId)) unique.set(fact.logicalId, {
         id: fact.logicalId, content: fact.fact, createdAt: fact.createdAt.getTime(),
+        ...(fact.path ? { path: fact.path } : {}),
+        ...(fact.path || fact.origin === "dream" ? {origin: fact.origin} : {}),
         kind: fact.tier === "profile" ? "profile" : "log",
       });
     }
@@ -2318,7 +2453,7 @@ export class AgentDataStore {
     return this.managedMemoryList(this.prisma, botId);
   }
 
-  /** Omitted id clears the bot's own facts, never shared user memory or pending learning. */
+  /** Clearing also fences earlier learning, even if no active facts remain. */
   async deleteBotMemories(botId: string, memoryId?: string): Promise<BotMemoryList> {
     botId = canonicalMemoryBotId(botId);
     if (memoryId !== undefined && !/^[a-f0-9]{16}$/.test(memoryId))
@@ -2328,8 +2463,10 @@ export class AgentDataStore {
       await this.requireManagedMemoryBot(tx, botId);
       const namespace = memoryNamespace(botId, "agent");
       await lockMemoryNamespace(tx, namespace);
-      const { count } = await tx.memoryFact.deleteMany({ where: { namespace, ...(memoryId ? { logicalId: memoryId } : {}) } });
-      if (count > 0) await this.invalidateMemory(tx, botId, "agent");
+      const count = memoryId
+        ? await this.deleteFactVersions(tx, namespace, { logicalId: memoryId })
+        : (await tx.memoryFact.deleteMany({ where: { namespace } })).count;
+      if (count > 0 || memoryId === undefined) await this.invalidateMemory(tx, botId, "agent");
       // The owner's deletion reaches the bot at once: unpin memory in every conversation, even on an idempotent clear.
       await tx.$executeRaw`UPDATE "ContextPromptSnapshot" SET "promptSections" = "promptSections" - 'memory' WHERE "contextSessionId" IN (SELECT "id" FROM "ContextSession" WHERE "botId" = ${botId}::uuid)`;
       return this.managedMemoryList(tx, botId);
@@ -2340,22 +2477,38 @@ export class AgentDataStore {
   private async insertMemoryFact(
     tx: Tx,
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; fact: string; at?: Date },
-    provenance: MemoryProvenance
-  ): Promise<{ saved: boolean; logicalId: string; content: string; id?: string }> {
+    input: MemoryWrite,
+    provenance: MemoryProvenance,
+    { skipRetired = false } = {}
+  ): Promise<MemoryInsertResult> {
     const content = normalizeMemoryContent(input.fact);
-    const logicalId = memoryLogicalId(content);
+    const path = checkedPath(input);
+    const logicalId = memoryFileId(content, path);
     const namespace = memoryNamespace(botId, input.scope);
-    if (!content) return { saved: false, logicalId, content };
+    if (!content) return { saved: false, logicalId, content, reason: "empty" };
     await lockMemoryNamespace(tx, namespace);
-    if (await tx.memoryFact.findFirst({ where: { namespace, logicalId, supersededAt: null }, select: { id: true } }))
-      return { saved: false, logicalId, content };
+    // /me/profile shows user_profile facts beside older shared_profile ones. The
+    // same sentence is one fact there, whichever type first recorded it.
+    const twinPath = profileTwinPath(input.scope, input.tier, path);
+    const recorded = await tx.memoryFact.findFirst({
+      where: {
+        namespace, supersededAt: null,
+        OR: [{ logicalId }, ...(twinPath === undefined ? [] : [{ logicalId: memoryFileId(content, twinPath), tier: "profile" as const, path: twinPath }])],
+      },
+      select: { id: true },
+    });
+    if (recorded) return { saved: false, logicalId, content, reason: "duplicate", existingId: recorded.id };
+    // An automatic add must not bring back wording that a correction or merge
+    // retired, in this file or another. An owner or the bot itself can still
+    // save it deliberately.
+    if (skipRetired && (await this.sameMemoryText(tx, namespace, content, true)).length)
+      return { saved: false, logicalId, content, reason: "retired" };
     const last = await tx.memoryFact.aggregate({ where: { namespace }, _max: { sourceOrdinal: true } });
     const saved = await tx.memoryFact.create({
       data: {
-        namespace,
+        namespace, path,
         scope: input.scope,
-        tier: memoryTier(content, input.tier),
+        tier: path ? input.tier : memoryTier(content, input.tier),
         fact: content,
         factHash: createHash("sha256").update(content).digest("hex"),
         logicalId,
@@ -2372,31 +2525,125 @@ export class AgentDataStore {
     return { saved: true, logicalId, content, id: saved.id };
   }
 
-  private async deleteMemoryFact(tx: Tx, botId: string, scope: MemoryScope, fact: string): Promise<boolean> {
+  /** Active or retired facts holding this sentence in any file of the namespace,
+   * whatever its case or spacing. A write that depends on the answer holds the
+   * namespace lock. */
+  private async sameMemoryText(tx: Tx, namespace: string, content: string, retired: boolean) {
+    const state = { namespace, supersededAt: retired ? { not: null } : null };
+    const files = await tx.memoryFact.groupBy({ by: ["path"], where: state });
+    if (!files.length) return [];
+    // An id covers one file, so the sentence has one id per file that could hold it.
+    const ids = new Set(files.map((file) => memoryFileId(content, file.path)));
+    // Unfiled ids predate accent folding: try both spellings.
+    if (files.some((file) => !file.path))
+      for (const form of ["NFC", "NFD"] as const) ids.add(memoryLogicalId(content.normalize(form)));
+    const rows = await tx.memoryFact.findMany({
+      where: { ...state, logicalId: { in: [...ids] } },
+      orderBy: { createdAt: "desc" },
+      distinct: ["logicalId"],
+      select: { id: true, scope: true, tier: true, path: true, logicalId: true },
+    });
+    if (!retired || !rows.length) return rows;
+    // A sentence still active in its own file was retyped or recapitalised, not retired.
+    const current = await tx.memoryFact.findMany({
+      where: { namespace, supersededAt: null, logicalId: { in: rows.map((row) => row.logicalId) } },
+      distinct: ["logicalId"],
+      select: { logicalId: true },
+    });
+    return rows.filter((row) => !current.some((active) => active.logicalId === row.logicalId));
+  }
+
+  /** Whether another assistant's shard holds an active copy of this shared sentence at one of these addresses. */
+  private async otherWriterHolds(
+    tx: Tx,
+    botId: string,
+    content: string,
+    addresses: Array<{ path: string; tier?: "profile" }>
+  ): Promise<boolean> {
+    const copy = await tx.memoryFact.findFirst({
+      where: {
+        scope: "user",
+        supersededAt: null,
+        namespace: { startsWith: "user:agent:", not: memoryNamespace(botId, "user") },
+        OR: addresses.map((address) => ({ ...address, logicalId: memoryFileId(content, address.path) })),
+      },
+      select: { id: true },
+    });
+    return copy !== null;
+  }
+
+  private async deleteMemoryFact(tx: Tx, botId: string, scope: MemoryScope, fact: string, path: string): Promise<boolean> {
     const namespace = memoryNamespace(botId, scope);
     await lockMemoryNamespace(tx, namespace);
-    const { count } = await tx.memoryFact.deleteMany({ where: { namespace, logicalId: memoryLogicalId(fact) } });
-    if (count > 0) await this.invalidateMemory(tx, botId, scope);
+    const count = await this.deleteFactVersions(tx, namespace, { path, logicalId: memoryFileId(fact, path) });
+    // Even when a first save has not materialized yet, an explicit forget
+    // must take precedence over older private learning already in flight.
+    if (count > 0 || scope === "agent") await this.invalidateMemory(tx, botId, scope);
     return count > 0;
+  }
+
+  /** Delete the matching facts and every earlier version a correction or merge
+   * retired into them. Otherwise history keeps what the owner asked to remove.
+   * Returns how many facts matched directly. The caller holds the namespace lock. */
+  private async deleteFactVersions(tx: Tx, namespace: string, where: { path?: string; logicalId: string; tier?: "profile" }): Promise<number> {
+    const matched = await tx.memoryFact.findMany({ where: { namespace, ...where }, select: { id: true } });
+    const ids = new Set(matched.map((row) => row.id));
+    let frontier = [...ids];
+    while (frontier.length) {
+      const earlier = await tx.memoryFact.findMany({
+        where: { namespace, supersededById: { in: frontier }, id: { notIn: [...ids] } },
+        select: { id: true },
+      });
+      frontier = earlier.map((row) => row.id);
+      for (const id of frontier) ids.add(id);
+    }
+    if (ids.size) await tx.memoryFact.deleteMany({ where: { namespace, id: { in: [...ids] } } });
+    return matched.length;
+  }
+
+  private async suppressTurnLearning(tx: Tx, botId: string, turnId?: string) {
+    if (turnId && UUID_FOLDER.test(turnId)) {
+      await tx.run.updateMany({
+        where: { id: turnId, botId, memoryLearningSuppressed: false },
+        data: {
+          memoryLearningSuppressed: true,
+          memoryReviewPending: false,
+          memoryDreamPending: false,
+        },
+      });
+    }
+  }
+
+  // Explicit calls share a transaction with their tool receipt. Standalone callers
+  // still get the same lock and transaction boundaries.
+  private memoryTransaction<T>(tx: Tx | undefined, work: (db: Tx) => Promise<T>): Promise<T> {
+    return tx ? work(tx) : this.prisma.$transaction(work);
   }
 
   async writeMemory(
     botId: string,
-    input: {
-      scope: MemoryScope;
-      tier: "profile" | "log";
-      fact: string;
-      at?: Date;
-    },
-    provenance: MemoryProvenance = { source: "tool" }
-  ): Promise<{ saved: boolean; logicalId: string; content: string; id?: string }> {
+    input: MemoryWrite,
+    provenance: MemoryProvenance = { source: "tool" },
+    transaction?: Tx
+  ): Promise<MemoryInsertResult> {
     botId = canonicalMemoryBotId(botId);
-    return this.prisma.$transaction(async (tx) => {
+    // Text with nothing to save, or too much, changes nothing at all.
+    refuseOverlongFact(input.fact, provenance);
+    const content = normalizeMemoryContent(input.fact);
+    if (!content) return { saved: false, logicalId: memoryFileId(content, checkedPath(input)), content, reason: "empty" };
+    return this.memoryTransaction(transaction, async (tx) => {
       await lockAgentLifecycle(tx, botId);
       const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true } });
       if (!bot || bot.status !== "active") throw new Error("Cannot write memory for an inactive bot");
+      if (input.scope === "user" && provenance.source === "tool")
+        await this.suppressTurnLearning(tx, botId, provenance.turnId);
       return this.insertMemoryFact(tx, botId, input, provenance);
     });
+  }
+
+  /** A refused attempt to forget or to change shared memory keeps its turn out of automatic learning too. */
+  async suppressMemoryLearning(botId: string, runId: string): Promise<void> {
+    await this.suppressTurnLearning(this.prisma, canonicalMemoryBotId(botId), runId);
   }
 
   async forgetMemory(
@@ -2404,13 +2651,175 @@ export class AgentDataStore {
     input: {
       scope: MemoryScope;
       fact: string;
-    }
-  ): Promise<{ forgotten: boolean; logicalId: string; content: string }> {
+      path?: string;
+      /** The other address of the same file: /me/profile also lists older shared_profile facts. */
+      aliasPath?: string;
+      sharedId?: string;
+      ownerRunId?: string;
+    },
+    transaction?: Tx
+  ): Promise<{
+    forgotten: boolean;
+    logicalId: string;
+    content: string;
+    reason?: "owner_turn_required";
+    /** Another assistant's shard still holds an active copy of this shared sentence. */
+    otherCopy?: boolean;
+    /** Nothing matched where asked, but the caller's memory holds the sentence in these files. */
+    elsewhere?: Array<{ type: string; path: string }>;
+  }> {
     botId = canonicalMemoryBotId(botId);
-    const content = normalizeMemoryContent(input.fact);
-    // Forgetting removes historical copies too and evicts cached memory immediately.
-    const forgotten = await this.prisma.$transaction((tx) => this.deleteMemoryFact(tx, botId, input.scope, content));
-    return { forgotten, logicalId: memoryLogicalId(content), content };
+    // Only full sentences can match. A copied prompt line may exceed the
+    // storage limit before decoding, so decode once before testing lengths.
+    const raw = tidyMemoryContent(input.fact);
+    const decoded = unescapeMemoryText(raw);
+    if (decoded.length > MAX_MEMORY_CONTENT)
+      throw new ApiError(400, "memory_fact_too_long",
+        `a fact can contain at most ${MAX_MEMORY_CONTENT} characters. Call RecallMemory for its exact text.`);
+    const shown = normalizeMemoryContent(decoded);
+    const literal = raw.length <= MAX_MEMORY_CONTENT ? normalizeMemoryContent(raw) : shown;
+    const path = checkedPath(input);
+    // No text is nothing to match: no learning is suppressed and no cache dropped.
+    if (!literal) return { forgotten: false, logicalId: memoryFileId(literal, path), content: literal };
+    // The prompt shows facts with &, < and > escaped. Text copied from there is
+    // tried as written first, then as the fact it stands for.
+    const wordings = shown && shown !== literal ? [literal, shown] : [literal];
+    let reason: "owner_turn_required" | undefined;
+    const outcome = await this.memoryTransaction(transaction, async (tx) => {
+      let result = { forgotten: false, content: literal, otherCopy: false, elsewhere: [] as Array<{ type: string; path: string }> };
+      await lockAgentLifecycle(tx, botId);
+      if (!(await tx.bot.count({ where: { id: botId, status: "active" } }))) return result;
+      await this.suppressTurnLearning(tx, botId, input.ownerRunId);
+      const paths = input.aliasPath !== undefined && input.aliasPath !== path ? [path, input.aliasPath] : [path];
+      // The other address of /me/profile lists profile facts only: a journal
+      // entry with the same text is another file and cannot satisfy this forget.
+      const addresses = paths.map((candidate) => ({
+        path: candidate,
+        ...(candidate !== path && !candidate ? { tier: "profile" as const } : {}),
+      }));
+      const ownNamespace = memoryNamespace(botId, input.scope);
+      // The bot's own records need no further proof, with or without an id.
+      // Every address is cleared, so no live or historical copy of the sentence
+      // stays in the file.
+      const own = async (content: string) => {
+        let count = 0;
+        for (const address of addresses)
+          count += await this.deleteFactVersions(tx, ownNamespace, { ...address, logicalId: memoryFileId(content, address.path) });
+        return count > 0;
+      };
+      // An id names one record, possibly another writer's. Find it before taking
+      // any namespace lock, then lock in a fixed order: two bots removing each
+      // other's records at once must not wait on one another.
+      const named = input.scope === "user" && input.sharedId && UUID_FOLDER.test(input.sharedId)
+        ? await tx.memoryFact.findFirst({
+            where: { id: input.sharedId, scope: "user", OR: addresses, fact: { in: wordings }, supersededAt: null },
+            select: { writtenByBotId: true, namespace: true, path: true, logicalId: true, fact: true },
+          })
+        : null;
+      const foreign = named?.writtenByBotId && named.writtenByBotId !== botId &&
+        named.namespace === memoryNamespace(named.writtenByBotId, "user") &&
+        named.logicalId === memoryFileId(named.fact, named.path)
+        ? { ...named, writtenByBotId: named.writtenByBotId } : null;
+      for (const namespace of [...new Set([ownNamespace, ...(foreign ? [foreign.namespace] : [])])].sort())
+        await lockMemoryNamespace(tx, namespace);
+      const other = async () => {
+        if (!foreign) return false;
+        // Removing another writer's record is deliberately narrower than reading
+        // shared memory: a message the owner typed, in this bot's direct chat.
+        const direct = input.ownerRunId && await tx.run.findFirst({
+          where: {
+            id: input.ownerRunId,
+            botId,
+            origin: "user",
+            status: "running",
+            inboxEvents: { some: { type: "user.message" } },
+            channel: { kind: "bot_dm", archivedAt: null, members: { some: { botId } } },
+          },
+          select: { id: true },
+        });
+        if (!direct) {
+          reason = "owner_turn_required";
+          return false;
+        }
+        if (
+          !(await tx.memoryFact.count({
+            where: { id: input.sharedId, namespace: foreign.namespace, logicalId: foreign.logicalId, supersededAt: null },
+          }))
+        )
+          return false;
+        return this.deleteMemoryFact(tx, foreign.writtenByBotId, "user", foreign.fact, foreign.path);
+      };
+      let removedOwn = false;
+      for (const content of wordings) {
+        const mine = await own(content);
+        const theirs = foreign?.fact === content ? await other() : false;
+        removedOwn ||= mine;
+        // A copy this call could not or did not remove is still recalled; the reply says so.
+        const otherCopy = input.scope === "user" && await this.otherWriterHolds(tx, botId, content, addresses);
+        result = { ...result, forgotten: mine || theirs, content, otherCopy };
+        if (result.forgotten || reason || otherCopy) break;
+      }
+      // Even when a first save has not materialized yet, an explicit forget
+      // must take precedence over older private learning already in flight.
+      if (removedOwn || input.scope === "agent") await this.invalidateMemory(tx, botId, input.scope);
+      // A first automatic save can still be in flight on any assistant.
+      if (!result.forgotten && !reason && input.scope === "user") await this.invalidateMemory(tx, botId, "user");
+      if (!result.forgotten && !reason && !result.otherCopy) {
+        // The text may be right and the file wrong. Only a caller already allowed
+        // to change shared memory is told about its own shared files.
+        result.content = literal;
+        for (const content of wordings)
+          for (const namespace of input.scope === "user" ? [ownNamespace, memoryNamespace(botId, "agent")] : [ownNamespace])
+            for (const row of await this.sameMemoryText(tx, namespace, content, false)) {
+              const file = { type: storedMemoryType(row), path: row.path };
+              if (!result.elsewhere.some((seen) => seen.type === file.type && seen.path === file.path)) result.elsewhere.push(file);
+            }
+      }
+      return result;
+    });
+    return {
+      forgotten: outcome.forgotten,
+      logicalId: memoryFileId(outcome.content, path),
+      content: outcome.content,
+      ...(reason ? { reason } : {}),
+      ...(outcome.otherCopy ? { otherCopy: true } : {}),
+      ...(outcome.elsewhere.length ? { elsewhere: outcome.elsewhere } : {}),
+    };
+  }
+
+  /** The file one of the bot's own facts lives in, so a change by id need not repeat it. */
+  async memoryFactPath(botId: string, id: string, db: Tx = this.prisma): Promise<string | undefined> {
+    if (!UUID_FOLDER.test(id)) return undefined;
+    const row = await db.memoryFact.findFirst({
+      where: { id, namespace: memoryNamespace(canonicalMemoryBotId(botId), "agent") },
+      select: { path: true },
+    });
+    return row?.path || undefined;
+  }
+
+  /** Why a correction cannot use this id as asked, when the id rather than a path was to name the file. */
+  async memoryReplaceRefusal(botId: string, id: string, scope: MemoryScope, db: Tx = this.prisma): Promise<ApiError> {
+    if (!UUID_FOLDER.test(id)) return new ApiError(400, "invalid_memory_id", "Use the fact id returned by RecallMemory");
+    return this.replaceTargetError(db, canonicalMemoryBotId(botId), id, scope);
+  }
+
+  /** The real reason a correction cannot reach the fact an id names. */
+  private async replaceTargetError(db: Pick<Tx, "memoryFact">, botId: string, id: string, scope: MemoryScope): Promise<ApiError> {
+    const row = await db.memoryFact.findFirst({
+      where: { id },
+      select: { namespace: true, scope: true, tier: true, path: true, supersededAt: true },
+    });
+    const mine = row !== null && [memoryNamespace(botId, "agent"), memoryNamespace(botId, "user")].includes(row.namespace);
+    // Every assistant reads shared facts, so a caller correcting shared memory
+    // may be told whose this one is. Another bot's private fact is never confirmed.
+    if (row && !mine && scope === "user" && row.scope === "user" && !row.supersededAt && row.namespace.startsWith("user:agent:"))
+      return new ApiError(403, "memory_fact_other_writer",
+        "another assistant recorded that fact and only that assistant can replace it. If the owner asked for this correction in a message typed in this direct chat, forget that fact with its id and exact text, then write the corrected fact as your own user_profile.");
+    if (!row || !mine)
+      return new ApiError(404, "memory_fact_not_found", "No fact with that id is recorded in your memory. Call RecallMemory for the active fact's id.");
+    const type = storedMemoryType(row);
+    return new ApiError(400, "memory_type_mismatch",
+      `That id names a ${type} fact${row.path ? ` in ${row.path}` : ""}. Repeat the correction with type ${type}${type === "workstream" || type === "world" ? " and leave the path out" : ""}.`);
   }
 
   private async currentMemoryRevision(db: Pick<Tx, "bot" | "memoryRevision">, botId: string): Promise<number | null> {
@@ -2419,8 +2828,17 @@ export class AgentDataStore {
     return bot ? bot.memoryRevision + (shared?.revision ?? 0) : null;
   }
 
+  // Automatic changes to a shared fact must refresh every reader's prompt and
+  // cursor, but must not throw away unrelated pending exchanges on other bots.
+  private async visibleMemoryRevision(botId: string): Promise<number> {
+    const revision = await this.currentMemoryRevision(this.prisma, botId);
+    if (revision === null) throw new ApiError(404, "bot_not_found", "Bot not found");
+    const automatic = await this.prisma.memoryRevision.findUnique({ where: { scope: "profile-review" } });
+    return revision + (automatic?.revision ?? 0);
+  }
+
   /** Invalidate corrections immediately, including shared facts pinned by other bots. */
-  private async invalidateMemory(tx: Tx, botId: string, scope: MemoryScope): Promise<void> {
+  private async invalidateMemory(tx: Tx, botId: string, scope: MemoryScope, automatic = false): Promise<void> {
     // A stale prompt preparation may finish after invalidation. Its old revision
     // ensures the next turn cannot keep that stale snapshot pinned indefinitely.
     if (scope === "agent") {
@@ -2428,7 +2846,8 @@ export class AgentDataStore {
     } else {
       // Shared invalidation must not update every Bot row: archival locks a
       // parent's children before the parent and can otherwise deadlock here.
-      await tx.memoryRevision.upsert({ where: { scope: "user" }, create: { scope: "user", revision: 1 }, update: { revision: { increment: 1 } } });
+      const key = automatic ? "profile-review" : "user";
+      await tx.memoryRevision.upsert({ where: { scope: key }, create: { scope: key, revision: 1 }, update: { revision: { increment: 1 } } });
     }
     if (scope === "agent") {
       await tx.event.create({ data: { topic: "memory.changed", entityId: botId, payload: { botId } } });
@@ -2441,17 +2860,20 @@ export class AgentDataStore {
   /** Compare-and-replace within the writer's namespace. Concurrent stale corrections fail. */
   async replaceMemory(
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; id: string; fact: string },
-    provenance: MemoryProvenance = { source: "tool" }
-  ): Promise<{ saved: boolean; logicalId: string; content: string; id: string; supersededId: string }> {
+    input: MemoryWrite & { id: string },
+    provenance: MemoryProvenance = { source: "tool" },
+    transaction?: Tx
+  ): Promise<MemoryReplaceResult> {
     botId = canonicalMemoryBotId(botId);
     if (!UUID_FOLDER.test(input.id)) throw new ApiError(400, "invalid_memory_id", "Use the fact id returned by RecallMemory");
+    refuseOverlongFact(input.fact, provenance);
     const content = normalizeMemoryContent(input.fact);
     if (!content) throw new ApiError(400, "empty_memory_fact", "The replacement fact must not be empty");
-    return this.prisma.$transaction(async (tx) => {
+    return this.memoryTransaction(transaction, async (tx) => {
       await lockAgentLifecycle(tx, botId);
       const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true } });
       if (!bot || bot.status !== "active") throw new Error("Cannot write memory for an inactive bot");
+      if (input.scope === "user" && provenance.source === "tool") await this.suppressTurnLearning(tx, botId, provenance.turnId);
       return this.replaceMemoryFact(tx, botId, input, provenance);
     });
   }
@@ -2459,33 +2881,66 @@ export class AgentDataStore {
   private async replaceMemoryFact(
     tx: Tx,
     botId: string,
-    input: { scope: MemoryScope; tier: "profile" | "log"; id: string; fact: string; at?: Date },
+    input: MemoryWrite & { id: string },
     provenance: MemoryProvenance
-  ) {
+  ): Promise<MemoryReplaceResult> {
     const content = normalizeMemoryContent(input.fact);
-    const logicalId = memoryLogicalId(content);
-    const tier = memoryTier(content, input.tier);
+    const requested = checkedPath(input);
     const namespace = memoryNamespace(botId, input.scope);
     await lockMemoryNamespace(tx, namespace);
-    const previous = await tx.memoryFact.findFirst({ where: { id: input.id, namespace } });
-    if (previous?.supersededAt && previous.supersededById) {
+    // The id names the stored fact. /me/profile has two addresses, so either
+    // profile type reaches a fact filed under the other and corrects it there.
+    const stored = await tx.memoryFact.findFirst({ where: { id: input.id, namespace } });
+    const previous = stored && (stored.path === requested ||
+      (stored.tier === "profile" && profileTwinPath(input.scope, input.tier, requested) === stored.path)) ? stored : null;
+    if (!previous) throw await this.replaceTargetError(tx, botId, input.id, input.scope);
+    const path = previous.path;
+    const logicalId = memoryFileId(content, path);
+    const tier = path ? input.tier : memoryTier(content, input.tier);
+    // The same sentence at the other address of /me/profile is the same fact.
+    const twinPath = profileTwinPath(input.scope, input.tier, path);
+    const twin = twinPath === undefined ? undefined
+      : { path: twinPath, tier: "profile" as const, target: memoryFileId(content, twinPath), source: memoryFileId(previous.fact, twinPath) };
+    // A correction says the truth about the old sentence: another assistant's
+    // active copy of it is not superseded and is still recalled.
+    const remains = async () =>
+      input.scope === "user" && previous.logicalId !== logicalId &&
+      await this.otherWriterHolds(tx, botId, previous.fact, previous.tier === "profile" && (previous.path === "/me/profile" || !previous.path)
+        ? [{ path: "/me/profile" }, { path: "", tier: "profile" }] : [{ path: previous.path }])
+        ? { otherCopy: true } : {};
+    if (previous.supersededAt && previous.supersededById) {
       const applied = await tx.memoryFact.findFirst({ where: {
-        id: previous.supersededById, namespace, logicalId, tier, supersededAt: null,
+        id: previous.supersededById, namespace, supersededAt: null,
+        OR: [{ logicalId, tier }, ...(twin ? [{ logicalId: twin.target, tier: twin.tier, path: twin.path }] : [])],
       } });
-      if (applied) return { saved: true, logicalId: applied.logicalId, content: applied.fact, id: applied.id, supersededId: previous.id };
+      if (applied) return { saved: true, logicalId: applied.logicalId, content: applied.fact, id: applied.id, supersededId: previous.id, ...(await remains()) };
     }
-    if (!previous || previous.supersededAt) throw new ApiError(409, "memory_fact_changed", "That fact is unavailable or already superseded. Call RecallMemory before correcting it.");
+    if (previous.supersededAt) throw new ApiError(409, "memory_fact_changed", "That fact is already superseded. Call RecallMemory for the active fact's id before correcting it.");
     const copies = await tx.memoryFact.findMany({
-      where: { namespace, logicalId: { in: [previous.logicalId, logicalId] }, supersededAt: null },
-      select: { id: true, logicalId: true, tier: true },
+      where: { namespace, supersededAt: null, OR: [
+        { logicalId: { in: [previous.logicalId, logicalId] } },
+        ...(twin ? [{ logicalId: { in: [twin.source, twin.target] }, tier: twin.tier, path: twin.path }] : []),
+      ] },
+      select: { id: true, logicalId: true, tier: true, path: true, fact: true },
     });
+    // A target may have been outside the bounded model prompt or saved while
+    // inference was running. Only an owner-directed edit can change its tier.
+    const automatic = provenance.source === "extract" || provenance.source === "dream";
+    if (automatic && copies.some(copy => copy.tier !== tier)) throw new MemoryPlanRejected("Automatic review cannot change a memory tier");
     const sameFact = previous.logicalId === logicalId && previous.tier === tier;
-    if (sameFact && copies.length === 1)
+    // Identity ignores capitalisation, so the same sentence in new capitals is still a correction.
+    if (sameFact && copies.length === 1 && previous.fact === content)
       return { saved: false, logicalId: previous.logicalId, content: previous.fact, id: previous.id, supersededId: previous.id };
-    const targetCopies = copies.filter(copy => copy.logicalId === logicalId);
-    // A legacy duplicate cleanup needs an honest successor for the named source,
-    // even when its text and type already match the requested result.
-    const existing = sameFact ? undefined : targetCopies.find(copy => copy.tier === tier);
+    const targetCopies = copies.filter(copy => copy.logicalId === logicalId || (copy.path === twin?.path && copy.logicalId === twin.target));
+    // A legacy duplicate cleanup, like new capitalisation, needs an honest
+    // successor for the named source even when its sentence and type already
+    // match. Otherwise a fact that already holds the new sentence is the target,
+    // at either address of /me/profile, and the source merges into it.
+    const existing = sameFact ? undefined
+      : targetCopies.find(copy => copy.tier === tier && copy.path === path) ?? targetCopies.find(copy => copy.tier === tier);
+    // Automatic learning must not bring back wording a correction retired, in any file.
+    if (automatic && !sameFact && !targetCopies.length && (await this.sameMemoryText(tx, namespace, content, true)).length)
+      return { saved: false, logicalId: previous.logicalId, content: previous.fact, id: previous.id, supersededId: previous.id };
     const retiredAt = new Date();
     if (!existing && targetCopies.length) {
       // A type change is a new revision too. Retire wrong-type copies before
@@ -2493,13 +2948,21 @@ export class AgentDataStore {
       await tx.memoryFact.updateMany({ where: { id: { in: targetCopies.map(copy => copy.id) } },
         data: { supersededAt: retiredAt } });
     }
-    if (!existing) await this.insertMemoryFact(tx, botId, { ...input, fact: content }, provenance);
-    const replacement = await tx.memoryFact.findFirstOrThrow({ where: { namespace, logicalId, tier, supersededAt: null } });
+    let replacement: { id: string; logicalId: string; fact: string } | null | undefined = existing;
+    if (!replacement) {
+      const inserted = await this.insertMemoryFact(tx, botId, { scope: input.scope, tier: input.tier, path, fact: content, at: input.at }, provenance);
+      // Whatever already holds the sentence is the target, so no outcome here is a database error.
+      const id = inserted.id ?? inserted.existingId;
+      replacement = id === undefined ? null
+        : await tx.memoryFact.findFirst({ where: { id, namespace, supersededAt: null }, select: { id: true, logicalId: true, fact: true } });
+    }
+    if (!replacement) throw new ApiError(409, "memory_fact_changed", "Memory changed while that fact was being corrected. Call RecallMemory, then try again.");
+    const successor = replacement.id;
     // Merge duplicate sources/targets into one correctly typed active revision.
-    await tx.memoryFact.updateMany({ where: { id: { in: copies.filter(copy => copy.id !== replacement.id).map(copy => copy.id) } },
-      data: { supersededAt: retiredAt, supersededById: replacement.id } });
-    await this.invalidateMemory(tx, botId, input.scope);
-    return { saved: true, logicalId, content: replacement.fact, id: replacement.id, supersededId: previous.id };
+    await tx.memoryFact.updateMany({ where: { id: { in: copies.filter(copy => copy.id !== successor).map(copy => copy.id) } },
+      data: { supersededAt: retiredAt, supersededById: successor } });
+    await this.invalidateMemory(tx, botId, input.scope, automatic);
+    return { saved: true, logicalId: replacement.logicalId, content: replacement.fact, id: successor, supersededId: previous.id, ...(await remains()) };
   }
 
   async writeSkill(
@@ -2658,7 +3121,7 @@ export class AgentDataStore {
     await this.withFileMutation(botId, `routine:${id}`, remove);
   }
 
-  async promptContext(botId: string, contextSessionId: string, channelId?: string | null): Promise<AgentPromptContext> {
+  async promptContext(botId: string, contextSessionId: string, channelId?: string | null, origin?: string): Promise<AgentPromptContext> {
     const reconciliation = await this.reconcileBot(botId);
     const bot = await this.prisma.bot.findUniqueOrThrow({ where: { id: botId } });
     const contextSession = await this.prisma.contextSession.findFirstOrThrow({
@@ -2716,7 +3179,7 @@ export class AgentDataStore {
       }
     }
 
-    const sharedConversation = await this.isSharedConversation(botId, channelId);
+    const sharedConversation = await this.isSharedConversation(botId, channelId, origin);
     const memory = await this.renderMemory(botId, sharedConversation);
 
     let skillRender: string;
@@ -2840,47 +3303,75 @@ export class AgentDataStore {
     }
   }
 
-  async recallMemory(botId: string, input: unknown, channelId?: string | null): Promise<string> {
+  async recallMemory(botId: string, input: unknown, channelId?: string | null, origin?: string): Promise<string> {
     botId = canonicalMemoryBotId(botId);
     const args = parseRecallInput(input);
-    const userVisible = !(await this.isSharedConversation(botId, channelId));
+    const userVisible = !(await this.isSharedConversation(botId, channelId, origin));
+    const audience = JSON.stringify([botId, channelId ?? null, userVisible]);
+    if (args.action === "dreams") {
+      if (!userVisible)
+        throw new ApiError(403, "private_memory", "Dream history is available in private chat only");
+      const runs = await this.prisma.memoryDream.findMany({
+        where: {
+          botId,
+          startedAt: {
+            gte: args.after ? new Date(args.after) : undefined,
+            lt: args.before ? new Date(args.before) : undefined,
+          },
+        },
+        orderBy: [{ startedAt: "desc" }, { id: "desc" }],
+      });
+      return dreamHistory(args, audience, runs);
+    }
+    // Read the revision before the facts. A correction that lands between the
+    // two reads then makes the next page ask for a restart, never skip a fact.
+    const revision = await this.visibleMemoryRevision(botId);
     const facts = await this.prisma.memoryFact.findMany({
-      where: { ...(args.includeHistory ? {} : { supersededAt: null }), OR: [
-        { namespace: memoryNamespace(botId, "agent") },
-        ...(userVisible ? [{ namespace: { startsWith: "user:agent:" } }] : []),
-      ] },
-      orderBy: [{ createdAt: "desc" }, { sourceOrdinal: "desc" }],
+      where: {
+        ...(args.includeHistory ? {} : { supersededAt: null }),
+        createdAt: {
+          gte: args.after ? new Date(args.after) : undefined,
+          lt: args.before ? new Date(args.before) : undefined,
+        },
+        OR: [
+          { namespace: memoryNamespace(botId, "agent") },
+          ...(userVisible ? [{ namespace: { startsWith: "user:agent:" } }] : []),
+        ],
+      },
+      orderBy: [
+        { createdAt: "desc" },
+        { writtenByBotId: "asc" },
+        { sourceOrdinal: "desc" },
+        { id: "desc" },
+      ],
     });
+    const writerIds = new Set(facts.flatMap((fact) =>
+      fact.scope === "user" && fact.writtenByBotId ? [fact.writtenByBotId] : []
+    ));
     const writers = await this.prisma.bot.findMany({
-      where: { id: { in: [...new Set(facts.flatMap((fact) => fact.writtenByBotId ? [fact.writtenByBotId] : []))] } },
+      where: { id: { in: [...writerIds] } },
       select: { id: true, name: true },
     });
     const names = new Map(writers.map((writer) => [writer.id, writer.name]));
-    const own = facts.filter((fact) => fact.scope !== "user").sort((a, b) =>
-      Number(b.tier === "profile") - Number(a.tier === "profile") || b.createdAt.getTime() - a.createdAt.getTime() ||
-      b.sourceOrdinal - a.sourceOrdinal);
-    // Keep the newest shared copy's date/provenance, but retain the caller's
-    // editable duplicate identity so text deduplication cannot hide its own row.
-    const editableShared = new Map<string, string>();
-    for (const fact of facts) {
-      if (fact.namespace !== memoryNamespace(botId, "user") || fact.supersededAt) continue;
-      const key = normalizeMemoryContent(fact.fact).toLowerCase();
-      if (!editableShared.has(key)) editableShared.set(key, fact.id);
-    }
-    const shared = new Map<string, (typeof facts)[number]>();
-    for (const fact of facts.filter((fact) => fact.scope === "user").sort((a, b) => (a.writtenByBotId ?? "").localeCompare(b.writtenByBotId ?? ""))) {
-      const key = args.includeHistory ? fact.id : normalizeMemoryContent(fact.fact).toLowerCase();
-      const previous = shared.get(key);
-      if (!previous || fact.createdAt > previous.createdAt) shared.set(key, fact);
-    }
-    const candidates = [...own, ...[...shared.values()].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() || (a.fact < b.fact ? -1 : a.fact > b.fact ? 1 : 0))];
-    return recallMemoryResult(args, candidates.map((fact) => ({
-      id: fact.id, supersededAt: fact.supersededAt, supersededById: fact.supersededById,
-      editableId: fact.scope === "user" && !fact.supersededAt ? editableShared.get(normalizeMemoryContent(fact.fact).toLowerCase()) : undefined,
-      content: fact.fact, createdAt: fact.createdAt, tier: fact.tier,
-      scope: fact.scope === "user" ? "user" : "agent",
-      via: fact.writtenByBotId ? names.get(fact.writtenByBotId) ?? fact.writtenByBotId : undefined,
-    })));
+    const editableNamespace = memoryNamespace(botId, "user");
+    return recallMemoryResult(
+      args,
+      facts.map((fact) => ({
+        id: fact.id,
+        supersededAt: fact.supersededAt,
+        supersededById: fact.supersededById,
+        editableId: fact.namespace === editableNamespace && !fact.supersededAt ? fact.id : undefined,
+        content: fact.fact,
+        createdAt: fact.createdAt,
+        tier: fact.tier,
+        path: fact.path,
+        origin: fact.origin,
+        sourceOrdinal: fact.sourceOrdinal,
+        scope: fact.scope,
+        via: fact.writtenByBotId ? names.get(fact.writtenByBotId) ?? fact.writtenByBotId : undefined,
+      })),
+      { audience, userVisible, revision }
+    );
   }
 
   async listSections(): Promise<RootSidebarSection[]> {
@@ -2908,8 +3399,7 @@ export class AgentDataStore {
     const userVisible = !sharedConversation;
     // Read the revision before the facts: an overlapping correction is caught
     // on the next render even when this preparation finishes after its commit.
-    const revision = await this.currentMemoryRevision(this.prisma, botId);
-    if (revision === null) throw new ApiError(404, "bot_not_found", "Bot not found");
+    const revision = await this.visibleMemoryRevision(botId);
     const all = await this.prisma.memoryFact.findMany({
       where: {
         supersededAt: null,
@@ -2937,35 +3427,83 @@ export class AgentDataStore {
     );
     type Fact = (typeof all)[number];
     const record = (fact: Fact): PromptMemoryRecord => ({
-      content: fact.fact, createdAt: fact.createdAt.getTime(),
+      content: fact.fact, createdAt: fact.createdAt.getTime(), path: fact.path, origin: fact.origin,
       via: fact.writtenByBotId ? writerNames.get(fact.writtenByBotId) ?? fact.writtenByBotId : "",
     });
-    const own = all.filter((fact) => fact.namespace === memoryNamespace(botId, "agent"));
+    // Named projects and entities are fetched on demand. Only standing rules
+    // and legacy records are preloaded alongside the authorized shared profile.
+    const own = all.filter((fact) => fact.namespace === memoryNamespace(botId, "agent") && (!fact.path || fact.path === "/bot/rules"));
     const recency = (a: Fact, b: Fact) => b.createdAt.getTime() - a.createdAt.getTime() || b.sourceOrdinal - a.sourceOrdinal;
+    // Rules and profile facts are capped apart, so neither can push the other
+    // out. The hints in the block count what a cap left out as well.
+    const ownProfile = own.filter((fact) => fact.tier === "profile").sort(recency);
+    const ownRules = ownProfile.filter((fact) => fact.path === "/bot/rules");
+    const ownAbout = ownProfile.filter((fact) => fact.path !== "/bot/rules");
+    const ownRecent = own.filter((fact) => fact.tier !== "profile").sort((a, b) => scoreFact(b) - scoreFact(a) || recency(a, b));
     const ownFacts = renderMemoryFactSnapshot({
-      profile: own.filter((fact) => fact.tier === "profile").sort(recency).slice(0, MEMORY_PROFILE_PROMPT_LIMIT).map(record),
-      recent: own.filter((fact) => fact.tier !== "profile").sort((a, b) => scoreFact(b) - scoreFact(a) || recency(a, b)).slice(0, MEMORY_RECENT_PROMPT_LIMIT).map(record),
+      profile: [...ownRules.slice(0, MEMORY_RULES_PROMPT_LIMIT), ...ownAbout.slice(0, MEMORY_PROFILE_PROMPT_LIMIT)].map(record),
+      recent: ownRecent.slice(0, MEMORY_RECENT_PROMPT_LIMIT).map(record),
+      capped: {
+        rules: Math.max(0, ownRules.length - MEMORY_RULES_PROMPT_LIMIT),
+        profile: Math.max(0, ownAbout.length - MEMORY_PROFILE_PROMPT_LIMIT),
+        recent: Math.max(0, ownRecent.length - MEMORY_RECENT_PROMPT_LIMIT),
+      },
     });
     const ownPolicy = `${MEMORY_HEADING}\n${renderMemorySystemPolicyPrompt()}`;
-    if (!userVisible) return { policy: ownPolicy, facts: ownFacts, revision };
+    // New rules and owner-profile facts refresh immediately without moving the
+    // correction fence and invalidating unrelated pending reviews.
+    const priorityKey = createHash("sha256")
+      .update(
+        JSON.stringify(
+          all
+            .filter(
+              (f) =>
+                f.path === "/bot/rules" ||
+                f.path === "/me/profile" ||
+                (f.origin === "dream" && f.tier === "profile")
+            )
+            .map((f) => f.id)
+            .sort()
+        )
+      )
+      .digest("hex");
+    if (!userVisible)
+      return { policy: ownPolicy, facts: ownFacts, revision, audience: "room", priorityKey };
 
     // Shards merge with the newest copy winning; other assistants' part is fingerprinted for change notes.
+    // How many sentences each tier holds before any cap, counted the way the merge reads them.
+    const tierTotals = (facts: Fact[]) => {
+      const latest = new Map<string, Fact>();
+      for (const fact of facts) {
+        const key = normalizeMemoryContent(fact.fact).toLowerCase();
+        const current = latest.get(key);
+        if (!current || fact.createdAt > current.createdAt) latest.set(key, fact);
+      }
+      const profile = [...latest.values()].filter((fact) => fact.tier === "profile").length;
+      return { profile, recent: latest.size - profile };
+    };
     const sharedSelection = (facts: Fact[]) => {
       const merged = mergeWriterShards(facts, MEMORY_USER_RECENT_PROMPT_LIMIT);
+      const profile = selectFacts(merged.filter((fact) => fact.tier === "profile"), MEMORY_USER_PROFILE_PROMPT_LIMIT, Number.MAX_SAFE_INTEGER).selected;
+      const recent = selectFacts(merged.filter((fact) => fact.tier !== "profile"), MEMORY_USER_RECENT_PROMPT_LIMIT, Number.MAX_SAFE_INTEGER, { rankByImportance: true }).selected;
+      const totals = tierTotals(facts);
       return {
-        profile: selectFacts(merged.filter((fact) => fact.tier === "profile"), MEMORY_USER_PROFILE_PROMPT_LIMIT, Number.MAX_SAFE_INTEGER).selected,
-        recent: selectFacts(merged.filter((fact) => fact.tier !== "profile"), MEMORY_USER_RECENT_PROMPT_LIMIT, Number.MAX_SAFE_INTEGER, { rankByImportance: true }).selected,
+        profile,
+        recent,
+        // The hints in the block count the facts these caps left out as well.
+        capped: { profile: Math.max(0, totals.profile - profile.length), recent: Math.max(0, totals.recent - recent.length) },
       };
     };
-    const records = (selection: { profile: Fact[]; recent: Fact[] }) => ({
+    const records = (selection: ReturnType<typeof sharedSelection>) => ({
       profile: selection.profile.map(record),
       recent: selection.recent.map(record),
+      capped: selection.capped,
     });
     const shared = all.filter((fact) => fact.scope === "user");
     const others = sharedSelection(shared.filter((fact) => fact.writtenByBotId !== botId));
     const otherFacts = [...others.profile, ...others.recent];
     return {
-      revision,
+      revision, audience: "owner", priorityKey,
       policy: `${SHARED_USER_MEMORY_HEADING}\n${renderUserMemorySystemPolicyPrompt()}\n\n${ownPolicy}`,
       facts: `${renderUserMemoryFactSnapshot(records(sharedSelection(shared)))}\n\n${ownFacts}`,
       otherAgents: {
@@ -3325,10 +3863,12 @@ export class AgentDataStore {
   private async inferMemory(
     request: Omit<MemoryInferenceRequest, "timeoutMs">,
     isCurrent: () => Promise<boolean>,
-    deadlineAt = Date.now() + MEMORY_INFERENCE_DEADLINE_MS
+    deadlineAt = Date.now() + MEMORY_INFERENCE_DEADLINE_MS,
+    onProviderExhausted?: () => void
   ): Promise<string | null> {
     if (!this.memoryInference) return null;
     let lastError: unknown;
+    let providerFailed = false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       request.signal?.throwIfAborted();
       // A correction during backoff invalidates the prompt as well as its result.
@@ -3340,64 +3880,205 @@ export class AgentDataStore {
         return await this.memoryInference({ ...request, timeoutMs: remaining });
       } catch (error) {
         request.signal?.throwIfAborted();
+        providerFailed = true;
         lastError = error;
         if (attempt >= 2) break;
         const delay = Math.min(2_000 * 2 ** attempt, 30_000, Math.max(0, remaining - 1));
         if (delay > 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, delay));
       }
     }
+    // A failed database check between calls must not exhaust the provider budget.
+    if (providerFailed) onProviderExhausted?.();
     throw lastError instanceof Error ? lastError : new Error("Memory inference failed");
+  }
+
+  /** The caller holds the bot lifecycle and private namespace locks. */
+  private async applyMemoryPlan(
+    tx: Tx,
+    botId: string,
+    plan: ReturnType<typeof parseMemoryPlan>,
+    provenance: MemoryProvenance,
+    at: Date
+  ) {
+    const counts = { added: 0, corrected: 0, retired: 0 };
+    const privateNamespace = memoryNamespace(botId, "agent");
+    const merged = new Set<MemoryScope>();
+    const corrected = new Set<MemoryScope>();
+    // A change the store refuses is the plan's fault, not an outage.
+    const checked = async <T>(write: Promise<T>): Promise<T> => {
+      try {
+        return await write;
+      } catch (error) {
+        throw error instanceof ApiError ? new MemoryPlanRejected(error.message) : error;
+      }
+    };
+    for (const change of plan) {
+      // Destinations come only from the validated type or an id in the
+      // reviewer's own bounded snapshot, never from a model-supplied scope.
+      const path = change.action === "add" ? change.path : change.source.path;
+      const scope: MemoryScope = path === "/me/profile" ? "user" : "agent";
+      const namespace = memoryNamespace(botId, scope);
+      if (change.action !== "merge") {
+        // Never publish a private record as a profile fact or copy a shared
+        // sentence back into a private file. Retired values stay retired even
+        // when a different assistant or file is proposed as the destination.
+        const content = change.fact;
+        const shared = await tx.memoryFact.findFirst({
+          where: {
+            scope: "user", path: "/me/profile", logicalId: memoryFileId(content, "/me/profile"),
+            ...(scope === "user" && change.action === "replace" ? { namespace: { not: namespace } } : {}),
+          },
+          select: { id: true },
+        });
+        if (shared) continue;
+        if (scope === "user" && (
+          (await this.sameMemoryText(tx, privateNamespace, content, false)).length ||
+          (await this.sameMemoryText(tx, privateNamespace, content, true)).length
+        )) continue;
+      }
+      if (change.action === "add") {
+        const result = await checked(this.insertMemoryFact(
+          tx,
+          botId,
+          {
+            scope,
+            tier: change.tier,
+            path: change.path,
+            fact: change.fact,
+            at,
+          },
+          provenance,
+          { skipRetired: true }
+        ));
+        if (result.saved) counts.added++;
+      } else if (change.action === "replace") {
+        const { source } = change;
+        const result = await checked(this.replaceMemoryFact(
+          tx,
+          botId,
+          {
+            scope,
+            tier: source.tier === "profile" ? "profile" : "log",
+            path: source.path,
+            id: source.id,
+            fact: change.fact,
+            at,
+          },
+          provenance
+        ));
+        if (result.saved) {
+          counts.corrected++;
+          corrected.add(scope);
+        }
+      } else {
+        const ids = [change.source.id, change.into.id];
+        if (
+          (await tx.memoryFact.count({
+            where: { namespace, id: { in: ids }, supersededAt: null },
+          })) !== 2
+        )
+          throw new MemoryPlanRejected("Memory merge changed during review");
+        await tx.memoryFact.update({
+          where: { id: change.source.id },
+          data: { supersededAt: at, supersededById: change.into.id },
+        });
+        merged.add(scope);
+        counts.retired++;
+      }
+    }
+    for (const scope of merged)
+      if (!corrected.has(scope)) await this.invalidateMemory(tx, botId, scope, true);
+    return counts;
+  }
+
+  /** Called by the worker. An injected clock lets tests cover a night without waiting. */
+  async reviewMemoryDreams(now?: Date) {
+    if (!this.memoryInference || !memoryDreamingEnabled()) return;
+    this.dreamCursor = await reviewDreams(this.prisma, now, {
+      revision: (tx, id) => this.currentMemoryRevision(tx, id),
+      lock: async (tx) => { await lockSharedMemory(tx); },
+      infer: (prompt, current) =>
+        this.inferMemory(
+          { kind: "dream", instructions: MEMORY_DREAM_SYSTEM_PROMPT, prompt },
+          current
+        ),
+      apply: async (tx, id, plan, dreamId, at) => {
+        await lockMemoryNamespace(tx, memoryNamespace(id, "agent"));
+        return this.applyMemoryPlan(tx, id, plan, { source: "dream", turnId: dreamId }, at);
+      },
+    }, this.dreamCursor);
   }
 
   private async runMemoryExtraction(
     botId: string,
-    input: { exchange: MemoryExchange; earlier: readonly MemoryExchange[]; occurredAt: number; timeZone: string; runId?: string; ownerId: string; signal: AbortSignal; reviewRevision?: number; requirePendingRun?: boolean }
+    input: { exchange: MemoryExchange; earlier: readonly HeldMemoryExchange[]; occurredAt: number; timeZone: string; runId?: string; ownerId: string; signal: AbortSignal; reviewRevision?: number; requirePendingRun?: boolean;
+      confirmSource?: ConfirmMemorySource;
+      /** Set when the provider failed rather than answered, so the caller can bound its retries. */
+      provider: { failed: boolean } }
   ): Promise<boolean> {
     const observed = await this.currentMemoryRevision(this.prisma, botId);
     if (observed === null || (input.reviewRevision !== undefined && observed !== input.reviewRevision)) return true;
-    const facts = await this.prisma.memoryFact.findMany({
-      where: { namespace: memoryNamespace(botId, "agent"), supersededAt: null },
+    // The worker verifies the typed message lineage. Require the same durable
+    // receipt at selection and publication. A group turn or an ad-hoc caller
+    // without a verified direct exchange cannot reach the shared profile.
+    const direct = async (db: Pick<Tx, "run">) =>
+      !!input.requirePendingRun && !!input.runId && !!(await db.run.count({
+        where: {
+          ...directMemoryRunFilter, id: input.runId, botId, status: "completed",
+          memoryReviewPending: true, memoryLearningSuppressed: false,
+          channel: { kind: "bot_dm", archivedAt: null, members: { some: { botId } } },
+        },
+      }));
+    const allowUserProfile = await direct(this.prisma);
+    if (input.requirePendingRun && !allowUserProfile && isProfileIntroduction(input.exchange.user)) return true;
+    const records = await this.prisma.memoryFact.findMany({
+      where: { OR: [
+        { namespace: memoryNamespace(botId, "agent") },
+        ...(allowUserProfile ? [{ namespace: memoryNamespace(botId, "user"), path: "/me/profile" }] : []),
+      ], supersededAt: null },
       orderBy: { sourceOrdinal: "asc" },
-      select: { id: true, fact: true, tier: true, createdAt: true, importance: true },
+      select: { id: true, path: true, fact: true, tier: true, createdAt: true, importance: true },
     });
-    const existing = gatherExtractionMemories(
-      facts.map((fact) => ({ ...fact, content: fact.fact })),
-      [...input.earlier, input.exchange].map((held) => `${held.user}\n${held.agent}`).join("\n")
+    // Do not carry a pre-correction exchange into a later inference after an outage.
+    const earlier = input.earlier.filter(held =>
+      !held.applied && (held.memoryRevision === undefined || held.memoryRevision === observed) &&
+      !excludeReviewEvidence(held.user, held.agent)
     );
+    const selected = gatherExtractionMemories(
+      records.map((fact) => ({ ...fact, content: fact.fact })),
+      [...earlier, input.exchange].map((held) => `${held.user}\n${held.agent}`).join("\n")
+    );
+    const chosen = new Set(selected);
+    const shown = records.filter(row => chosen.has(row.fact)).slice(-140);
+    const current = async () =>
+      (await this.ownsMemoryReview(this.prisma, botId, input.ownerId)) &&
+      (await this.currentMemoryRevision(this.prisma, botId)) === observed &&
+      (!input.confirmSource || await input.confirmSource(this.prisma));
     const response = await this.inferMemory({
       kind: "extraction",
       signal: input.signal,
-      instructions: MEMORY_EXTRACTION_SYSTEM_PROMPT,
+      instructions: memoryExtractionPrompt(allowUserProfile),
       prompt: buildExtractionUserPrompt(
         input.exchange.user,
         input.exchange.agent,
-        existing,
-        input.earlier,
+        shown.length ? [reviewRecords(shown)] : [],
+        earlier,
         renderTurnMemoryDate(new Date(input.occurredAt), input.timeZone)
       ),
-    }, async () => (await this.currentMemoryRevision(this.prisma, botId)) === observed);
+    }, current, undefined, () => { input.provider.failed = true; });
     input.signal.throwIfAborted();
     if (!response) return true;
-    const extraction = parseExtractedMemories(response, existing);
-    if (!extraction.additions.length && !extraction.removals.length && !extraction.replacements?.length) return true;
-    const known = new Set(existing.map((fact) => memoryLogicalId(fact)));
-    const targets = new Map<string, string>();
-    for (const correction of extraction.replacements ?? []) {
-      const source = memoryLogicalId(correction.old);
-      const target = memoryLogicalId(correction.fact);
-      if (targets.has(source) && targets.get(source) !== target) return true;
-      targets.set(source, target);
-    }
-    const removals = new Set(extraction.removals.map(memoryLogicalId).filter(key => known.has(key)));
-    // Overlapping chains/cycles have no unambiguous simultaneous meaning. Reject
-    // the whole batch rather than make its outcome depend on line order or skip
-    // a correction whose source an earlier line happened to retire.
-    if ([...targets].some(([source, target]) => removals.has(target) || (source !== target && targets.has(target)))) return true;
+    // The only accepted replies are NONE or one JSON array. Anything else,
+    // including a tagged line such as "note: nothing to save", is refused whole.
+    const plan = parseMemoryPlan(response, shown, { asOf: new Date(input.occurredAt), allowUserProfile });
+    if (!plan.length) return true;
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
       if (!await this.ownsMemoryReview(tx, botId, input.ownerId)) return false;
+      await lockSharedMemory(tx);
       await lockMemoryNamespace(tx, memoryNamespace(botId, "agent"));
       input.signal.throwIfAborted();
+      if (allowUserProfile && !await direct(tx)) return true;
       if (input.requirePendingRun && !await tx.run.count({ where: { id: input.runId, botId, status: "completed", memoryReviewPending: true,
         inboxEvents: { some: { status: "completed" } } } })) return true;
       const bot = await tx.bot.findUnique({ where: { id: botId }, select: { status: true, memoryRevision: true } });
@@ -3406,56 +4087,28 @@ export class AgentDataStore {
       // Discard the entire inference result after any intervening correction.
       const shared = await tx.memoryRevision.findUnique({ where: { scope: "user" } });
       if (!bot || bot.status !== "active" || bot.memoryRevision + (shared?.revision ?? 0) !== observed) return true;
-      // Validate the whole correction batch before writing anything. Otherwise a
-      // stale remove/add response (or an extra profile line next to replace) can
-      // append its outdated value even when the retirement itself is skipped.
-      const retiringKeys = new Set([
-        ...extraction.removals,
-        ...(extraction.replacements ?? []).map(correction => correction.old),
-      ].map(memoryLogicalId).filter(key => known.has(key)));
-      if (retiringKeys.size) {
-        const active = await tx.memoryFact.findMany({
-          where: { id: { in: facts.filter(fact => retiringKeys.has(memoryLogicalId(fact.fact))).map(fact => fact.id) }, supersededAt: null },
-          select: { logicalId: true },
-        });
-        const activeKeys = new Set(active.map(fact => fact.logicalId));
-        if ([...retiringKeys].some(key => !activeKeys.has(key))) return true;
-      }
-      // The learner can replace only a fact it saw, and only if that revision is still active.
-      // A concurrent correction wins over a delayed extraction response.
-      for (const correction of extraction.replacements ?? []) {
-        if (!known.has(memoryLogicalId(correction.old))) continue;
-        const previous = facts.find(fact => memoryLogicalId(fact.fact) === memoryLogicalId(correction.old));
-        if (!previous) continue;
-        const active = await tx.memoryFact.findFirst({ where: { id: previous.id, supersededAt: null } });
-        if (!active) continue;
-        await this.replaceMemoryFact(tx, botId, { scope: "agent", tier: "profile", id: active.id, fact: correction.fact, at: new Date(input.occurredAt) },
-          { source: "extract", turnId: input.runId });
-      }
-      // Legacy remove lines retire facts without destroying their history.
-      for (const removal of extraction.removals) {
-        if (known.has(memoryLogicalId(removal))) {
-          const retired = await tx.memoryFact.updateMany({
-            where: { id: { in: facts.filter(fact => memoryLogicalId(fact.fact) === memoryLogicalId(removal)).map(fact => fact.id) }, supersededAt: null },
-            data: { supersededAt: new Date() },
-          });
-          if (retired.count) await this.invalidateMemory(tx, botId, "agent");
-        }
-      }
-      for (const addition of extraction.additions) {
-        await this.insertMemoryFact(tx, botId, {
-          scope: "agent", tier: addition.kind, fact: addition.content, at: new Date(input.occurredAt),
-        }, { source: "extract", turnId: input.runId });
-      }
+      if (input.confirmSource && !await input.confirmSource(tx)) return true;
+      await this.applyMemoryPlan(tx, botId, plan, { source: "extract", turnId: input.runId }, new Date(input.occurredAt));
       // Later completed turns must advance past this ordered learner's own
       // corrections, while preserving any older fence invalidated by a tool.
-      const updatedBot = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { memoryRevision: true } });
+      const updatedBot = await tx.bot.findUniqueOrThrow({
+        where: { id: botId }, select: { memoryRevision: true, pendingMemoryExchanges: true },
+      });
+      // An addition need not advance the revision. If the worker dies before
+      // acknowledgement, a second model answer could add a contradictory fact.
+      // Commit the receipt with the changes, under the same lease and bot lock.
+      const held = parseHeldMemoryExchanges(updatedBot.pendingMemoryExchanges);
+      for (const exchange of held) exchange.applied = true;
+      await tx.bot.update({ where: { id: botId }, data: { pendingMemoryExchanges: asInputJson(held) } });
       // Keep the checked shared component fixed: a peer can correct shared
       // memory concurrently, and its invalidation must not be rebased away.
       input.signal.throwIfAborted();
       const resultingRevision = updatedBot.memoryRevision + (shared?.revision ?? 0);
       if (resultingRevision !== observed) {
-        await tx.run.updateMany({ where: { botId, memoryReviewPending: true, memoryReviewRevision: observed },
+        // Exchanges already queued for the overnight review were read at the same
+        // revision. They advance too: only a change by the owner or a tool, which
+        // does not pass through here, invalidates queued evidence.
+        await tx.run.updateMany({ where: { botId, memoryReviewRevision: observed, OR: [{ memoryReviewPending: true }, { memoryDreamPending: true }] },
           data: { memoryReviewRevision: resultingRevision } });
       }
       input.signal.throwIfAborted();
@@ -3503,18 +4156,33 @@ export class AgentDataStore {
 
   /** Persist the exchange before inference; only its durable lease owner may claim the backlog. */
   private async holdMemoryExchange(
-    botId: string, ownerId: string, exchange: HeldMemoryExchange, claimed: string[]
+    botId: string, ownerId: string, exchange: HeldMemoryExchange, claimed: string[], requirePendingRun: boolean
   ): Promise<{ earlier: HeldMemoryExchange[]; latest: HeldMemoryExchange } | null> {
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
       if (!await this.ownsMemoryReview(tx, botId, ownerId)) return null;
       const bot = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { pendingMemoryExchanges: true } });
-      const held = parseHeldMemoryExchanges(bot.pendingMemoryExchanges);
+      let held = parseHeldMemoryExchanges(bot.pendingMemoryExchanges);
+      if (requirePendingRun) {
+        // Worker receipts are durable, ordered and independently retryable.
+        // Never attach a different wake's held text to this turn: that wake
+        // may have been cancelled, suppressed, or had its inbox removed.
+        const live = await tx.run.findFirst({
+          where: { id: exchange.id, botId, status: "completed", memoryReviewPending: true,
+            memoryLearningSuppressed: false, inboxEvents: { some: { status: "completed" } } },
+          select: { id: true },
+        });
+        if (!live) return null;
+        held = held.filter(entry => entry.id === exchange.id);
+      }
       const previous = held.find(entry => entry.id === exchange.id);
       const run = UUID_FOLDER.test(exchange.id)
         ? await tx.run.findFirst({ where: { id: exchange.id, botId }, select: { memoryReviewRevision: true } }) : null;
       const revision = await this.currentMemoryRevision(tx, botId);
       const current = holdMemoryExchange({ ...exchange,
+        applied: previous?.applied,
+        rejectedReplies: previous?.rejectedReplies,
+        providerFailures: previous?.providerFailures,
         occurredAt: previous?.occurredAt ?? exchange.occurredAt,
         memoryRevision: previous?.memoryRevision ?? run?.memoryReviewRevision ?? revision ?? 0,
       });
@@ -3531,22 +4199,93 @@ export class AgentDataStore {
     });
   }
 
-  private async releaseMemoryExchanges(botId: string, ownerId: string, ids: readonly string[]): Promise<boolean> {
+  /** A source can disappear between recovery attempts. Remove any copy held for
+   * retry as well as the pending receipt, without releasing another review's lease. */
+  async discardMemoryReview(botId: string, runId: string): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await lockAgentLifecycle(tx, botId);
+      const cleared = await tx.run.updateMany({
+        where: { id: runId, botId, memoryReviewPending: true },
+        data: { memoryReviewPending: false, memoryDreamPending: false },
+      });
+      if (!cleared.count) return;
+      const bot = await tx.bot.findUniqueOrThrow({ where: { id: botId }, select: { pendingMemoryExchanges: true } });
+      const held = parseHeldMemoryExchanges(bot.pendingMemoryExchanges);
+      if (held.some((entry) => entry.id === runId))
+        await tx.bot.update({
+          where: { id: botId },
+          data: { pendingMemoryExchanges: asInputJson(held.filter((entry) => entry.id !== runId)) },
+        });
+    });
+  }
+
+  /** Acknowledge a successful or exhausted review. A retryable failure keeps
+   * the exchange and its counts in the same transaction under the current lease. */
+  private async settleMemoryExchanges(
+    botId: string,
+    ownerId: string,
+    ids: readonly string[],
+    confirmSource?: ConfirmMemorySource,
+    failure?: { runId: string; kind: "rejected" | "provider" }
+  ): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       await lockAgentLifecycle(tx, botId);
-      if (!await this.ownsMemoryReview(tx, botId, ownerId)) return false;
-      const bot = await tx.bot.findUnique({ where: { id: botId }, select: { pendingMemoryExchanges: true } });
+      if (!(await this.ownsMemoryReview(tx, botId, ownerId))) return false;
+      const bot = await tx.bot.findUnique({
+        where: { id: botId },
+        select: { pendingMemoryExchanges: true },
+      });
       if (!bot) return false;
-      const remaining = parseHeldMemoryExchanges(bot.pendingMemoryExchanges).filter((held) => !ids.includes(held.id));
-      await tx.bot.update({ where: { id: botId }, data: { pendingMemoryExchanges: asInputJson(remaining) } });
-      await tx.run.updateMany({ where: { botId, id: { in: ids.filter(id => UUID_FOLDER.test(id)) }, memoryReviewPending: true },
-        data: { memoryReviewPending: false } });
+      const held = parseHeldMemoryExchanges(bot.pendingMemoryExchanges);
+      if (failure) {
+        const exchange = held.find(entry => entry.id === failure.runId);
+        if (!exchange || !ids.includes(failure.runId)) return false;
+        // Provider failures must be consecutive. A malformed reply counts as
+        // an answer and resets that streak, even if another worker takes over.
+        if (failure.kind === "rejected") {
+          delete exchange.providerFailures;
+          exchange.rejectedReplies = (exchange.rejectedReplies ?? 0) + 1;
+        } else {
+          exchange.providerFailures = (exchange.providerFailures ?? 0) + 1;
+        }
+        if ((exchange.rejectedReplies ?? 0) < MEMORY_REVIEW_REJECT_LIMIT &&
+            (exchange.providerFailures ?? 0) < MEMORY_REVIEW_PROVIDER_FAILURE_LIMIT) {
+          await tx.bot.update({
+            where: { id: botId },
+            data: { pendingMemoryExchanges: asInputJson(held) },
+          });
+          return false;
+        }
+      }
+      const remaining = held.filter(entry => !ids.includes(entry.id));
+      await tx.bot.update({
+        where: { id: botId },
+        data: { pendingMemoryExchanges: asInputJson(remaining) },
+      });
+      const pending = {
+        botId,
+        id: { in: ids.filter((id) => UUID_FOLDER.test(id)) },
+        memoryReviewPending: true,
+      };
+      if (memoryDreamingEnabled() && (!confirmSource || await confirmSource(tx))) {
+        // Keep a reference only. Re-read authorized visible messages when due.
+        await tx.run.updateMany({
+          where: {
+            ...pending,
+            status: "completed",
+            ...directMemoryRunFilter,
+            channel: { kind: "bot_dm", members: { some: { botId } } },
+            memoryReviewRevision: { not: null },
+          },
+          data: { memoryDreamPending: true },
+        });
+      }
+      await tx.run.updateMany({ where: pending, data: { memoryReviewPending: false } });
       await tx.memoryReviewLease.deleteMany({ where: { botId, ownerId } });
       return true;
     });
   }
 
-  /** True acknowledges review (or an intentional skip); false preserves durable work for retry. */
   /**
    * When background recovery may next retry this bot's held memory review. A new
    * turn still reviews at once; only the periodic scan waits, so a model outage is
@@ -3561,12 +4300,25 @@ export class AgentDataStore {
     this.memoryReviewBackoff.delete(canonicalMemoryBotId(botId));
   }
 
+  /** After a failed review the periodic scan waits before it tries this bot again; each failure doubles the wait. */
+  private delayMemoryReviewRetry(botId: string): void {
+    const failures = (this.memoryReviewBackoff.get(botId)?.failures ?? 0) + 1;
+    this.memoryReviewBackoff.set(botId, {
+      failures,
+      retryAt: Date.now() + Math.min(MEMORY_REVIEW_RETRY_MAX_MS, MEMORY_REVIEW_RETRY_BASE_MS * 2 ** (failures - 1)),
+    });
+  }
+
+  /** True acknowledges review or a skip. False keeps the receipt pending for retry. */
   async recordTurnMemory(
     botId: string,
-    input: { user: string; assistant: string; hidden?: boolean; occurredAt?: number; runId?: string; timeZone?: string; requirePendingRun?: boolean }
+    input: { user: string; assistant: string; hidden?: boolean; occurredAt?: number; runId?: string; timeZone?: string; requirePendingRun?: boolean; confirmSource?: ConfirmMemorySource }
   ): Promise<boolean> {
     botId = canonicalMemoryBotId(botId);
-    if (!this.memoryInference || input.hidden || !input.user.trim() || !isMemorableExchange(input.user)) return true;
+    if (!this.memoryInference || input.hidden || !input.user.trim() || !isMemorableExchange(input.user) || excludeReviewEvidence(input.user, input.assistant)) {
+      if (input.requirePendingRun && input.runId) await this.discardMemoryReview(botId, input.runId);
+      return true;
+    }
     const bot = await this.prisma.bot.findUnique({ where: { id: botId }, select: { status: true } });
     if (!bot || bot.status !== "active") return true;
     const ownerId = randomUUID();
@@ -3586,39 +4338,62 @@ export class AgentDataStore {
       })().finally(() => { heartbeat = undefined; });
     }, 5_000);
     const claimed: string[] = [];
+    const provider = { failed: false };
     try {
       const exchange = { id: input.runId ?? randomUUID(), user: input.user, agent: input.assistant, occurredAt: input.occurredAt ?? Date.now() };
-      const held = await this.holdMemoryExchange(botId, ownerId, exchange, claimed);
+      const held = await this.holdMemoryExchange(botId, ownerId, exchange, claimed, !!input.requirePendingRun);
       if (held === null) return false;
-      const reviewed = await this.runMemoryExtraction(botId, {
-        exchange: held.latest, earlier: held.earlier, ownerId, signal: abort.signal,
-        reviewRevision: held.latest.memoryRevision, requirePendingRun: input.requirePendingRun,
+      const reviewed = held.latest.applied || await this.runMemoryExtraction(botId, {
+        exchange: held.latest, earlier: held.earlier, ownerId, signal: abort.signal, provider,
+        reviewRevision: held.latest.memoryRevision, requirePendingRun: input.requirePendingRun, confirmSource: input.confirmSource,
         occurredAt: held.latest.occurredAt ?? exchange.occurredAt,
         timeZone: input.timeZone ?? (await readUserTimeZone(this.prisma)), runId: held.latest.id === exchange.id ? input.runId : held.latest.id,
       });
       clearInterval(timer);
       await heartbeat;
       if (!reviewed || abort.signal.aborted) return false;
-      const released = await this.releaseMemoryExchanges(botId, ownerId, claimed);
+      const released = await this.settleMemoryExchanges(botId, ownerId, claimed, input.confirmSource);
       if (released) this.memoryReviewBackoff.delete(botId);
       return released;
     } catch (error) {
-      console.warn(`memory extraction for ${botId}`, error);
-      const failures = (this.memoryReviewBackoff.get(botId)?.failures ?? 0) + 1;
-      this.memoryReviewBackoff.set(botId, {
-        failures,
-        retryAt: Date.now() + Math.min(MEMORY_REVIEW_RETRY_MAX_MS, MEMORY_REVIEW_RETRY_BASE_MS * 2 ** (failures - 1)),
-      });
+      const rejected = error instanceof MemoryPlanRejected;
+      if (input.runId && (rejected || provider.failed)) {
+        try {
+          const released = await this.settleMemoryExchanges(botId, ownerId, claimed, input.confirmSource, {
+            runId: input.runId,
+            kind: rejected ? "rejected" : "provider",
+          });
+          if (released) {
+            // A later dream can still recover the exchange. An outage may
+            // also affect the next turn, so preserve its retry delay.
+            if (rejected) {
+              console.warn(`memory review for ${botId} dropped after ${MEMORY_REVIEW_REJECT_LIMIT} unusable replies`);
+              this.memoryReviewBackoff.delete(botId);
+            } else {
+              console.warn(`memory review for ${botId} dropped after ${MEMORY_REVIEW_PROVIDER_FAILURE_LIMIT} failed provider tries`);
+              this.delayMemoryReviewRetry(botId);
+            }
+            return true;
+          }
+        } catch {
+          console.warn(`memory review settlement failed for ${botId}`);
+        }
+      }
+      // Inference and storage errors can echo the user's text or the entire prompt.
+      const reason = error instanceof MemoryPlanRejected ? "unusable reply"
+        : provider.failed ? "provider failure" : "review interrupted";
+      console.warn(`memory extraction for ${botId}: ${reason}`);
+      this.delayMemoryReviewRetry(botId);
       return false;
     } finally {
       clearInterval(timer);
       await heartbeat;
       try {
         await this.prisma.memoryReviewLease.deleteMany({ where: { botId, ownerId } });
-      } catch (error) {
+      } catch {
         // A lost database connection must not replace the retry result with a
         // cleanup rejection. The owner-qualified lease expires without renewal.
-        console.warn(`memory review lease cleanup for ${botId}`, error);
+        console.warn(`memory review lease cleanup failed for ${botId}`);
       }
     }
   }

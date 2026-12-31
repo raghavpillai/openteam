@@ -18,6 +18,7 @@ import { lockAgentLifecycle } from "./agent-lifecycle";
 import { type AutomationChangedAction, appendAgentTimelineEvent } from "./timeline-events";
 import { timestampUserTurn } from "./timestamps";
 import { readUserTimeZone } from "./user-time-zone";
+import { peerOfRun } from "./peer-runs";
 
 const MIN_INTERVAL_SECONDS = 5 * 60;
 // The interval is stored in a 32-bit column.
@@ -133,6 +134,8 @@ interface RoutineWakeHost {
       occurredAt?: Date;
       timeZone?: string | null;
       wrapUserContent?: boolean;
+      /** The peer whose work wrote the routine being fired; its run keeps that peer's limits. */
+      peerBotId?: string;
     }
   ): Promise<{ run: { id: string } }>;
   createGroupRound?(
@@ -191,6 +194,34 @@ const lockedOwnedRoutine = async (tx: Prisma.TransactionClient, owner: RoutineOw
   const current = await tx.routine.findFirst({ where: { ...routineOwnerWhere(owner), id: found.id, deletedAt: null } });
   if (!current) throw new ApiError(404, "routine_not_found", "Routine not found");
   return current;
+};
+
+/**
+ * The peer whose work wrote the routine a bot is about to run, if any. A routine that another
+ * bot's message had this bot create or change carries that turn's text as its prompt, so its
+ * runs keep that peer's limits. The revision being executed decides: one a run wrote takes
+ * that run's peer, so a later change from the owner's own turn clears it, as does one the
+ * owner saves in the app. An unattributed file edit belongs to the bot itself. Its
+ * own id identifies bot-initiated work and keeps it outside the owner's profile.
+ */
+const routineRevisionPeer = async (
+  tx: Prisma.TransactionClient,
+  botId: string,
+  routineId: string,
+  revision: number
+): Promise<string | undefined> => {
+  const written = await tx.routineRevision.findMany({
+    where: { routineId, revision: { lte: revision }, OR: [{ runId: { not: null } }, { source: { in: ["ui", "filesystem"] } }] },
+    take: 1,
+    orderBy: { revision: "desc" },
+    select: { runId: true, source: true },
+  });
+  for (const entry of written) {
+    if (entry.runId) return peerOfRun(tx, botId, entry.runId);
+    if (entry.source === "filesystem") return botId;
+    if (entry.source === "ui") return undefined;
+  }
+  return undefined;
 };
 
 const routineOwnerFrom = (routine: {
@@ -1237,10 +1268,12 @@ export class RoutineService {
       let roundId: string | null = null;
       let completedImmediately = false;
       if (routineOwner.kind === "bot") {
+        const peerBotId = await routineRevisionPeer(tx, routineOwner.id, routine.id, revision.revision);
         const wake = await this.host.enqueueWake(tx, {
           botId: routineOwner.id,
           channelId: channel.id,
           origin: "routine",
+          ...(peerBotId ? { peerBotId } : {}),
           type: event ? "routine.event" : "routine.manual",
           ...(event
             ? eventWake(routine, [event], firedAt)
@@ -1444,10 +1477,12 @@ export class RoutineService {
     let runId: string | null = null;
     let roundId: string | null = null;
     if (owner.kind === "bot") {
+      const peerBotId = await routineRevisionPeer(tx, owner.id, routineId, revision.revision);
       const wake = await this.host.enqueueWake(tx, {
         botId: owner.id,
         channelId: channel.id,
         origin: "routine",
+        ...(peerBotId ? { peerBotId } : {}),
         type: "routine.event",
         ...eventWake(routine, events, now),
         clientId: followUp.dedupeKey,
@@ -2007,10 +2042,12 @@ export class RoutineService {
         let roundId: string | null = null;
         let completedImmediately = false;
         if (owner.kind === "bot") {
+          const peerBotId = await routineRevisionPeer(tx, owner.id, routine.id, revision.revision);
           const wake = await this.host.enqueueWake(tx, {
             botId: owner.id,
             channelId: channel.id,
             origin: "routine",
+            ...(peerBotId ? { peerBotId } : {}),
             type: "routine.scheduled",
             content: scheduledRoutineWakeContent({
               name: routine.name,

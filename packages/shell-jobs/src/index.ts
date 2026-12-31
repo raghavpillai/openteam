@@ -28,6 +28,7 @@ interface Job {
   notified?: boolean;
   channelId?: string;
   automationRunId?: string;
+  sourceRunId?: string;
   title?: string;
 }
 
@@ -35,6 +36,7 @@ export interface ShellCompletion {
   id: string; scope: string; outputPath: string; exitCode: number | null; error?: string;
   channelId?: string;
   automationRunId?: string;
+  sourceRunId?: string;
   title?: string;
 }
 
@@ -184,7 +186,7 @@ export class ShellJobRegistry {
       try {
         await this.refresh(job);
         if (!job.outcome || job.notified) continue;
-        await this.options.onComplete({ id: job.id, scope: job.scope, outputPath: job.outputPath, channelId: job.channelId, ...(job.automationRunId ? { automationRunId: job.automationRunId } : {}), ...(job.title ? { title: job.title } : {}), ...job.outcome });
+        await this.options.onComplete({ id: job.id, scope: job.scope, outputPath: job.outputPath, channelId: job.channelId, ...(job.automationRunId ? { automationRunId: job.automationRunId } : {}), ...(job.sourceRunId ? { sourceRunId: job.sourceRunId } : {}), ...(job.title ? { title: job.title } : {}), ...job.outcome });
         job.notified = true;
         this.persist(job);
       } catch { /* Retry after restart or a transient control-plane outage. */ }

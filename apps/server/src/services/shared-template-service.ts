@@ -153,7 +153,7 @@ export class SharedTemplateService {
         outcomeId: crypto.randomUUID(), outcomeText: "The template was unpublished. Its public link no longer serves the recipe.", outcomeEchoed: false,
       }) } });
       await appendEvent(tx, "channel.message.updated", messageId, { channelId: message.channelId, messageId });
-      await this.wake(tx, message.senderBotId, message.channelId, messageId);
+      await this.wake(tx, message.senderBotId, message.channelId, messageId, message.sourceRunId);
       return updated;
     });
     if (input.action === "import") {
@@ -187,13 +187,16 @@ export class SharedTemplateService {
     tx: import("@openteam/db").Prisma.TransactionClient,
     botId: string,
     channelId: string,
-    messageId: string
+    messageId: string,
+    /** The run that posted the card; the wake continues its work under its limits. */
+    sourceRunId: string | null
   ) {
     await this.messaging.enqueueWake(tx, {
       botId,
       channelId,
       origin: "user",
       type: "template.updated",
+      continuesRunId: sourceRunId,
       content: "[SAND_HIDDEN_PROMPT]A shared template changed. Read its outcome context and continue.",
       clientId: `template:${messageId}:${crypto.randomUUID()}`,
       priority: PRIORITY.user,

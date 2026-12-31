@@ -151,6 +151,8 @@ export async function recover(
             channelId: attempt.parentChannelId,
             origin: "background_revival",
             type: "subagent.failed",
+            // The run that launched the task decides whose limits its failure resumes under.
+            continuesRunId: attempt.parentRunId,
             content: renderSubagentRevivalPrompt({
               title: subagentTitle(attempt.prompt),
               subagentType: subagent.subagentType,
@@ -267,7 +269,7 @@ export async function recover(
       // A draft continuation must keep its event identity and frozen outcome
       // receipts. Generic user recovery would lose acknowledgement deduplication.
       const draft = source?.type === "draft.response";
-      const resumed = await messaging.enqueueWake(tx, { botId: run.botId, channelId: run.channelId!, origin: "handoff_resume", type: draft ? "draft.response" : "runtime.reconcile", clientId: `${prefix}${attempts + 1}`, priority: 300, taskContextRunId: context, interruptedRunId: run.id, attachments: payload.attachments,
+      const resumed = await messaging.enqueueWake(tx, { botId: run.botId, channelId: run.channelId!, origin: "handoff_resume", type: draft ? "draft.response" : "runtime.reconcile", clientId: `${prefix}${attempts + 1}`, priority: 300, taskContextRunId: context, interruptedRunId: run.id, continuesRunId: run.id, attachments: payload.attachments,
         ...(draft ? { wrapUserContent: false } : {}),
         content: `OpenTeam restarted during this user's pending request (for example, for an update) and cut off your previous turn. If you mention the interruption, call it a restart. Continue from the current transcript and authoritative state. Check existing delegated tasks before launching work; do not duplicate sends, submissions or completed actions, and respect newer cancellations and scope.\nOriginal pending request:\n${payload.content}` });
       if (draft && (payload.draftNotification?.variant === "control" || payload.draftNotification?.variant === "treatment")) {

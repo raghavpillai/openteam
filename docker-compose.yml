@@ -218,6 +218,7 @@ services:
       target: worker
     environment:
       DATABASE_URL: postgresql://openteam:openteam-local-only@postgres:5432/openteam
+      OPENTEAM_MEMORY_DREAMING: ${OPENTEAM_MEMORY_DREAMING:-true}
       OPENTEAM_COMPUTER_URL: http://computer:8790
       OPENTEAM_CONTROL_TOKEN: ${OPENTEAM_CONTROL_TOKEN:-local-compose-only-change-me}
       OPENTEAM_AUTH_MODE: ${OPENTEAM_AUTH_MODE:-required}

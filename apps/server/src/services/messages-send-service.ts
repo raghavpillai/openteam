@@ -182,6 +182,8 @@ export class MessagesSendService {
             channelId: message.channelId,
             origin: "user",
             type: "imessage.response",
+            // The outcome continues the work of the run that asked to send, under its limits.
+            continuesRunId: message.sourceRunId,
             content: "[SAND_HIDDEN_PROMPT]A text you asked to send settled. Read its outcome context and continue.",
             clientId: `imessage-send:${messageId}:outcome`,
             priority: PRIORITY.user,

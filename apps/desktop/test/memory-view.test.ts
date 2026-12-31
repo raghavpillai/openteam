@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
-import type { BotMemoryList } from "@openteam/contracts";
-import { createMemoryView, type MemoryViewState } from "../src/renderer/lib/memory-view";
+import type { BotMemoryEntry, BotMemoryList } from "@openteam/contracts";
+import {
+  createMemoryView,
+  matchesMemoryQuery,
+  type MemoryViewState,
+} from "../src/renderer/lib/memory-view";
 import { refreshMemoryViews, subscribeMemoryRefresh } from "../src/renderer/lib/memory-events";
 
 const list = (content = ""): BotMemoryList => ({
@@ -108,4 +112,31 @@ test("live memory invalidations identify the bot; reconnect and snapshot recover
   off();
   refreshMemoryViews();
   expect(seen).toEqual(["bot", null, null]);
+});
+
+test("panel search covers the text, path and dream label, not how a fact was saved", () => {
+  const entries: BotMemoryEntry[] = [
+    { id: "1", content: "Print on recycled paper.", createdAt: 0, kind: "log", path: "/bot/workstream/green-finch", origin: "tool" },
+    { id: "2", content: "Alder Grove hosts the launch.", createdAt: 0, kind: "log", path: "/bot/place/alder-grove", origin: "extract" },
+    { id: "3", content: "Prefers tea.", createdAt: 0, kind: "profile" },
+    { id: "4", content: "Uses the torque wrench tool daily.", createdAt: 0, kind: "profile", origin: "dream" },
+  ];
+  const search = (query: string) =>
+    entries.filter((entry) => matchesMemoryQuery(entry, query)).map((entry) => entry.id);
+  expect(search("Green-Finch ")).toEqual(["1"]);
+  expect(search("tool")).toEqual(["4"]);
+  expect(search("extract")).toEqual([]);
+  expect(search("undefined")).toEqual([]);
+  expect(search("saved by a dream")).toEqual(["4"]);
+  expect(search("")).toHaveLength(4);
+});
+
+test("desktop search finds displayed dates, labels and equivalent spellings", () => {
+  const entry: BotMemoryEntry = {
+    id: "f", content: "Visit Ｐａｒｉｓ, İstanbul and Cafe\u0301", createdAt: Date.UTC(2026, 8, 28), kind: "profile",
+  };
+  for (const query of ["2026-09-28", "PROFILE", "Paris", "istanbul", "café"]) {
+    expect(matchesMemoryQuery(entry, query)).toBe(true);
+  }
+  expect(matchesMemoryQuery(entry, "cafe")).toBe(false);
 });

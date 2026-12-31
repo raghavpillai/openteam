@@ -680,6 +680,8 @@ export class ExternalDraftService {
             channelId: message.channelId,
             origin: "user",
             type: "draft.response",
+            // The outcome continues the work of the run that posted the draft, under its limits.
+            continuesRunId: message.sourceRunId,
             content: `[SAND_HIDDEN_PROMPT]${notice}\nRead the stored card outcome for full content. Acknowledge newly settled drafts briefly, then continue without repeating already reported results. Do not infer other cards are still open merely because their outcomes are absent.`,
             clientId: `draft:${messageId}:outcome`,
             priority: PRIORITY.user,

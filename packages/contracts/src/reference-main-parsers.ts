@@ -1,5 +1,6 @@
 // @ts-nocheck
 // Pure captured reference input schemas and trigger rendering. No host entrypoints.
+import { MEMORY_TYPES } from "./memory-management";
 import { z as external_exports } from "zod";
 import { refineDraftBody } from "./external-draft-body";
 import { parseToolArguments } from "./tool-arguments";
@@ -11,7 +12,7 @@ const invariant=(value,message)=>{if(!value)throw new Error(message);};
 class SandToolInputError extends Error {}
 const CLOUD_AGENT_INJECTED_SECRET_NAMES_ENV_VAR = "CLOUD_AGENT_INJECTED_SECRET_NAMES";
 var UPDATE_MEMORY_TOOL_NAME = "UpdateMemory";
-var MEMORY_TYPE_NAMES = ["profile", "journal", "shared_profile", "shared_journal"];
+var MEMORY_TYPE_NAMES = MEMORY_TYPES;
 var OTHER_STATE_TOOLS = "Routines have their own UpdateRoutine tool. Skills, profile and settings, picture, and channels have their own tools in the cursor namespace: UpdateSkill, UpdateProfile, UpdateAvatar, DisconnectChannel.";
 
 function nonEmptyTuple(items) {
@@ -338,7 +339,15 @@ var BOT_COLORS = [
 
 var BOT_MARK_COLORS = BOT_COLORS.map(({ id }) => id);
 
-var memoryParameters = external_exports.object({
+// Models fill optional fields they do not need with null or an empty string.
+var withoutBlankOptionals = (keys, schema) => external_exports.preprocess((value) => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key, item]) =>
+    !keys.includes(key) || (item !== null && !(typeof item === "string" && !item.trim()))));
+}, schema);
+
+var memoryParameters = withoutBlankOptionals(["path", "id"], external_exports.object({
+  path: external_exports.string().trim().min(1).optional(),
   action: external_exports.enum(["write", "forget", "replace"], {
     errorMap: () => ({
       message: `${UPDATE_MEMORY_TOOL_NAME} only writes, replaces or forgets memory. ${OTHER_STATE_TOOLS}`
@@ -351,7 +360,7 @@ var memoryParameters = external_exports.object({
       message: `${UPDATE_MEMORY_TOOL_NAME}: pick the memory type it belongs in: ${MEMORY_TYPE_NAMES.join(", ")}.`
     })
   })
-});
+}));
 
 var AUTOMATION_TRIGGER_SHAPE_LINES = [
   '  { "type": "webhook" } runs when its own webhook URL receives an event. Optionally add a where object with a path array and equals scalar for an exact match on the JSON body.',
@@ -1266,17 +1275,18 @@ var copyFromBoxParameters = external_exports.object({
 
 var RECALL_MEMORY_MAX_LIMIT = 50;
 
-var RECALL_MEMORY_DEFAULT_LIMIT = 20;
-
-var recallMemoryParameters = external_exports.object({
-  includeHistory: external_exports.boolean().optional().describe("Include superseded facts, labeled as historical. Default false."),
-  query: external_exports.string().trim().min(1).describe(
-    "What to look for. Facts sharing distinctive words with the query rank first; when nothing overlaps (short identifiers like a ticket id or an acronym) a literal case-insensitive substring match is used instead."
-  ),
-  limit: external_exports.number().int().min(1).max(RECALL_MEMORY_MAX_LIMIT).optional().catch(void 0).describe(
-    `Maximum facts to return (default ${RECALL_MEMORY_DEFAULT_LIMIT}, max ${RECALL_MEMORY_MAX_LIMIT}).`
-  )
-});
+var recallMemoryParameters = withoutBlankOptionals(["action", "includeHistory", "path", "type", "cursor", "after", "before", "query", "limit"], external_exports.object({
+  action: external_exports.enum(["search","list","open","dreams"]).optional(),
+  includeHistory: external_exports.boolean().optional(),
+  path: external_exports.string().trim().min(1).optional(),
+  type: external_exports.enum(MEMORY_TYPE_NAMES).optional(),
+  cursor: external_exports.string().min(1).optional(),
+  after: external_exports.string().optional(),
+  before: external_exports.string().optional(),
+  query: external_exports.string().trim().min(1).optional(),
+  limit: external_exports.number().int().min(1).max(RECALL_MEMORY_MAX_LIMIT).optional().catch(void 0)
+}).refine(args => (args.action ?? "search") !== "search" || !!args.query, "RecallMemory search requires a query")
+  .refine(args => args.action !== "open" || !!args.path, "RecallMemory open requires a path"));
 
 var EVERY_PATTERN = /^@every\s+(\d+)\s*(s|m|h|d)(?:\/(\d+)\s*(s|m|h|d))?$/i;
 

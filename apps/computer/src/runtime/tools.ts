@@ -787,6 +787,7 @@ export class RuntimeTools {
               botId: active.botId,
               channelId: active.channelId ?? undefined,
               ...(active.requestSource === "automation" ? { automationRunId: active.runId } : {}),
+              sourceRunId: active.runId,
               machineId: shellInput.machineId!,
               shellId: result.details.shell_id,
               outputPath: result.details.output_path,
@@ -815,6 +816,7 @@ export class RuntimeTools {
             secretEnvironment,
             secrets: Object.values(secretEnvironment),
             ...(active.requestSource === "automation" ? { automationRunId: active.runId } : {}),
+            sourceRunId: active.runId,
           }
         );
       })();

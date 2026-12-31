@@ -50,7 +50,7 @@ for (const crashAt of ["inference", "before-publication", "before-ack"] as const
           // The first review never answers: the worker is killed while it waits.
           if (inferenceCrash && extractions.length === 1) return new Promise<Response>(() => {});
           return Response.json({
-            text: "profile: The user lives in Lyon.",
+            text: JSON.stringify([{ action: "add", type: "behavior", fact: "The user lives in Lyon." }]),
           });
         }
         if (path === "/v1/directories") {
@@ -216,7 +216,7 @@ for (const crashAt of ["inference", "before-publication", "before-ack"] as const
         expect((await app.prisma.memoryReviewLease.updateMany({ where: { botId }, data: { expiresAt: new Date(0) } })).count).toBe(1);
       }
       if (committed) await app.agentData.replaceMemory(bot.id, {
-        scope: "agent", tier: "profile", id: committed.id, fact: "The user lives in Paris.",
+        scope: "agent", tier: "profile", path: "/bot/rules", id: committed.id, fact: "The user lives in Paris.",
       }, { source: "tool", turnId: "post-crash-correction" });
       await worker.start();
       expect(workerPids[0]).not.toBe(workerPids[1]);

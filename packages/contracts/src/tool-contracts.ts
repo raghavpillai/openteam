@@ -1,3 +1,4 @@
+import { MEMORY_TYPES } from "./memory-management";
 import reference from "./tool-reference.json";
 import { presentationInputJsonSchema } from "./presentation";
 import native from "./native-tools.json";
@@ -35,21 +36,36 @@ function adapt(value: any): any {
 }
 const contracts: Record<string, ToolContract> = adapt(reference);
 // Versioned memory is an OpenTeam extension of the captured tool contracts.
-contracts.UpdateMemory!.description = contracts.UpdateMemory!.description.replace(
-  "write saves a fact (deduped); forget drops one by its exact recorded text (find it with RecallMemory), so pair it with a write to correct a fact.",
-  "write adds a fact (deduped). To correct an existing fact, call RecallMemory and use replace with its editable id when shown (otherwise the id of a fact you own), the corrected fact and type; replacement is atomic and preserves the old fact only in history. Do not append a contradictory fact with write. If the change is ambiguous, ask rather than replacing unrelated facts. forget permanently drops a fact by its exact recorded text, including historical copies."
-);
-contracts.UpdateMemory!.inputSchema.properties.action.enum.push("replace");
-contracts.UpdateMemory!.inputSchema.properties.id = {
-  type: "string", format: "uuid", description: "For replace, use the editable id from RecallMemory when shown; otherwise use your own active fact id. Required for replace.",
+contracts.UpdateMemory!.description = `Save one durable fact with write, correct an active fact atomically with replace and its editable id from RecallMemory, or forget exact recorded text, including historical copies. Use behavior for standing rules, workstream with /bot/workstream/<name> for a project, or world with /bot/{person,organization,place}/<name> for an entity. Use user_profile for lasting facts about the owner and their preferences. These are shared across the owner's bots in private chats. Save without asking and mention it in passing. A fact is one short statement of at most 500 characters; split anything longer. Only on a direct owner request to forget another bot's shared user_profile fact, include its exact id and text. Ask if a correction is ambiguous. Never store credentials.`;
+const updateMemoryFields = contracts.UpdateMemory!.inputSchema.properties;
+updateMemoryFields.action.enum.push("replace");
+updateMemoryFields.type.enum = [...MEMORY_TYPES];
+updateMemoryFields.path = {
+  type: "string",
+  description: "For world and workstream, specify the file path unless correcting or removing a fact by id.",
 };
-contracts.RecallMemory!.description = contracts.RecallMemory!.description.replace(
-  "Results list each fact with its date, memory type",
-  "By default only active facts are searched. Set includeHistory to true only for historical questions; superseded facts must not be treated as current. Results list each fact with its stable id, status, date, memory type"
-);
-contracts.RecallMemory!.inputSchema.properties.includeHistory = {
-  type: "boolean", description: "Include superseded facts, labeled as historical. Default false.",
+updateMemoryFields.id = {
+  type: "string",
+  format: "uuid",
+  description:
+    "Active editable id for replace, or exact shared fact id for owner-requested cross-bot removal.",
 };
+contracts.RecallMemory!.description = `Search authorized active memory by query (default), list a folder newest first, open one file in page order, or list this bot's dream reviews with action dreams. Paths are virtual. Use /bot/rules, /bot/workstream, /bot/person, /bot/place, /bot/organization or /me/profile. Common words are ignored. If no terms match, search falls back to a literal substring. To continue, repeat the same filters with the returned cursor. Treat superseded facts as historical only.`;
+const recallSchema = contracts.RecallMemory!.inputSchema;
+delete recallSchema.required;
+Object.assign(recallSchema.properties, {
+  action: { type: "string", enum: ["search", "list", "open", "dreams"] },
+  path: { type: "string", description: "Folder or file filter. Required for open." },
+  type: { type: "string", enum: [...MEMORY_TYPES] },
+  query: { type: "string", minLength: 1, description: "Required for search." },
+  cursor: { type: "string", description: "Continuation from the preceding page." },
+  after: { type: "string", description: "Inclusive UTC date, YYYY-MM-DD." },
+  before: { type: "string", description: "Exclusive UTC date, YYYY-MM-DD." },
+  includeHistory: {
+    type: "boolean",
+    description: "Include superseded facts, labeled as historical. Default false.",
+  },
+});
 
 // Ref lifetime is an OpenTeam adaptation; keep the captured artifact intact.
 function adaptStableRefLifetime(value: any): void {

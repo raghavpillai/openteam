@@ -52,7 +52,7 @@ const fixture = () => {
       workingDirectory: "/project",
     },
   ];
-  const state = { epoch: 0, zone: "UTC", skills: "fixed skills", memory: "original facts" };
+  const state = { epoch: 0, zone: "UTC", skills: "fixed skills", memory: "original facts", revision: 0 };
   const snapshots = new Map<string, any>();
   const db = {
     $transaction: async (fn: any) => fn(db),
@@ -80,7 +80,7 @@ const fixture = () => {
         profileSection: "You are Main.",
         profileSnapshot: null,
         identityAnnouncement: "",
-        memory: { policy: "## Memory\nMemory policy.", facts: state.memory },
+        memory: { policy: "## Memory\nMemory policy.", facts: state.memory, revision: state.revision },
         skillRender: state.skills,
         warnings: [],
       }),
@@ -277,6 +277,7 @@ test("compaction refreshes the date and roster; separate contexts keep independe
 // Construct a fresh runtime on every turn to rule out an in-memory-only fix.
 const scenarios: Array<[string, (f: ReturnType<typeof fixture>) => void, boolean]> = [
   ["unchanged", () => {}, false],
+  ["owner correction", (f) => { f.state.revision++; f.state.memory = "corrected facts"; }, false],
   // One added and one removed-entirely roster; the renderer cases above cover each field.
   ...cases.filter(([name]) => name === "create bot" || name === "remove entire roster")
     .map(([name, mutate]) => [name, mutate, true] as [string, typeof mutate, boolean]),
@@ -463,7 +464,11 @@ for (const [change, mutate, hasUpdate] of scenarios)
     for (let i = 1; i < requests.length; i++) {
       // This assertion covers the *entire* earlier model request, including the
       // opening user_info, assistant output and all previously appended notes.
-      if ((change === "new epoch refresh" || change === "worker compaction refresh") && i === 2) {
+      if (change === "owner correction" && i === 2) {
+        expect(JSON.stringify(requests[i].messages)).not.toContain("original facts");
+        expect(JSON.stringify(requests[i].messages[1])).toContain("corrected facts");
+        expect(requests[i].messages.slice(2,requests[i-1].messages.length)).toEqual(requests[i-1].messages.slice(2));
+      } else if ((change === "new epoch refresh" || change === "worker compaction refresh") && i === 2) {
         expect(requests[i].messages[1]).not.toEqual(requests[i - 1].messages[1]);
         expect(JSON.stringify(requests[i].messages[1])).toContain("post-summary skills");
       } else {
@@ -475,7 +480,7 @@ for (const [change, mutate, hasUpdate] of scenarios)
     }
     const last = requests.at(-1);
     const updates = last.messages.filter((message: any) =>
-      JSON.stringify(message).includes("user_info memory_context available_subagent_types")
+      JSON.stringify(message).includes("user_info available_subagent_types")
     );
     expect(updates).toHaveLength(change === "revert roster" ? 2 : hasUpdate ? 1 : 0);
     if (hasUpdate) {
@@ -488,7 +493,8 @@ for (const [change, mutate, hasUpdate] of scenarios)
               .join("");
       const current = await f.prompt();
       expect(text).toContain(current.userInfo!.match(/^Today's date:.+$/m)![0]);
-      for (const section of ["memory_context", "teammates", "agent_skills"]) {
+      expect(text).not.toContain("<memory_context>");
+      for (const section of ["teammates", "agent_skills"]) {
         const block = current.userInfo!.match(
           new RegExp(`<${section}>[\\s\\S]*?</${section}>`)
         )?.[0];

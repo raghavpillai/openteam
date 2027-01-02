@@ -239,7 +239,7 @@ adaptDescription("ListMachines", [
   ["Pass a desktop's machineId", "Pass a returned machineId"],
   [
     "; a phone never takes those tools. A connected phone, or a connected desktop that offers an on-device tool such as location, lists deviceLocalTools, each on-device tool with its state: ready, needs_permission (the machine can still ask for the OS permission), denied (only the machine's Settings app can grant it), or unavailable. A call to a tool still missing its permission posts a permission card in the chat for the user to tap; a machine without deviceLocalTools offers none right now.",
-    ". Each machine also lists `messages`, the state of the Messages tools on it: ready, needs_permission (Messages is on, but macOS has not given the app Full Disk Access yet), off (only that Mac's desktop app Settings can turn it on), or unavailable (not a Mac, or its app predates Messages). Pass a machine's machineId to a Messages tool to use that Mac.",
+    ". Each machine also lists `messages`, the state of the Messages tools on it: ready, needs_permission (Messages is on, but macOS has not let the app read the Messages database), off (only that Mac's desktop app Settings can turn it on), or unavailable (not a Mac, or its app predates Messages). Use a Mac with `messages` set to ready and `supportsIncomingIMessages` set to true for incoming iMessage routines. Pass a machine's machineId to a Messages tool to use that Mac.",
   ],
 ]);
 // File copies stream with no size cap.
@@ -410,8 +410,19 @@ adaptDescription("UpdateRoutine", [
     },
     description: "New mail in a dedicated inbox from the Email connector. Sender authentication is required by default.",
   };
+  const imessageField = { type: "string", minLength: 1, maxLength: 512 };
+  const imessage = {
+    type: "object", additionalProperties: false, required: ["type", "machineId"],
+    properties: {
+      type: { const: "imessage" },
+      machineId: { type: "string", minLength: 1, maxLength: 128 },
+      from: { type: "array", items: imessageField, minItems: 1, maxItems: 50 },
+      chatGuid: imessageField, contains: imessageField,
+    },
+    description: "Incoming iMessages on one ready Mac from ListMachines. Use exact sender handles in from, chatGuid from FindIMessageChats, and/or a case-insensitive substring in contains. Omit filters for all incoming iMessages.",
+  };
   const legacyEmail = { ...email, description: "Compatibility shape for existing email routines. For new routines choose gmail or agent-email." };
-  const listeners = { type: "array", items: { anyOf: [cron, webhook, agentEmail, legacyEmail] }, minItems: 1, maxItems: 8 };
+  const listeners = { type: "array", items: { anyOf: [cron, webhook, imessage, agentEmail, legacyEmail] }, minItems: 1, maxItems: 8 };
   const routine = contracts.UpdateRoutine!;
   routine.description += "\nUse action mailboxes to find the exact connected mailbox. Use trigger type gmail for a Gmail connection or agent-email for a dedicated Email connection.";
   routine.inputSchema.properties.action.enum.push("mailboxes");
@@ -419,6 +430,7 @@ adaptDescription("UpdateRoutine", [
     anyOf: [
       cron,
       webhook,
+      imessage,
       gmail,
       agentEmail,
       legacyEmail,
@@ -429,7 +441,7 @@ adaptDescription("UpdateRoutine", [
       },
       listeners,
     ],
-    description: "A schedule, webhook, connected mailbox, or group of triggers. Supply either trigger or schedule.",
+    description: "A schedule, webhook, incoming iMessage, connected mailbox, or group of triggers. Supply either trigger or schedule.",
   };
 }
 

@@ -26,6 +26,7 @@ import { ChannelService } from "./services/channel-service";
 import { InternalToolService } from "./services/internal-tool-service";
 import { NotificationService } from "./services/notification-service";
 import { PluginService } from "./services/plugin-service";
+import { IMessagePoller } from "./services/imessage-poller";
 import { PluginEventPoller } from "./services/plugin/events";
 import { provisionDirectories } from "./services/provision-directories";
 import { RichMessageService } from "./services/rich-message-service";
@@ -85,6 +86,7 @@ export class AppService {
   private queueReady = false;
   private deliveryRecoveryTimer: ReturnType<typeof setInterval> | null = null;
   private eventPruneTimer: ReturnType<typeof setInterval> | null = null;
+  private readonly imessageEvents: IMessagePoller;
   private readonly pluginEvents: PluginEventPoller;
   private assetCleanupTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -220,6 +222,7 @@ export class AppService {
     this.messaging.onGroupRoutineSettled = (settled) => this.routines.afterGroupExecution(settled);
     this.routineWebhooks = new RoutineWebhooksService(this.prisma,
       this.routines.dispatchRoutineWebhook.bind(this.routines), process.env.OPENTEAM_AUTH_SECRET ?? "");
+    this.imessageEvents = new IMessagePoller(this.prisma, this.machines, this.routines);
     this.pluginEvents = new PluginEventPoller(
       this.prisma,
       (connection, tool, args) => this.plugins.callHostTool(connection, tool, args),
@@ -283,6 +286,7 @@ export class AppService {
       }, 30_000);
       this.deliveryRecoveryTimer.unref?.();
       this.pluginEvents.start();
+      this.imessageEvents.start();
       // Asset pruning can scan a large history and filesystem. Keep the
       // lifecycle behavior without extending the server's critical startup path.
       queueMicrotask(() => {
@@ -347,6 +351,7 @@ export class AppService {
         clearInterval(this.assetCleanupTimer);
         this.assetCleanupTimer = null;
       }
+      await this.imessageEvents.stop();
       await this.pluginEvents.stop();
       await this.eventWakeup.stop();
       await this.agentData.stopWatching();

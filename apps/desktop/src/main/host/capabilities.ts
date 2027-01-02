@@ -20,6 +20,12 @@ export class HostCapabilities {
   ) {
     this.cookies = cookies ?? new ChromeCookies();
   }
+
+  private async requireMessagesEnabled() {
+    if (this.messagesGate && !await this.messagesGate.enabled())
+      throw new Error("Messages is turned off in the user's settings on this Mac, so their Messages cannot be read or sent from here. Do not retry while it stays off. If the user wants this, ask them to turn it back on in OpenTeam Settings → Computer → Messages on that Mac.");
+  }
+
   /** Reads need Full Disk Access and FindContacts needs Contacts; a send stops only on a known Automation denial. */
   private async requireGrant(tool: string) {
     try { await this.checkGrant(tool); }
@@ -66,14 +72,19 @@ export class HostCapabilities {
       throw new Error("Messages, Contacts and Chrome login import require a connected Mac");
     if (tool === "RequestCookieOriginApproval")
       return this.cookies.collect(botId, args.origins, signal);
-    if (!(DESKTOP_MESSAGES_TOOLS as readonly string[]).includes(tool))
+    if (tool !== "PollIncomingIMessages" && !(DESKTOP_MESSAGES_TOOLS as readonly string[]).includes(tool))
       throw new Error("Unknown desktop capability");
-    if (this.messagesGate && !await this.messagesGate.enabled())
-      throw new Error("Messages is turned off in the user's settings on this Mac, so their Messages cannot be read or sent from here. Do not retry while it stays off. If the user wants this, ask them to turn it back on in OpenTeam Settings → Computer → Messages on that Mac.");
-    await this.requireGrant(tool);
+    await this.requireMessagesEnabled();
+    if (tool === "PollIncomingIMessages") await this.checkGrant(tool);
+    else await this.requireGrant(tool);
     const { MacMessages } = await import("./messages");
     const { validateMessageSend } = await import("@openteam/contracts/messages-send");
     const messages = this.messages ??= new MacMessages();
+    if (tool === "PollIncomingIMessages") {
+      const result = await messages.pollIncoming(args, signal);
+      await this.requireMessagesEnabled();
+      return result;
+    }
     if (tool === "SendIMessage") {
       const attachments = validateMessagesSendFiles(rawArgs.attachments);
       if (wireTool === MESSAGES_SEND_FILES_TOOL && !attachments.length) throw new Error("Attachments are required");

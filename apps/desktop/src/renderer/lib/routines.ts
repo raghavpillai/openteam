@@ -1,4 +1,4 @@
-import { routineEmailTriggers } from "@openteam/contracts/routine-types";
+import { routineIMessageTriggers, routineEmailTriggers, type IMessageTrigger } from "@openteam/contracts/routine-types";
 import type {
   RoutineExecutionView,
   RoutineView,
@@ -18,7 +18,10 @@ export const describeRoutineNextRun = (routine: RoutineView, locale?: string): s
   if (routine.validationError) return "Unavailable";
   if (!routine.enabled) return "Paused";
   if (!routine.nextRunAt) {
-    return routine.scheduleKind === "event" ? "Waiting for an event" : "No upcoming run";
+    if (routine.scheduleKind !== "event") return "No upcoming run";
+    if (routineIMessageTriggers(routine.trigger).length && !routineOtherTriggerLabels(routine).length)
+      return "Waiting for an iMessage";
+    return "Waiting for an event";
   }
   const date = new Date(routine.nextRunAt);
   if (!Number.isFinite(date.getTime())) return "No upcoming run";
@@ -339,7 +342,13 @@ const presentationMatchesRoutine = (
   return true;
 };
 
-export const describeRoutineTriggers = (routine: RoutineView): string => {
+export const iMessageTriggerFields = ({ from, contains }: IMessageTrigger) =>
+  [
+    ...(from?.length ? [{ label: "From", value: from.join(", ") }] : []),
+    ...(contains ? [{ label: "Contains", value: contains }] : []),
+  ];
+
+export const routineOtherTriggerLabels = (routine: RoutineView): string[] => {
   const schedules = routineScheduleDrafts(routine);
   const trigger = routine.trigger as { type?: string; listeners?: Array<{ type?: string }> } | undefined;
   const listeners = trigger?.type === "group" ? trigger.listeners ?? [] : [trigger];
@@ -349,7 +358,14 @@ export const describeRoutineTriggers = (routine: RoutineView): string => {
       type === "gmail" ? `Gmail · ${inbox}` : type === "agent-email" ? `Agent inbox · ${inbox}` : `Email to ${inbox}`
     ),
     listeners.some((listener) => listener?.type === "webhook") ? "On a webhook" : null,
-  ].filter(Boolean).join(" · ") || "On an event";
+  ].filter((label): label is string => label !== null);
+};
+
+export const describeRoutineTriggers = (routine: RoutineView): string => {
+  const messages = routineIMessageTriggers(routine.trigger);
+  const labels = routineOtherTriggerLabels(routine);
+  if (messages.length) labels.unshift("Incoming iMessage");
+  return labels.join(" · ") || "On an event";
 };
 
 const schedulePresets = new Set<RoutineSchedulePreset>([

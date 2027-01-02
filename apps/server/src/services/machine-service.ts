@@ -30,7 +30,7 @@ export class MachineService {
       } catch { /* Offline machines remain in the roster. */ }
       else if (row.transport === "direct" && !probe) connected = !!(row.lastSeenAt && Date.now() - row.lastSeenAt.getTime() < 60_000);
       // Never return enrollment credentials or session identifiers to clients/tools.
-      return { machineId: row.machineId, label: row.label, bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, ...messagesView(row) };
+      return { machineId: row.machineId, label: row.label, bridgeUrl: row.bridgeUrl, transport: row.transport, enabled: row.enabled, lastSeenAt: row.lastSeenAt, connected: row.enabled && connected, supportsIncomingIMessages: row.supportsIncomingIMessages, ...messagesView(row) };
     }));
   }
 
@@ -160,14 +160,14 @@ export class MachineService {
   }
 
   async enroll(raw: unknown, authSessionId: string | null) {
-    const input = raw as { machineId?: unknown; label?: unknown };
+    const input = raw as { machineId?: unknown; label?: unknown; supportsIncomingIMessages?: unknown };
     if (!input || typeof input.machineId !== "string" || !/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/i.test(input.machineId) || typeof input.label !== "string" || !input.label.trim() || input.label.length > 200) throw new ApiError(400, "machine_identity_invalid", "Invalid desktop identity");
     if (!await this.sessionValid(authSessionId)) throw new ApiError(401, "unauthorized", "Sign in again to connect this computer");
     const credential = randomBytes(32).toString("base64url");
     await this.db.$transaction(async tx => {
       const existing = await tx.hostMachine.findUnique({ where: { machineId: input.machineId as string } });
       if (existing && (!existing.enabled || existing.transport !== "relay")) throw new ApiError(403, "machine_disabled", "This computer is disabled. Enable it in Connected computers before reconnecting.");
-      const data = { label: (input.label as string).trim(), transport: "relay", credentialHash: hash(credential), authSessionId, lastSeenAt: null };
+      const data = { label: (input.label as string).trim(), transport: "relay", credentialHash: hash(credential), authSessionId, lastSeenAt: null, supportsIncomingIMessages: input.supportsIncomingIMessages === true };
       await tx.hostMachine.upsert({ where: { machineId: input.machineId as string }, create: { machineId: input.machineId as string, ...data }, update: data });
     });
     this.relay.disconnect(input.machineId);
@@ -211,9 +211,9 @@ export class MachineService {
   }
 
   async heartbeat(machineId: string, raw: unknown) {
-    const input = raw as { label?: unknown };
+    const input = raw as { label?: unknown; supportsIncomingIMessages?: unknown };
     if (typeof input?.label !== "string" || !input.label.trim() || input.label.length > 200) throw new ApiError(400, "machine_identity_invalid", "Invalid desktop status");
-    const updated = await this.db.hostMachine.updateMany({ where: { machineId, enabled: true, transport: "relay" }, data: { label: input.label.trim(), lastSeenAt: new Date() } });
+    const updated = await this.db.hostMachine.updateMany({ where: { machineId, enabled: true, transport: "relay" }, data: { label: input.label.trim(), lastSeenAt: new Date(), supportsIncomingIMessages: input.supportsIncomingIMessages === true } });
     if (updated.count) await this.reportMessages(machineId, (raw as { messages?: unknown }).messages);
   }
 

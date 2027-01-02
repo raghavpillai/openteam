@@ -1,6 +1,6 @@
 # Routines
 
-A routine is a task that a bot or group runs on a schedule, when a webhook arrives, or when new mail arrives in a connected inbox.
+A routine is a task that a bot or group runs on a schedule, when a webhook arrives, when a connected Mac receives an iMessage, or when new mail arrives in a connected inbox.
 
 ## Start with a task that works
 
@@ -40,6 +40,18 @@ With several schedules, the next run is the earliest occurrence across them; occ
 Routines use your time zone by default. It follows your device unless you choose one in **Settings → General → Timezone** on desktop or **Settings → More preferences → Timezone** on iPhone and iPad.
 
 Routines need the server and bot computer online to run. They don't need the app to be open, unless the routine works on your own computer. A delayed run tells the bot the actual start time; if it starts at least five minutes late, it also identifies its scheduled time.
+
+## Run a routine when an iMessage arrives
+
+On the Mac you want to use, update OpenTeam, [turn on Messages](computer.md#messages-on-a-mac), and give OpenTeam read access to the Messages database. If macOS offers **Choose Folders**, select `~/Library/Messages`. Full Disk Access also grants read access. Ask the bot in OpenTeam chat to create the routine. The routine details show which Mac it watches.
+
+> When someone sends an iMessage containing “dinner” in the Family group, check my calendar and suggest a time here.
+
+You can watch all incoming iMessages or narrow the trigger to a chat, one or more sender phone numbers or email addresses, and a phrase. All specified filters must match. Phrase matching ignores case. For long messages, the bot gets an excerpt containing the match. SMS, outgoing messages, reactions, and group changes are excluded.
+
+Each trigger watches one Mac. While the routine is active, OpenTeam checks that Mac about every five seconds and only forwards matching messages to the server. If the Mac sleeps or the desktop app closes, polling catches up when it reconnects. Creating or resuming a routine starts it from that point, without replaying older messages. A text can trigger the instructions you saved. It cannot create routines or grant permission to send replies.
+
+If Messages saves a row before its chat, sender, or text is available, OpenTeam retries incomplete rows for five minutes, then checks them one last time, even after a disconnect. It keeps up to 1,024 pending rows per checkpoint. Messages may be missed if they stay incomplete after the final check or the queue fills.
 
 ## Run a routine from a webhook
 

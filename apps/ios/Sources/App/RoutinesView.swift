@@ -42,16 +42,8 @@ struct ProfileRoutinesView: View {
         Button {
           onOpen(routine)
         } label: {
-          HStack(spacing: 14) {
-            Image(systemName: routine.enabled ? "clock.arrow.circlepath" : "pause.circle")
-              .foregroundStyle(routineSecondaryText).frame(width: 20).accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-              Text(routine.name).font(.headline).foregroundStyle(NativePalette.text)
-              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
-              if !routine.enabled {
-                Text("Paused").font(.caption.weight(.medium)).foregroundStyle(routineSecondaryText)
-              }
-            }
+          HStack(spacing: 10) {
+            RoutineRowLabel(routine: routine)
             Spacer(minLength: 4)
             Image(systemName: "chevron.right").font(.footnote).foregroundStyle(NativePalette.faint)
               .accessibilityHidden(true)
@@ -108,17 +100,7 @@ struct RoutinesView: View {
         Button {
           editing = routine
         } label: {
-          HStack {
-            Image(systemName: routine.enabled ? "clock" : "pause.circle").font(.title2)
-            VStack(alignment: .leading, spacing: 5) {
-              Text(routine.name).font(.headline)
-              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
-              if let next = routine.nextRunAt, let date = routineDate(next) {
-                Text("Next: \(date.formatted(date: .abbreviated, time: .shortened))")
-                  .font(.caption).foregroundStyle(routineSecondaryText)
-              }
-            }
-          }
+          RoutineRowLabel(routine: routine, showsNextRun: true)
         }.accessibilityIdentifier("routine-open-\(routine.id)")
           .swipeActions(edge: .trailing, allowsFullSwipe: false) {
           Button(routine.enabled ? "Pause" : "Resume") {
@@ -171,6 +153,83 @@ struct RoutinesView: View {
     } catch { if !UserFacingError.isCancelled(error) { failure = UserFacingError.message(error) } }
   }
 }
+private struct RoutineRowLabel: View {
+  let routine: Routine
+  var showsNextRun = false
+
+  var body: some View {
+    let icon = routine.enabled
+      ? (routine.iMessageTriggers.isEmpty ? "clock.arrow.circlepath" : "message")
+      : "pause.circle"
+    HStack(spacing: 12) {
+      Image(systemName: icon)
+        .font(.body.weight(.medium))
+        .foregroundStyle(routineSecondaryText)
+        .frame(width: 22)
+        .accessibilityHidden(true)
+      VStack(alignment: .leading, spacing: 4) {
+        Text(routine.name).font(.headline).foregroundStyle(NativePalette.text)
+        Text(routine.scheduleSummary)
+          .font(.subheadline)
+          .foregroundStyle(routineSecondaryText)
+          .lineLimit(2)
+        if !routine.enabled {
+          Text("Paused").font(.caption.weight(.medium)).foregroundStyle(routineSecondaryText)
+        } else if showsNextRun, let next = routine.nextRunAt, let date = routineDate(next) {
+          Text("Next run \(date.formatted(date: .abbreviated, time: .shortened))")
+            .font(.caption).foregroundStyle(routineSecondaryText)
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
+private struct RoutineIMessageTriggerRow: View {
+  let trigger: RoutineIMessageTrigger
+  let machines: [RoutineIMessageMachine]?
+
+  var body: some View {
+    let machine = machines?.first { $0.machineId == trigger.machineId }
+    VStack(alignment: .leading, spacing: 10) {
+      Label(trigger.hasFilters ? "Incoming iMessage" : "Any incoming iMessage", systemImage: "message")
+        .font(.subheadline.weight(.semibold))
+      field("Mac", machine?.label ?? trigger.machineId)
+      if machine?.supportsIncomingIMessages == false {
+        Text("Update OpenTeam on this Mac to receive iMessages.")
+          .font(.caption).foregroundStyle(routineSecondaryText)
+      } else if machines != nil && machine == nil {
+        Text("This Mac isn’t registered on this server.")
+          .font(.caption).foregroundStyle(routineSecondaryText)
+      }
+      if !trigger.senders.isEmpty {
+        field("From", trigger.senders.joined(separator: ", "))
+      }
+      if !trigger.phrase.isEmpty {
+        field("Contains", trigger.phrase)
+      }
+      if !trigger.chatGuid.isEmpty {
+        DisclosureGroup {
+          Text(trigger.chatGuid).font(.caption.monospaced()).textSelection(.enabled)
+            .accessibilityIdentifier("routine-imessage-chat-identifier")
+        } label: {
+          Text("Chat identifier").font(.caption).foregroundStyle(routineSecondaryText)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(.vertical, 2)
+  }
+
+  private func field(_ title: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 2) {
+      Text(title).font(.caption).foregroundStyle(routineSecondaryText)
+      Text(value).font(.subheadline).textSelection(.enabled)
+    }
+    .accessibilityElement(children: .combine)
+  }
+}
+
 struct RoutineDetails: View {
   @Environment(AppStore.self) private var store
   @Environment(\.dismiss) private var dismiss
@@ -197,7 +256,19 @@ struct RoutineDetails: View {
         Section {
           VStack(alignment: .leading, spacing: 5) {
             Text(routine.name).font(.headline)
-            Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
+            if routine.iMessageTriggers.isEmpty {
+              Text(routine.scheduleSummary).font(.subheadline).foregroundStyle(routineSecondaryText)
+            } else if !routine.otherTriggerSummaries.isEmpty {
+              Text(routine.otherTriggerSummaries.joined(separator: " · "))
+                .font(.subheadline).foregroundStyle(routineSecondaryText)
+            }
+          }
+        }
+        if !routine.iMessageTriggers.isEmpty {
+          Section(routine.iMessageTriggers.count == 1 ? "Trigger" : "iMessage triggers") {
+            ForEach(Array(routine.iMessageTriggers.enumerated()), id: \.offset) { _, trigger in
+              RoutineIMessageTriggerRow(trigger: trigger, machines: routine.iMessageMachines)
+            }
           }
         }
         if routine.hasWebhookTrigger {

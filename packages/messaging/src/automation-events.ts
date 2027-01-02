@@ -1,15 +1,16 @@
-import { routineEmailAddress, routineEmailSender, routineEmailTriggers, routineWebhookTriggers, type RoutineWebhookFilterReason } from "@openteam/contracts";
+import { matchesIMessage, routineIMessageTriggers, routineEmailAddress, routineEmailSender, routineEmailTriggers, routineWebhookTriggers, type RoutineWebhookFilterReason } from "@openteam/contracts";
 
-/** Normalized events from webhook deliveries and the email plugin poller. */
+/** Normalized events from webhook deliveries and connected Macs and mailboxes. */
 export interface AutomationEvent {
   id: string;
-  source: "webhook" | "email";
+  source: "webhook" | "email" | "imessage";
   kind: string;
   text: string;
   body?: unknown;
   occurredAt?: string;
   channel?: string;
   actor?: string;
+  machineId?: string;
   mailboxId?: string;
   mailProvider?: "email" | "gmail";
   recipients?: string[];
@@ -40,7 +41,7 @@ export function parseAutomationEvent(raw: unknown): AutomationEvent {
     throw new Error("An automation event is required");
   const input = raw as Record<string, unknown>;
   if (
-    (input.source !== "webhook" && input.source !== "email") ||
+    (input.source !== "webhook" && input.source !== "email" && input.source !== "imessage") ||
     typeof input.id !== "string" ||
     !input.id.trim() ||
     input.id.length > 256 ||
@@ -65,6 +66,7 @@ export function parseAutomationEvent(raw: unknown): AutomationEvent {
     "occurredAt",
     "channel",
     "actor",
+    "machineId",
     "mailboxId",
     "messageId",
     "threadId",
@@ -112,6 +114,21 @@ export function parseAutomationEvent(raw: unknown): AutomationEvent {
   return event;
 }
 
+export function parseIMessageEvent(machineId: string, raw: unknown): AutomationEvent {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid iMessage event");
+  const { id, actor, channel, occurredAt, text } = raw as Record<string, unknown>;
+  const event = parseAutomationEvent({
+    source: "imessage", kind: "received", bySelf: false, machineId,
+    id, messageId: id, actor, channel, occurredAt, text,
+  });
+  if (!event.channel?.trim() || !event.occurredAt) throw new Error("Missing iMessage chat or timestamp");
+  // Postgres JSON rejects NUL and unpaired UTF-16 surrogates.
+  const invalidText = /[\u0000\uD800-\uDFFF]/u;
+  if ([event.id, event.channel, event.actor, event.text].some(value => value && invalidText.test(value)))
+    throw new Error("Invalid characters in iMessage event");
+  return event;
+}
+
 function webhookPredicateFailure(where: unknown, body: unknown): RoutineWebhookFilterReason | null {
   if (where === undefined) return null;
   const filter = where as { path?: unknown; equals?: unknown } | null;
@@ -141,6 +158,12 @@ export function matchesAutomationEvent(
   event: AutomationEvent
 ): boolean {
   if (event.source === "webhook") return webhookFilterFailure(trigger, event) === null;
+  if (event.source === "imessage") {
+    return event.kind === "received" && event.bySelf === false && !!event.occurredAt &&
+      !!event.channel && !!event.machineId && routineIMessageTriggers(trigger).some(
+        filter => filter.machineId === event.machineId && matchesIMessage(filter, event)
+      );
+  }
   if (event.kind !== "received" || !event.mailboxId || !event.channel || !event.occurredAt)
     return false;
   const sender = routineEmailAddress(event.actor);

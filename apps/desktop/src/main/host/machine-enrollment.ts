@@ -8,7 +8,7 @@ interface Options {
   localUrl: string;
   localToken: string;
   getToken: () => Promise<string | null>;
-  getIdentity: () => Promise<{ label: string }>;
+  getIdentity: () => Promise<{ label: string; supportsIncomingIMessages?: boolean }>;
   fetch?: typeof fetch;
   retryMs?: number;
   onConnection?: (connection: DesktopEnrollmentConnection | null) => void;

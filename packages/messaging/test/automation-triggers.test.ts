@@ -18,7 +18,7 @@ test.each([
 ])("new routines reject retired trigger %s while saved supported listeners still work", (type) => {
   const retired = { type };
   const mixed = { type: "group", listeners: [retired, cron, webhook] };
-  expect(() => parseStoredTrigger(mixed)).toThrow("Use a schedule, webhook, or connected mailbox");
+  expect(() => parseStoredTrigger(mixed)).toThrow("Use a schedule, webhook, iMessage, or connected mailbox");
   expect(() =>
     normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger: mixed })
   ).toThrow();
@@ -82,4 +82,25 @@ test("Gmail stands alone and the agent inbox can share a schedule", () => {
   expect(matchesAutomationEvent({ ...agent, requireAuthPass: true }, email)).toBe(false);
   expect(matchesAutomationEvent(gmail, email)).toBe(false);
   expect(matchesAutomationEvent(gmail, { ...email, mailProvider: "gmail" })).toBe(true);
+});
+
+test("iMessage filters survive authoring, combine with schedules and fail closed", () => {
+  const filter = { type: "imessage", machineId: "mac", chatGuid: "group", from: ["A@b.com"], contains: "Lunch" };
+  const incoming = parseAutomationEvent({
+    source: "imessage", machineId: "mac", channel: "group", actor: "a@b.com", id: "guid",
+    kind: "received", bySelf: false, text: "LUNCH?", occurredAt: new Date().toISOString(),
+  });
+  for (const trigger of [filter, { type: "group", listeners: [cron, filter] }]) {
+    const { trigger: parsed } = normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger });
+    expect(activeRoutineTrigger(parseStoredTrigger(parsed))).toEqual(trigger);
+    expect(matchesAutomationEvent(trigger, incoming)).toBe(true);
+    for (const mismatch of [{ machineId: "other" }, { channel: "other" }, { actor: "other" },
+      { text: "hello" }, { bySelf: true }, { kind: "reaction" }])
+      expect(matchesAutomationEvent(trigger, { ...incoming, ...mismatch })).toBe(false);
+  }
+  for (const invalid of [{ machineId: "" }, { contains: " " }, { from: [] }, { sender: "typo" }]) {
+    const trigger = { ...filter, ...invalid };
+    expect(() => parseStoredTrigger(trigger)).toThrow();
+    expect(() => normalizeMainToolArguments("UpdateRoutine", { action: "create", trigger })).toThrow();
+  }
 });

@@ -1,6 +1,6 @@
 import { HOST_BRIDGE_PATHS,parseHostMachinesResponse,type HostMachine } from "@openteam/contracts/service-protocol";
 type MachineMessagesState = "ready" | "needs_permission" | "off" | "unavailable";
-interface RegisteredMachine {machineId:string;label:string;bridgeUrl:string|null;transport?:string;enabled:boolean;connected?:boolean;messages?:MachineMessagesState}
+interface RegisteredMachine {machineId:string;label:string;bridgeUrl:string|null;transport?:string;enabled:boolean;connected?:boolean;messages?:MachineMessagesState;supportsIncomingIMessages?:boolean}
 export class MachineDirectory {
   constructor(private readonly serverUrl:string,private readonly token:string,private readonly defaultBridge:string,private readonly fetcher:typeof fetch=fetch){}
   private async request(path:string,body?:unknown,signal?:AbortSignal){
@@ -45,14 +45,14 @@ export class MachineDirectory {
     if(found){if(!found.enabled)throw new Error(`Computer ${found.label} is disabled`);return found.transport === "relay" ? `${this.serverUrl}/api/v0/internal/machines/${encodeURIComponent(found.machineId)}/bridge` : found.bridgeUrl!;}
     throw new Error(`Computer ${machineId} is not registered. Run ListMachines and use one of its machine IDs.`);
   }
-  async list(signal?:AbortSignal):Promise<Array<HostMachine & {connected:boolean;messages?:MachineMessagesState}>>{
+  async list(signal?:AbortSignal):Promise<Array<HostMachine & {connected:boolean;messages?:MachineMessagesState;supportsIncomingIMessages?:boolean}>>{
     let rows=await this.registered(signal);
     if(!rows.length){
       try{await this.request("/register",{bridgeUrl:this.defaultBridge},signal);rows=await this.registered(signal);}catch{signal?.throwIfAborted();}
     }
     return Promise.all(rows.map(async row=>{
       let machine:HostMachine={machineId:row.machineId,label:row.label};let connected=false;
-      if(row.transport === "relay")return {...machine,connected:row.enabled && !!row.connected,messages:row.messages ?? "unavailable"};
+      if(row.transport === "relay")return {...machine,connected:row.enabled && !!row.connected,messages:row.messages ?? "unavailable",supportsIncomingIMessages:row.supportsIncomingIMessages === true};
       if(row.enabled)try{
         const response=await this.fetcher(`${row.bridgeUrl}${HOST_BRIDGE_PATHS.machines}`,{method:"POST",headers:{authorization:`Bearer ${this.token}`,"content-type":"application/json"},body:"{}",redirect:"error",signal:signal?AbortSignal.any([signal,AbortSignal.timeout(5_000)]):AbortSignal.timeout(5_000)});
         if(response.ok){const actual=parseHostMachinesResponse(await response.json()).machines.find(item=>item.machineId===row.machineId);if(actual){machine=actual;connected=true;}}

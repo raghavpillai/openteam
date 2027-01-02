@@ -1,7 +1,11 @@
+import { createHash } from "node:crypto";
 import {
+  isIMessageTrigger,
   isRoutineEmailTrigger,
   routineEmailAddress,
   routineEmailSender,
+  routineIMessageTriggers,
+  type IMessageTrigger,
 } from "@openteam/contracts";
 
 const MAX_GROUP_TRIGGERS = 8;
@@ -51,6 +55,7 @@ const parseListener = (input: unknown, allowRetired: boolean): Record<string, un
     return { type, where: { path, equals } };
   }
   const listener = { ...trigger, type };
+  if (isIMessageTrigger(listener)) return listener;
   if (isRoutineEmailTrigger(listener)) {
     const from = [...new Set(listener.from?.map(routineEmailSender) ?? [])];
     return {
@@ -71,7 +76,7 @@ const parseListener = (input: unknown, allowRetired: boolean): Record<string, un
   }
   if (allowRetired && retiredTriggerTypes.has(type)) return { ...trigger, type };
   throw new Error(
-    `Unsupported routine trigger: ${type || "missing type"}. Use a schedule, webhook, or connected mailbox.`
+    `Unsupported routine trigger: ${type || "missing type"}. Use a schedule, webhook, iMessage, or connected mailbox.`
   );
 };
 
@@ -99,13 +104,13 @@ export function activeRoutineTrigger(input: unknown): Record<string, unknown> | 
   const trigger = Array.isArray(input)
     ? { type: "group", listeners: input }
     : (input as Record<string, unknown>);
-  if (trigger.type === "cron" || trigger.type === "webhook" || isRoutineEmailTrigger(trigger))
+  if (trigger.type === "cron" || trigger.type === "webhook" || isIMessageTrigger(trigger) || isRoutineEmailTrigger(trigger))
     return trigger;
   const listeners = trigger.listeners ?? trigger.triggers;
   if (trigger.type !== "group" || !Array.isArray(listeners)) return null;
   const active = listeners.filter(
     (listener): listener is Record<string, unknown> =>
-      listener?.type === "cron" || listener?.type === "webhook" || isRoutineEmailTrigger(listener)
+      listener?.type === "cron" || listener?.type === "webhook" || isIMessageTrigger(listener) || isRoutineEmailTrigger(listener)
   );
   if (!active.length) return null;
   if (active.length === listeners.length && Array.isArray(trigger.listeners)) return trigger;
@@ -154,3 +159,24 @@ export const triggerIdentity = (trigger: Record<string, unknown>): string =>
             .map((key) => [key, object[key]])
         );
       });
+
+export function iMessageListenerId(filter: IMessageTrigger): string {
+  return createHash("sha256").update(JSON.stringify([
+    filter.machineId, filter.chatGuid,
+    [...new Set(filter.from?.map(handle => handle.toLowerCase()))].sort(),
+    filter.contains?.toLowerCase(),
+  ])).digest("hex");
+}
+
+export function iMessageActivation(activations: unknown, listenerId: string): number | undefined {
+  const since = (activations as Record<string, unknown> | null)?.[listenerId];
+  return typeof since === "number" && Number.isSafeInteger(since) && since > 0 ? since : undefined;
+}
+
+/** Preserve unchanged listeners across edits. Only the server can start a new watch. */
+export function iMessageActivations(trigger: unknown, now: Date, previous?: unknown): Record<string, number> {
+  return Object.fromEntries(routineIMessageTriggers(trigger).map(filter => {
+    const id = iMessageListenerId(filter);
+    return [id, iMessageActivation(previous, id) ?? now.getTime()];
+  }));
+}

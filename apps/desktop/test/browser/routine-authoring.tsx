@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { Toaster } from "sonner";
-import type { ChannelMessageView, RoutineWebhookAddress, RoutineWebhookView } from "@openteam/contracts";
+import type { ChannelMessageView, RoutineExecutionView, RoutineWebhookAddress, RoutineWebhookView } from "@openteam/contracts";
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
 import { emptySidebarPreferences } from "@openteam/contracts/client-preferences";
 import type { RemoteAccessRequest, WebhookTunnelStatus } from "@openteam/contracts/tailscale";
@@ -25,6 +25,19 @@ const timed = {
 };
 const webhookRoutine = { ...routine, id: "routine-webhook", name: "Build webhook", enabled: true,
   trigger: { type: "webhook" } };
+const messageRoutine = {
+  ...routine, id: "routine-imessage", name: "Family dinner", enabled: true,
+  iMessageMachines: [{ machineId: "mac-fixture", label: "Kitchen Mac", supportsIncomingIMessages: true }],
+  prompt: "Suggest a time for dinner in this chat.", schedule: "Event: imessage", trigger: {
+    type: "imessage", machineId: "mac-fixture", chatGuid: "iMessage;+;chat".padEnd(132, "4"),
+    from: ["+15555550101", "alex@example.test"], contains: "dinner plans",
+  },
+};
+const messageRun: RoutineExecutionView = {
+  id: "message-run", routineId: messageRoutine.id, runId: null, kind: "scheduled", status: "completed",
+  scheduledFor: "2026-12-09T13:01:00.000Z", createdAt: "2026-12-09T13:01:00.000Z",
+  enqueuedAt: null, startedAt: null, completedAt: null, skipReason: null, error: null,
+};
 const routineMessages: ChannelMessageView[] = [
   {
     id: "routine-help", sequence: "10", channelId: channel.id, sender: "assistant",
@@ -93,8 +106,11 @@ const unexpectedMutation = (method: string) => async () => {
 };
 
 localStorage.setItem("openteam:selected-channel", channel.id);
-Object.defineProperty(document, "hidden", { configurable: true, value: false });
-Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
+const inspection = new URLSearchParams(location.search).get("inspect");
+if (!inspection) {
+  Object.defineProperty(document, "hidden", { configurable: true, value: false });
+  Object.defineProperty(document, "hasFocus", { configurable: true, value: () => true });
+}
 window.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
   const method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -119,7 +135,7 @@ Object.assign(api, {
   updateUserTimeZone: async () => ({}),
   pluginComposer: async () => ({ items: [] }),
   plugins: async () => [],
-  routine: async (id: string) => id === timed.id ? timed : id === webhookRoutine.id ? webhookRoutine : savedRoutine,
+  routine: async (id: string) => id === timed.id ? timed : id === webhookRoutine.id ? webhookRoutine : id === messageRoutine.id ? messageRoutine : savedRoutine,
   routineWebhookAddress: async () => webhookAddress,
   setRoutineWebhookAddress: async (input: RoutineWebhookAddress) => (webhookAddress = input),
   routineWebhook: async (id: string) => id === webhookRoutine.id ? {
@@ -127,8 +143,10 @@ Object.assign(api, {
     mode: "url", signingKey: null, lastDelivery, recentDeliveries,
     filterDescriptions: ['"status" equals "failed"'],
   } : null,
-  routines: async (ownerId: string) => ownerId === mobileFixture.bots[0]!.id ? [savedRoutine, timed] : [],
-  routineExecutions: async () => [],
+  routines: async (ownerId: string) => ownerId === mobileFixture.bots[0]!.id ? [savedRoutine, timed, messageRoutine] : [],
+  routineExecutions: async (id: string) => id === messageRoutine.id
+    ? [messageRun, { ...messageRun, id: "message-manual-run", kind: "test" }]
+    : [],
   search: async (query: string) => ({ query, results: query ? [{
     kind: "routine", id: `routine:${routine.id}`, title: routine.name, subtitle: channel.name,
     channelId: channel.id, botId: mobileFixture.bots[0]!.id, messageId: null, url: null,
@@ -176,6 +194,12 @@ const reports: string[] = [];
 
 try {
   createRoot(document.getElementById("root")!).render(<StrictMode><Toaster /><App /></StrictMode>);
+  if (inspection) {
+    await click("Open Routines");
+    if (inspection === "detail") await click(messageRoutine.name);
+    // Leave the real renderer open for manual inspection.
+    await new Promise<void>(() => {});
+  }
   await click("Connect webhook delivery");
   await click("Tailscale Funnel");
   await click("Connect Funnel");
@@ -246,6 +270,34 @@ try {
   if (document.querySelector("[data-routine-detail]")) throw new Error("The row switch opened details");
   if (!list.textContent?.includes("Email to agent@example.test")) throw new Error("The trigger label was lost");
   reports.push("Routine rows keep readable triggers visible and resume without opening details");
+
+  const messageRow = await waitFor("the compact iMessage row", () => findButton(messageRoutine.name));
+  if (!messageRow.textContent?.includes("Incoming iMessage") || messageRow.textContent.includes(messageRoutine.trigger.chatGuid))
+    throw new Error("The list should show the trigger type and keep identifiers in details");
+  messageRow.click();
+  const messageDetail = await waitFor("iMessage details", () => {
+    const dialog = document.querySelector("[data-routine-detail]");
+    return dialog?.textContent?.includes("Waiting for an iMessage") && dialog;
+  });
+  for (const field of ["Kitchen Mac", "From", "Chat identifier", "Contains", messageRoutine.trigger.chatGuid, "dinner plans"]) {
+    if (!messageDetail.textContent?.includes(field)) throw new Error(`Missing iMessage detail: ${field}`);
+  }
+  await waitFor("distinct automatic and manual run labels", () =>
+    messageDetail.querySelector('[aria-label="Automatic run"]') &&
+    messageDetail.querySelector('[aria-label="Manual run"]')
+  );
+  const chatDetails = [...messageDetail.querySelectorAll("details")].find(
+    details => details.querySelector("summary")?.textContent?.trim() === "Chat identifier"
+  );
+  if (!chatDetails || chatDetails.open) throw new Error("The chat identifier should start collapsed");
+  chatDetails.querySelector("summary")?.click();
+  const rules = [...messageDetail.querySelectorAll("dd"), ...chatDetails.querySelectorAll("p")];
+  if (rules.some(rule => rule.scrollWidth > rule.clientWidth + 1))
+    throw new Error("An iMessage trigger field overflowed");
+  await click("Close routine");
+  await waitFor("focus restored to the iMessage row", () => document.activeElement === messageRow);
+  reports.push("iMessage shows a compact list row, readable filters, accessible run labels, and restored focus");
+
 
   const priorDraft = "Keep this draft";
   const input = await waitFor("the chat composer", editor);

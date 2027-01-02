@@ -384,6 +384,7 @@ const lazyBudgets: Record<string, number> = {
   userFormSeal: 10_500,
   asyncTasks: 20_000,
   desktopDialogs: 25_000,
+  templateDetails: 16_000,
   // forms.tsx no longer has a caller or manifest entry in the baseline build.
   // Lazy: loads only with a map or ranked-list message. Glass surfaces, spring
   // curves, the card-to-preview morph, photo pins and the weighted carousel

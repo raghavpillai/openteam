@@ -483,6 +483,8 @@ model Routine {
   nextRunAt       DateTime?
   validationError String?
   scheduleAnchorAt DateTime?
+  // Server-assigned start times for each incoming iMessage listener.
+  imessageActivations Json @default("{}")
   lastRunAt       DateTime?
   pausedAt        DateTime?
   deletedAt       DateTime?
@@ -1309,6 +1311,9 @@ model HostMachine {
   // null means the app has not reported Messages support (not a Mac, or an older app).
   messagesEnabled Boolean @default(false)
   messagesPermissions Json?
+  supportsIncomingIMessages Boolean @default(false)
+  // Last acknowledged Messages row for each listener activation on this Mac.
+  imessageCursors Json @default("{}")
   // Skips the approval card for every SendIMessage on this Mac.
   messagesSendWithoutAsking Boolean @default(false)
   messagesAllowedRecipients MessagesAllowedRecipient[]

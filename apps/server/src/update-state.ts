@@ -9,6 +9,7 @@ import {
   resolveBotAvatarColorName,
   routineEmailAddress,
   routineEmailTriggers,
+  routineIMessageTriggers,
   routineWebhookTriggers,
   ROUTINE_WEBHOOK_HISTORY_LIMIT,
   STATE_TOOL_TARGETS,
@@ -255,6 +256,16 @@ export class DurableStateService {
           if (refused) return { target: "routine", action: input.action, refused };
         }
         if (input.action === "create" || input.action === "update") {
+          for (const { machineId } of routineIMessageTriggers(input.trigger)) {
+            const mac = await this.prisma.hostMachine.findFirst({
+              where: { machineId, enabled: true, transport: "relay", messagesEnabled: true },
+              select: { messagesPermissions: true, supportsIncomingIMessages: true },
+            });
+            if (mac && !mac.supportsIncomingIMessages)
+              return refused("routine", input.action, "Update OpenTeam on this Mac or choose a Mac from ListMachines that supports incoming iMessage routines.");
+            if (!(mac?.messagesPermissions as { fullDiskAccess?: boolean } | null)?.fullDiskAccess)
+              return refused("routine", input.action, "Choose a Mac from ListMachines with Messages enabled and permission to read its Messages database.");
+          }
           const emailTriggers = routineEmailTriggers(input.trigger).filter((trigger) => trigger.type !== "email");
           if (emailTriggers.length) {
             const mailboxes = await this.listEmailMailboxes();

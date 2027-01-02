@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { matchesAutomationEvent, parseAutomationEvent, webhookFilterFailure, type AutomationEvent } from "./automation-events";
+import { matchesAutomationEvent, parseAutomationEvent, parseIMessageEvent, webhookFilterFailure, type AutomationEvent } from "./automation-events";
 import { appendWebhookReceipt } from "./routine-webhook-history";
-import { ApiError, routineEmailAddress, routineEmailTriggers, routineEmailTriggerTypes, routineWebhookTriggers, type RoutineExecutionView, type RoutineView } from "@openteam/contracts";
+import { ApiError, routineIMessageTriggers, type IMessageTrigger, routineEmailAddress, routineEmailTriggers, routineEmailTriggerTypes, routineWebhookTriggers, type RoutineExecutionView, type RoutineView } from "@openteam/contracts";
 import { Prisma, type PrismaClient } from "@openteam/db";
 import { CronExpressionParser } from "cron-parser";
 import { describeTrigger } from "@openteam/contracts/reference-main-parsers";
@@ -9,6 +9,9 @@ import {
   activeRoutineTrigger,
   cronSchedules,
   firstCronSchedule,
+  iMessageActivation,
+  iMessageActivations,
+  iMessageListenerId,
   parseStoredTrigger,
   triggerIdentity,
 } from "./automation-trigger";
@@ -262,14 +265,16 @@ const describeWakeSchedule = (schedule: string, trigger?: unknown): string => {
 };
 
 const eventBlock = (event: AutomationEvent) => {
-  const tag = event.source === "webhook" ? "webhook_event" : event.source === "email" ? "email_received" : "routine_event";
+  const tag = event.source === "webhook" ? "webhook_event" : event.source === "email" ? "email_received" : "imessage_received";
   return `<${tag}>\n${JSON.stringify(event).replace(/</g, "\\u003c")}\n</${tag}>`;
 };
 const escapeEventText = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 /** One line saying what fired, ahead of the full event block. */
 const describeWakeEvent = (event: AutomationEvent): string => {
   const line = event.text.replace(/\s+/g, " ").trim();
-  const text = line.length > 120 ? `${line.slice(0, 119)}…` : line;
+  const text = line.length > 120 ? `${line.slice(0, 119).replace(/[\uD800-\uDBFF]$/, "")}…` : line;
+  if (event.source === "imessage")
+    return `iMessage from ${event.actor || "an unknown sender"}: "${text}"`;
   if (event.source === "email")
     return `Email from ${event.actor || "an unknown sender"} to ${event.channel}: "${event.subject?.slice(0, 120) ?? text}"`;
   const where = event.repo ?? event.channel ?? event.channelId;
@@ -807,13 +812,27 @@ const emailWatchStart = (routine: { scheduleAnchorAt: Date | null; createdAt: Da
   Math.floor((routine.scheduleAnchorAt ?? routine.createdAt).getTime() / 1000) * 1000;
 
 const matchesRoutineEvent = (
-  routine: { trigger: unknown; scheduleAnchorAt: Date | null; createdAt: Date },
+  routine: { trigger: unknown; scheduleAnchorAt: Date | null; createdAt: Date; imessageActivations: unknown },
   event: AutomationEvent
 ): boolean => {
+  if (event.source === "imessage") {
+    const occurredAt = Date.parse(event.occurredAt ?? "");
+    return routineIMessageTriggers(routine.trigger).some(filter => {
+      const since = iMessageActivation(routine.imessageActivations, iMessageListenerId(filter));
+      return since !== undefined && occurredAt >= since && matchesAutomationEvent(filter, event);
+    });
+  }
   if (event.source === "email" && !(Date.parse(event.occurredAt ?? "") >= emailWatchStart(routine)))
     return false;
   const trigger = activeRoutineTrigger(routine.trigger);
   return !!trigger && matchesAutomationEvent(trigger, event);
+};
+
+const imessageRoutineWhere: Prisma.RoutineWhereInput = {
+  OR: [
+    { trigger: { path: ["type"], equals: "imessage" } },
+    { trigger: { path: ["listeners"], array_contains: [{ type: "imessage" }] } },
+  ],
 };
 
 const emailRoutineWhere = (mailboxId?: string): Prisma.RoutineWhereInput => ({
@@ -828,7 +847,7 @@ const emailRoutineWhere = (mailboxId?: string): Prisma.RoutineWhereInput => ({
 
 const routineDefinitionError = (routine: { scheduleKind: string; trigger: unknown; validationError?: string | null }) =>
   routine.validationError ?? (routine.scheduleKind === "event" && !activeRoutineTrigger(routine.trigger)
-    ? "Choose a schedule, webhook, or connected mailbox to run this routine."
+    ? "Choose a schedule, webhook, iMessage, or connected mailbox to run this routine."
     : null);
 
 const view = (routine: {
@@ -1070,7 +1089,7 @@ export class RoutineService {
       include: { executions: { orderBy: { createdAt: "desc" }, take: 1 } },
       orderBy: [{ nextRunAt: "asc" }, { createdAt: "asc" }],
     });
-    return routines.map(uiView);
+    return this.routineViews(routines);
   }
 
   async owner(id: string): Promise<RoutineOwner> {
@@ -1096,7 +1115,20 @@ export class RoutineService {
       include: { executions: { orderBy: { createdAt: "desc" }, take: 1 } },
     });
     if (!routine) throw new ApiError(404, "routine_not_found", "Routine not found");
-    return uiView(routine);
+    return (await this.routineViews([routine]))[0]!;
+  }
+
+  private async routineViews(routines: Array<Parameters<typeof uiView>[0]>): Promise<RoutineView[]> {
+    const sourceIds = routines.map(routine => new Set(routineIMessageTriggers(routine.trigger).map(filter => filter.machineId)));
+    const machineIds = [...new Set(sourceIds.flatMap(ids => [...ids]))];
+    const machines = machineIds.length ? await this.prisma.hostMachine.findMany({
+      where: { machineId: { in: machineIds }, transport: "relay" },
+      select: { machineId: true, label: true, supportsIncomingIMessages: true },
+    }) : [];
+    return routines.map((routine, index) => ({
+      ...uiView(routine),
+      ...(sourceIds[index]!.size && { iMessageMachines: machines.filter(machine => sourceIds[index]!.has(machine.machineId)) }),
+    }));
   }
 
   async executions(botId: string, id: string, limit = 20): Promise<RoutineExecutionView[]> {
@@ -1136,20 +1168,59 @@ export class RoutineService {
     return this.runNowOwner(owner, id, event.id, receivedAt, event, { version, id: receiptId });
   }
 
+  async watchedIMessages() {
+    const rows = await this.prisma.routine.findMany({
+      where: { ...imessageRoutineWhere, enabled: true, deletedAt: null, validationError: null },
+      select: { id: true, trigger: true, revision: true, imessageActivations: true },
+    });
+    const watches = new Map<string, { routineId: string; listenerId: string; filter: IMessageTrigger; since: number }[]>();
+    for (const row of rows) {
+      const listeners = new Map(routineIMessageTriggers(row.trigger).map(filter => [iMessageListenerId(filter), filter]));
+      if ([...listeners.keys()].some(id => iMessageActivation(row.imessageActivations, id) === undefined)) {
+        // Older records get a fresh start rather than trusting a historical file timestamp.
+        const activations = iMessageActivations(row.trigger, new Date(), row.imessageActivations);
+        const updated = await this.prisma.routine.updateMany({
+          where: { id: row.id, revision: row.revision, enabled: true, deletedAt: null, validationError: null,
+            imessageActivations: { equals: row.imessageActivations ?? Prisma.JsonNull } },
+          data: { imessageActivations: activations },
+        });
+        if (!updated.count) continue;
+        row.imessageActivations = activations;
+      }
+      for (const [listenerId, filter] of listeners) {
+        const since = iMessageActivation(row.imessageActivations, listenerId);
+        if (since === undefined) continue;
+        const list = watches.get(filter.machineId) ?? [];
+        list.push({ routineId: row.id, listenerId, filter, since });
+        watches.set(filter.machineId, list);
+      }
+    }
+    return watches;
+  }
+
+  async dispatchIMessageEvent(machineId: string, raw: unknown, routineId?: string, credentialHash?: string | null) {
+    const event = parseIMessageEvent(machineId, raw);
+    return this.dispatchReceivedEvent(event, routineId ? { id: routineId } : imessageRoutineWhere, credentialHash);
+  }
+
   /** Connected mail is scoped to the exact connection and the inbox it had when selected. */
   async dispatchEmailEvent(raw: unknown) {
     const event = parseAutomationEvent(raw);
     if (event.source !== "email" || !event.mailboxId || !event.channel) return [];
+    return this.dispatchReceivedEvent(event, emailRoutineWhere(event.mailboxId));
+  }
+
+  private async dispatchReceivedEvent(event: AutomationEvent, where: Prisma.RoutineWhereInput, credentialHash?: string | null) {
     const routines = await this.prisma.routine.findMany({
-      where: { ...emailRoutineWhere(event.mailboxId), enabled: true, deletedAt: null, validationError: null },
-      select: { id: true, botId: true, channelId: true, trigger: true, scheduleAnchorAt: true, createdAt: true },
+      where: { ...where, enabled: true, deletedAt: null, validationError: null },
+      select: { id: true, botId: true, channelId: true, trigger: true, scheduleAnchorAt: true, createdAt: true, imessageActivations: true },
     });
     const results: RoutineExecutionView[] = [];
     let firstFailure: unknown;
     for (const routine of routines) {
       try {
         if (!matchesRoutineEvent(routine, event)) continue;
-        results.push(await this.runNowOwner(routineOwnerFrom(routine), routine.id, event.id, new Date(), event));
+        results.push(await this.runNowOwner(routineOwnerFrom(routine), routine.id, event.id, new Date(), event, undefined, credentialHash));
       } catch (error) {
         if (error instanceof ApiError && error.code === "routine_event_inactive") continue;
         firstFailure ??= error;
@@ -1188,11 +1259,30 @@ export class RoutineService {
     requestId: string,
     firedAt = new Date(),
     event?: AutomationEvent,
-    webhook?: { version: string; id: string }
+    webhook?: { version: string; id: string },
+    credentialHash?: string | null
   ): Promise<RoutineExecutionView> {
     const result = await this.prisma.$transaction(async (tx) => {
       await lockRoutineOwner(tx, owner);
       const routine = await lockedOwnedRoutine(tx, owner, id);
+      if (event?.source === "imessage" && credentialHash !== undefined) {
+        // Serialize this delivery with revocation. A check before the batch alone races
+        // with settings changes while the routine waits for its owner lock.
+        const allowed = await tx.$queryRaw<Array<{ machineId: string }>>`
+          SELECT "machineId" FROM "HostMachine"
+          WHERE "machineId" = ${event.machineId} AND enabled AND transport = 'relay'
+            AND "messagesEnabled" AND "supportsIncomingIMessages"
+            AND "messagesPermissions"->'fullDiskAccess' = 'true'::jsonb
+            AND "credentialHash" IS NOT DISTINCT FROM ${credentialHash}
+            AND ("authSessionId" IS NULL OR EXISTS (
+              SELECT 1 FROM "session" s
+              WHERE s.id = "HostMachine"."authSessionId"
+                AND s."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
+              FOR SHARE
+            ))
+          FOR SHARE`;
+        if (!allowed.length) throw new ApiError(403, "imessage_revoked", "Messages access changed during delivery");
+      }
       if (webhook && routine.webhookKeyVersion !== webhook.version)
         throw new ApiError(404, "webhook_not_found", "Webhook URL is unavailable");
       const definitionError = routineDefinitionError(routine);
@@ -1641,6 +1731,7 @@ export class RoutineService {
               : null,
           pausedAt: enabled ? null : now,
           scheduleAnchorAt: now,
+          imessageActivations: iMessageActivations(trigger, now),
         },
       });
       await tx.routineRevision.create({
@@ -1717,7 +1808,7 @@ export class RoutineService {
             };
       const { schedule, trigger } = normalized;
       if (input.enabled === true && schedule.scheduleKind === "event" && !activeRoutineTrigger(trigger)) {
-        throw new ApiError(400, "invalid_routine_definition", "Choose a schedule, webhook, or connected mailbox to run this routine.");
+        throw new ApiError(400, "invalid_routine_definition", "Choose a schedule, webhook, iMessage, or connected mailbox to run this routine.");
       }
       const name =
         input.name === undefined
@@ -1759,6 +1850,7 @@ export class RoutineService {
                 : current.nextRunAt
               : null,
           scheduleAnchorAt: scheduleChanged || enabledChanged ? now : current.scheduleAnchorAt,
+          imessageActivations: iMessageActivations(trigger, now, enabledChanged ? undefined : current.imessageActivations),
           pausedAt: enabled ? null : (current.pausedAt ?? now),
         },
       });
@@ -1878,7 +1970,7 @@ export class RoutineService {
               )
             : null,
         pausedAt: enabled ? null : now,
-        ...(enabled ? { scheduleAnchorAt: now } : {}),
+        ...(enabled ? { scheduleAnchorAt: now, imessageActivations: iMessageActivations(current.trigger, now) } : {}),
         deletedAt: deleted ? now : null,
       },
     });

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { iMessageCheckpoint, isIMessageTrigger, matchesIMessage, MAX_PENDING_IMESSAGE_ROWS } from "@openteam/contracts/routine-types";
 import { NativeContacts } from "./contacts";
 import { isoMs, messageBody, messageDate, messageMsSql, wireAttachment } from "./message-body";
 import { homedir, tmpdir } from "node:os";
@@ -53,6 +55,18 @@ function cursor(before: unknown) {
     throw new Error("Invalid paging cursor");
   return { ms: isoMs(value.date, "before.date"), id: value.id as number };
 }
+/** Keep the matching phrase in the bounded event, including matches beyond the first 32k. */
+function incomingExcerpt(body: string, contains?: string) {
+  const limit = 32_000;
+  if (body.length <= limit) return body;
+  // Overlap by more than the maximum phrase length. Case folding can change offsets.
+  for (let start = 0; start < body.length; start += limit - 1024) {
+    const text = body.slice(start, start + limit).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
+    if (!contains || text.toLowerCase().includes(contains.toLowerCase())) return text;
+  }
+  return body.slice(0, limit).replace(/[\uD800-\uDBFF]$/, "");
+}
+
 type Tapback = { type: number; fromMe: boolean; date: string; emoji?: string; handle?: string };
 export class MacMessages {
   constructor(
@@ -68,6 +82,100 @@ export class MacMessages {
   private query(query: string, signal?: AbortSignal) {
     return sqliteRows(this.run, join(this.root, "chat.db"), query, signal);
   }
+  /** Internal relay operation. Only matching incoming texts leave the Mac. */
+  async pollIncoming(args: Record<string, any>, signal?: AbortSignal) {
+    const { watches } = args;
+    const { cursor, anchor, pending = [] } = iMessageCheckpoint(args);
+    if (!Array.isArray(watches) || !watches.length ||
+        !watches.every(w => isIMessageTrigger(w?.filter) && Number.isSafeInteger(w.since)))
+      throw new Error("Invalid iMessage watches");
+    const since = Math.min(...watches.map(w => w.since));
+    // A restored database can reuse the same ROWIDs. Check the identity of the last
+    // acknowledged row without sending an unrelated message GUID to the server.
+    const fingerprint = (guid: unknown) => createHash("sha256").update(String(guid ?? "")).digest("hex");
+    const [head] = await this.query(
+      `SELECT COALESCE(MAX(ROWID),0) id, guid,
+       (SELECT guid FROM message WHERE ROWID=${cursor}) previous FROM message`, signal);
+    const end = Number(head?.id);
+    if (!Number.isSafeInteger(end)) throw new Error("Invalid Messages database cursor");
+    const reset = end < cursor || (anchor && fingerprint(head?.previous) !== anchor);
+    const after = reset ? 0 : cursor;
+    const now = Date.now();
+    // Even expired entries get a final read. The database may have completed the row
+    // while the Mac was disconnected, with no new message to move the watermark.
+    const waiting = reset ? [] : [...pending];
+    if (end === after && !waiting.length)
+      return { cursor: end, ...(!reset && anchor ? { anchor } : {}), events: [] };
+
+    // Reserve room for fresh messages even when many incomplete rows need another look.
+    const retry = waiting.splice(0, end === after ? 20 : 5);
+    const limit = 20 - retry.length;
+    const columns = await this.columns(signal);
+    const visible = columns.message.has("date_retracted") ? "AND COALESCE(m.date_retracted,0)=0" : "";
+    const eligible = `m.service='iMessage' AND m.is_from_me=0 AND COALESCE(m.item_type,0)=0
+        AND NOT ${TAPBACK} ${visible} AND ${messageMsSql("m.date")}>=${since}`;
+    const ids = limit && end > after ? await this.query(
+      `SELECT m.ROWID id,m.guid FROM message m WHERE m.ROWID>${after} AND m.ROWID<=${end}
+       AND ${eligible} ORDER BY m.ROWID LIMIT ${limit}`, signal) : [];
+    const full = limit > 0 && ids.length === limit;
+    const last = full ? ids.at(-1)! : head!;
+    const page = [...retry, ...ids].map(row => Number(row.id));
+    if (!page.every(Number.isSafeInteger)) throw new Error("Invalid Messages row");
+    const events = [];
+    // Page by message, never by chat association. Read bodies in smaller groups so
+    // large archived messages cannot exhaust the native command's output budget.
+    for (let offset = 0; offset < page.length; offset += 5) {
+      const rows = await this.query(
+        `SELECT m.ROWID id,m.guid,h.id actor,substr(m.text,1,512000) text,
+          hex(substr(m.attributedBody,1,512000)) bodyHex,CAST(m.date AS TEXT) date,
+          (SELECT json_group_array(c.guid) FROM chat_message_join j JOIN chat c ON c.ROWID=j.chat_id
+           WHERE j.message_id=m.ROWID) channels
+         FROM message m LEFT JOIN handle h ON h.ROWID=m.handle_id
+         WHERE m.ROWID IN (${page.slice(offset, offset + 5).join(",")}) AND ${eligible}
+         ORDER BY m.ROWID`, signal);
+      for (const row of rows) {
+        const occurredAt = messageDate(row.date);
+        if (!occurredAt || typeof row.guid !== "string" || !row.guid.trim() || row.guid.length > 256 ||
+            (row.actor != null && (typeof row.actor !== "string" || row.actor.length > 512))) continue;
+        const channels: string[] = JSON.parse(row.channels).filter((v: unknown) =>
+          typeof v === "string" && v.trim() && v.length <= 512);
+        const body = messageBody(row.text, row.bodyHex).text.replaceAll("\0", "");
+        const actor = row.actor ?? undefined;
+        const emitted = new Set<string>();
+        let incomplete = !channels.length;
+        for (const { filter, since: start } of watches) {
+          if (Date.parse(occurredAt) < start) continue;
+          const channel = filter.chatGuid ?? channels[0];
+          // A matching chat can be joined after another chat is already visible.
+          // Only retry if the fields already present still allow this watch to match.
+          const knownFilter = {
+            ...filter, chatGuid: undefined,
+            from: actor ? filter.from : undefined,
+            contains: body ? filter.contains : undefined,
+          };
+          if (!matchesIMessage(knownFilter, { actor, text: body })) continue;
+          if (!channel || !channels.includes(channel) || (!actor && filter.from) || (!body && filter.contains)) {
+            incomplete = true;
+            continue;
+          }
+          const text = incomingExcerpt(body, filter.contains);
+          const key = JSON.stringify([channel, text]);
+          if (emitted.has(key)) continue;
+          emitted.add(key);
+          events.push({ id: row.guid, channel, actor, occurredAt, text });
+        }
+        if (incomplete) {
+          const until = retry.find(item => item.id === row.id)?.until ?? now + 300_000;
+          if (until > now) waiting.push({ id: Number(row.id), until });
+        }
+      }
+    }
+    return {
+      cursor: Number(last.id), ...(last.id ? { anchor: fingerprint(last.guid) } : {}),
+      ...(waiting.length ? { pending: waiting.slice(-MAX_PENDING_IMESSAGE_ROWS) } : {}), events,
+    };
+  }
+
   async execute(name: string, args: Record<string, any>, signal?: AbortSignal): Promise<any> {
     if (name === "CheckIMessagePermissions") {
       let fullDiskAccess = false;

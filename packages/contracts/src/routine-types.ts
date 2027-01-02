@@ -44,6 +44,7 @@ export interface RoutineView {
   updatedAt: string;
   latestExecution: RoutineExecutionView | null;
   trigger?: unknown;
+  iMessageMachines?: Array<{ machineId: string; label: string; supportsIncomingIMessages: boolean }>;
   triggerPresentation: unknown;
 }
 
@@ -170,4 +171,64 @@ export function routineEmailTriggers(trigger: unknown): RoutineEmailTrigger[] {
   return value.type === "group" && Array.isArray(value.listeners)
     ? value.listeners.filter(isRoutineEmailTrigger)
     : [];
+}
+
+export type IMessageTrigger = {
+  type: "imessage";
+  machineId: string;
+  from?: string[];
+  chatGuid?: string;
+  contains?: string;
+};
+
+export function isIMessageTrigger(value: unknown): value is IMessageTrigger {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  const valid = (v: unknown, max = 512) =>
+    typeof v === "string" && !!v.trim() && v === v.trim() && v.length <= max;
+  return item.type === "imessage" && valid(item.machineId, 128) &&
+    Object.keys(item).every(key => ["type", "machineId", "chatGuid", "from", "contains"].includes(key)) &&
+    (item.chatGuid === undefined || valid(item.chatGuid)) &&
+    (item.contains === undefined || valid(item.contains)) &&
+    (item.from === undefined || (Array.isArray(item.from) && item.from.length > 0 &&
+      item.from.length <= 50 && item.from.every(v => valid(v))));
+}
+
+export function routineIMessageTriggers(trigger: unknown): IMessageTrigger[] {
+  if (isIMessageTrigger(trigger)) return [trigger];
+  const group = trigger as { type?: unknown; listeners?: unknown } | null;
+  const listeners = Array.isArray(trigger) ? trigger : group?.type === "group" ? group.listeners : [];
+  return Array.isArray(listeners) ? listeners.filter(isIMessageTrigger) : [];
+}
+
+export function matchesIMessage(
+  filter: IMessageTrigger,
+  message: { actor?: string; channel?: string; text: string }
+) {
+  return (!filter.chatGuid || filter.chatGuid === message.channel) &&
+    (!filter.from || filter.from.some(handle => handle.toLowerCase() === message.actor?.toLowerCase())) &&
+    (!filter.contains || message.text.toLowerCase().includes(filter.contains.toLowerCase()));
+}
+
+export const MAX_PENDING_IMESSAGE_ROWS = 1024;
+
+/** Opaque row identity and unresolved Messages rows survive reconnects, without storing text. */
+export type IMessageCheckpoint = {
+  cursor: number;
+  anchor?: string;
+  pending?: Array<{ id: number; until: number }>;
+};
+
+export function iMessageCheckpoint(value: unknown): IMessageCheckpoint {
+  const item = (typeof value === "number" ? { cursor: value } : value) as IMessageCheckpoint;
+  if (!Number.isSafeInteger(item?.cursor) || item.cursor < 0 ||
+      (item.anchor !== undefined && (typeof item.anchor !== "string" || !/^[a-f0-9]{64}$/.test(item.anchor))) ||
+      (item.pending !== undefined && (!Array.isArray(item.pending) || item.pending.length > MAX_PENDING_IMESSAGE_ROWS ||
+        !item.pending.every(row => Number.isSafeInteger(row?.id) && row.id > 0 && row.id <= item.cursor &&
+          Number.isSafeInteger(row.until))))) throw new Error("Invalid iMessage checkpoint");
+  return {
+    cursor: item.cursor,
+    ...(item.anchor && { anchor: item.anchor }),
+    ...(item.pending?.length && { pending: item.pending.map(({ id, until }) => ({ id, until })) }),
+  };
 }

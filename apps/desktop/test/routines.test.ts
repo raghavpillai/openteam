@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
   describeRoutineNextRun,
   describeRoutineTriggers,
+  iMessageTriggerFields,
   routineEditPrompt,
   routineSetupPrompt,
   type RoutineView,
@@ -60,4 +61,20 @@ test("next run distinguishes known times, paused routines and event listeners", 
   expect(describeRoutineNextRun({
     ...routine, nextRunAt: "2026-12-09T14:00:00.000Z", timezone: "America/New_York",
   }, "en-US")).toContain("9:00 AM EST");
+});
+
+test("incoming iMessage separates the compact list label from exact filter values", () => {
+  const trigger = {
+    type: "imessage" as const, machineId: "mac", from: ["+15555550101"], chatGuid: "chat", contains: "lunch",
+  };
+  const routine = { ...routineWith(trigger), nextRunAt: null };
+  expect(describeRoutineTriggers(routine)).toBe("Incoming iMessage");
+  expect(describeRoutineNextRun(routine)).toBe("Waiting for an iMessage");
+  expect(iMessageTriggerFields(trigger)).toEqual([
+    { label: "From", value: "+15555550101" },
+    { label: "Contains", value: "lunch" },
+  ]);
+  const mixed = { ...routine, trigger: { type: "group", listeners: [trigger, { type: "webhook" }] } };
+  expect(describeRoutineTriggers(mixed)).toBe("Incoming iMessage · On a webhook");
+  expect(describeRoutineNextRun(mixed)).toBe("Waiting for an event");
 });

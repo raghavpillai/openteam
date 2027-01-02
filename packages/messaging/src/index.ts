@@ -1,6 +1,8 @@
 export { lockQuestions, dismissQuestions, questionScopeForReply } from "./question-lifecycle";
 import { lockQuestions, dismissQuestions, questionScopeForReply } from "./question-lifecycle";
 export { lockAgentLifecycle } from "./agent-lifecycle";
+export { containsMemorySecret } from "./memory-learning";
+export { retireMemory } from "./retire-memory";
 import { canonicalAgentId, lockAgentLifecycle } from "./agent-lifecycle";
 export { cleanupRetiredAgent, RETIRED_AGENT_CLEANUP_RETRY_MS } from "./retired-agent-cleanup";
 export { parkedWorkers, ensureRequestForTask, reportRequestProgress, settleRequestProgress, recoverRequestProgress, dispatchRequestChecks, stopRequestProgress, requestProgressSnapshot, requestWakeAllowed, requestIsStopped } from "./request-progress";
@@ -32,6 +34,11 @@ export { parseAutomationEvent, parseIMessageEvent, matchesAutomationEvent, type 
 export { appendWebhookReceipt, type StoredWebhookReceipt } from "./routine-webhook-history";
 export { wakeAutomationParent, saveSilentAutomationResult, automationBackgroundWorkRunning, automationContinuationRoute, automationContextRunId, reconcileRoutineExecution } from "./automation-results";
 import { AUTOMATION_RUN_INSTRUCTIONS, automationContinuationRoute } from "./automation-results";
+import { cardLineage, payloadPeerBotId, peerOfRun } from "./peer-runs";
+export { inRunLineage, peerOfRun, peersOfRuns, payloadPeerBotId, wakePeerBotId } from "./peer-runs";
+export { normalizeMemoryContent, tidyMemoryContent, unescapeMemoryText } from "./memory-facts";
+import { memoryInputRevision } from "./answered-messages";
+export { memoryInputRevision, inputRevision, earlierTypedMessagesAnswered, isOwnerText, replyRetryTypes, retryTypedSource } from "./answered-messages";
 import { join } from "node:path";
 import { publishChannelNotification, publishMessageNotification } from "./notifications";
 export { publishChannelNotification, publishMessageNotification, channelNotificationStates } from "./notifications";
@@ -75,7 +82,7 @@ import { renderAutomationStatusReminder } from "./automation-status";
 import { renderMemoryContextBlock } from "./memory-rendering";
 
 export type { BotFileTarget } from "./agent-data";
-export { AgentDataStore } from "./agent-data";
+export { AgentDataStore, memoryDreamingEnabled } from "./agent-data";
 export {
   pluginPackageSummary,
   WITHOUT_PLUGIN_PACKAGE,
@@ -737,6 +744,12 @@ export interface WakeInput {
   wrapUserContent?: boolean;
   replyToMessageId?: string;
   isFork?: boolean;
+  /** Server-resolved sender of a direct message or group reply, never taken from its text. */
+  peerBotId?: string;
+  /** The run whose work this wake continues: the one that launched the task, started the
+   * shell, saved the request, posted the card or wrote the routine. Its peer, if any, is
+   * stamped on the wake, so the continuation keeps that peer's limits. */
+  continuesRunId?: string | null;
   automationContextRunId?: string;
   taskContextRunId?: string;
   includeAttachmentPaths?: boolean;
@@ -912,7 +925,10 @@ export class AgentMessaging {
       const routine = route.automationContextRunId ? await automationContextRoutine(tx, route.automationContextRunId) : undefined;
       const block = routine ? `${shellCompletionBlock(input)}\n${quietRoutineOriginNote(routine)}` : shellCompletionBlock(input);
       await this.enqueueWake(tx, {
-        botId: bot.id, channelId: channel.id, ...route, type: "shell.completed",
+        // The run that started the shell. A routine's shell names its run as automationRunId even
+        // when an older job receipt has no sourceRunId. A job that names neither has no record of
+        // its run here, so its completion resumes in the bot's own chat.
+        botId: bot.id, channelId: channel.id, ...route, continuesRunId: input.sourceRunId ?? input.automationRunId ?? null, type: "shell.completed",
         clientId, priority: 50,
         content: routine ? renderQuietRevivalBatchPrompt([block]) : renderShellCompletionPrompt(input),
         revival: { block, subagentType: "shell" },
@@ -967,6 +983,16 @@ export class AgentMessaging {
     return view;
   }
 
+  /** The peer a new wake runs under: the sender its producer named, else the peer of the run
+   * it continues. The launching run decides when the producer names one; the request root is
+   * only the fallback for a background result whose producer names no run. */
+  private async wakePeer(tx: Prisma.TransactionClient, botId: string, input: WakeInput): Promise<string | undefined> {
+    if (input.type === "user.message") return undefined;
+    if (input.peerBotId) return input.peerBotId;
+    if (input.continuesRunId !== undefined) return peerOfRun(tx, botId, input.continuesRunId);
+    return input.origin === "background_revival" ? peerOfRun(tx, botId, input.taskContextRunId) : undefined;
+  }
+
   async enqueueWake(tx: Prisma.TransactionClient, input: WakeInput, preparedAttachmentPaths?: string[]) {
     const timeZone = resolveTimeZone(input.timeZone ?? (await this.userTimeZone(tx)));
     const bot = await tx.bot.findUnique({
@@ -980,6 +1006,7 @@ export class AgentMessaging {
     if (!acceptsWake || !bot?.conversation) {
       throw new Error(`Runnable target bot ${input.botId} was not found`);
     }
+    const inputRevision = input.type === "user.message" ? await memoryInputRevision(tx, bot.id) : undefined;
     const messageId = crypto.randomUUID();
     const runId = crypto.randomUUID();
     const attachments = await this.attachmentsForWake(input);
@@ -1041,6 +1068,10 @@ export class AgentMessaging {
           replyToMessageId: input.replyToMessageId ?? null,
           isFork: input.isFork === true,
           timeZone,
+          // Work a peer turn started reports back to that peer's session. A typed
+          // owner message never inherits a sender, whatever it replies to.
+          peerBotId: await this.wakePeer(tx, bot.id, input),
+          memoryInputRevision: inputRevision,
           automationContextRunId: input.automationContextRunId,
           taskContextRunId: input.taskContextRunId,
           revival: input.revival,
@@ -1091,8 +1122,12 @@ export class AgentMessaging {
       return wake;
     }
     await lockDraftNotifications(tx, input.botId, input.channelId);
-    const pending = await tx.inboxEvent.findFirst({ where: { botId: input.botId, type: "draft.response", status: "pending",
-      run: { channelId: input.channelId, status: "queued" }, payload: { path: ["draftNotification", "variant"], equals: "treatment" } } });
+    // One pending notification per conversation and lineage: a draft a peer's work posted
+    // never joins the owner's notification, nor the reverse.
+    const peerBotId = await this.wakePeer(tx, input.botId, input);
+    const pending = (await tx.inboxEvent.findMany({ where: { botId: input.botId, type: "draft.response", status: "pending",
+      run: { channelId: input.channelId, status: "queued" }, payload: { path: ["draftNotification", "variant"], equals: "treatment" } },
+      orderBy: { createdAt: "asc" } })).find((wake) => payloadPeerBotId(wake.payload) === peerBotId);
     if (pending) {
       await tx.event.create({ data: { topic: "draft.notification.coalesced", entityId: pending.id, payload: { botId: input.botId, channelId: input.channelId } } });
       return { run: { id: pending.runId } };
@@ -1111,7 +1146,7 @@ export class AgentMessaging {
     });
   }
 
-  async draftReplySnapshot(context: Pick<ToolContext, "botId" | "channelId">) {
+  async draftReplySnapshot(context: Pick<ToolContext, "botId" | "channelId" | "runId">) {
     return this.prisma.$transaction(async tx => {
       await lockDraftNotifications(tx, context.botId, context.channelId);
       return draftReplySnapshot(tx, context);
@@ -1220,6 +1255,7 @@ export class AgentMessaging {
         botId: context.botId,
         channelId: context.channelId,
         origin: "connector",
+        continuesRunId: context.runId,
         type: "channel.delivery_failed",
         content: buildChannelDeliveryFailureWakePrompt({ channel, error: message }),
         clientId,
@@ -1783,6 +1819,9 @@ export class AgentMessaging {
           deliveryId: delivery.id,
           origin: "group",
           type: "group.message",
+          // A follow-up round is initiated by the previous speaker. Persist that
+          // boundary on the wake so its tasks, cards and shells inherit it too.
+          peerBotId: round.triggerMessage.senderBotId ?? undefined,
           content,
           attachments: attachmentsFromMetadata(round.triggerMessage.metadata),
           clientId: `group:${round.id}:${delivery.id}:attempt:${redeliveryAttempt}`,
@@ -2011,7 +2050,9 @@ export class AgentMessaging {
   }
 
   /** channelId is the run's channel (null for a home run); undefined renders no pending automation results. */
-  async platformPrompt(botId: string, contextSessionId: string, connectorInstructions = "", channelId?: string | null, taskConfigurationSnapshot?: TaskConfiguration, wakeOrigin?: string): Promise<PlatformPrompt> {
+  /** peerBotId: the sender whose work this turn continues (the wake's recorded peer). Such a turn
+   * is assembled as a peer turn whatever its origin or session, routine runs included. */
+  async platformPrompt(botId: string, contextSessionId: string, connectorInstructions = "", channelId?: string | null, taskConfigurationSnapshot?: TaskConfiguration, wakeOrigin?: string, peerBotId?: string, runId?: string): Promise<PlatformPrompt> {
     const timeZone = await this.userTimeZone();
     const bot = await this.prisma.bot.findUniqueOrThrow({
       where: { id: botId },
@@ -2065,8 +2106,13 @@ export class AgentMessaging {
     }
     const context = await this.prisma.contextSession.findFirst({ where: { id: contextSessionId, botId }, select: { scope: true, scopeId: true } });
     const automation = context?.scope === "automation";
+    const peer = wakeOrigin === "agent" || context?.scope === "peer" || Boolean(peerBotId);
+    // Whose work this turn may be shown: the owner's (undefined), one sender's, or, for a
+    // peer turn with no recorded sender, nobody's (null).
+    const lineage = peer ? (peerBotId ?? null) : undefined;
+    const includeOwnerReminders = !automation && !peer;
     const [agentPrompt, taskConfiguration] = await Promise.all([
-      this.agentData.promptContext(botId, contextSessionId, channelId),
+      this.agentData.promptContext(botId, contextSessionId, channelId, peer ? "agent" : wakeOrigin, runId),
       taskConfigurationSnapshot ?? this.agentData.loadTaskConfiguration(),
     ]);
     const [recentPeers, groupRows, disconnected, routines, pendingRichMessages] = await Promise.all(
@@ -2119,32 +2165,34 @@ export class AgentMessaging {
         }),
         this.prisma.$queryRaw<Array<{ id: string; content: string; metadata: Prisma.JsonValue }>>(
           Prisma.sql`
-          SELECT message."id", message."content", message."metadata"
-          FROM "ChannelMessage" AS message
-          WHERE message."senderBotId" = ${botId}::uuid
-            AND message."sender" = 'agent'::"ChannelMessageSender"
-            AND message."metadata"->>'type' IN ('widget', 'secret-request', 'computer-handoff', 'user-form', 'external-draft', 'imessage-send', 'bot-template')
+          SELECT card."id", card."content", card."metadata"
+          FROM "ChannelMessage" AS card
+          WHERE card."senderBotId" = ${botId}::uuid
+            ${peer ? Prisma.sql`AND card."channelId" = ${channelId ?? null}::uuid` : Prisma.empty}
+            AND ${automation ? Prisma.sql`FALSE` : cardLineage(lineage)}
+            AND card."sender" = 'agent'::"ChannelMessageSender"
+            AND card."metadata"->>'type' IN ('widget', 'secret-request', 'computer-handoff', 'user-form', 'external-draft', 'imessage-send', 'bot-template')
             AND (
               (
-                message."metadata"->>'type' = 'widget'
-                AND NOT (message."metadata" ? 'respondedValue')
-                AND coalesce((message."metadata"->>'widgetDismissedEchoed')::boolean, false) = false
+                card."metadata"->>'type' = 'widget'
+                AND NOT (card."metadata" ? 'respondedValue')
+                AND coalesce((card."metadata"->>'widgetDismissedEchoed')::boolean, false) = false
                 AND (
-                  coalesce((message."metadata"->>'widgetDismissed')::boolean, false)
-                  OR coalesce((message."metadata"->>'widgetUnansweredEchoed')::boolean, false) = false
+                  coalesce((card."metadata"->>'widgetDismissed')::boolean, false)
+                  OR coalesce((card."metadata"->>'widgetUnansweredEchoed')::boolean, false) = false
                 )
               )
               OR (
-                message."metadata"->>'type' = 'secret-request'
-                AND coalesce((message."metadata"->>'secretProvided')::boolean, false) = false
+                card."metadata"->>'type' = 'secret-request'
+                AND coalesce((card."metadata"->>'secretProvided')::boolean, false) = false
               )
-              OR (message."metadata" ? 'outcomeId' AND coalesce((message."metadata"->>'outcomeEchoed')::boolean, false) = false)
+              OR (card."metadata" ? 'outcomeId' AND coalesce((card."metadata"->>'outcomeEchoed')::boolean, false) = false)
               OR (
-                message."metadata"->>'type' IN ('user-form', 'external-draft', 'imessage-send', 'bot-template')
-                AND (message."metadata"->>'cardState' = 'pending' OR coalesce((message."metadata"->>'outcomeEchoed')::boolean, false) = false)
+                card."metadata"->>'type' IN ('user-form', 'external-draft', 'imessage-send', 'bot-template')
+                AND (card."metadata"->>'cardState' = 'pending' OR coalesce((card."metadata"->>'outcomeEchoed')::boolean, false) = false)
               )
             )
-          ORDER BY (message."metadata" ? 'outcomeId') DESC, message."sequence" ASC
+          ORDER BY (card."metadata" ? 'outcomeId') DESC, card."sequence" ASC
           LIMIT 50
         `
         ),
@@ -2205,8 +2253,8 @@ export class AgentMessaging {
       automations: "",
       agent_directory: `## Teammates and groups\n${teammates ? TEAMMATES_POINTER : NO_TEAMMATES_SECTION}`,
       mcp_instructions: connectorInstructions,
-    }, agentPrompt.memory, renderAutomationStatusReminder(routines, timeZone, firingRoutineId));
-    const siblings = await listSiblingThreads(this.prisma, botId, contextSessionId);
+    }, agentPrompt.memory, peer ? undefined : renderAutomationStatusReminder(routines, timeZone, firingRoutineId));
+    const siblings = peer ? [] : await listSiblingThreads(this.prisma, botId, contextSessionId);
     // The reference order: base, Untrusted content, Agent profile, user line, Delegating, Time,
     // memory, other conversations, Routines, Skills, channels, Teammates, connector instructions,
     // Your box, The box desktop, so per-turn changes sit late in the cached prefix.
@@ -2231,12 +2279,12 @@ export class AgentMessaging {
       agentPrompt.warnings.length > 0
         ? `Agent-data filesystem warnings. Invalid settings/skill/automation edits were preserved and fallback values may be active; fix them before relying on those edits:\n${agentPrompt.warnings.map((warning) => `- ${warning}`).join("\n")}`
         : "",
-      automation
+      automation && !peer
         ? `Use cursor.ReadTranscript with in="${botId}" only when the saved task needs earlier conversation detail; the parent conversation has deliberately not been copied into this automation context.`
         : "",
       ...(!automation ? ["You own the user’s requested outcome across narrowly scoped worker steps. Track it with ReportRequestProgress and keep its request_run_id on related Task calls and approval replies. Worker completion alone does not close the user’s request. Save a future check when an outside result remains pending, or an actual blocker when a decision is needed. Complete only after verifying and delivering the requested outcome. Existing scope and approval limits still govern every action."] : []),
       PARALLEL_TOOL_CALLS,
-      ...(!automation ? [renderTaskProgressContext({ requests: await requestProgressSnapshot(this.prisma, botId, channelId ?? null) })] : []),
+      ...(includeOwnerReminders ? [renderTaskProgressContext({ requests: await requestProgressSnapshot(this.prisma, botId, channelId ?? null) })] : []),
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -2246,8 +2294,12 @@ export class AgentMessaging {
       teammates,
       formatFriendlyDate(new Date(), timeZone)
     );
-    const automationResults = !automation && channelId !== undefined ? await this.prisma.automationResult.findMany({
-      where: { wakeRunId: null, acknowledgedAt: null, run: { botId, channelId } },
+    // A routine a peer's work wrote reports to that peer's session, never to the owner's.
+    const resultLineage = typeof lineage === "string"
+      ? { inboxEvents: { some: { payload: { path: ["peerBotId"], equals: lineage } } } }
+      : { NOT: { inboxEvents: { some: { payload: { path: ["peerBotId"], string_contains: "-" } } } } };
+    const automationResults = !automation && lineage !== null && channelId !== undefined ? await this.prisma.automationResult.findMany({
+      where: { wakeRunId: null, acknowledgedAt: null, run: { botId, channelId, ...resultLineage } },
       orderBy: { createdAt: "asc" }, take: 20,
     }) : [];
     // A result names the routine it came from, not just its run.
@@ -2259,6 +2311,7 @@ export class AgentMessaging {
       instructions,
       instructionsUpdate: [frozen.update, frozen.memory?.update].filter(Boolean).join("\n\n") || null,
       automationStatus: frozen.automationStatus?.note ?? null,
+      // Card notes are already limited to this turn's lineage; a routine run gets none.
       ambientContext: automation ? null : [
         dismissedWidgetPrompts.length > 0 ? buildDismissedQuestionsNote(dismissedWidgetPrompts) : "",
         ...richMessagePrompts,
@@ -2268,7 +2321,7 @@ export class AgentMessaging {
           return `[Silent automation result: ${source}]\nThis result waited for your next natural boundary and has not been shown to the user. Use it as relevant to the current task; it is not a request for an unsolicited notification.\n${result.message}`;
         }),
       ].filter(Boolean).join("\n\n") || null,
-      acknowledgement: { identity: agentPrompt.identityReceipt, sections: frozen.receipts, memory: frozen.memory?.receipt, automationStatus: frozen.automationStatus?.receipt, automationResultRunIds: automationResults.map((result) => result.runId), dismissedMessageIds: automation ? [] : dismissedIds, unansweredMessageIds: automation ? [] : unansweredIds, outcomeIds: (automation ? [] : pendingRichMessages).flatMap((message) => {
+      acknowledgement: { identity: agentPrompt.identityReceipt, sections: frozen.receipts, memory: frozen.memory?.receipt, automationStatus: frozen.automationStatus?.receipt, automationResultRunIds: automationResults.map((result) => result.runId), dismissedMessageIds: dismissedIds, unansweredMessageIds: unansweredIds, outcomeIds: pendingRichMessages.flatMap((message) => {
         const metadata = message.metadata as Record<string, unknown>;
         return typeof metadata.outcomeId === "string" && typeof metadata.outcomeText === "string" ? [{ messageId: message.id, outcomeId: metadata.outcomeId }] : [];
       }) },
@@ -2508,6 +2561,7 @@ export class AgentMessaging {
         channelId: targetDmChannelId,
         origin: "agent",
         type: "agent.message",
+        peerBotId: source.id,
         content: directAgentWake({
           senderId: source.id,
           senderName: source.name,

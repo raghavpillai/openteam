@@ -15,7 +15,9 @@ type Tx = Prisma.TransactionClient;
 type Infer = (request: { prompt: string; signal?: AbortSignal }) => Promise<string>;
 const oldFact = "Preferred city is Boston.";
 const newFact = "Preferred city is Lisbon.";
-const correction = `replace: ${JSON.stringify({ old: oldFact, fact: newFact })}`;
+// Scripted reviewer replies, in the only format the learner accepts.
+const add = (fact: string) => JSON.stringify([{ action: "add", type: "behavior", fact }]);
+const replace = (id: string, fact: string) => JSON.stringify([{ action: "replace", id, fact }]);
 const gate = <T = void>() => Promise.withResolvers<T>();
 const input = (runId: string) => ({ runId, user: "Remember that my preferred city is now Lisbon.", assistant: "Updated.", timeZone: "UTC" });
 
@@ -111,12 +113,12 @@ dbTest("an owner that outlived its lease cannot write, acknowledge or release it
     await secondEntered.promise;
     const live = await admin.memoryReviewLease.findUniqueOrThrow({ where: { botId } });
     expect(live.ownerId).not.toBe(oldLease.ownerId);
-    firstRelease.resolve("profile: Stale former owner output.");
+    firstRelease.resolve(add("Stale former owner output."));
     expect(await first).toBe(false);
     expect((await admin.memoryReviewLease.findUniqueOrThrow({ where: { botId } })).ownerId).toBe(live.ownerId);
     expect(await facts(admin, botId)).toEqual([]);
     expect(await pending(admin, runId)).toBe(true);
-    secondRelease.resolve(`profile: ${newFact}`);
+    secondRelease.resolve(add(newFact));
     expect(await second).toBe(true);
     expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
     expect(await pending(admin, runId)).toBe(false);
@@ -129,20 +131,24 @@ dbTest("an owner that outlived its lease cannot write, acknowledge or release it
 
 // Three attempts back off 2 s, then 4 s, and the lease renews every 5 s: this takes over 6 s.
 dbTest("an inference outage keeps the exchange for retry, renews the lease while retrying, and releases it after", fixture(async ({ prisma, botId, learner, held }) => {
-  let calls = 0, firstExpiry = 0;
+  // An assertion that fails inside the inference callback would only look like one more outage,
+  // so the callback records what it saw and the test asserts it afterwards.
+  const expiries: number[] = [];
   const run = { user: "Remember my timezone is Europe/Lisbon.", assistant: "Saved.", runId: crypto.randomUUID() };
   expect(await learner(async () => {
-    calls++;
-    const lease = await prisma.memoryReviewLease.findUniqueOrThrow({ where: { botId } });
-    if (calls === 1) firstExpiry = lease.expiresAt.getTime();
-    if (calls === 3) expect(lease.expiresAt.getTime()).toBeGreaterThan(firstExpiry + 3_000);
+    const lease = await prisma.memoryReviewLease.findUnique({ where: { botId } });
+    expiries.push(lease?.expiresAt.getTime() ?? 0);
     throw new Error("Injected inference outage");
   }).recordTurnMemory(botId, run)).toBe(false);
-  expect(calls).toBe(3);
+  expect(expiries).toHaveLength(3);
+  expect(expiries[0]).toBeGreaterThan(0);
+  expect(expiries[2]).toBeGreaterThan(expiries[0]! + 3_000);
   expect(await held()).toEqual([expect.objectContaining({ id: run.runId })]);
   expect(await prisma.memoryReviewLease.count({ where: { botId } })).toBe(0);
-  expect(await learner(async request => { expect(request.prompt).toContain(run.user); return "profile: Timezone is Europe/Lisbon."; })
+  let retryPrompt = "";
+  expect(await learner(async request => { retryPrompt = request.prompt; return add("Timezone is Europe/Lisbon."); })
     .recordTurnMemory(botId, run)).toBe(true);
+  expect(retryPrompt).toContain(run.user);
   expect(await held()).toEqual([]);
   expect(await facts(prisma, botId)).toEqual([{ fact: "Timezone is Europe/Lisbon." }]);
 }), 20_000);
@@ -152,7 +158,7 @@ dbTest("a transient provider failure is retried with the same prompt and its res
   expect(await learner(async request => {
     prompts.push(request.prompt);
     if (prompts.length === 1) throw new Error("Synthetic transient provider outage");
-    return "profile: The synthetic calibration color is blue.";
+    return add("The synthetic calibration color is blue.");
   }).recordTurnMemory(botId, { user: "Remember the synthetic calibration color is blue.", assistant: "Recorded blue." })).toBe(true);
   expect(prompts).toHaveLength(2);
   expect(prompts[1]).toBe(prompts[0]);
@@ -167,7 +173,7 @@ for (const scope of ["agent", "user"] as const) {
     const original = await store.writeMemory(botId, { scope, tier: "profile", fact: "The synthetic calibration color is red." });
     const review = learner(async () => {
       if (++attempts === 1) { entered.resolve(); throw new Error("Synthetic malformed provider response"); }
-      return "profile: The synthetic calibration color is red.";
+      return add("The synthetic calibration color is red.");
     }).recordTurnMemory(botId, { user: "Remember the synthetic calibration color is red.", assistant: "Recorded red." });
     await entered.promise;
     await store.replaceMemory(botId, { scope, tier: "profile", id: original.id!, fact: "The synthetic calibration color is blue." });
@@ -191,6 +197,7 @@ dbTest("connection loss after a correction insert rolls back and keeps the durab
       return result;
     } };
   } }));
+  const correction = replace(old.id!, newFact);
   expect(await learner(async () => correction, interrupted).recordTurnMemory(botId, input(runId))).toBe(false);
   expect(injected).toBe(true);
   expect(await admin.memoryFact.findMany({ where: { writtenByBotId: botId }, select: { id: true, supersededAt: true } })).toEqual([{ id: old.id!, supersededAt: null }]);
@@ -200,30 +207,35 @@ dbTest("connection loss after a correction insert rolls back and keeps the durab
   expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
 }));
 
-dbTest("connection loss during acknowledgement keeps the committed correction, and the retry does not infer it again", fixture(async ({ prisma, admin, store, botId, learner, pendingRun, held }) => {
-  const runId = await pendingRun();
-  await store.writeMemory(botId, { scope: "agent", tier: "profile", fact: oldFact });
-  let injected = false, inferenceCalls = 0;
-  const interrupted = txProxy(prisma, tx => new Proxy(tx, { get(owner, key) {
-    if (key !== "memoryReviewLease") return Reflect.get(owner, key);
-    return { ...owner.memoryReviewLease, deleteMany: async (args: any) => {
-      const result = await owner.memoryReviewLease.deleteMany(args);
-      if (!injected) { injected = true; await terminateOwnTransaction(owner, admin); }
-      return result;
-    } };
-  } }));
-  expect(await learner(async () => { inferenceCalls++; return correction; }, interrupted).recordTurnMemory(botId, input(runId))).toBe(false);
-  expect(injected).toBe(true);
-  expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
-  expect(await pending(admin, runId)).toBe(true);
-  // A failed cleanup may leave the lease until it expires; skip the wait.
-  await expireLease(admin, botId);
-  expect(await learner(async () => { inferenceCalls++; return "profile: This stale review must never run."; }, admin).recordTurnMemory(botId, input(runId))).toBe(true);
-  expect(inferenceCalls).toBe(1);
-  expect(await admin.memoryFact.count({ where: { writtenByBotId: botId } })).toBe(2);
-  expect(await pending(admin, runId)).toBe(false);
-  expect(await held()).toEqual([]);
-}));
+for (const operation of ["addition", "correction"] as const) {
+  dbTest(`a lost acknowledgement cannot replay a committed ${operation} with a different model answer`, fixture(async ({ prisma, admin, store, botId, learner, pendingRun, held }) => {
+    const runId = await pendingRun();
+    const turn = { ...input(runId), requirePendingRun: operation === "addition" };
+    const plan = operation === "addition" ? add(newFact)
+      : replace((await store.writeMemory(botId, { scope: "agent", tier: "profile", fact: oldFact })).id!, newFact);
+    let injected = false, inferenceCalls = 0;
+    const interrupted = txProxy(prisma, tx => new Proxy(tx, { get(owner, key) {
+      if (key !== "memoryReviewLease") return Reflect.get(owner, key);
+      return { ...owner.memoryReviewLease, deleteMany: async (args: any) => {
+        const result = await owner.memoryReviewLease.deleteMany(args);
+        if (!injected) { injected = true; await terminateOwnTransaction(owner, admin); }
+        return result;
+      } };
+    } }));
+    expect(await learner(async () => { inferenceCalls++; return plan; }, interrupted).recordTurnMemory(botId, turn)).toBe(false);
+    expect(injected).toBe(true);
+    expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
+    expect(await pending(admin, runId)).toBe(true);
+    // A failed cleanup may leave the lease until it expires; skip the wait.
+    await expireLease(admin, botId);
+    expect(await learner(async () => { inferenceCalls++; return add("This stale review must never run."); }, admin).recordTurnMemory(botId, turn)).toBe(true);
+    expect(inferenceCalls).toBe(1);
+    expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
+    expect(await admin.memoryFact.count({ where: { writtenByBotId: botId } })).toBe(operation === "addition" ? 1 : 2);
+    expect(await pending(admin, runId)).toBe(false);
+    expect(await held()).toEqual([]);
+  }));
+}
 
 for (const retirement of ["archive", "delete"] as const) {
   dbTest(`${retirement} during inference stops the late extraction from writing facts or recreating its lease`, fixture(async ({ prisma, botId, learner, pendingRun }) => {
@@ -237,7 +249,7 @@ for (const retirement of ["archive", "delete"] as const) {
         if (retirement === "archive") await tx.bot.update({ where: { id: botId }, data: { status: "archived" } });
         else await tx.bot.delete({ where: { id: botId } });
       });
-      release.resolve(`profile: ${newFact}`);
+      release.resolve(add(newFact));
       expect(await running).toBe(retirement === "archive");
       expect(await prisma.memoryFact.count({ where: { namespace: `agent:${botId}` } })).toBe(0);
       expect(await prisma.memoryReviewLease.count({ where: { botId } })).toBe(0);
@@ -253,7 +265,7 @@ dbTest("queued runs review oldest first, an acknowledged run is never reviewed a
   const runs = [];
   for (let index = 0; index < 3; index++) runs.push(await pendingRun(new Date(1_000 + index * 1_000)));
   let calls = 0;
-  const reviewer = learner(async () => ++calls === 1 ? "profile: Preferred tea is black." : "");
+  const reviewer = learner(async () => ++calls === 1 ? add("Preferred tea is black.") : "");
   const turn = (runId: string) => reviewer.recordTurnMemory(botId, { user: "Remember preferred tea is black.", assistant: "Saved.", runId });
   // Newer runs racing first wait for the oldest pending one.
   for (const runId of runs.slice(1).reverse()) expect(await turn(runId)).toBe(false);
@@ -266,7 +278,7 @@ dbTest("queued runs review oldest first, an acknowledged run is never reviewed a
   const revision = (await prisma.run.findUniqueOrThrow({ where: { id: runs[1]! } })).memoryReviewRevision;
   await prisma.bot.update({ where: { id: botId }, data: { pendingMemoryExchanges: [{ id: "held-before-correction",
     user: "Remember I prefer black tea.", agent: "Saved.", occurredAt: 500, memoryRevision: revision }] } });
-  const corrected = await store.replaceMemory(botId, { scope: "agent", tier: "profile", id: fact.id, fact: "Preferred tea is oolong." });
+  const corrected = await store.replaceMemory(botId, { scope: "agent", tier: "profile", path: fact.path, id: fact.id, fact: "Preferred tea is oolong." });
   expect(await reviewer.recordTurnMemory(botId, { runId: "held-before-correction", user: "Remember I prefer black tea.", assistant: "Saved.", occurredAt: 500 })).toBe(true);
   for (const runId of runs.slice(1)) expect(await turn(runId)).toBe(true);
   expect(calls).toBe(1);
@@ -275,13 +287,14 @@ dbTest("queued runs review oldest first, an acknowledged run is never reviewed a
 }));
 
 dbTest("the learner's own corrections advance later queued runs instead of fencing them", fixture(async ({ prisma, store, botId, learner, pendingRun }) => {
-  await store.writeMemory(botId, { scope: "agent", tier: "profile", fact: "Preferred city is initial." });
+  // Learned before both exchanges: a review leaves a record newer than its evidence alone.
+  await store.writeMemory(botId, { scope: "agent", tier: "profile", fact: "Preferred city is initial.", at: new Date(500) });
   const runs = [await pendingRun(new Date(1_000)), await pendingRun(new Date(2_000))];
   let calls = 0;
   const reviewer = learner(async () => {
-    const old = calls === 0 ? "Preferred city is initial." : `Preferred city is city${calls}.`;
+    const old = await prisma.memoryFact.findFirstOrThrow({ where: { writtenByBotId: botId, supersededAt: null } });
     calls++;
-    return `replace: ${JSON.stringify({ old, fact: `Preferred city is city${calls}.` })}`;
+    return replace(old.id, `Preferred city is city${calls}.`);
   });
   for (const [index, runId] of runs.entries())
     expect(await reviewer.recordTurnMemory(botId, { runId, user: `Remember my preferred city is city${index + 1}.`, assistant: "Saved.", occurredAt: 1_000 + index * 1_000 })).toBe(true);
@@ -297,10 +310,62 @@ dbTest("replaying an older held exchange keeps the newest as the latest input an
   expect(await learner(async request => {
     expect(request.prompt).toContain(`Earlier exchange (not yet reviewed):\nUser: ${older.user}`);
     expect(request.prompt).toContain(`Latest exchange:\nUser: ${newer.user}`);
-    return "profile: Preferred tea is oolong.";
+    return add("Preferred tea is oolong.");
   }).recordTurnMemory(botId, { user: older.user, assistant: older.agent, occurredAt: older.occurredAt, runId: older.id })).toBe(true);
   const fact = await prisma.memoryFact.findFirstOrThrow({ where: { writtenByBotId: botId } });
   expect(fact.turnId).toBe(newer.id);
   expect(fact.createdAt.getTime()).toBe(newer.occurredAt);
   expect(await held()).toEqual([]);
+}));
+
+dbTest("source read failures do not spend the model's retry budget", fixture(async ({ prisma, botId, learner, pendingRun, held }) => {
+  const runId = await pendingRun();
+  let calls = 0;
+  for (let attempt = 0; attempt < 9; attempt++) {
+    let fail = true;
+    const reviewed = await learner(async () => { calls++; return "NONE"; }).recordTurnMemory(botId, {
+      ...input(runId), requirePendingRun: true,
+      confirmSource: async () => {
+        if (fail) { fail = false; throw new Error("Transient storage fault"); }
+        return true;
+      },
+    });
+    expect(reviewed).toBe(false);
+    expect(await pending(prisma, runId)).toBe(true);
+  }
+  expect(calls).toBe(0);
+  expect(await held()).toEqual([expect.not.objectContaining({ providerFailures: expect.anything() })]);
+  expect(await learner(async () => add(newFact)).recordTurnMemory(botId, input(runId))).toBe(true);
+  expect(await facts(prisma, botId)).toEqual([{ fact: newFact }]);
+}));
+
+dbTest("an expired owner cannot send another provider request while waiting for the heartbeat", fixture(async ({ admin, botId, learner, pendingRun }) => {
+  const runId = await pendingRun();
+  let calls = 0;
+  const owner = learner(async () => {
+    if (++calls > 1) return add(oldFact);
+    await expireLease(admin, botId);
+    throw new Error("Provider disconnected");
+  });
+  expect(await owner.recordTurnMemory(botId, input(runId))).toBe(false);
+  expect(calls).toBe(1);
+  expect(await pending(admin, runId)).toBe(true);
+  expect(await learner(async () => add(newFact), admin).recordTurnMemory(botId, input(runId))).toBe(true);
+  expect(await facts(admin, botId)).toEqual([{ fact: newFact }]);
+}), 15_000);
+
+dbTest("emoji at both truncation boundaries cannot wedge a pending exchange in PostgreSQL", fixture(async ({ prisma, botId, learner, pendingRun, held }) => {
+  const runId = await pendingRun();
+  const text = "x".repeat(3999) + "🌅" + " middle " + "🦉" + "y".repeat(3999);
+  let prompt = "";
+  const ok = await learner(async request => { prompt = request.prompt; return add(newFact); }).recordTurnMemory(botId, {
+    ...input(runId), user: text, assistant: text, requirePendingRun: true,
+  });
+  expect(ok).toBe(true);
+  expect(prompt).toContain("middle omitted");
+  expect(prompt).not.toContain("\uFFFD");
+  expect(prompt).not.toMatch(/[\uD800-\uDFFF]/u);
+  expect(await held()).toEqual([]);
+  expect(await pending(prisma, runId)).toBe(false);
+  expect(await facts(prisma, botId)).toEqual([{ fact: newFact }]);
 }));

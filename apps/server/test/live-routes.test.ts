@@ -30,6 +30,7 @@ const context = (
   options: {
     credentials?: { provider: string; apiKey: string | null };
     body?: Record<string, unknown>;
+    memoryUnavailable?: boolean;
     runs?: { status: string }[];
     live?: { provider: "openai" | "gemini"; geminiKey: string | null };
   } = {}
@@ -51,16 +52,13 @@ const context = (
         provider: async () => options.live?.provider ?? "openai",
         geminiKey: async () => options.live?.geminiKey ?? null,
       },
-      listBotMemories: () =>
-        Effect.succeed({
-          botId: BOT_ID,
-          memories: [
-            { id: "m1", content: "The user's gate code is origami five one nine.", createdAt: 1, kind: "profile" },
-            { id: "m2", content: "Ran the nightly digest.", createdAt: 2, kind: "log" },
-          ],
-          total: 2,
-          limit: 1000,
-        }),
+      agentData: {
+        liveCallMemory: async (botId: string) => {
+          if (botId !== BOT_ID) throw new Error("Unexpected bot");
+          if (options.memoryUnavailable) throw new Error("Memory unavailable");
+          return { rules: ["Lead with decisions."], profile: ["The user prefers metric units."] };
+        },
+      },
       transcription: {
         store: { credentials: async () => options.credentials ?? { provider: "openai", apiKey: "sk-test" } },
       },
@@ -111,9 +109,18 @@ test("starts an OpenAI Live call from the offer, with the bot's session fixed in
   expect(session.instructions).toContain("Caller: the code is A1");
   expect(session.instructions).toContain("Relay → Worker: ping");
   expect(session.instructions).toContain("Be brief.");
-  expect(session.instructions).toContain("- The user's gate code is origami five one nine.");
-  expect(session.instructions).not.toContain("nightly digest");
+  expect(session.instructions).toMatch(/Standing rules for this bot.*\n- Lead with decisions\./);
+  expect(session.instructions).toMatch(/Saved facts about the caller.*\n- The user prefers metric units\./);
   expect(session.instructions).not.toContain("in the middle of a task");
+});
+
+test("a failed memory lookup keeps the call usable without caller facts", async () => {
+  sent = [];
+  globalThis.fetch = openaiAnswer();
+  await liveRoutes(context(`/api/bots/${BOT_ID}/live-session`, { memoryUnavailable: true }));
+  const instructions = sent[0]!.body.session.instructions;
+  expect(instructions).toContain("Caller: the code is A1");
+  expect(instructions).not.toContain("Saved facts about the caller");
 });
 
 test("a call that starts while the agent is mid-task says a result may land during it", async () => {
@@ -268,7 +275,8 @@ test("on Gemini, the call creates an interaction with the bot's instructions and
   expect(created.system_instruction).toContain("call send_task");
   expect(created.system_instruction).toContain("Speak and listen in Spanish");
   expect(created.system_instruction).toContain("When the call connects:");
-  expect(created.system_instruction).toContain("- The user's gate code is origami five one nine.");
+  expect(created.system_instruction).toContain("- The user prefers metric units.");
+  expect(created.system_instruction).toContain("- Lead with decisions.");
   expect(created.input).toBeUndefined();
 });
 

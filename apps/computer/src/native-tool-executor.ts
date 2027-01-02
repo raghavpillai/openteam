@@ -196,7 +196,7 @@ export class NativeToolExecutor {
     signal?: AbortSignal,
     environment?: NodeJS.ProcessEnv,
     scope = "",
-    routing: { channelId?: string; automationRunId?: string; secrets?: string[]; secretEnvironment?: Record<string, string> } = {}
+    routing: { channelId?: string; automationRunId?: string; sourceRunId?: string; secrets?: string[]; secretEnvironment?: Record<string, string> } = {}
   ): Promise<AgentToolResult<Record<string, unknown>>> {
     signal?.throwIfAborted();
     const startedAt = Date.now();
@@ -261,6 +261,7 @@ export class NativeToolExecutor {
       pid: child.pid,
       channelId: routing.channelId,
       automationRunId: routing.automationRunId,
+      sourceRunId: routing.sourceRunId,
       title: (title ?? command).slice(0, 4000),
     });
     const output = new ShellOutputCollector();

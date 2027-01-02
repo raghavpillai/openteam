@@ -1,5 +1,11 @@
-import { type AgentActivityBounds, parseReadAgentActivityInput } from "@openteam/contracts/read-agent-activity";
+import {
+  type ActivityHistory,
+  type AgentActivityBounds,
+  parseReadAgentActivityInput,
+} from "@openteam/contracts/read-agent-activity";
+import { createHash } from "node:crypto";
 import type { PrismaClient } from "@openteam/db";
+import { dreamLogStatus } from "./memory-dream";
 import { redactSensitiveText } from "@openteam/product-core/redaction";
 
 interface AgentActivitySummary {
@@ -101,7 +107,134 @@ function renderAgentActivity(result: AgentActivityResult, bounds: AgentActivityB
   })].join("\n\n");
 }
 
-export async function readAgentActivity(db: PrismaClient, context: { botId: string }, raw: unknown) {
+/** Page by time and id. The cursor binds the filters and bot, never grants access. */
+async function runHistory(db: PrismaClient, botId: string, filters: ActivityHistory) {
+  const { kind, trigger, after, before, limit, cursor } = filters;
+  const key = (at: Date, id: string) => {
+    const anchor = at.getTime() + "." + id;
+    const binding = createHash("sha256")
+      .update(JSON.stringify([botId, kind, trigger, after, before, anchor]))
+      .digest("base64url");
+    return anchor + "." + binding;
+  };
+  const [stamp, id] = cursor?.split(".") ?? [];
+  const at = new Date(Number(stamp));
+  if (
+    cursor &&
+    (!id ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
+      !Number.isFinite(at.getTime()) ||
+      key(at, id) !== cursor)
+  )
+    throw new Error("Invalid run history cursor. Restart the listing.");
+  const range = {
+    gte: after ? new Date(after) : undefined,
+    lt: before ? new Date(before) : undefined,
+  };
+  const window = cursor
+    ? { OR: [{ createdAt: { lt: at } }, { createdAt: at, id: { lt: id } }] }
+    : {};
+  const page = {
+    orderBy: [{ createdAt: "desc" as const }, { id: "desc" as const }],
+    take: limit + 1,
+  };
+  const common = {
+    id: true,
+    status: true,
+    createdAt: true,
+    startedAt: true,
+    completedAt: true,
+  } as const;
+  const noRows = `No ${kind} runs matched these filters.`;
+  if (trigger === "typed" && kind !== "turn") return noRows;
+  let rows: Array<{
+    id: string;
+    status: string;
+    createdAt: Date;
+    startedAt: Date | null;
+    completedAt: Date | null;
+    typed?: boolean;
+    details?: string;
+  }>;
+  if (kind === "dream") {
+    const dreams = await db.memoryDream.findMany({
+      where: {
+        botId,
+        startedAt: range,
+        ...(cursor ? { OR: [{ startedAt: { lt: at } }, { startedAt: at, id: { lt: id } }] } : {}),
+      },
+      select: {
+        id: true,
+        status: true,
+        startedAt: true,
+        finishedAt: true,
+        added: true,
+        corrected: true,
+        retired: true,
+      },
+      orderBy: [{ startedAt: "desc" }, { id: "desc" }],
+      take: limit + 1,
+    });
+    rows = dreams.map((r) => ({
+      ...r,
+      createdAt: r.startedAt,
+      completedAt: r.finishedAt,
+      status: dreamLogStatus(r.status),
+      details: `added ${r.added}, corrected ${r.corrected}, retired ${r.retired}`,
+    }));
+  } else if (kind === "helper") {
+    rows = await db.subagent.findMany({
+      where: { parentBotId: botId, createdAt: range, ...window },
+      ...page,
+      select: common,
+    });
+  } else {
+    const message = { type: "user.message" };
+    const inboxEvents =
+      trigger === "typed"
+        ? { some: message }
+        : trigger === "automatic"
+          ? { none: message }
+          : undefined;
+    const runs = await db.run.findMany({
+      where: {
+        botId,
+        createdAt: range,
+        ...window,
+        origin: kind === "routine" ? "routine" : { notIn: ["routine", "group", "agent"] },
+        AND: [{ OR: [{ channelId: null }, { channel: { kind: "bot_dm" } }] }],
+        inboxEvents: kind === "turn" ? inboxEvents : undefined,
+      },
+      ...page,
+      select: {
+        ...common,
+        inboxEvents: { where: message, take: 1, select: { id: true } },
+      },
+    });
+    rows = runs.map((r) => ({ ...r, typed: kind === "turn" && !!r.inboxEvents.length }));
+  }
+  if (!rows.length) return noRows;
+  const lines = rows.slice(0, limit).map((r) => {
+    const start = r.startedAt ?? r.createdAt;
+    const duration = r.completedAt
+      ? ` ${Math.max(0, r.completedAt.getTime() - start.getTime())} ms`
+      : "";
+    return `${r.createdAt.toISOString()} ${kind} ${r.typed ? "typed" : "automatic"} ${r.status}${duration} ${r.details ?? ""}`.trim();
+  });
+  const last = rows[limit - 1];
+  if (last && rows.length > limit) lines.push("Next cursor: " + key(last.createdAt, last.id));
+  return lines.join("\n");
+}
+
+export async function readAgentActivity(
+  db: PrismaClient,
+  context: { botId: string; restricted?: boolean },
+  raw: unknown
+) {
   const bounds = parseReadAgentActivityInput(raw);
+  if (bounds.history) {
+    if (context.restricted) throw new Error("Run history is available in private chat only.");
+    return runHistory(db, context.botId, bounds.history);
+  }
   return renderAgentActivity(await readOwnedAgentActivity(db, context.botId, bounds), bounds);
 }

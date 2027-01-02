@@ -10,7 +10,7 @@ import { WakeWorker } from "../src/worker";
 
 const databaseUrl = process.env.OPENTEAM_TEST_DATABASE_URL;
 const databaseTest = databaseUrl ? test : test.skip;
-type Bot = { id: string; conversationId: string };
+type Bot = { id: string; conversationId: string; channelId: string };
 type RecoveryWorker = {
   recoverMemoryReviews(): Promise<void>;
   reviewMemoryRun(runId: string): Promise<void>;
@@ -34,14 +34,14 @@ function fixture(work: (fixture: {
     const db = createPrismaClient(databaseUrl!);
     const root = await mkdtemp(join(tmpdir(), "memory-recovery-"));
     const revision = (await db.memoryRevision.findUnique({ where: { scope: "user" } }))?.revision ?? 0;
-    const botIds: string[] = [], calls: string[] = [];
+    const botIds: string[] = [], channelIds: string[] = [], calls: string[] = [];
     let infer = async (_marker: string) => {};
     let claimHook: (() => Promise<void>) | undefined;
     const store = new AgentDataStore(db, { root, workspaceRoot: root, memoryInference: async request => {
       const marker = [...request.prompt.matchAll(/RECOVERY-\d+/g)].at(-1)?.[0] ?? "unmarked";
       calls.push(marker);
       await infer(marker);
-      return `profile: The user's calibration marker is ${marker}.`;
+      return JSON.stringify([{ action: "add", type: "behavior", fact: `The user's calibration marker is ${marker}.` }]);
     } });
     const worker = Object.create(WakeWorker.prototype) as RecoveryWorker;
     Object.defineProperties(worker, {
@@ -61,16 +61,23 @@ function fixture(work: (fixture: {
           const bot = await db.bot.create({ data: { name: "Memory recovery", status: "active", defaultDirectory: root, conversation: { create: {} } },
             include: { conversation: true } });
           botIds.push(bot.id);
-          return { id: bot.id, conversationId: bot.conversation!.id };
+          const channel = await db.channel.create({ data: { kind: "bot_dm", name: "Memory recovery", directKey: `bot:${bot.id}`,
+            members: { create: { botId: bot.id, ordinal: 0 } } } });
+          channelIds.push(channel.id);
+          return { id: bot.id, conversationId: bot.conversation!.id, channelId: channel.id };
         },
+        // A settled turn the owner's typed message started: the learner reads that visible message, never the internal prompt.
         addRun: async (bot, marker, { id, completedInbox = true, second = marker } = {}) => {
           const at = new Date(Date.UTC(2026, 10, 13, 12, 0, second));
+          const clientId = crypto.randomUUID();
+          const content = `Remember my calibration marker RECOVERY-${marker}.`;
           const run = await db.run.create({ data: { id, botId: bot.id, conversationId: bot.conversationId, userMessageId: crypto.randomUUID(),
             origin: "user", status: "completed", completedAt: at, memoryReviewPending: true, memoryReviewRevision: revision } });
+          await db.channelMessage.create({ data: { channelId: bot.channelId, sender: "user", content, clientId, createdAt: at } });
           await db.message.create({ data: { botId: bot.id, conversationId: bot.conversationId, runId: run.id, role: "user", status: "completed",
-            content: `Remember my calibration marker RECOVERY-${marker}.`, createdAt: at } });
+            content: `[internal prompt] ${content}`, createdAt: at } });
           if (completedInbox) await db.inboxEvent.create({ data: { botId: bot.id, conversationId: bot.conversationId, runId: run.id,
-            idempotencyKey: `memory-recovery:${crypto.randomUUID()}`, type: "message.created", payload: {}, status: "completed", completedAt: at } });
+            idempotencyKey: `memory-recovery:${crypto.randomUUID()}`, type: "user.message", payload: { clientId, channelId: bot.channelId }, status: "completed", completedAt: at } });
           return run.id;
         },
         lease: async bot => {
@@ -85,6 +92,7 @@ function fixture(work: (fixture: {
       await db.memoryFact.deleteMany({ where: { writtenByBotId: { in: botIds } } });
       await db.event.deleteMany({ where: { entityId: { in: botIds } } });
       await db.bot.deleteMany({ where: { id: { in: botIds } } });
+      await db.channel.deleteMany({ where: { id: { in: channelIds } } });
       await db.$disconnect();
       await rm(root, { recursive: true, force: true });
     }
@@ -226,4 +234,28 @@ databaseTest("memory recovery backs off during an inference outage and resumes a
   await scanAndSettle(worker);
   expect(await pending()).toBe(false);
   expect(agentData.memoryReviewBackoff.has(bot.id)).toBe(false);
+}), 60_000);
+
+databaseTest("foreground learning discards edits and removals during inference without retaining stale evidence", fixture(async ({ db, worker, addBot, addRun, setInference, calls }) => {
+  const bot = await addBot();
+  for (const [index, change] of ["edit", "delete", "reply", "suppress"].entries()) {
+    const runId = await addRun(bot, index + 700);
+    const user = await db.channelMessage.findFirstOrThrow({ where: { channelId: bot.channelId, sender: "user" }, orderBy: { sequence: "desc" } });
+    const reply = await db.channelMessage.create({
+      data: { channelId: bot.channelId, sender: "agent", senderBotId: bot.id, sourceRunId: runId, content: "Noted." },
+    });
+    setInference(async () => {
+      if (change === "edit") await db.channelMessage.update({ where: { id: user.id }, data: { content: "I withdrew this." } });
+      if (change === "delete") await db.channelMessage.delete({ where: { id: user.id } });
+      if (change === "reply") await db.channelMessage.delete({ where: { id: reply.id } });
+      if (change === "suppress") await db.run.update({ where: { id: runId }, data: { memoryLearningSuppressed: true } });
+    });
+    await worker.recordMemoryFromRun(runId);
+    expect(calls).toHaveLength(index + 1);
+    expect(await db.memoryFact.count({ where: { writtenByBotId: bot.id } })).toBe(0);
+    expect(await db.run.findUniqueOrThrow({ where: { id: runId } })).toMatchObject({
+      memoryReviewPending: false, memoryDreamPending: false,
+    });
+    expect((await db.bot.findUniqueOrThrow({ where: { id: bot.id } })).pendingMemoryExchanges).toEqual([]);
+  }
 }), 60_000);

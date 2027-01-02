@@ -43,7 +43,7 @@ The [install directory](../getting-started/installation.md#where-openteam-is-ins
 - `compose.yaml`: the Docker services for your version
 - `installation.json`: a record of how the server was installed
 
-Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates) and [update backup retention](../manage/backups.md#update-backups). Setup and updates keep the lines you add.
+Setup and updates maintain these files, so use the apps or the CLI for every setting they cover. A few settings have no command and go in `.env`: [log rotation](../manage/updates.md#disk-use-after-updates), [update backup retention](../manage/backups.md#update-backups), and [overnight memory review](../usage/memory.md#overnight-reviews) (`OPENTEAM_MEMORY_DREAMING`). Setup and updates keep the lines you add.
 
 Backup retention is read at the next update. For the other settings, run `openteam stop` and then `openteam start`, which recreates the containers whose settings changed and interrupts running tasks. `openteam start` alone does nothing while the server is running. The next update also applies them.
 

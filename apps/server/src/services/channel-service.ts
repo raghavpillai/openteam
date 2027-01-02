@@ -538,6 +538,9 @@ export class ChannelService {
             channelId: message.channelId,
             origin: "user",
             type: "user.reaction",
+            // The reaction quotes text the posting run wrote, so it goes back to that run's
+            // session and limits rather than into the owner's own chat session.
+            continuesRunId: message.sourceRunId,
             content: formatUserReactionPrompt(input.emoji, message.content),
             clientId: `reaction:${message.id}:${input.clientId}`,
             priority: PRIORITY.user,

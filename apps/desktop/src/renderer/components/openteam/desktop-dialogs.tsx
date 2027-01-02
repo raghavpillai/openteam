@@ -37,7 +37,7 @@ export function DesktopDialogs({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete “{deleteBotTarget?.name}”</AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently deletes the Bot and its chat history.
+              This permanently deletes the bot, its chat history and its memory, including facts it shared with your other bots.
               <br />
               This can't be undone.
             </AlertDialogDescription>

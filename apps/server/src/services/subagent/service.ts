@@ -1,4 +1,4 @@
-import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle, parkedWorkers } from "@openteam/messaging";
+import { initialTaskProgress, taskProgress, taskScopeUpdates, ensureRequestForTask, stopRequestProgress, requestIsStopped, lockAgentLifecycle, parkedWorkers, peerOfRun, inRunLineage } from "@openteam/messaging";
 import {
   ApiError,
   formatPiModelRef,
@@ -141,6 +141,7 @@ export class SubagentService {
       : replayId
         ? await this.owned(context.botId, replayId)
         : null;
+    if (subagent) await this.requireSameSender(context, subagent);
     if (!subagent && receipt) {
       throw new ApiError(409, "request_in_progress", "This Task call is already being accepted");
     }
@@ -199,16 +200,28 @@ export class SubagentService {
       : null;
   }
 
-  async check(parentBotId: string, input: CheckSubagentInput) {
+  // The child's prompt, transcript and results outlive each attempt. A different
+  // sender cannot inherit that state by starting a new request or replaying a call.
+  private async requireSameSender(context: ToolContext, child: { parentRunId: string }) {
+    const [caller, owner] = await Promise.all([
+      peerOfRun(this.prisma, context.botId, context.runId),
+      peerOfRun(this.prisma, context.botId, child.parentRunId),
+    ]);
+    if (caller !== owner) throw new ApiError(404, "subagent_not_found", "Subagent not found");
+  }
+
+  async check(parentBotId: string, input: CheckSubagentInput, runId?: string) {
+    const peer = await peerOfRun(this.prisma, parentBotId, runId);
     if (!input.subagent_id) {
-      const running = await this.prisma.subagent.findMany({
+      const candidates = await this.prisma.subagent.findMany({
         where: { parentBotId, status: { in: [...OPEN_STATUSES] } },
         orderBy: { createdAt: "asc" },
       });
+      const running = await inRunLineage(this.prisma, parentBotId, candidates, row => row.parentRunId, peer);
       if (running.length === 0) return "No background subagents are running right now.";
       return { subagents: await Promise.all(running.map((subagent) => this.inspect(subagent))) };
     }
-    const subagent = await this.runningOwned(parentBotId, input.subagent_id);
+    const subagent = await this.runningOwned(parentBotId, input.subagent_id, peer);
     if (typeof subagent === "string") return subagent;
     return this.inspect(subagent);
   }
@@ -223,17 +236,18 @@ export class SubagentService {
    */
   async message(context: Pick<ToolContext, "botId" | "callId"> & Partial<ToolContext>, input: MessageSubagentInput) {
     const { botId: parentBotId, callId } = context;
+    const peer = await peerOfRun(this.prisma, parentBotId, context.runId);
     // A retried call may find the worker it already resumed running, or finished: its receipt says so.
     if (await this.prisma.idempotencyRecord.findUnique({ where: { scope_key: { scope: `subagent-task:${parentBotId}`, key: callId } } })) {
       const resumed = await this.prisma.subagent.findFirst({ where: { id: openteamSubagentId(input.subagent_id), parentBotId } });
       if (resumed) return this.task(context as ToolContext, { resume: resumed.id, description: resumed.description, prompt: input.message });
     }
-    const subagent = await this.runningOwned(parentBotId, input.subagent_id);
+    const subagent = await this.runningOwned(parentBotId, input.subagent_id, peer);
     if (typeof subagent === "string") return subagent;
     if (subagent.status === "waiting")
       return this.task(context as ToolContext, { resume: subagent.id, description: subagent.description, prompt: input.message });
     const currentRunId = subagent.currentRunId;
-    if (subagent.status !== "running" || !currentRunId) return this.noRunningSubagentMessage(parentBotId, input.subagent_id);
+    if (subagent.status !== "running" || !currentRunId) return this.noRunningSubagentMessage(parentBotId, input.subagent_id, peer);
     const steer = subagentSteerPrompt(input.message);
     const dispatch = await this.prisma.$transaction(async (tx) => {
       // Serialized with the worker's claim, so a pending turn is never rewritten after the worker read it.
@@ -300,7 +314,7 @@ export class SubagentService {
       await persistScope(wake.run.id);
       return accepted(wake.run.id, run.id);
     });
-    if (!dispatch) return this.noRunningSubagentMessage(parentBotId, input.subagent_id);
+    if (!dispatch) return this.noRunningSubagentMessage(parentBotId, input.subagent_id, peer);
     if (dispatch.interruptRunId) await this.interruptForMessage(dispatch.interruptRunId);
     return { delivered: true, subagent_id: botSubagentId(subagent.id), run_id: dispatch.runId };
   }
@@ -442,19 +456,23 @@ export class SubagentService {
       };
     });
 
-  async stop(parentBotId: string, callId: string, input: StopSubagentInput) {
-    if (input.all === true) return this.stopAll(parentBotId, callId);
-    const subagent = await this.runningOwned(parentBotId, input.subagent_id);
+  async stop(parentBotId: string, callId: string, input: StopSubagentInput, runId?: string) {
+    const peer = await peerOfRun(this.prisma, parentBotId, runId);
+    if (input.all === true) return this.stopAll(parentBotId, callId, peer);
+    const subagent = await this.runningOwned(parentBotId, input.subagent_id, peer);
     if (typeof subagent === "string") return subagent;
     const result = await this.stopOne(parentBotId, callId, subagent);
     // A subagent that finished before the stop reached it is no longer running.
-    return result.stopped || (ACTIVE_STATUSES as readonly string[]).includes(result.status) ? result : this.noRunningSubagentMessage(parentBotId, input.subagent_id);
+    return result.stopped || (ACTIVE_STATUSES as readonly string[]).includes(result.status) ? result : this.noRunningSubagentMessage(parentBotId, input.subagent_id, peer);
   }
 
   /** Stop each running subagent on its own, so one failure never hides or blocks the others. */
-  private async stopAll(parentBotId: string, callId: string) {
-    await this.prisma.$transaction(tx => stopRequestProgress(tx, parentBotId));
-    const [outcomes, delegated] = await Promise.all([this.stopRunningSubagents(parentBotId, callId), this.stopDelegatedWork(parentBotId, callId)]);
+  private async stopAll(parentBotId: string, callId: string, peer: string | undefined) {
+    await this.prisma.$transaction(tx => stopRequestProgress(tx, parentBotId, undefined, { peer }));
+    const [outcomes, delegated] = await Promise.all([
+      this.stopRunningSubagents(parentBotId, callId, {}, { peer }),
+      this.stopDelegatedWork(parentBotId, callId, peer),
+    ]);
     const of = (outcome: string) => outcomes.filter((entry) => entry.outcome === outcome).map(({ outcome: _, ...entry }) => entry);
     return { stopped_all: true, stopped: of("stopped"), already_finished: of("finished"), failed: of("failed"), delegated };
   }
@@ -466,11 +484,13 @@ export class SubagentService {
       console.warn(`could not stop blocked subagent ${subagent.id}: ${String(error)}`))));
   }
 
-  private async stopRunningSubagents(parentBotId: string, callId: string, scope: Prisma.SubagentWhereInput = {}) {
-    const running = await this.prisma.subagent.findMany({
+  private async stopRunningSubagents(parentBotId: string, callId: string, scope: Prisma.SubagentWhereInput = {}, lineage?: { peer: string | undefined }) {
+    const candidates = await this.prisma.subagent.findMany({
       where: { ...scope, parentBotId, status: { in: [...OPEN_STATUSES] } },
       orderBy: { createdAt: "asc" },
     });
+    // User-facing cancellation is bot-wide. The model's StopSubagent is sender-scoped.
+    const running = lineage ? await inRunLineage(this.prisma, parentBotId, candidates, row => row.parentRunId, lineage.peer) : candidates;
     return Promise.all(running.map(async (subagent) => {
       const summary = { subagent_id: botSubagentId(subagent.id), subagent_type: subagent.subagentType, title: subagentTitle(subagent.prompt) };
       try {
@@ -489,12 +509,13 @@ export class SubagentService {
    * Peers this agent handed work to with a priority message in the last day: a turn that message
    * started and is still going is cancelled, with the subagents it dispatched; any other peer is idle.
    */
-  private async stopDelegatedWork(parentBotId: string, callId: string) {
-    const sent = await this.prisma.channelMessage.findMany({
+  private async stopDelegatedWork(parentBotId: string, callId: string, peer: string | undefined) {
+    const candidates = await this.prisma.channelMessage.findMany({
       where: { senderBotId: parentBotId, clientId: { startsWith: A2A_OUTGOING_PREFIX }, createdAt: { gte: new Date(Date.now() - DELEGATED_WORK_WINDOW_MS) } },
-      select: { clientId: true, metadata: true },
+      select: { clientId: true, metadata: true, sourceRunId: true },
       orderBy: { createdAt: "desc" },
     });
+    const sent = await inRunLineage(this.prisma, parentBotId, candidates, row => row.sourceRunId, peer);
     const handoffs = sent.flatMap(({ clientId, metadata }) => {
       const peer = (metadata as { toAgent?: { id?: unknown; name?: unknown } } | null)?.toAgent;
       return clientId && typeof peer?.id === "string"
@@ -739,6 +760,7 @@ export class SubagentService {
     if (!subagent) {
       return this.launch(context, { ...input, resume: undefined }, restoredId);
     }
+    await this.requireSameSender(context, subagent);
     const type = Schema.decodeUnknownSync(SubagentType)(subagent.subagentType);
     if (input.subagent_type !== undefined && normalizeSubagentTypeName(input.subagent_type) !== normalizeSubagentTypeName(type)) {
       throw new ApiError(
@@ -763,7 +785,10 @@ export class SubagentService {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('openteam-subagent-capacity'))`;
       await assertSubagentCapacity(context.botId, type, tx);
       const priorRequest = subagent.requestRunId ? await tx.run.findUnique({ where: { id: subagent.requestRunId } }) : null;
-      const inheritedRequestId = priorRequest && priorRequest.channelId === context.channelId && !requestIsStopped(priorRequest) && taskProgress(priorRequest.requestProgress)?.state !== "complete" ? priorRequest.id : undefined;
+      // A resumed task keeps its earlier request only within one lineage: a peer's turn does not
+      // inherit a request the owner's work opened, nor the reverse.
+      const inheritedRequestId = priorRequest && priorRequest.channelId === context.channelId && !requestIsStopped(priorRequest) && taskProgress(priorRequest.requestProgress)?.state !== "complete" &&
+        (await peerOfRun(tx, context.botId, priorRequest.id)) === (await peerOfRun(tx, context.botId, context.runId)) ? priorRequest.id : undefined;
       const requestRunId = await ensureRequestForTask(tx, context.botId, context.runId, input.request_run_id ?? inheritedRequestId);
       const current = await tx.subagent.findUniqueOrThrow({ where: { id: subagent.id } });
       if (current.currentRunId !== subagent.currentRunId || !["completed", "failed", "stopped", "waiting"].includes(current.status)) throw new ApiError(409, "subagent_not_resumable", "The task already continued; inspect its current state before dispatching again");
@@ -863,7 +888,7 @@ export class SubagentService {
   }
 
   /** A running subagent of this parent, or the reference's not-running answer, which is an ordinary result. */
-  private async runningOwned(parentBotId: string, id: string) {
+  private async runningOwned(parentBotId: string, id: string, peer: string | undefined) {
     const subagent = await this.prisma.subagent.findFirst({
       where: {
         id: openteamSubagentId(id),
@@ -871,15 +896,17 @@ export class SubagentService {
         status: { in: [...OPEN_STATUSES] },
       },
     });
-    return subagent ?? this.noRunningSubagentMessage(parentBotId, id);
+    if (subagent && await peerOfRun(this.prisma, parentBotId, subagent.parentRunId) === peer) return subagent;
+    return this.noRunningSubagentMessage(parentBotId, id, peer);
   }
 
-  private async noRunningSubagentMessage(parentBotId: string, id: string): Promise<string> {
-    const open = await this.prisma.subagent.findMany({
+  private async noRunningSubagentMessage(parentBotId: string, id: string, peer: string | undefined): Promise<string> {
+    const candidates = await this.prisma.subagent.findMany({
       where: { parentBotId, status: { in: [...OPEN_STATUSES] } },
-      select: { id: true, status: true },
+      select: { id: true, status: true, parentRunId: true },
       orderBy: { createdAt: "asc" },
     });
+    const open = await inRunLineage(this.prisma, parentBotId, candidates, row => row.parentRunId, peer);
     const ids = (rows: typeof open) => rows.map(({ id: candidate }) => botSubagentId(candidate)).join(", ");
     const running = open.filter(({ status }) => status !== "waiting");
     const waiting = open.filter(({ status }) => status === "waiting");

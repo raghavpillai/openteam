@@ -1834,6 +1834,11 @@ export default function App() {
             <Suspense fallback={null}>
               <SidebarBotOrderContext.Provider value={sidebarBotOrder}>
                 <SettingsPanel
+                  memoryImport={{ bots: snapshot.bots, onImported: (bot) => {
+                    returnToWebhookRoutine.current = null;
+                    changeSettingsOpen(false);
+                    openCallChat(bot);
+                  } }}
                   onOpenChange={changeSettingsOpen}
                   open={settingsOpen}
                   target={settingsTarget}

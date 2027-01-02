@@ -7,6 +7,7 @@ interface PendingHostShell {
   botId: string;
   channelId?: string;
   automationRunId?: string;
+  sourceRunId?: string;
   machineId: string;
   shellId: string;
   outputPath: string;
@@ -79,6 +80,7 @@ export class HostShellCompletions {
                     scope: job.botId,
                     channelId: job.channelId,
                     ...(job.automationRunId ? { automationRunId: job.automationRunId } : {}),
+                    ...(job.sourceRunId ? { sourceRunId: job.sourceRunId } : {}),
                     outputPath: receipt.output_path ?? job.outputPath,
                     exitCode: receipt.exit_code ?? null,
                     machineId: job.machineId,

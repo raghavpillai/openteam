@@ -120,7 +120,7 @@ describe("durable state tools", () => {
       return { content: [], details: {} };
     };
     const active = { ...workerTurn(null), runId: "run-1" };
-    await runtime.executeOpenTeamTool(active, "memory", "UpdateMemory", { target: "memory", action: "write", fact: " Prefers tea. ", type: "profile" });
+    await runtime.executeOpenTeamTool(active, "memory", "UpdateMemory", { target: "memory", action: "write", fact: " Prefers tea. ", type: "user_profile" });
     await runtime.executeOpenTeamTool(active, "routine", "UpdateRoutine", { action: "pause", id: "brief" });
     const cursor = runtime.dynamicCatalog(active).find((namespace: any) => namespace.name === "cursor");
     const namespaced: Array<[string, Record<string, unknown>]> = [
@@ -134,7 +134,7 @@ describe("durable state tools", () => {
       await tool.execute(active, name, tool.decodeArguments({ ...args, target: "skill" }));
     }
     expect(calls).toEqual([
-      { tool: "UpdateMemory", args: { action: "write", fact: "Prefers tea.", type: "profile" } },
+      { tool: "UpdateMemory", args: { action: "write", fact: "Prefers tea.", type: "user_profile" } },
       { tool: "UpdateRoutine", args: { action: "pause", id: "brief" } },
       ...namespaced.map(([tool, args]) => ({ tool, args })),
     ]);

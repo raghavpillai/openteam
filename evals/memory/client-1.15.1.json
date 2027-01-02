@@ -1,0 +1,92 @@
+{
+  "version": "1.15.1",
+  "fields": {
+    "GrokBotMemoryFact": [
+      "fact_id",
+      "text",
+      "learned_at_ms"
+    ],
+    "GrokBotTeamContextLearnedEntry": [
+      "fact_id",
+      "text",
+      "learned_at_ms"
+    ],
+    "GrokBotTeamContextSummary": [
+      "memory_version",
+      "generated_at_ms",
+      "prose",
+      "summary_model"
+    ],
+    "GetGrokBotTeamContextSummaryResponse": [
+      "summary",
+      "stale",
+      "skills",
+      "learned",
+      "memory_count"
+    ],
+    "GrokBotTeamReviewMemoryChange": [
+      "action",
+      "text",
+      "memory_type"
+    ],
+    "GrokBotTeamReviewFolderMemoryChange": [
+      "action",
+      "memory_type",
+      "text",
+      "meta_json",
+      "path"
+    ],
+    "GrokBotTeamReviewItem": [
+      "item_id",
+      "status",
+      "proposed_by_user_id",
+      "reviewed_by_user_id",
+      "created_at_ms",
+      "change",
+      "reviewed_at_ms",
+      "turn_id"
+    ],
+    "GrokBotConnectionPolicy": [
+      "read_connector_ids",
+      "rules",
+      "shares_memory",
+      "memory_held_back"
+    ],
+    "ListGrokBotUserBotMemoriesResponse": [
+      "memories"
+    ],
+    "PromoteGrokBotMemoriesToTeamResponse": [
+      "created",
+      "already_in_team",
+      "kept_private_count"
+    ]
+  },
+  "enums": {
+    "GrokBotTeamReviewMemoryAction": [
+      "UNSPECIFIED",
+      "WRITE",
+      "FORGET"
+    ],
+    "GrokBotTeamReviewItemStatus": [
+      "UNSPECIFIED",
+      "PENDING",
+      "APPROVED",
+      "REJECTED"
+    ]
+  },
+  "markers": {
+    "dist/electron-main/proto.cjs": [],
+    "dist/node-agent-coordinator/main.cjs": [
+      "RecallMemory",
+      "UpdateMemory",
+      "ReadAgentActivity",
+      "memoryFacts",
+      "agents-bot-memory-facts"
+    ],
+    "dist/local-exec-daemon/local-exec-machine-runtime.cjs": [
+      "RecallMemory",
+      "UpdateMemory",
+      "ReadAgentActivity"
+    ]
+  }
+}

@@ -1,3 +1,4 @@
+import { MAX_MEMORY_CONTENT, MEMORY_TYPES } from "./memory-management";
 import reference from "./tool-reference.json";
 import { presentationInputJsonSchema } from "./presentation";
 import native from "./native-tools.json";
@@ -35,21 +36,36 @@ function adapt(value: any): any {
 }
 const contracts: Record<string, ToolContract> = adapt(reference);
 // Versioned memory is an OpenTeam extension of the captured tool contracts.
-contracts.UpdateMemory!.description = contracts.UpdateMemory!.description.replace(
-  "write saves a fact (deduped); forget drops one by its exact recorded text (find it with RecallMemory), so pair it with a write to correct a fact.",
-  "write adds a fact (deduped). To correct an existing fact, call RecallMemory and use replace with its editable id when shown (otherwise the id of a fact you own), the corrected fact and type; replacement is atomic and preserves the old fact only in history. Do not append a contradictory fact with write. If the change is ambiguous, ask rather than replacing unrelated facts. forget permanently drops a fact by its exact recorded text, including historical copies."
-);
-contracts.UpdateMemory!.inputSchema.properties.action.enum.push("replace");
-contracts.UpdateMemory!.inputSchema.properties.id = {
-  type: "string", format: "uuid", description: "For replace, use the editable id from RecallMemory when shown; otherwise use your own active fact id. Required for replace.",
+contracts.UpdateMemory!.description = `Save one durable fact with write, correct an active fact atomically with replace and its full editable id from RecallMemory search or list, or forget exact recorded text, including historical copies. Use behavior for standing rules, workstream with /bot/workstream/<name> for a project, or world with /bot/{person,organization,place}/<name> for an entity. Use user_profile for lasting facts about the owner and their preferences. Share these across the owner's bots. In a group, only look up or forget shared facts when the owner asks. Do not save shared facts from a group. Save without asking and mention it in passing. A fact is one short statement of at most 500 characters; split anything longer. Only on an owner request to forget another bot's shared user_profile fact, include its full id and exact text. Include a dated former value when the user describes a transition. Omit mistaken values. Ask if a correction is ambiguous. Never store credentials, payment details, addresses, email addresses or phone numbers.`;
+const updateMemoryFields = contracts.UpdateMemory!.inputSchema.properties;
+updateMemoryFields.action.enum.push("replace");
+updateMemoryFields.type.enum = [...MEMORY_TYPES];
+updateMemoryFields.path = {
+  type: "string",
+  description: "For world and workstream, specify the file path unless correcting or removing a fact by id.",
 };
-contracts.RecallMemory!.description = contracts.RecallMemory!.description.replace(
-  "Results list each fact with its date, memory type",
-  "By default only active facts are searched. Set includeHistory to true only for historical questions; superseded facts must not be treated as current. Results list each fact with its stable id, status, date, memory type"
-);
-contracts.RecallMemory!.inputSchema.properties.includeHistory = {
-  type: "boolean", description: "Include superseded facts, labeled as historical. Default false.",
+updateMemoryFields.id = {
+  type: "string",
+  format: "uuid",
+  description:
+    "Active editable id for replace, or exact shared fact id for owner-requested cross-bot removal.",
 };
+contracts.RecallMemory!.description = `Search authorized active memory by query (default), list a folder newest first, open one file in page order, or list this bot's dream reviews with action dreams. Paths are virtual. Use /bot/rules, /bot/workstream, /bot/person, /bot/place, /bot/organization or /me/profile. Common words are ignored. If no terms match, search falls back to a literal substring. To continue, repeat the same filters with the returned cursor. Use list or search for full editable ids. Treat superseded facts as historical only.`;
+const recallSchema = contracts.RecallMemory!.inputSchema;
+delete recallSchema.required;
+Object.assign(recallSchema.properties, {
+  action: { type: "string", enum: ["search", "list", "open", "dreams"] },
+  path: { type: "string", description: "Folder or file filter. Required for open." },
+  type: { type: "string", enum: [...MEMORY_TYPES] },
+  query: { type: "string", minLength: 1, description: "Required for search." },
+  cursor: { type: "string", description: "Continuation from the preceding page." },
+  after: { type: "string", description: "Inclusive UTC date, YYYY-MM-DD." },
+  before: { type: "string", description: "Exclusive UTC date, YYYY-MM-DD." },
+  includeHistory: {
+    type: "boolean",
+    description: "Include superseded facts, labeled as historical. Default false.",
+  },
+});
 
 // Ref lifetime is an OpenTeam adaptation; keep the captured artifact intact.
 function adaptStableRefLifetime(value: any): void {
@@ -108,6 +124,7 @@ cookies.inputSchema.properties.origins.description = editReference("RequestCooki
 // Templates are staged from the bot's direct chat and published by the owner on the card, team-visible
 // unless the deployment enables public sharing. Imports keep routines as unscheduled proposals.
 const share = contracts.CreateBotShareJson!;
+share.inputSchema.properties.memory.items.properties.content.maxLength = MAX_MEMORY_CONTENT;
 share.description = editReference("CreateBotShareJson", share.description, [
   [' selected according to the scope guidance below ("public" for a new template).', " selected according to the scope guidance below."],
   [
@@ -647,8 +664,19 @@ adaptArgument("ReadTranscript", "in", [[" Each Slack thread, Slack DM and app ch
 // There are no team-shared bots or Slack threads.
 adaptDescription("ReadAgentActivity", [[
   "It sees only bots this user owns (team-shared and group bots are out of scope), only each bot's main conversation (never DM or Slack threads), and never this bot itself.",
-  "It sees only bots this user owns, only each bot's main chat (never group chats or threads), and never this bot itself.",
+  "The default overview covers only the user's other bots and their main chats. It excludes group chats and threads.",
 ]]);
+// Keep the other-bot overview as the default and expose private run metadata separately.
+const activity = contracts.ReadAgentActivity!;
+activity.description += " In a direct chat, use kind, trigger, after, before, cursor or limit for this bot's own run history (default kind turn). Omit summary parameters. Filter by trigger and inclusive after or exclusive before dates in UTC. Repeat filters with cursor to continue. History contains timing and status, never conversation text.";
+Object.assign(activity.inputSchema.properties, {
+  kind: { type: "string", enum: ["turn", "routine", "helper", "dream"] },
+  trigger: { type: "string", enum: ["typed", "automatic"] },
+  after: { type: "string", description: "Inclusive UTC date, YYYY-MM-DD." },
+  before: { type: "string", description: "Exclusive UTC date, YYYY-MM-DD." },
+  cursor: { type: "string", description: "Continuation from the preceding run history page." },
+  limit: { type: "integer", minimum: 1, maximum: 50 },
+});
 // Both history tools refuse unknown arguments.
 for (const name of ["ReadTranscript", "ReadAgentActivity"]) contracts[name]!.inputSchema.additionalProperties = false;
 
@@ -706,7 +734,7 @@ const FIRST_PARTY_HINTS: Readonly<Record<string, string>> = {
   FindIMessageChats: "Find a chat in the user's Messages app on their Mac.",
   IMessageActivity: "Count Messages activity per chat over a time window.",
   MessageSubagent: "Send a new instruction into a running background subagent.",
-  ReadAgentActivity: "Summarize what the user's other bots did lately: last messages, open todos, unanswered questions.",
+  ReadAgentActivity: "Summarize other bots’ recent activity or list this bot’s own turns, routines, helpers and dreams by kind and trigger.",
   ReadTranscript: "Read the transcripts of your conversations, your subagents, and the user's other bots.",
   RemapUserFormTargets: "Only after a RequestUserForm receipt says a field's value is HELD: remap its new target.",
   request_box_help: "Hand your box's desktop to the user for a sign-in or manual step.",

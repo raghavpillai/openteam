@@ -1,3 +1,5 @@
+import { MAX_MEMORY_CONTENT } from "./memory-management";
+
 export interface BotRecipe {
   profile: { name: string; description: string; avatarColor?: string; avatarShape?: string };
   memory: Array<{ kind?: "profile" | "log"; createdAt?: string; content: string }>;
@@ -43,8 +45,10 @@ export function parseBotRecipe(raw: unknown): BotRecipe {
       .map((item) => {
         if (item.kind !== undefined && !["profile", "log"].includes(String(item.kind)))
           throw new Error("Only profile and log memories can be shared");
+        if (typeof item.content === "string" && item.content.length > MAX_MEMORY_CONTENT)
+          throw new Error(`Each template memory can contain at most ${MAX_MEMORY_CONTENT} characters. Split longer entries before sharing.`);
         return {
-          content: str(item.content, 4000)!,
+          content: str(item.content, MAX_MEMORY_CONTENT)!,
           kind: item.kind as "profile" | "log" | undefined,
           createdAt: str(item.createdAt, 40, false),
         };

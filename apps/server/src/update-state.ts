@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
 import { Schema } from "effect";
+import { normalizeMainToolArguments } from "@openteam/contracts/reference-main-parsers";
 import {
   ApiError,
+  memoryLocation,
+  suppressesMemoryLearning,
   DisconnectChannelToolInput,
   resolveBotAvatarColorName,
   routineEmailAddress,
@@ -23,6 +26,11 @@ import type { Prisma, PrismaClient } from "@openteam/db";
 import {
   appendAgentTimelineEvent,
   automationContextRunId,
+  containsMemorySecret,
+  normalizeMemoryContent,
+  peerOfRun,
+  tidyMemoryContent,
+  unescapeMemoryText,
   type AgentDataStore,
   type RoutineService,
   type TimelineEventWakeHost,
@@ -50,8 +58,23 @@ const stateError = (tool: StateToolName, action: string): never => {
 };
 
 const PROFILE_FIELDS = ["name", "description", "title", "avatar_shape", "avatar_color"] as const;
-const SHARED_MEMORY_SHARED_CONVERSATION_REFUSAL =
-  "shared_profile and shared_journal are the owner's memory across their assistants and are not written from a shared conversation.";
+const OTHER_WRITER_FORGET_RULE =
+  "Remove it only when the owner asks in a message typed in a direct chat or in the first round of a group conversation.";
+const OTHER_WRITER_FORGET_HOW = "Forget it with its id from RecallMemory and its exact text.";
+// Store refusals the model can act on are results it reads, not failed calls.
+const MEMORY_REFUSAL_CODES = new Set(["memory_fact_too_long", "memory_fact_other_writer"]);
+
+// Receipts outlive forgotten facts. Store only the outcome and generic guidance.
+// On replay the caller must first supply the exact same arguments and run ID.
+function stateReply(input: UpdateStateInput, receipt: Record<string, unknown>) {
+  if (input.target !== "memory" || receipt.refused || !input.type || !input.fact) return receipt;
+  const { decodedPrompt, ...outcome } = receipt;
+  const fact = normalizeMemoryContent(decodedPrompt ? unescapeMemoryText(tidyMemoryContent(input.fact)) : input.fact);
+  if (input.action === "write") return { ...outcome, fact, path: memoryLocation(input.type, input.path).path };
+  if (input.action === "replace") return { ...outcome, fact, content: fact };
+  return { ...outcome, fact };
+}
+
 const SETTINGS_FIELDS = ["notify_on_updates", "drafting_disabled"] as const;
 const DRAFTING_OFF_NEEDS_THE_USER =
   'only the user can turn drafts off. Nothing was changed. Tell them to click "Disable drafts for this Bot" on a draft card.';
@@ -92,6 +115,13 @@ export class DurableStateService {
     args: unknown,
     runId: string | null = null
   ): Promise<Record<string, unknown>> {
+    if (tool === "UpdateMemory") {
+      // Record intent independently of validation and the mutation transaction. Even
+      // a malformed request or a rolled-back correction must stay out of both reviews.
+      if (runId && suppressesMemoryLearning(args))
+        await this.agentData.suppressMemoryLearning(botId, runId);
+      args = normalizeMainToolArguments(tool, args);
+    }
     const schema: Schema.Schema.AnyNoContext = stateToolArguments[tool];
     const decoded = Schema.decodeUnknownSync(schema)(args);
     if (tool === "UpdateRoutine" && decoded.action === "mailboxes")
@@ -133,60 +163,62 @@ export class DurableStateService {
       throw new ApiError(404, "bot_not_found", "Active bot not found");
     }
     const scope = `state:${botId}`;
-    const requestHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
-    const existing = await this.prisma.idempotencyRecord.findUnique({
-      where: { scope_key: { scope, key: callId } },
-    });
-    if (existing) {
-      if (existing.requestHash !== requestHash) {
-        throw new ApiError(
-          409,
-          "state_call_conflict",
-          `This ${tool} call id was already used with different arguments`
-        );
-      }
-      if (existing.status === "completed" && existing.response) {
-        return existing.response as Record<string, unknown>;
-      }
-    } else {
-      try {
-        await this.prisma.idempotencyRecord.create({
-          data: { scope, key: callId, requestHash, expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1_000) },
-        });
-      } catch (error) {
-        if (!error || typeof error !== "object" || !("code" in error) || error.code !== "P2002") throw error;
-        // A concurrent identical request won creation. Return its completed
-        // receipt, or a retryable conflict rather than leaking a database error.
-        const winner = await this.prisma.idempotencyRecord.findUnique({ where: { scope_key: { scope, key: callId } } });
-        if (winner && winner.requestHash !== requestHash)
-          throw new ApiError(409, "state_call_conflict", `This ${tool} call id was already used with different arguments`);
-        if (winner?.status === "completed" && winner.response) return winner.response as Record<string, unknown>;
-        throw new ApiError(409, "state_call_in_progress", `This ${tool} call is in progress. Retry the same call id.`);
-      }
+    // Replaying a call id in a different wake must not reuse an owner's
+    // private receipt or bypass this turn's learning suppression.
+    const requestHash = createHash("sha256")
+      .update(JSON.stringify(input.target === "memory" && runId ? { input, runId } : input))
+      .digest("hex");
+    const where = { scope_key: { scope, key: callId } };
+    const receipt = { scope, key: callId, requestHash, expiresAt: new Date(Date.now() + 365 * 24 * 60 * 60 * 1_000) };
+    const existing = await this.prisma.idempotencyRecord.findUnique({ where });
+    const replay = (row: typeof existing) => {
+      if (row && row.requestHash !== requestHash)
+        throw new ApiError(409, "state_call_conflict", `This ${tool} call id was already used with different arguments`);
+      if (row?.status === "completed" && row.response)
+        return stateReply(input, row.response as Record<string, unknown>);
+      throw new ApiError(409, "state_call_in_progress", `This ${tool} call is in progress. Retry the same call id.`);
+    };
+    if (existing && (input.target === "memory" || existing.status === "completed" || existing.requestHash !== requestHash))
+      return replay(existing);
+
+    const complete = async (tx: Prisma.TransactionClient, result: Record<string, unknown>) => {
+      await tx.event.create({
+        data: {
+          topic: "bot.state.updated",
+          entityId: botId,
+          payload: eventPayload({
+            botId, callId, target: input.target, action: input.action,
+            ...(input.target === "memory" ? {} : { result }),
+          }),
+        },
+      });
+      await tx.idempotencyRecord.update({
+        where, data: { status: "completed", response: eventPayload(result) },
+      });
+    };
+
+    if (input.target === "memory") {
+      // A crash must leave either no change or a completed, content-free receipt.
+      // ON CONFLICT waits for a concurrent winner without aborting our transaction.
+      const result = await this.prisma.$transaction(async (tx) => {
+        const claim = await tx.idempotencyRecord.createMany({ data: [receipt], skipDuplicates: true });
+        if (!claim.count) return replay(await tx.idempotencyRecord.findUnique({ where }));
+        const outcome = await this.memory(tx, botId, input, runId, tool);
+        await complete(tx, outcome);
+        return stateReply(input, outcome);
+      });
+      await this.agentData.projectBot(botId);
+      return result;
     }
 
+    if (!existing) {
+      const claim = await this.prisma.idempotencyRecord.createMany({ data: [receipt], skipDuplicates: true });
+      if (!claim.count) return replay(await this.prisma.idempotencyRecord.findUnique({ where }));
+    }
     try {
       const result = await this.mutate(botId, callId, runId, input, tool);
       await this.agentData.projectBot(botId);
-      await this.prisma.$transaction(async (tx) => {
-        await tx.event.create({
-          data: {
-            topic: "bot.state.updated",
-            entityId: botId,
-            payload: eventPayload({
-              botId,
-              callId,
-              target: input.target,
-              action: input.action,
-              result,
-            }),
-          },
-        });
-        await tx.idempotencyRecord.update({
-          where: { scope_key: { scope, key: callId } },
-          data: { status: "completed", response: eventPayload(result) },
-        });
-      });
+      await this.prisma.$transaction(tx => complete(tx, result));
       return result;
     } catch (error) {
       await this.prisma.idempotencyRecord.deleteMany({
@@ -205,7 +237,7 @@ export class DurableStateService {
   ): Promise<Record<string, unknown>> {
     switch (input.target) {
       case "memory":
-        return this.memory(botId, input, runId, tool);
+        throw new Error("Memory changes require a transactional receipt");
       case "routine": {
         if (!["create", "update", "pause", "resume", "delete"].includes(input.action)) {
           return stateError(tool, input.action);
@@ -332,6 +364,7 @@ export class DurableStateService {
   }
 
   private async memory(
+    tx: Prisma.TransactionClient,
     botId: string,
     input: UpdateStateInput,
     runId: string | null,
@@ -342,29 +375,127 @@ export class DurableStateService {
     }
     const fact = requiredText(input.fact, "fact", tool, input.action);
     const type = input.type;
-    if (!type) throw new ApiError(400, "state_field_required", `${tool} ${input.action} requires type`);
-    const scope = type === "shared_profile" || type === "shared_journal" ? "user" : "agent";
-    const run = runId ? await this.prisma.run.findFirst({ where: { id: runId, botId }, select: { channelId: true } }) : null;
-    if (scope === "user" && (await this.agentData.isSharedConversation(botId, run?.channelId))) {
-      return { target: "memory", action: input.action, type, refused: SHARED_MEMORY_SHARED_CONVERSATION_REFUSAL };
+    if (!type)
+      throw new ApiError(400, "state_field_required", `${tool} ${input.action} requires type`);
+    let location: ReturnType<typeof memoryLocation>;
+    try {
+      // An id already names the file, so a correction need not repeat its path.
+      const named =
+        input.action !== "write" && input.path === undefined && input.id && (type === "workstream" || type === "world")
+          ? await this.agentData.memoryFactPath(botId, input.id, tx)
+          : undefined;
+      location = memoryLocation(type, input.path ?? named);
+    } catch (error) {
+      // With no path given, the id was to name the file: say what it names instead.
+      if (input.action === "replace" && input.path === undefined && input.id && (type === "workstream" || type === "world"))
+        throw await this.agentData.memoryReplaceRefusal(botId, input.id, "agent", tx);
+      throw new ApiError(400, "invalid_memory_path", (error as Error).message);
+    }
+    const { scope, path } = location;
+    const refuse = (reason: string) => ({ target: "memory", action: input.action, type, refused: reason });
+    const refusedByStore = (error: unknown) => {
+      if (error instanceof ApiError && MEMORY_REFUSAL_CODES.has(error.code)) return refuse(error.message);
+      throw error;
+    };
+    const run = runId
+      ? await tx.run.findFirst({
+          where: { id: runId, botId },
+          select: {
+            channelId: true,
+            origin: true,
+            delivery: { select: { round: { select: { triggerMessage: { select: { senderBotId: true } } } } } },
+          },
+        })
+      : null;
+    // Work a peer turn started keeps that peer's limits when it resumes.
+    const origin = run && (await peerOfRun(tx, botId, runId)) ? "agent" : run?.origin;
+    if (input.action !== "forget" && (containsMemorySecret(fact) || containsMemorySecret(input.path ?? ""))) {
+      return refuse("Keep credentials, payment and contact details out of memory. Use a secure form when a page needs them. On iPhone, choose “Save nonsecret info for future forms” to store eligible contact fields in the form vault.");
+    }
+    if (type === "behavior" && (origin === "agent" || run?.delivery?.round.triggerMessage.senderBotId)) {
+      return refuse("A message from another assistant cannot change your standing rules.");
+    }
+    const groupForget = scope === "user" && input.action === "forget" && origin === "group" &&
+      await this.agentData.ownerGroupTurn(botId, runId, tx);
+    if (scope === "user" && !groupForget && ((runId && !run) || await this.agentData.isSharedConversation(botId, run?.channelId, origin, tx))) {
+      return refuse("Shared profile edits require the owner's direct chat. A group allows only forgetting on the owner's own turn.");
     }
     if (input.action === "forget") {
-      const removed = await this.agentData.forgetMemory(botId, { scope, fact });
-      return { target: "memory", action: "forget", type, forgotten: removed.forgotten, fact: removed.content };
+      const removed = await this.agentData.forgetMemory(botId, {
+        scope,
+        path,
+        fact,
+        ownerRunId: runId ?? undefined,
+        // Erase unfiled copies of the same profile fact as well.
+        ...(scope === "user" ? { aliasPath: "" } : {}),
+        ...(scope === "user" && input.id ? { sharedId: input.id } : {}),
+      }, tx).catch(refusedByStore);
+      if ("refused" in removed) return removed;
+      // Text the database cannot hold, and nothing else, is no fact to look for.
+      if (!removed.content) throw new ApiError(400, "state_field_required", `${tool} ${input.action} requires fact`);
+      // The store already kept this turn out of automatic learning.
+      const refusedForget = (reason: string) => ({ target: "memory", action: "forget", type, refused: reason });
+      if (!removed.forgotten && removed.reason === "owner_turn_required")
+        return refusedForget(`another assistant recorded that fact. ${OTHER_WRITER_FORGET_RULE}`);
+      // The text is recorded, by another writer: its text alone does not remove it.
+      if (!removed.forgotten && removed.otherCopy)
+        return refusedForget(`another assistant recorded that fact, so removing it takes its id from RecallMemory as well as its exact text. ${OTHER_WRITER_FORGET_RULE}`);
+      // The text is recorded, in another file.
+      if (!removed.forgotten && removed.elsewhere?.length) {
+        return refusedForget(
+          "the same text is recorded in a different memory file. Call RecallMemory for its type and path, then repeat the forget there."
+        );
+      }
+      return {
+        target: "memory",
+        action: "forget",
+        type,
+        forgotten: removed.forgotten,
+        ...(removed.content !== normalizeMemoryContent(fact) ? { decodedPrompt: true } : {}),
+        // This bot's own copy went; the other writer's needs the owner's request.
+        ...(removed.reason
+          ? { note: `Another assistant's copy remains. ${OTHER_WRITER_FORGET_RULE}` }
+          : removed.otherCopy
+            ? { note: `Another assistant's copy remains. ${OTHER_WRITER_FORGET_RULE} ${OTHER_WRITER_FORGET_HOW}` }
+            : {}),
+      };
     }
     if (input.action === "replace") {
       const id = requiredText(input.id, "id", tool, input.action);
-      const saved = await this.agentData.replaceMemory(botId,
-        { scope, tier: type === "profile" || type === "shared_profile" ? "profile" : "log", id, fact },
-        { source: "tool", ...(runId ? { turnId: runId } : {}) });
-      return { target: "memory", action: "replace", type, ...saved, fact: saved.content };
+      const outcome = await this.agentData
+        .replaceMemory(botId, { ...location, id, fact }, { source: "tool", ...(runId ? { turnId: runId } : {}) }, tx)
+        .catch(refusedByStore);
+      if ("refused" in outcome) return outcome;
+      const { otherCopy, saved, id: revisionId, logicalId, supersededId } = outcome;
+      return {
+        target: "memory",
+        action: "replace",
+        type,
+        saved,
+        id: revisionId,
+        logicalId,
+        supersededId,
+        // Only this bot's copy was superseded: recall still shows the other writer's.
+        ...(otherCopy
+          ? { note: `Your previous fact is superseded, but another assistant's copy of it remains and is still recalled. ${OTHER_WRITER_FORGET_RULE} ${OTHER_WRITER_FORGET_HOW}` }
+          : {}),
+      };
     }
-    const saved = await this.agentData.writeMemory(
-      botId,
-      { scope, tier: type === "profile" || type === "shared_profile" ? "profile" : "log", fact },
-      { source: "tool", ...(runId ? { turnId: runId } : {}) }
-    );
-    return { target: "memory", action: "write", type, id: saved.logicalId, saved: saved.saved, fact: saved.content };
+    const saved = await this.agentData
+      .writeMemory(botId, { ...location, fact }, { source: "tool", ...(runId ? { turnId: runId } : {}) }, tx)
+      .catch(refusedByStore);
+    if ("refused" in saved) return saved;
+    // Text the database cannot hold, and nothing else, is no fact to save.
+    if (saved.reason === "empty") throw new ApiError(400, "state_field_required", `${tool} ${input.action} requires fact`);
+    return {
+      target: "memory",
+      action: "write",
+      type,
+      id: saved.logicalId,
+      saved: saved.saved,
+      // A duplicate names the fact that already holds the text.
+      ...(saved.existingId ? { existing_id: saved.existingId } : {}),
+    };
   }
 
   private async skill(
@@ -411,6 +542,9 @@ export class DurableStateService {
       return refused("profile", "set", "nothing to change. Pass at least one of name, description, title, avatar_shape, or avatar_color.");
     if (input.name !== undefined && !input.name.trim()) return refused("profile", "set", "a blank name is not allowed.");
     const name = input.name?.trim();
+    // A name is printed inside other bots' prompts and lists. It stays one line.
+    if (name !== undefined && /[\p{Cc}\p{Zl}\p{Zp}]/u.test(name))
+      return refused("profile", "set", "a name must be a single line. Line breaks, tabs and other control characters are not allowed.");
     const description = input.description?.trim();
     const bot = await this.agentData.mutateBotFiles(botId, ["profile"], async (tx) => {
       const previous = await tx.bot.findUniqueOrThrow({ where: { id: botId } });

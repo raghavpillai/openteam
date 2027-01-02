@@ -245,6 +245,7 @@ model Bot {
   // Changes only when a correction or deletion invalidates pinned memory.
   memoryRevision         Int      @default(0)
   memoryReviewLease      MemoryReviewLease?
+  memoryDreams           MemoryDream[]
   avatarPath       String?
   defaultDirectory String
   status           BotStatus    @default(provisioning)
@@ -388,12 +389,36 @@ model MemoryReviewLease {
   @@index([expiresAt])
 }
 
+// A summary of a background review. Never duplicate conversation text here.
+model MemoryDream {
+  id          String    @id @default(uuid()) @db.Uuid
+  botId       String    @db.Uuid
+  bot         Bot       @relation(fields: [botId], references: [id], onDelete: Cascade)
+  localDay    String
+  status      String
+  startedAt   DateTime  @default(now())
+  finishedAt  DateTime?
+  turns       Int       @default(0)
+  added       Int       @default(0)
+  corrected   Int       @default(0)
+  retired     Int       @default(0)
+  attempts    Int       @default(1)
+  // Only the in-flight final attempt needs a durable receipt for crash recovery.
+  claimedRunIds String[] @default([]) @db.Uuid
+
+  @@unique([botId, localDay])
+  @@index([status, startedAt])
+  @@index([botId, startedAt])
+}
+
 model MemoryFact {
   id             String      @id @default(uuid()) @db.Uuid
   namespace      String
   scope          MemoryScope
   tier           MemoryTier  @default(log)
   fact           String
+  // Empty for legacy rows. Paths are virtual and never mapped to disk.
+  path           String      @default("")
   factHash       String
   logicalId      String      @default("")
   // Retired facts remain available only through explicit historical recall.
@@ -402,7 +427,7 @@ model MemoryFact {
   // Insertion order within the namespace; breaks createdAt ties.
   sourceOrdinal  Int         @default(0)
   importance     Float       @default(1)
-  // How the fact was saved: tool, extract or template.
+  // How the fact was saved: tool, extract, dream or template.
   origin         String      @default("tool")
   // The run that saved the fact, when there was one.
   turnId         String?
@@ -411,6 +436,7 @@ model MemoryFact {
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
+  @@index([namespace, path, supersededAt, createdAt])
   @@index([namespace, supersededAt, createdAt])
   @@index([namespace, logicalId, createdAt])
   @@index([namespace, tier, updatedAt])
@@ -811,6 +837,10 @@ model Run {
   startedAt      DateTime?
   memoryReviewPending Boolean @default(false)
   memoryReviewRevision Int?
+  memoryDreamPending Boolean @default(false)
+  // A forget or shared-profile change must not be
+  // independently re-learned as a private fact in the same turn.
+  memoryLearningSuppressed Boolean @default(false)
   completedAt    DateTime?
   messages       Message[]    @relation("RunMessages")
   visibleMessages ChannelMessage[] @relation("VisibleRunMessage")
@@ -824,6 +854,7 @@ model Run {
   updatedAt      DateTime     @updatedAt
 
   @@index([memoryReviewPending, completedAt])
+  @@index([memoryDreamPending, botId, completedAt])
   @@index([botId, status])
   @@index([conversationId, createdAt])
   @@index([channelId, createdAt])
@@ -863,6 +894,7 @@ model InboxEvent {
   updatedAt      DateTime     @updatedAt
 
   @@index([botId, status, priority, availableAt, createdAt])
+  @@index([runId, createdAt, id])
   @@index([botId, status])
 }
 

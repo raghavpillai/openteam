@@ -1,3 +1,4 @@
+import { refreshLegacyCatalogMessage } from "./user-info-snapshot";
 import { fenceToolResults } from "./untrusted-results";
 import { imagesBeforeText } from "./user-content-order";
 import { repairImageHistory } from "./image-input";
@@ -220,7 +221,7 @@ export function compactionExtension(
           await releaseAdoptedImages(compaction, sessionManager, active.contextSessionId);
         }
         active.compactionRequestMessages = structuredClone(readPiMessages());
-        messages = compactRepeatedDiscovery(messages);
+        messages = compactRepeatedDiscovery(messages).map(refreshLegacyCatalogMessage);
         const fingerprint = promptFingerprint(
           taskProgressBaseInstructions(active.instructions),
           textFromContent(active.userInfoMessage?.content),

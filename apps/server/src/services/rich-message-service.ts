@@ -177,7 +177,8 @@ export class RichMessageService {
       const updated = await tx.channelMessage.update({ where: { id: messageId }, data: { metadata: toJson({
         ...currentMetadata, cardState: receipt.status, formReceipt: receipt, outcomeId: randomUUID(), outcomeText: formatUserFormReceipt(receipt), outcomeEchoed: false,
       }) } });
-      const wake = await this.messaging.enqueueWake(tx, { botId: message.senderBotId!, channelId: message.channelId, origin: "user", type: "form.response", content: `[SAND_HIDDEN_PROMPT]The user ${receipt.status} the form. Read its host-provided outcome context and continue.`, clientId: `form:${messageId}:response`, priority: PRIORITY.user, wrapUserContent: false });
+      // The answer continues the work of the run that posted the form, under that run's limits.
+      const wake = await this.messaging.enqueueWake(tx, { botId: message.senderBotId!, channelId: message.channelId, origin: "user", type: "form.response", continuesRunId: current.sourceRunId, content: `[SAND_HIDDEN_PROMPT]The user ${receipt.status} the form. Read its host-provided outcome context and continue.`, clientId: `form:${messageId}:response`, priority: PRIORITY.user, wrapUserContent: false });
       await appendEvent(tx, "channel.message.updated", messageId, { channelId: message.channelId, messageId, reason: "form-response" });
       await this.messaging.scheduleTranscriptProjection(tx, [message.senderBotId!]);
       return { accepted: true, message: messageView(updated), runId: wake.run.id };
@@ -219,6 +220,9 @@ export class RichMessageService {
             channelId: message.channelId,
             origin: "user",
             type: "widget.response",
+            // The option's value is text the posting run wrote. The answer continues that
+            // run's work, in its session and under its limits.
+            continuesRunId: message.sourceRunId,
             content: value,
             clientId,
             priority: PRIORITY.user,
@@ -331,6 +335,7 @@ export class RichMessageService {
           channelId: message.channelId,
           origin: "handoff_resume",
           type: "secret.provided",
+          continuesRunId: message.sourceRunId,
           content: acknowledgement,
           clientId: `secret:${message.id}:provided`,
           priority: PRIORITY.user,
@@ -431,6 +436,7 @@ export class RichMessageService {
             channelId: message.channelId,
             origin: "handoff_resume",
             type: `computer-handoff.${finalState}`,
+            continuesRunId: message.sourceRunId,
             content: buildComputerHandoffResume(input.action),
             clientId: `computer-handoff:${message.id}:resume`,
             priority: PRIORITY.user,

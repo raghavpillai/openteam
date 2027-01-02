@@ -484,6 +484,8 @@ const lazyBudgets: Record<string, number> = {
   // Main already measures 33,930 with auto-review rules; 37,276 with Timezone;
   // 42,696 with Share location.
   settingsGeneral: 45_000,
+  // First loaded on Start import. Includes the shared Select controls (32,422 bytes).
+  settingsMemoryImport: 34_000,
   settingsComputer: 31_000,
   // Dedicated network priority controls, including their on-demand stylesheet.
   settingsNetwork: 27_500,

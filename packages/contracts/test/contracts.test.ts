@@ -18,9 +18,21 @@ import { ROBOT_AVATAR_LABELS, ROBOT_AVATAR_SHAPES, normalizeRobotAvatarShape } f
 import { parentOnlyDispatchNotice } from "../src/subagent-dispatch";
 import { parseTaskConfiguration, taskInference, taskUserInfo } from "../src/task-configuration";
 import { referenceTool, taskToolContract } from "../src/tool-contracts";
+import { parseBotRecipe } from "../src/bot-recipe";
 import { parseUserForm, userFormPreparationRefusal } from "../src/user-forms";
 
 describe("API contracts", () => {
+  test("template staging and import agree on the memory limit", () => {
+    const recipe = (length: number) => ({
+      profile: { name: "Scout", description: "Find sources." },
+      memory: [{ content: "a".repeat(length) }], skills: [], routines: [], plugins: [],
+    });
+    const limit = referenceTool("CreateBotShareJson").inputSchema.properties.memory.items.properties.content.maxLength;
+    expect(limit).toBe(500);
+    expect(parseBotRecipe(recipe(limit)).memory[0]?.content).toHaveLength(limit);
+    expect(() => parseBotRecipe(recipe(limit + 1))).toThrow("at most 500 characters");
+  });
+
   test("gives an attachment upload two minutes plus a second per 64 KiB", () => {
     expect(attachmentUploadBudgetMs(0)).toBe(120_000);
     expect(attachmentUploadBudgetMs(1)).toBe(121_000);
@@ -77,26 +89,30 @@ describe("API contracts", () => {
       expect(schema.properties).not.toHaveProperty("target");
       // Every advertised argument survives the argument parser.
       expect(Object.keys(normalizeMainToolArguments(name, {
-        ...{ UpdateMemory: { action: "write", fact: "x", type: "journal" }, UpdateRoutine: { action: "pause", id: "r" }, UpdateSkill: { action: "delete", id: "s" },
+        ...{ UpdateMemory: { action: "write", fact: "x", type: "behavior" }, UpdateRoutine: { action: "pause", id: "r" }, UpdateSkill: { action: "delete", id: "s" },
           UpdateProfile: {}, UpdateAvatar: { action: "clear" }, DisconnectChannel: { platform: "slack" } }[name],
         target: "memory",
       }))).not.toContain("target");
     }
-    expect(() => normalizeMainToolArguments("UpdateMemory", { action: "create", fact: "x", type: "profile" })).toThrow(
+    expect(() => normalizeMainToolArguments("UpdateMemory", { action: "create", fact: "x", type: "user_profile" })).toThrow(
       "UpdateMemory only writes, replaces or forgets memory. Routines have their own UpdateRoutine tool."
     );
-    expect(() => normalizeMainToolArguments("UpdateMemory", { action: "write", fact: "x", type: "log" })).toThrow(
-      "UpdateMemory: pick the memory type it belongs in: profile, journal, shared_profile, shared_journal."
-    );
+    for (const type of ["log", "profile", "journal", "shared_profile", "shared_journal"]) {
+      for (const action of ["write", "forget", "replace"])
+        expect(() => normalizeMainToolArguments("UpdateMemory", { action, fact: "x", type })).toThrow(
+          "UpdateMemory: pick the memory type it belongs in: behavior, user_profile, workstream, world."
+        );
+      expect(() => normalizeMainToolArguments("RecallMemory", { query: "x", type })).toThrow();
+    }
     // The apps draw robots; a mark shape they can't render would reset the robot to the default.
     expect(() => normalizeMainToolArguments("UpdateProfile", { avatar_shape: "cloud" })).toThrow("avatar_shape");
     expect(normalizeMainToolArguments("UpdateProfile", { avatar_shape: "owl" })).toEqual({ avatar_shape: "owl" });
     const shape = (UPDATE_PROFILE_TOOL.inputSchema as any).properties.avatar_shape;
     expect(shape.enum).toEqual([...ROBOT_AVATAR_SHAPES]);
-    expect(normalizeMainToolArguments("UpdateMemory", { action: "write", fact: "x", type: "journal", scope: "user", tier: "note" })).toEqual({ action: "write", fact: "x", type: "journal" });
+    expect(normalizeMainToolArguments("UpdateMemory", { action: "write", fact: "x", type: "behavior", scope: "user", tier: "note" })).toEqual({ action: "write", fact: "x", type: "behavior" });
     expect(normalizeMainToolArguments("RecallMemory", { query: "launch", scope: "user", limit: 99 })).toEqual({ query: "launch" });
     // Correction and historical recall arguments survive normalization.
-    const correction = { action: "replace", type: "profile", id: "00000000-0000-4000-8000-000000000207", fact: "Prefers Messi." };
+    const correction = { action: "replace", type: "user_profile", id: "00000000-0000-4000-8000-000000000207", fact: "Prefers Messi." };
     expect(normalizeMainToolArguments("UpdateMemory", correction)).toEqual(correction);
     expect(() => normalizeMainToolArguments("UpdateMemory", { ...correction, id: "wrong" })).toThrow();
     expect(normalizeMainToolArguments("RecallMemory", { query: "football", includeHistory: true })).toEqual({ query: "football", includeHistory: true });

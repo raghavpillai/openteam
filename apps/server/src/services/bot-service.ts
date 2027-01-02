@@ -15,6 +15,7 @@ import {
   appendAgentTimelineEvent,
   stopRequestProgress,
   lockAgentLifecycle,
+  retireMemory,
   cleanupRetiredAgent,
   type BotFileTarget,
   buildSafeTranscript,
@@ -455,6 +456,7 @@ export class BotService {
           where: { directKey: `bot:${botId}` },
           data: { archivedAt: deletedAt },
         });
+        await retireMemory(tx, ownerIds);
         for (const id of ownerIds) {
           const cleanupRunIds = activeRuns.filter((run) => run.botId === id).map(({ id }) => id);
           await tx.retiredAgent.upsert({

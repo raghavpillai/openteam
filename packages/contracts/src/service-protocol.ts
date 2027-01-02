@@ -101,6 +101,7 @@ export const parseComputerEvent = (value: unknown): ComputerEvent => {
         throw new Error("Computer runtime engine is invalid");
       break;
     case "turn.started":
+    case "memory.suppress":
     case "prompt.delivered":
       requiredString(value.turnId, "turnId");
       break;
@@ -169,7 +170,7 @@ export interface AgentDirectorySnapshot {
 }
 
 export interface ComputerInferenceRequest {
-  kind: "extraction" | "verification" | "connection-check";
+  kind: "extraction" | "dream" | "verification" | "connection-check";
   /** Internal verification only: capture this desktop locally, never accept image bytes from the actor. */
   screenBotId?: string;
   instructions: string;
@@ -182,7 +183,7 @@ export interface ComputerInferenceRequest {
 
 export const parseComputerInferenceRequest = (value: unknown): ComputerInferenceRequest => {
   const input = isRecord(value) ? value : {};
-  if (!["extraction", "verification", "connection-check"].includes(String(input.kind))) {
+  if (!["extraction", "dream", "verification", "connection-check"].includes(String(input.kind))) {
     throw new Error("Inference kind is invalid");
   }
   const instructions = requiredString(input.instructions, "Inference instructions");

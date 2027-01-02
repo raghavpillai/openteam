@@ -42,10 +42,6 @@ const AvatarPicker = lazy(() =>
 const BotScreen = lazy(() =>
   import("./bot-screen").then((module) => ({ default: module.BotScreen }))
 );
-// Memory management remains conversational; do not expose this unfinished entry point.
-// const BotMemoryButton = lazy(() =>
-//   import("./bot-memory").then((module) => ({ default: module.BotMemoryButton }))
-// );
 const RoutinesSummary = lazy(() =>
   import("./routine-summary").then((module) => ({ default: module.RoutinesSummary }))
 );
@@ -701,7 +697,6 @@ export const Inspector = memo(function Inspector({
                     onRetry={() => onRetryBot(bot.id)}
                   />
                 </section>
-                {/* <BotMemoryButton bot={bot} active={active} /> */}
               </>
             )}
           </div>

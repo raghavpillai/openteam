@@ -1,3 +1,4 @@
+import type { MemoryImportProps } from "./memory-import";
 import { ButtonPrimitive } from "../../ui/button-primitive";
 import { Button } from "../../ui/button";
 import {
@@ -29,6 +30,8 @@ import {
   DialogTitle,
 } from "../../ui/dialog";
 
+// Share the panel's dependency list, but load the form only on Start import.
+const MemoryImport = preloadable(() => import("./memory-import")).Component;
 const sections = {
   general: preloadable(() => import("./general")),
   computer: preloadable(() => import("./computer")),
@@ -132,7 +135,9 @@ export function SettingsPanel({
   open,
   target,
   onWebhookReady,
+  memoryImport,
 }: {
+  memoryImport?: MemoryImportProps;
   onOpenChange: (open: boolean) => void;
   open: boolean;
   target?: { anchor: SettingsAnchor; nonce: number } | null;
@@ -304,6 +309,13 @@ export function SettingsPanel({
                     target={serverTarget}
                     homeRequest={serverHomeRequest}
                     onWebhookReady={onWebhookReady}
+                  />
+                ) : view === "general" ? (
+                  <sections.general.Component
+                    memoryImport={memoryImport && {
+                      available: memoryImport.bots.some((bot) => bot.status === "active" && !bot.hiddenFromSidebar),
+                      render: (onCancel) => <MemoryImport {...memoryImport} onCancel={onCancel} />,
+                    }}
                   />
                 ) : (
                   <ActiveSection />

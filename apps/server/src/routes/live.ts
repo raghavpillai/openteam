@@ -159,12 +159,9 @@ export async function liveRoutes({ app, request, path }: RouteContext): Promise<
   const history = page.messages.map((m) => liveHistoryEntry(m, bot.name));
   const endedAt = Number(body.lastCallEndedAt);
   const landed = landedSince(page.messages, Number.isFinite(endedAt) && endedAt > 0 ? endedAt : undefined);
-  // What the agent saved about the caller, and whether it's mid-task; a call still starts if either can't be read.
-  const [memories, working] = await Promise.all([
-    Promise.resolve()
-      .then(() => run(app.listBotMemories(bot.id)))
-      .then((list) => list.memories.filter((m) => m.kind === "profile").map((m) => m.content))
-      .catch(() => [] as string[]),
+  // Calls can still start if either the memory or task status lookup fails.
+  const [memory, working] = await Promise.all([
+    app.agentData.liveCallMemory(bot.id).catch(() => undefined),
     Promise.resolve()
       .then(() => run(app.channelClientState(bot.dmChannelId)))
       .then((state) => state.runs.some((r) => r.status === "queued" || r.status === "running"))
@@ -180,7 +177,7 @@ export async function liveRoutes({ app, request, path }: RouteContext): Promise<
     callerName: typeof body.callerName === "string" ? body.callerName.slice(0, 80) : undefined,
     history,
     landed,
-    memories,
+    memory,
     // Mid-task on a reconnect is this call's own work, which the conversation so far already covers.
     working: working && !resume,
     resume,

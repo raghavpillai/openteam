@@ -41,7 +41,9 @@ databaseTest(
         healthyCalls++;
         if (input.prompt.includes(oldUser)) {
           staleCalls++;
-          return Response.json({ text: `replace: ${JSON.stringify({ old: current, fact: source })}` });
+          // A stale review would put the old value back over the record it is shown.
+          const id = /"id":"([0-9a-f-]{36})"/.exec(input.prompt)?.[1];
+          return Response.json({ text: JSON.stringify([{ action: "replace", id, fact: source }]) });
         }
         return Response.json({ text: "NONE" });
       }
@@ -52,14 +54,14 @@ databaseTest(
         channelId: input.channelId, deliveryId: input.deliveryId, callId: crypto.randomUUID(), tool, arguments: args,
       }));
       if (input.content.includes(oldUser)) {
-        await call("UpdateMemory", { action: "write", type: "profile", fact: source });
+        await call("UpdateMemory", { action: "write", type: "behavior", fact: source });
         await call("SendToUser", { type: "text", content: "Remembered Ronaldo." });
         events.push("remembered");
       } else if (input.content.includes(newUser)) {
         const recall = await call("RecallMemory", { query: "favourite football player" }) as string;
         const id = recall.match(/\[id: ([0-9a-f-]+)[;\]]/i)?.[1];
         expect(id).toBeDefined();
-        await call("UpdateMemory", { action: "replace", type: "profile", id, fact: current });
+        await call("UpdateMemory", { action: "replace", type: "behavior", id, fact: current });
         await call("SendToUser", { type: "text", content: "Corrected to Messi." });
         events.push("corrected");
         recovered = true;

@@ -7,6 +7,7 @@ import {
   TurnStoppedError,
   turnCompletionFailure,
   turnContentWithNotes,
+  turnMayBeReviewedForMemory,
   wakeResetsSelfSummaryCount,
 } from "../src/worker";
 
@@ -113,24 +114,34 @@ describe("turn completion", () => {
 
 describe("memory recording exchange", () => {
   const occurredAt = new Date("2026-08-27T20:07:24.726Z");
-  test("prefers clean visible messages and joins visible agent replies", () => {
+  test("uses the visible typed message and joins visible agent replies", () => {
     expect(resolveTurnMemoryExchange({
       visibleUser: { content: "  Remember cobalt headers.  ", createdAt: occurredAt },
-      internalUser: { content: "<timestamp>wrapped</timestamp><user_query>[t190u] stale</user_query>", createdAt: new Date(0) },
       visibleAssistant: [{ content: " First update. " }, { content: "Final answer." }],
       internalAssistant: [{ content: "Checked the headers." }, { content: " " }],
     })).toEqual({ user: "Remember cobalt headers.", assistant: "First update.\nFinal answer.\nChecked the headers.", occurredAt: occurredAt.getTime() });
   });
 
-  test("falls back to internal messages, still reviews reaction-only or silent turns, and needs a user side", () => {
+  test("never falls back to the internal prompt, still reviews a silent turn, and needs visible typed text", () => {
+    // A turn with no visible typed message (a card answer, a hidden host prompt) has no exchange.
     expect(resolveTurnMemoryExchange({
       visibleUser: null,
-      internalUser: { content: "Internal request", createdAt: occurredAt },
       visibleAssistant: [],
       internalAssistant: [{ content: "Internal draft" }, { content: "Internal response" }],
-    })).toEqual({ user: "Internal request", assistant: "Internal draft\nInternal response", occurredAt: occurredAt.getTime() });
-    expect(resolveTurnMemoryExchange({ visibleUser: { content: "FYI I'm vegetarian now", createdAt: occurredAt }, internalUser: null, visibleAssistant: [], internalAssistant: [] }))
+    })).toBeNull();
+    expect(resolveTurnMemoryExchange({ visibleUser: { content: "   ", createdAt: occurredAt }, visibleAssistant: [{ content: "Hi" }], internalAssistant: [] })).toBeNull();
+    expect(resolveTurnMemoryExchange({ visibleUser: { content: "FYI I'm vegetarian now", createdAt: occurredAt }, visibleAssistant: [], internalAssistant: [] }))
       .toEqual({ user: "FYI I'm vegetarian now", assistant: "", occurredAt: occurredAt.getTime() });
-    expect(resolveTurnMemoryExchange({ visibleUser: null, internalUser: null, visibleAssistant: [{ content: "Hi" }], internalAssistant: [] })).toBeNull();
+    expect(resolveTurnMemoryExchange({ visibleUser: null, visibleAssistant: [{ content: "Hi" }], internalAssistant: [] })).toBeNull();
+  });
+
+  test("only a turn the owner's typed message started may reach the learner", () => {
+    expect(turnMayBeReviewedForMemory("user", "user.message")).toBe(true);
+    // A room turn is checked against its trigger at review time.
+    expect(turnMayBeReviewedForMemory("group", "group.message")).toBe(true);
+    for (const type of ["user.reaction", "widget.response", "form.response", "draft.response", "imessage.response", "template.updated", "channel.name_changed"])
+      expect(turnMayBeReviewedForMemory("user", type)).toBe(false);
+    for (const origin of ["agent", "routine", "background_revival", "handoff_resume", "event", "connector", "broadcast", "bootstrap"] as const)
+      expect(turnMayBeReviewedForMemory(origin, "user.message")).toBe(false);
   });
 });

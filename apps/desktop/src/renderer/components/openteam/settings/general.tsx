@@ -6,7 +6,7 @@ import { SmartNotificationSettings } from "./smart-notifications";
 import { TimeZoneSettings } from "./time-zone";
 import { LocationSettings } from "./location";
 import { Copy } from "lucide-react";
-import { type ComponentProps, Suspense, useState, useSyncExternalStore } from "react";
+import { type ComponentProps, type ReactNode, Suspense, useState, useSyncExternalStore } from "react";
 import { signOut } from "../../../client/auth";
 import { API_BASE } from "../../../client/http";
 import { useAuthSession } from "../../../hooks/use-auth-session";
@@ -80,7 +80,10 @@ function MicrophoneSkeleton() {
   );
 }
 
-export default function GeneralSettings() {
+export default function GeneralSettings({ memoryImport }: {
+  memoryImport?: { available: boolean; render: (onCancel: () => void) => ReactNode };
+}) {
+  const [importing, setImporting] = useState(false);
   const auth = useAuthSession();
   const account = accountPresentation(auth.user, auth.mode);
   const [signingOut, setSigningOut] = useState(false);
@@ -158,6 +161,31 @@ export default function GeneralSettings() {
       <LocationSettings />
 
       <SmartNotificationSettings />
+
+      {memoryImport && (
+        <>
+          <SectionLabel>Import</SectionLabel>
+          <SettingsGroup>
+            <SettingsRow
+              title="Import memory to OpenTeam"
+              description={memoryImport.available
+                ? "Bring over preferences and context from another AI assistant."
+                : "Create or unhide an active bot to import memory."}
+              control={!importing && (
+                <Button type="button" className={settingsSecondaryButton}
+                  disabled={!memoryImport.available} onClick={() => setImporting(true)}>
+                  Start import
+                </Button>
+              )}
+            />
+            {importing && (
+              <Suspense fallback={<SkeletonControl width={120} />}>
+                {memoryImport.render(() => setImporting(false))}
+              </Suspense>
+            )}
+          </SettingsGroup>
+        </>
+      )}
 
       <SectionLabel>Appearance</SectionLabel>
       <SettingsGroup>

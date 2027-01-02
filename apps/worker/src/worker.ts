@@ -7,6 +7,13 @@ import {
   turnOwesReplyReminder,
   turnSystemReminder,
   withTurnSystemReminder,
+  wakePeerBotId,
+  earlierTypedMessagesAnswered,
+  inputRevision,
+  memoryInputRevision,
+  isOwnerText,
+  retryTypedSource,
+  replyRetryTypes,
 } from "@openteam/messaging";
 import { createHash } from "node:crypto";
 import type {
@@ -38,6 +45,7 @@ import {
   cleanupRetiredAgent,
   RETIRED_AGENT_CLEANUP_RETRY_MS,
   AgentDataStore,
+  memoryDreamingEnabled,
   AgentMessaging,
   appendRoutineRunLedger,
   buildSafeTranscript,
@@ -210,6 +218,11 @@ interface Claimed {
   runId: string;
   botId: string;
   contextSessionId: string;
+  /** True for a peer's session, which never replays the owner's inputs. */
+  peerSession?: boolean;
+  /** The sender whose work this wake continues. Its turn keeps that peer's limits,
+   * also where it has no peer session (a routine run keeps its own). */
+  peerBotId?: string;
   /** The run's own channel; null for a home run. */
   runChannelId: string | null;
   screenBotId: string;
@@ -240,8 +253,15 @@ export const contextScopeForRun = (
   origin: RunOrigin,
   channelId: string | null,
   conversationId: string,
-  automationRunId?: string
-): { scope: "home" | "channel" | "automation"; scopeId: string } => {
+  automationRunId?: string,
+  peerBotId?: string
+): { scope: "home" | "channel" | "automation" | "peer"; scopeId: string } => {
+  // Projecting a direct peer message into the user's DM must not also
+  // replay the owner's durable model session or another peer's history.
+  // The same holds for whatever continues that peer's work, whatever its origin:
+  // a finished task, a check, the owner's answer to a card that work posted.
+  // The caller passes no peer for a message the owner typed.
+  if (peerBotId && origin !== "routine") return { scope: "peer", scopeId: peerBotId };
   if (origin === "routine") {
     if (!automationRunId) throw new Error("An automation requires its own context run ID");
     return { scope: "automation", scopeId: automationRunId };
@@ -320,13 +340,18 @@ interface RevivalWake {
   run: { origin: RunOrigin; channelId: string | null };
 }
 
+/** The sender whose work a queued wake continues; undefined for the owner's own work. */
+const wakePeerOf = (wake: Pick<RevivalWake, "type" | "payload">): string | undefined =>
+  wakePeerBotId(wake.type, wake.payload);
+
 /** Each card keeps its own receipt; ready draft outcomes share one model continuation. */
 export const draftResponseBatch = <T extends RevivalWake>(claimed: T, pending: readonly T[]): { content: string; folded: T[] } | null => {
   if (claimed.type !== "draft.response" || claimed.status !== "pending" || claimed.run.origin !== "user" || isTreatmentDraftWake(claimed)) return null;
   const managed = isManagedDraftWake(claimed);
+  // Wakes fold only within one lineage: a peer's work never joins the owner's turn, nor the reverse.
   const folded = pending.filter((wake) => wake.id !== claimed.id && wake.type === "draft.response" &&
     wake.status === "pending" && wake.run.origin === "user" && wake.run.channelId === claimed.run.channelId && !isTreatmentDraftWake(wake) &&
-    isManagedDraftWake(wake) === managed);
+    isManagedDraftWake(wake) === managed && wakePeerOf(wake) === wakePeerOf(claimed));
   // Managed control keeps the prepared canonical prompt once. Its ready wakes
   // still fold at claim; only treatment coalesces pending wakes before claim.
   if (managed) {
@@ -414,7 +439,8 @@ const revivalBatchContent = <T extends RevivalWake>(claimed: T, pending: readonl
   }
   const taskContext = taskContextOf(claimed);
   const folded = pending.filter((wake) => wake.id !== claimed.id && wake.run.origin === "background_revival" &&
-    wake.run.channelId === claimed.run.channelId && taskContextOf(wake) === taskContext && revivalOf(wake));
+    wake.run.channelId === claimed.run.channelId && taskContextOf(wake) === taskContext &&
+    wakePeerOf(wake) === wakePeerOf(claimed) && revivalOf(wake));
   const completions = [
     ...[claimed, ...folded].map((wake) => ({ at: wake.createdAt.getTime(), revival: revivalOf(wake)! })),
     ...foldedInto(claimed).map(({ createdAt, ...revival }) => ({ at: Date.parse(createdAt), revival })),
@@ -515,29 +541,35 @@ export const turnCompletionFailure = (
   return event.status === "cancelled" ? new TurnStoppedError(message) : new Error(message);
 };
 
-/** The learner reviews every memorable turn: what the bot sent plus all its own text, even when both are empty. */
+/**
+ * What the learner reviews for a turn the owner's typed message started: that visible text
+ * as the user's side, and what the bot sent plus all its own text, even when both are empty.
+ * The user's side is never the internal prompt, which can carry host instructions, a card
+ * option a bot wrote or other bots' messages. Without visible typed text there is no exchange.
+ */
 export const resolveTurnMemoryExchange = (input: {
   visibleUser?: { content: string; createdAt: Date } | null;
-  internalUser?: { content: string; createdAt: Date } | null;
   visibleAssistant: Array<{ content: string }>;
   internalAssistant: Array<{ content: string }>;
 }): { user: string; assistant: string; occurredAt: number } | null => {
-  const user = input.visibleUser?.content.trim() || input.internalUser?.content.trim() || "";
+  const user = input.visibleUser?.content.trim() ?? "";
   const assistant = [...input.visibleAssistant, ...input.internalAssistant]
     .map((message) => message.content.trim())
     .filter(Boolean)
     .join("\n");
-  if (!user) return null;
-  return {
-    user,
-    assistant,
-    occurredAt: (
-      input.visibleUser?.createdAt ??
-      input.internalUser?.createdAt ??
-      new Date()
-    ).getTime(),
-  };
+  if (!input.visibleUser || !user) return null;
+  return { user, assistant, occurredAt: input.visibleUser.createdAt.getTime() };
 };
+
+/**
+ * Whether a settled turn may reach the per-turn learner: only one the owner's own typed
+ * message started. A room turn qualifies here and is checked against its trigger at review.
+ * A recovery wake qualifies only if its retry chain leads to such a typed message.
+ * Card answers, hidden host prompts, reactions, routines and other bots' work never do.
+ */
+export const turnMayBeReviewedForMemory = (origin: RunOrigin, inboxType: string | undefined): boolean =>
+  origin === "group" || (origin === "user" && inboxType === "user.message") ||
+  (origin === "handoff_resume" && !!inboxType && replyRetryTypes.includes(inboxType));
 
 export const terminalRoutineExecutionStatus = (
   runStatus: string
@@ -578,13 +610,15 @@ export class WakeWorker {
   private routineTimer: ReturnType<typeof setInterval> | null = null;
   private agentStoreTimer: ReturnType<typeof setInterval> | null = null;
   private pushNotificationTimer: ReturnType<typeof setInterval> | null = null;
+  private dreamTimer: ReturnType<typeof setInterval> | null = null;
+  private dreamPass: Promise<void> | null = null;
   private memoryReviewTimer: ReturnType<typeof setInterval> | null = null;
   private stalledWakeTimer: ReturnType<typeof setInterval> | null = null;
   private memoryReviewScanActive = false;
   private memoryReviewCursor: string | null = null;
   private readonly memoryReviews = new Map<string, Promise<void>>();
   private reconcilingAgentStores = false;
-  private routinePassActive = false;
+  private routinePass: Promise<void> | null = null;
   private automationReconcileCursor: string | null = null;
   private agentStoreEtag: string | null = null;
   private pendingAgentStoreRecords = new Map<string, AgentDirectoryRecord>();
@@ -712,9 +746,20 @@ export class WakeWorker {
     }, 2_000);
     this.pushNotificationTimer.unref();
     this.memoryReviewTimer = setInterval(() => {
-      void this.recoverMemoryReviews().catch((error) => console.error("memory review recovery", error));
+      void this.recoverMemoryReviews().catch(() => console.error("Memory review recovery failed"));
     }, 5_000);
     this.memoryReviewTimer.unref();
+    if (memoryDreamingEnabled()) {
+      const tick = () => {
+        if (this.stopping || this.dreamPass) return;
+        this.dreamPass = this.agentData.reviewMemoryDreams()
+          .catch(() => console.error("Memory dream scan failed"))
+          .finally(() => { this.dreamPass = null; });
+      };
+      this.dreamTimer = setInterval(tick, 60_000);
+      this.dreamTimer.unref();
+      tick();
+    }
     this.stalledWakeTimer = setInterval(() => {
       void this.kickStalledWakes().catch((error) => console.error("stalled wake recovery", error));
     }, 30_000);
@@ -729,22 +774,29 @@ export class WakeWorker {
     this.agentStoreTimer = null;
     if (this.pushNotificationTimer) clearInterval(this.pushNotificationTimer);
     this.pushNotificationTimer = null;
+    if (this.dreamTimer) clearInterval(this.dreamTimer);
+    this.dreamTimer = null;
     if (this.memoryReviewTimer) clearInterval(this.memoryReviewTimer);
     this.memoryReviewTimer = null;
     if (this.stalledWakeTimer) clearInterval(this.stalledWakeTimer);
     this.stalledWakeTimer = null;
+    // The timer can be settling a scheduled run and enqueuing its continuation
+    // independently of pg-boss. Keep both the queue and database alive until it finishes.
+    if (this.routinePass) await Promise.allSettled([this.routinePass]);
     await this.boss.stop({ graceful: true });
     this.endOutageWait?.();
     await this.computerOutage?.catch(() => {});
-    await Promise.allSettled([...this.concurrentAutomations]);
+    // A queue resume already in claim() may register another routine while we wait.
+    while (this.concurrentAutomations.size) await Promise.allSettled([...this.concurrentAutomations]);
     await Promise.allSettled([...this.memoryReviews.values()]);
+    await this.dreamPass;
     await this.prisma.$disconnect();
   }
 
-  private async dispatchRoutinePass(): Promise<void> {
-    if (this.routinePassActive) return;
-    this.routinePassActive = true;
-    try {
+  private dispatchRoutinePass(): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    if (this.routinePass) return this.routinePass;
+    this.routinePass = (async () => {
       await dispatchTaskContinuations(this.prisma, this.messaging);
       await dispatchRequestChecks(this.prisma, this.messaging);
       await recoverRequestProgress(this.prisma, this.messaging);
@@ -755,9 +807,8 @@ export class WakeWorker {
       this.automationReconcileCursor = reconciliation.nextCursor;
       await this.recoverRoutineExecutions();
       await this.routines.dispatchDue();
-    } finally {
-      this.routinePassActive = false;
-    }
+    })().finally(() => { this.routinePass = null; });
+    return this.routinePass;
   }
 
   private async reconcileRetiredAgents(): Promise<void> {
@@ -1427,10 +1478,13 @@ export class WakeWorker {
             runId: claimed.runId,
             error: error instanceof Error ? error.message : String(error),
           });
-        }).finally(() => {
-          this.concurrentAutomations.delete(task);
-          if (!this.stopping) void this.handle(job).catch(() => { if (!this.stopping) console.warn("Automation queue resume failed", { botId }); });
-        });
+        }).then(async () => {
+          // This resume runs outside pg-boss. Track it through settlement so shutdown
+          // cannot disconnect the database while it is posting the next wake.
+          if (!this.stopping) await this.handle(job).catch(() => {
+            if (!this.stopping) console.warn("Automation queue resume failed", { botId });
+          });
+        }).finally(() => { this.concurrentAutomations.delete(task); });
         this.concurrentAutomations.add(task);
       } else await this.execute(claimed);
     }
@@ -1671,6 +1725,7 @@ export class WakeWorker {
           attachments?: unknown;
           clientId?: string;
           channelId?: string;
+          peerBotId?: string;
           automationContextRunId?: string;
           taskContextRunId?: string;
           interruptedRunId?: unknown;
@@ -1682,12 +1737,34 @@ export class WakeWorker {
           });
           return null;
         }
+        // The sender this wake continues the work of. Every origin honours it except a
+        // message the owner typed, which is always the owner's.
+        const peerBotId = wakePeerBotId(inbox.type, inbox.payload);
+        // Restricted room turns share only the room's peer session. Never open
+        // the sender's private DM session or the owner's session for that room.
+        const peerRoom = peerBotId && inbox.run.channel?.kind === "group" ? inbox.run.channel.id : undefined;
+        if (peerBotId && !peerRoom && inbox.run.origin !== "routine") {
+          // Serialize peer context creation with the sender's archive update.
+          // Either cleanup sees this session, or we see the archived sender.
+          const sender = await tx.$queryRaw<{ id: string }[]>`
+            SELECT id FROM "Bot" WHERE id = ${peerBotId}::uuid AND status <> 'archived' FOR SHARE`;
+          if (!sender.length) {
+            const completedAt = new Date();
+            const error = { code: "peer_archived" };
+            await tx.inboxEvent.update({ where: { id: inbox.id }, data: { status: "completed", completedAt, error } });
+            await tx.run.update({ where: { id: inbox.runId }, data: { status: "cancelled", completedAt, error } });
+            return null;
+          }
+        }
         const lease = await tx.botRunLease.createMany({
           data: {
             botId,
             scope: inbox.run.origin === "routine" ? `automation:${payload.automationContextRunId ?? inbox.runId}` : "foreground",
             runId: inbox.runId,
             ownerId,
+            // Use the claim instant, not PostgreSQL's transaction start. File imports
+            // compare this timestamp with the definition observed on disk.
+            createdAt: new Date(),
             expiresAt: new Date(Date.now() + LEASE_MS),
           },
           skipDuplicates: true,
@@ -1778,7 +1855,11 @@ export class WakeWorker {
           inbox.run.origin,
           inbox.run.channelId,
           inbox.conversationId,
-          payload.automationContextRunId ?? inbox.runId
+          payload.automationContextRunId ?? inbox.runId,
+          // Old queued messages may have no sender field. Give those a fresh session.
+          // Work a peer turn started (a task, a shell, a check, a card the owner then
+          // answered) resumes in that peer's session.
+          peerRoom ?? (inbox.type === "agent.message" ? peerBotId ?? inbox.runId : peerBotId)
         );
         const contextSession = await tx.contextSession.upsert({
           where: {
@@ -1809,6 +1890,8 @@ export class WakeWorker {
           runId: inbox.runId,
           botId,
           contextSessionId: contextSession.id,
+          peerSession: contextAddress.scope === "peer",
+          peerBotId,
           ...runtimeOwners,
           conversationId: inbox.conversationId,
           ownerId,
@@ -1886,11 +1969,13 @@ export class WakeWorker {
       const draftSnapshot = claimed.inboxType === "draft.response"
         ? await this.messaging.draftReplySnapshot(claimed) : null;
       const platformPrompt = await this.messaging.platformPrompt(claimed.botId, claimed.contextSessionId,
-        pluginContext.skillInstructions, claimed.runChannelId, taskConfiguration, claimed.origin);
+        pluginContext.skillInstructions, claimed.runChannelId, taskConfiguration, claimed.origin, claimed.peerBotId, claimed.runId);
       // Replay failed user inputs whose durable-session delivery was never
       // acknowledged, including a turn a typed message superseded before its input
       // reached the model. Runtime message IDs prevent duplication after a lost ack.
-      const missed = claimed.runtimeProfile === "agent" && claimed.origin !== "routine" ? await this.prisma.inboxEvent.findMany({ where: { botId: claimed.botId, conversationId: claimed.conversationId, runId: { not: claimed.runId }, run: { channelId: claimed.channelId, origin: "user", inputDeliveredAt: null, OR: [{ status: { in: ["failed", "interrupted"] } }, { status: "cancelled", error: { path: ["code"], equals: "priority_peer_interrupt" } }] } }, orderBy: { createdAt: "asc" }, take: 20 }) : [];
+      const missed = (claimed.runtimeProfile === "agent" && claimed.origin !== "routine" && claimed.origin !== "agent" && !claimed.peerSession ? await this.prisma.inboxEvent.findMany({ where: { botId: claimed.botId, conversationId: claimed.conversationId, runId: { not: claimed.runId }, run: { channelId: claimed.channelId, origin: "user", inputDeliveredAt: null, OR: [{ status: { in: ["failed", "interrupted"] } }, { status: "cancelled", error: { path: ["code"], equals: "priority_peer_interrupt" } }] } }, orderBy: { createdAt: "asc" }, take: 20 }) : [])
+        // An answer to a card a peer's work posted belongs to that peer's session, not this one.
+        .filter((event) => !wakePeerBotId(event.type, event.payload));
       // Replayed inputs travel in the same request as this turn's images, so they share its
       // inline budget (the computer refuses bodies over 128 MiB); this turn's images go first.
       const budget = {
@@ -1994,9 +2079,13 @@ export class WakeWorker {
         throw new Error(`Computer rejected turn: ${response.status} ${body}`);
       }
       await consumeComputerEvents(response.body, async (event) => {
+        if (event.type === "memory.suppress") {
+          await this.agentData.suppressMemoryLearning(claimed.botId, claimed.runId);
+          return;
+        }
         if (event.type === "prompt.delivered") {
           this.computerTroubleSince = 0;
-          await this.prisma.run.updateMany({ where: { botId: claimed.botId, id: { in: [claimed.runId, ...missed.map((input) => input.runId)] }, inputDeliveredAt: null }, data: { inputDeliveredAt: new Date() } });
+          await this.recordInputDelivery(claimed, missed.map((input) => input.runId));
           await this.messaging.acknowledgePlatformPrompt(claimed.botId, claimed.contextSessionId, platformPrompt);
         }
         await this.projection.apply(claimed.runId, claimed.conversationId, claimed.botId, event);
@@ -2014,8 +2103,10 @@ export class WakeWorker {
         throw new Error("Computer stream ended without an authoritative turn completion");
       const completionFailure = turnCompletionFailure(completion);
       if (completionFailure) throw completionFailure;
+      await this.pickUpRoutineFiles(claimed);
       await this.settleCompletedWake(claimed);
     } catch (error) {
+      await this.pickUpRoutineFiles(claimed);
       // Without a completion the computer never settled the turn: it was
       // unreachable or went away mid-stream. A reported failure is final, and so is a refusal.
       const interrupted = !completion && !(error instanceof TurnRejectedError);
@@ -2025,9 +2116,39 @@ export class WakeWorker {
     }
   }
 
+  // A replay must never be marked delivered without a durable link to the turn
+  // that answered it. Otherwise no retry or memory reviewer can find that input.
+  private async recordInputDelivery(claimed: Pick<Claimed, "runId" | "botId" | "inboxId">, replayed: string[]) {
+    const mark = (db: Prisma.TransactionClient) => db.run.updateMany({
+      where: { botId: claimed.botId, id: { in: [claimed.runId, ...replayed] }, inputDeliveredAt: null },
+      data: { inputDeliveredAt: new Date() },
+    });
+    if (!replayed.length) return mark(this.prisma);
+    await this.prisma.$transaction(async tx => {
+      await mark(tx);
+      const linked = await tx.$executeRaw`
+        UPDATE "InboxEvent"
+        SET "payload" = "payload" || jsonb_build_object('replayedRunIds',
+          coalesce("payload"->'replayedRunIds', '[]'::jsonb) || ${JSON.stringify(replayed)}::jsonb)
+        WHERE id = ${claimed.inboxId}::uuid AND "runId" = ${claimed.runId}::uuid AND "botId" = ${claimed.botId}::uuid`;
+      if (!linked) throw new Error("Missing delivery receipt for replayed inputs");
+    });
+  }
+
+  /** Imports the routine files of this turn's bot (for a task, of the bot that launched it)
+   * while the turn still holds its lease, so a file the turn wrote is attributed to it. Picked
+   * up later it would belong to no run, and a peer's routine would fire with the owner's access. */
+  private async pickUpRoutineFiles(claimed: Claimed): Promise<void> {
+    try {
+      await this.agentData.reconcileAutomationFiles(claimed.attachmentOwnerBotId);
+    } catch (error) {
+      console.error("routine file pickup", error);
+    }
+  }
+
   private async settleCompletedWake(claimed: Claimed): Promise<void> {
     const needsMemoryReview = claimed.runtimeProfile === "agent" &&
-      ["user", "group"].includes(claimed.origin) && claimed.inboxType !== "user.reaction";
+      turnMayBeReviewedForMemory(claimed.origin, claimed.inboxType);
     const settlement = await this.prisma.$transaction(async (tx) => {
       // Routine settlement may launch a follow-up. Acquire its owner gate before any run or
       // inbox row, matching retirement and routine launch instead of inverting their order.
@@ -2048,7 +2169,7 @@ export class WakeWorker {
       // cancellation authoritative, but still settle the inbox and release our lease.
       if (current?.status === "cancelled") return "cancelled" as const;
       if (current?.status !== "completed") return null;
-      const inbox = await tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { status: true } });
+      const inbox = await tx.inboxEvent.findUnique({ where: { id: claimed.inboxId }, select: { status: true, payload: true } });
       if (!inbox) return null;
       // A later file or delivery error must not re-arm memory review or repeat
       // transactional settlement that already committed successfully.
@@ -2058,15 +2179,22 @@ export class WakeWorker {
         where: { id: claimed.inboxId },
         data: { status: "completed", completedAt },
       });
-      if (needsMemoryReview) {
+      let reviewQueued = false;
+      const retry = needsMemoryReview && claimed.origin === "handoff_resume"
+        ? await retryTypedSource(tx, claimed.botId, claimed.runId) : null;
+      if (needsMemoryReview && (claimed.origin !== "handoff_resume" || retry)) {
         // Commit the review intent with settlement. A stopped worker can be replaced
         // before either the group reply is published or extraction starts.
         const bot = await tx.bot.findUniqueOrThrow({ where: { id: claimed.botId }, select: { memoryRevision: true } });
         const shared = await tx.memoryRevision.findUnique({ where: { scope: "user" }, select: { revision: true } });
-        await tx.run.update({ where: { id: claimed.runId }, data: {
-          memoryReviewPending: true,
-          memoryReviewRevision: bot.memoryRevision + (shared?.revision ?? 0),
-        } });
+        const accepted = retry ? retry.inputRevision : inputRevision(inbox.payload);
+        if (accepted === undefined || accepted === await memoryInputRevision(tx, claimed.botId)) {
+          const receipt = await tx.run.updateMany({ where: { id: claimed.runId, memoryLearningSuppressed: false }, data: {
+            memoryReviewPending: true,
+            memoryReviewRevision: bot.memoryRevision + (shared?.revision ?? 0),
+          } });
+          reviewQueued = receipt.count > 0;
+        }
       }
       const settledRoutine = await reconcileRoutineExecution(tx, claimed.runId);
       if (settledRoutine) await this.routines.afterExecution(tx, settledRoutine);
@@ -2101,18 +2229,19 @@ export class WakeWorker {
       await this.messaging.scheduleTranscriptProjection(tx, [claimed.botId]);
       await this.completeSubagent(tx, claimed);
       if (settlesRequest) await settleRequestProgress(tx, this.messaging, claimed.botId, claimed.runId);
-      return "settled" as const;
+      return reviewQueued ? "review" as const : "settled" as const;
     });
     if (!settlement) return;
     if (settlement === "cancelled") {
       await this.fail(claimed, new TurnStoppedError("Turn was stopped before completion settled"));
       return;
     }
-    // Memory extraction needs the published replies, not the buffered group outbox.
-    if (claimed.deliveryId && !needsMemoryReview) {
+    // Only a durable review receipt delegates publication of the group outbox
+    // to the reviewer. A forget can suppress review after the turn was claimed.
+    if (claimed.deliveryId && settlement !== "review") {
       await this.messaging.completeDelivery(claimed.deliveryId, "completed", undefined, claimed.runId);
     }
-    if (needsMemoryReview && settlement === "settled") {
+    if (settlement === "review") {
       this.agentData.retryMemoryReviewsNow(claimed.botId);
       await this.reviewMemoryRun(claimed.runId);
     }
@@ -2359,7 +2488,7 @@ export class WakeWorker {
     });
     const payload = (inbox?.payload ?? {}) as {
       content?: string; clientId?: string; channelId?: string; attachments?: unknown;
-      timeZone?: string; automationContextRunId?: string; taskContextRunId?: string;
+      timeZone?: string; automationContextRunId?: string; taskContextRunId?: string; peerBotId?: string;
     };
     if (!inbox || !payload.content || !payload.clientId) return;
     const [original, previous] = payload.clientId.match(/^(.*?)(?::redrive:(\d+))?$/)!.slice(1);
@@ -2384,6 +2513,7 @@ export class WakeWorker {
       includeAttachmentPaths: false,
       ...(payload.timeZone ? { timeZone: payload.timeZone } : {}),
       ...(payload.automationContextRunId ? { automationContextRunId: payload.automationContextRunId } : {}),
+      ...(payload.peerBotId ? { peerBotId: payload.peerBotId } : {}),
       ...(payload.taskContextRunId ? { taskContextRunId: payload.taskContextRunId } : {}),
     });
   }
@@ -2416,6 +2546,7 @@ export class WakeWorker {
       priority: 300,
       taskContextRunId: context,
       interruptedRunId: claimed.runId,
+      continuesRunId: claimed.runId,
       attachments: assetRefs(payload.attachments),
       // The request below already names its files. Copying them again here would hold the
       // failing turn's row locks for as long as the copy takes.
@@ -2644,6 +2775,8 @@ export class WakeWorker {
             channelId: channel.id,
             origin: "handoff_resume",
             type: "ack.redrive",
+            // The nudge continues the failed turn, in its session and under its limits.
+            continuesRunId: claimed.runId,
             content: SEND_TO_USER_REPLY_NUDGE_PROMPT,
             clientId: `ack-redrive:${claimed.runId}`,
             priority: PRIORITY.agent,
@@ -2797,55 +2930,81 @@ export class WakeWorker {
     const active = this.memoryReviews.get(runId);
     if (active) return active;
     const review = this.recordMemoryFromRun(runId)
-      .catch((error) => console.error(`memory review for run ${runId}`, error))
+      .catch(() => console.error(`Memory review failed for run ${runId}`))
       .finally(() => this.memoryReviews.delete(runId));
     this.memoryReviews.set(runId, review);
     return review;
   }
 
   private async recordMemoryFromRun(runId: string): Promise<void> {
-    const run = await this.prisma.run.findUnique({
+    const run = await this.prisma.run.findFirst({
+      where: { id: runId, memoryReviewPending: true, status: "completed", inboxEvents: { some: { status: "completed" } } },
+      select: { botId: true, deliveryId: true },
+    });
+    if (!run) return;
+    // A crash may have committed inbox settlement before publishing the group outbox.
+    if (run.deliveryId) await this.messaging.completeDelivery(run.deliveryId, "completed", undefined, runId);
+    const exchange = await this.readMemoryExchange(this.prisma, runId);
+    if (!exchange) {
+      await this.agentData.discardMemoryReview(run.botId, runId);
+      return;
+    }
+    const reviewed = await this.agentData.recordTurnMemory(run.botId, {
+      runId, requirePendingRun: true,
+      timeZone: await this.messaging.userTimeZone(),
+      ...exchange,
+      confirmSource: async (tx) => {
+        const current = await this.readMemoryExchange(tx, runId);
+        return current?.user === exchange.user && current.assistant === exchange.assistant &&
+          current.occurredAt === exchange.occurredAt;
+      },
+    });
+    if (reviewed) await this.prisma.run.updateMany({ where: { id: runId, memoryReviewPending: true }, data: { memoryReviewPending: false } });
+  }
+
+  /** Use the same visible sources at dispatch and publication. Never trust a stored
+   * prompt after the owner has edited, removed or suppressed its source message. */
+  private async readMemoryExchange(db: Prisma.TransactionClient, runId: string) {
+    const run = await db.run.findUnique({
       where: { id: runId },
       select: {
         id: true, botId: true, channelId: true, deliveryId: true, origin: true,
-        status: true, memoryReviewPending: true,
+        status: true, memoryReviewPending: true, memoryLearningSuppressed: true,
         bot: { select: { subagentIdentity: { select: { id: true } } } },
         inboxEvents: { where: { status: "completed" }, orderBy: { createdAt: "asc" }, take: 1, select: { payload: true, type: true } },
       },
     });
-    if (!run?.memoryReviewPending || run.status !== "completed" || !run.inboxEvents.length) return;
-    if (run.bot.subagentIdentity || !["user", "group"].includes(run.origin) || run.inboxEvents[0]?.type === "user.reaction") {
-      await this.prisma.run.update({ where: { id: runId }, data: { memoryReviewPending: false } });
-      return;
-    }
+    if (!run?.memoryReviewPending || run.memoryLearningSuppressed || run.status !== "completed" || !run.inboxEvents.length) return null;
+    const retry = run.origin === "handoff_resume"
+      ? await retryTypedSource(db, run.botId, run.id) : null;
+    if (run.bot.subagentIdentity || !turnMayBeReviewedForMemory(run.origin, run.inboxEvents[0]?.type) ||
+        (run.origin === "handoff_resume" && !retry) || (run.origin === "group") !== !!run.deliveryId) return null;
     let groupUser: { content: string; createdAt: Date } | null = null;
     if (run.deliveryId) {
-      // A crash may have committed inbox settlement before publishing the group outbox.
-      await this.messaging.completeDelivery(run.deliveryId, "completed", undefined, run.id);
-      const delivery = await this.prisma.channelDelivery.findUnique({
+      const delivery = await db.channelDelivery.findUnique({
         where: { id: run.deliveryId },
-        select: { status: true, round: { select: { triggerMessage: { select: { sender: true, content: true, createdAt: true } } } } },
+        select: { status: true, round: { select: { triggerMessage: { select: { sender: true, senderBotId: true, metadata: true, content: true, createdAt: true } } } } },
       });
-      if (!delivery || delivery.status !== "completed") {
-        await this.prisma.run.update({ where: { id: runId }, data: { memoryReviewPending: false } });
-        return;
-      }
-      if (delivery.round.triggerMessage.sender === "user") groupUser = delivery.round.triggerMessage;
+      if (!delivery || delivery.status !== "completed") return null;
+      // A round another bot's reply or a room routine started is not the owner speaking.
+      if (!isOwnerText(delivery.round.triggerMessage)) return null;
+      groupUser = delivery.round.triggerMessage;
     }
     const inbox = run.inboxEvents[0];
     const [messages, visibleAssistant] = await Promise.all([
-      this.prisma.message.findMany({
+      db.message.findMany({
         where: { runId: run.id, status: "completed" },
         select: { role: true, content: true, createdAt: true },
-        orderBy: { createdAt: "asc" },
+        orderBy: [{ createdAt: "asc" }, { id: "asc" }],
       }),
-      this.prisma.channelMessage.findMany({
+      db.channelMessage.findMany({
         where: {
           sourceRunId: run.id,
           sender: "agent",
           senderBotId: run.botId,
+          ...(run.channelId ? { channelId: run.channelId } : {}),
         },
-        select: { content: true },
+        select: { content: true, metadata: true },
         orderBy: { sequence: "asc" },
       }),
     ]);
@@ -2854,34 +3013,37 @@ export class WakeWorker {
         ? (inbox.payload as Record<string, unknown>)
         : null;
     const channelId = run.channelId ?? (typeof payload?.channelId === "string" ? payload.channelId : null);
-    const visibleUser = groupUser ?? (
-      channelId && typeof payload?.clientId === "string"
-        ? await this.prisma.channelMessage.findUnique({
-            where: {
-              channelId_clientId: {
-                channelId,
-                clientId: payload.clientId,
-              },
+    // The message the owner typed, as the chat shows it. Nothing else stands in for it.
+    const clientId = retry?.clientId ?? payload?.clientId;
+    const typed = groupUser ? null : channelId && typeof clientId === "string"
+      ? await db.channelMessage.findUnique({
+          where: {
+            channelId_clientId: {
+              channelId,
+              clientId,
             },
-            select: { content: true, createdAt: true },
-          })
-        : null);
-    const internalUser = messages.find((message) => message.role === "user");
-    const internalAssistant = messages.filter((message) => message.role === "assistant");
-    const exchange = resolveTurnMemoryExchange({
+          },
+          select: { sender: true, senderBotId: true, metadata: true, content: true, createdAt: true },
+        })
+      : null;
+    // A typed turn that took over from earlier ones which never finished (superseded by this
+    // message, or failed before their input was delivered) answered their messages too. Those
+    // turns are never reviewed themselves, so their typed text goes first, oldest first.
+    const { messages: earlier, omitReply } = typed && isOwnerText(typed)
+      ? await earlierTypedMessagesAnswered(db, run.botId, retry?.runId ?? run.id, retry?.replayed)
+      : { messages: [], omitReply: false };
+    const visibleUser = groupUser ?? (typed && isOwnerText(typed) ? {
+      content: [...earlier.map((message) => message.content), typed.content].filter((text) => text.trim()).join("\n"),
+      createdAt: typed.createdAt,
+    } : null);
+    const internalAssistant = omitReply ? [] : messages.filter((message) => message.role === "assistant");
+    return resolveTurnMemoryExchange({
       visibleUser,
-      internalUser,
-      visibleAssistant,
+      // The DM also carries a projected copy of outbound direct and group handoffs.
+      visibleAssistant: omitReply ? [] : visibleAssistant.filter(({ metadata }) =>
+        !(metadata && typeof metadata === "object" && "toAgent" in metadata)),
       internalAssistant,
     });
-    const reviewed = !exchange || await this.agentData.recordTurnMemory(run.botId, {
-      runId: run.id, requirePendingRun: true,
-      timeZone: await this.messaging.userTimeZone(),
-      user: exchange.user,
-      assistant: exchange.assistant,
-      occurredAt: exchange.occurredAt,
-    });
-    if (reviewed) await this.prisma.run.updateMany({ where: { id: runId }, data: { memoryReviewPending: false } });
   }
 
   private async completeSubagent(tx: Prisma.TransactionClient, claimed: Claimed): Promise<void> {
@@ -3091,6 +3253,9 @@ export class WakeWorker {
       channelId: subagent.parentChannelId,
       ...route,
       taskContextRunId: subagent.requestRunId ?? sourcePayload?.taskContextRunId ?? subagent.parentRunId,
+      // The run that launched the task decides whose limits its result resumes under,
+      // whichever request the task was attached to.
+      continuesRunId: subagent.parentRunId,
       type: `subagent.${status}`,
       content: (routine
         ? renderQuietSubagentRevivalPrompt({ ...revival, routine })

@@ -391,9 +391,19 @@ const server = Bun.serve({
         id: "routine-webhook-fixture", folder: "build-alerts", name: "Build alerts",
         prompt: "Report failures in this chat.", schedule: "Event: webhook", scheduleKind: "event",
         timezone: "UTC", enabled: true, revision: 1, schedules: [], trigger: { type: "webhook" },
+      }, {
+        id: "routine-imessage-fixture", folder: "family-dinner", name: "Family dinner",
+        iMessageMachines: [{ machineId: "mac-fixture", label: "Kitchen Mac", supportsIncomingIMessages: true }],
+        prompt: "Suggest a time for dinner in this chat.", schedule: "Event: imessage", scheduleKind: "event",
+        timezone: "UTC", enabled: true, revision: 1, schedules: [],
+        trigger: {
+          type: "imessage", machineId: "mac-fixture", chatGuid: "iMessage;+;chat".padEnd(132, "4"),
+          from: ["+15555550101", "alex@example.test"], contains: "dinner plans",
+        },
       }]);
     }
-    if (method === "GET" && path === "/api/v0/routines/routine-fixture/executions") return response([]);
+    if (method === "GET" && ["/api/v0/routines/routine-fixture/executions",
+        "/api/v0/routines/routine-imessage-fixture/executions"].includes(path)) return response([]);
     if (method === "GET" && path === "/api/v0/routines/routine-webhook-fixture/executions") return response([]);
     if (method === "GET" && path === "/api/v0/routines/routine-webhook-fixture/webhook")
       return response({ url: "https://hooks.example.test/api/v0/automation-hooks/fixture-private-url",

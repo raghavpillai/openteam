@@ -355,6 +355,12 @@ public struct SearchResult: Decodable, Identifiable, Sendable {
   public var url: String?
 }
 public struct SearchResponse: Decodable, Sendable { public var results: [SearchResult] }
+public struct RoutineIMessageMachine: Codable, Sendable {
+  public var machineId: String
+  public var label: String
+  public var supportsIncomingIMessages: Bool
+}
+
 public struct Routine: Codable, Identifiable, Sendable {
   public var id: String
   public var folder: String?
@@ -369,6 +375,7 @@ public struct Routine: Codable, Identifiable, Sendable {
   public var latestExecution: JSON?
   public var schedules: [String]?
   public var trigger: JSON?
+  public var iMessageMachines: [RoutineIMessageMachine]?
   public var triggerPresentation: JSON?
   public var scheduleIsEditable: Bool {
     scheduleKind != "event" && (schedules?.count ?? 0) <= 1 && trigger?["type"].string != "group"

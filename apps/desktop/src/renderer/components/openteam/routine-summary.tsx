@@ -1,8 +1,8 @@
 import { ButtonPrimitive } from "../ui/button-primitive";
-import { isRoutineEmailTrigger } from "@openteam/contracts/routine-types";
+import { isRoutineEmailTrigger, routineIMessageTriggers } from "@openteam/contracts/routine-types";
 import { Switch } from "../ui/switch";
 import { useWindowVisible } from "../../hooks/use-window-active";
-import { CalendarClock, ChevronRight, LoaderCircle, Mail, Plus, Webhook } from "lucide-react";
+import { CalendarClock, ChevronRight, LoaderCircle, Mail, MessageCircle, Plus, Webhook } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../client/openteam-api";
 import { cn } from "../../lib/cn";
@@ -191,7 +191,10 @@ function RoutineRow({ routine, onOpen, onChanged }: {
   const summary = describeRoutineTriggers(routine);
   const status = routine.validationError ? "Needs attention" : running ? "Running" : !routine.enabled ? "Paused" : null;
   const type = (routine.trigger as { type?: string } | undefined)?.type;
-  const Icon = running ? LoaderCircle : isRoutineEmailTrigger(routine.trigger) ? Mail : type === "webhook" ? Webhook : CalendarClock;
+  const Icon = running ? LoaderCircle
+    : routineIMessageTriggers(routine.trigger).length ? MessageCircle
+    : isRoutineEmailTrigger(routine.trigger) ? Mail
+    : type === "webhook" ? Webhook : CalendarClock;
 
   const toggle = async (enabled: boolean) => {
     if (pending) return;

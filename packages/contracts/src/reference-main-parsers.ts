@@ -262,6 +262,15 @@ var webhookTrigger = external_exports.object({
   }).optional()
 });
 
+var imessageField = external_exports.string().trim().min(1).max(512);
+var imessageTrigger = external_exports.object({
+  type: external_exports.literal("imessage"),
+  machineId: external_exports.string().trim().min(1).max(128),
+  from: external_exports.array(imessageField).min(1).max(50).optional(),
+  chatGuid: imessageField.optional(),
+  contains: imessageField.optional()
+}).strict();
+
 var emailTrigger = external_exports.object({
   type: external_exports.literal("email"),
   mailboxId: external_exports.string().uuid(),
@@ -279,13 +288,14 @@ var agentEmailTrigger = gmailTrigger.extend({
   isReply: external_exports.boolean().optional(),
   hasAttachments: external_exports.boolean().optional()
 });
-var triggerMember = external_exports.discriminatedUnion("type", [cronTriggerMember, webhookTrigger, emailTrigger, agentEmailTrigger]);
+var triggerMember = external_exports.discriminatedUnion("type", [cronTriggerMember, webhookTrigger, imessageTrigger, emailTrigger, agentEmailTrigger]);
 
 var automationTriggerShape = external_exports.union([
   external_exports.discriminatedUnion("type", [
     cronTriggerMember,
     webhookTrigger,
     emailTrigger,
+    imessageTrigger,
     gmailTrigger,
     agentEmailTrigger,
     external_exports.object({
@@ -356,6 +366,7 @@ var memoryParameters = external_exports.object({
 var AUTOMATION_TRIGGER_SHAPE_LINES = [
   '  { "type": "webhook" } runs when its own webhook URL receives an event. Optionally add a where object with a path array and equals scalar for an exact match on the JSON body.',
   '  { "type": "cron", "schedule": "0 8 * * 1-5" } runs on a schedule.',
+  '  { "type": "imessage", "machineId": "<Mac id from ListMachines>" } watches incoming iMessages. Optional filters: from (array of exact handles), chatGuid (from FindIMessageChats), contains (case-insensitive substring).',
   '  { "type": "gmail", "mailboxId": "<Gmail connection id>", "inbox": "<address>", "from"?: ["sender@example.com", "@example.org"], "subjectContains"?: "invoice" } watches connected Gmail. It must be the only trigger.',
   '  { "type": "agent-email", "mailboxId": "<Email connection id>", "inbox": "<address>" } watches a dedicated inbox. Optional filters: from, subjectContains, to, requireAuthPass (default true), isReply, hasAttachments.',
   '  { "type": "group", "listeners": [ ... ] } combines up to eight listeners. A bare array is shorthand.'
@@ -1604,6 +1615,10 @@ function describeTrigger(trigger2) {
   const describeMember = (member) => {
     if (member.type === "cron") return describeSchedule(member.schedule);
     if (member.type === "webhook") return "When a webhook fires";
+    if (member.type === "imessage") return "When an iMessage arrives" +
+      (member.from ? " from " + member.from.join(" or ") : "") +
+      (member.chatGuid ? " in " + member.chatGuid : "") +
+      (member.contains ? " containing " + JSON.stringify(member.contains) : "");
     if (member.type === "gmail") return `When mail arrives in Gmail at ${member.inbox}`;
     if (member.type === "agent-email") return `When mail arrives at the agent inbox ${member.inbox}`;
     if (member.type === "email" && member.mailboxId) return `When email arrives at ${member.inbox}`;

@@ -1434,7 +1434,10 @@ if (!hasSingleInstanceLock) {
           const settings = await computerSettings!.read();
           return {
             label: settings.machineLabel ?? localMachine.label,
-            ...(messagesAccess ? { messages: { enabled: settings.messagesEnabled, ...await messagesAccess.permissions() } } : {}),
+            ...(messagesAccess ? {
+              supportsIncomingIMessages: true,
+              messages: { enabled: settings.messagesEnabled, ...await messagesAccess.permissions() },
+            } : {}),
           };
         },
       });

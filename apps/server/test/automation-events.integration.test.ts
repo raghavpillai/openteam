@@ -52,7 +52,7 @@ dbIt("saved routines keep supported listeners and can replace a retired-only tri
   } });
   const get = (id: string) => routines.detail(botId, id);
   expect(await get(retiredId)).toMatchObject({
-    enabled: false, validationError: "Choose a schedule, webhook, or connected mailbox to run this routine.",
+    enabled: false, validationError: "Choose a schedule, webhook, iMessage, or connected mailbox to run this routine.",
   });
   const mixed = await get(mixedId);
   expect(mixed).toMatchObject({ enabled: true, trigger: activeTrigger });

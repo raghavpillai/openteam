@@ -84,3 +84,20 @@ final class RoutineScheduleTests: XCTestCase {
     XCTAssertEqual(draft.intervalAmount, 30)
   }
 }
+
+extension RoutineScheduleTests {
+  func testIncomingIMessageSummary() throws {
+    let data = Data("""
+      {"id":"one","name":"Lunch","prompt":"Summarize","schedule":"Event: imessage",
+       "scheduleKind":"event","timezone":"UTC","enabled":true,"revision":1,
+       "trigger":{"type":"imessage","machineId":"mac","from":["+15555550101"],"contains":"lunch"}}
+      """.utf8)
+    let routine = try JSONDecoder().decode(Routine.self, from: data)
+    XCTAssertEqual(routine.scheduleSummary, "Incoming iMessage")
+    XCTAssertEqual(routine.iMessageTriggers.first?.machineId, "mac")
+    XCTAssertEqual(routine.iMessageTriggers.first?.senders, ["+15555550101"])
+    XCTAssertEqual(routine.iMessageTriggers.first?.phrase, "lunch")
+    XCTAssertEqual(routine.iMessageTriggers.first?.hasFilters, true)
+    XCTAssertFalse(routine.scheduleIsEditable)
+  }
+}

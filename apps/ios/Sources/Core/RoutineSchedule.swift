@@ -181,6 +181,17 @@ public struct RoutineScheduleDraft: Equatable, Sendable {
   }
 }
 
+public struct RoutineIMessageTrigger: Equatable, Sendable {
+  public let machineId: String
+  public let senders: [String]
+  public let chatGuid: String
+  public let phrase: String
+
+  public var hasFilters: Bool {
+    !senders.isEmpty || !chatGuid.isEmpty || !phrase.isEmpty
+  }
+}
+
 extension Routine {
   private var triggerListeners: [JSON] {
     trigger?["type"].string == "group" ? trigger?["listeners"].array ?? [] : [trigger].compactMap { $0 }
@@ -190,7 +201,15 @@ extension Routine {
     triggerListeners.contains { $0["type"].string == "webhook" }
   }
 
-  public var scheduleSummary: String {
+  public var iMessageTriggers: [RoutineIMessageTrigger] {
+    triggerListeners.filter { $0["type"].string == "imessage" }.map {
+      RoutineIMessageTrigger(machineId: $0["machineId"].string,
+                             senders: $0["from"].array.map(\.string).filter { !$0.isEmpty },
+                             chatGuid: $0["chatGuid"].string, phrase: $0["contains"].string)
+    }
+  }
+
+  public var otherTriggerSummaries: [String] {
     let calendar = schedules?.isEmpty == false ? schedules ?? [] : scheduleKind == "event" ? [] : [schedule]
     let scheduled = calendar.map { RoutineScheduleDraft(schedule: $0).summary() }
     let events = triggerListeners.compactMap { listener -> String? in
@@ -203,7 +222,11 @@ extension Routine {
       default: return nil
       }
     }
-    let labels = scheduled + events
+    return scheduled + events
+  }
+
+  public var scheduleSummary: String {
+    let labels = (iMessageTriggers.isEmpty ? [] : ["Incoming iMessage"]) + otherTriggerSummaries
     return labels.isEmpty ? "On an event" : labels.joined(separator: " · ")
   }
 }

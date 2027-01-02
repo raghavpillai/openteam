@@ -246,3 +246,29 @@ test("find-chats tolerates chats without messages and activity skips tapbacks an
     people: {},
   });
 });
+
+test("incoming polls filter locally and page past unrelated messages without replay", async () => {
+  const { message, service, db } = fixture();
+  const filter = { type: "imessage", machineId: "mac", from: ["+15555550101"], chatGuid: "any;+;chat-group", contains: "LUNCH" };
+  const watches = [{ filter, since: Date.parse(messageDate(ns(2))!) }];
+  const poll = (cursor: number) => service.pollIncoming({ cursor, watches });
+  const row = { text: "lunch", date: ns(3), handle_id: 1, guid: "ignored" };
+  message(1, { ...row, date: ns(1) });
+  message(1, { ...row, is_from_me: 1 });
+  message(1, { ...row, service: "SMS" });
+  message(1, { ...row, date_retracted: ns(4) });
+  message(1, { ...row, associated_message_type: 2001 });
+  message(1, { ...row, item_type: 2 });
+  message(2, row);
+  message(1, { ...row, handle_id: 2 });
+  for (let i = 0; i < 18; i++) message(1, { ...row, text: "private" });
+  const last = message(1, { ...row, guid: "match", text: null, attributedBody: Archive.attributed("Lunch?", [{ length: 6 }]) });
+  const first = await poll(0);
+  expect(first.events).toEqual([]);
+  expect(first.cursor).toBe(last - 1);
+  const next = await poll(first.cursor);
+  expect(next.events).toMatchObject([{ id: "match", text: "Lunch?", actor: "+15555550101", channel: filter.chatGuid }]);
+  expect(await poll(next.cursor)).toEqual({ cursor: last, events: [] });
+  expect((await service.pollIncoming({ cursor: last - 1, watches: [{ filter: { type: "imessage", machineId: "mac" }, since: 0 }] })).events).toHaveLength(1);
+  db.close();
+});

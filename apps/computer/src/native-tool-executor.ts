@@ -508,7 +508,12 @@ export class NativeToolExecutor {
 
   async listMachines(signal?: AbortSignal): Promise<AgentToolResult<Record<string, unknown>>> {
     const response = this.machines ? {machines:await this.machines.list(signal)} : await this.hostFetch(HOST_BRIDGE_PATHS.machines,{},signal,parseHostMachinesResponse);
-    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({ machineId:machine.machineId, label:machine.label, connected:(machine as HostMachine & {connected?:boolean}).connected ?? true, messages:(machine as {messages?:string}).messages ?? "unavailable" })) }, null, 2), {
+    return textResult(JSON.stringify({ machines: response.machines.map(machine => ({
+      machineId: machine.machineId, label: machine.label,
+      connected: (machine as HostMachine & { connected?: boolean }).connected ?? true,
+      messages: (machine as { messages?: string }).messages ?? "unavailable",
+      supportsIncomingIMessages: "supportsIncomingIMessages" in machine && machine.supportsIncomingIMessages === true,
+    })) }, null, 2), {
       machines: response.machines,
     });
   }

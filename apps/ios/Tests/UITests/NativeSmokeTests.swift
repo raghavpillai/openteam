@@ -5,12 +5,12 @@ import XCTest
 final class NativeSmokeTests: XCTestCase {
   let fixture = QAFixture(
     base: ProcessInfo.processInfo.environment["NATIVE_SMOKE_SERVER"] ?? "http://127.0.0.1:19997")
-  func launch(opening channel: String? = nil) async throws -> XCUIApplication {
+  func launch(opening channel: String? = nil, appearance: String = "light") async throws -> XCUIApplication {
     continueAfterFailure = false
     try await fixture.post("/__qa/reset")
     let app = XCUIApplication()
     app.launchArguments = [
-      "--ui-testing", "--server", fixture.base, "--appearance", "light",
+      "--ui-testing", "--server", fixture.base, "--appearance", appearance,
     ]
     if let channel { app.launchArguments += ["--open-channel", channel] }
     app.launch()
@@ -237,6 +237,39 @@ final class NativeSmokeTests: XCTestCase {
       let path = request["path"] as? String ?? ""
       return (method == "PATCH" || method == "POST") && (path.contains("/routines") || path.hasSuffix("/messages"))
     })
+  }
+
+  func testIMessageRoutineListAndDetails() async throws {
+    try await verifyIMessageRoutineListAndDetails(appearance: "light")
+  }
+
+  func testIMessageRoutineListAndDetailsInDarkMode() async throws {
+    try await verifyIMessageRoutineListAndDetails(appearance: "dark")
+  }
+
+  private func verifyIMessageRoutineListAndDetails(appearance: String) async throws {
+    let app = try await launch(opening: "channel-research", appearance: appearance)
+    let details = app.buttons["conversation-details"]
+    waitForArrival(details)
+    details.tap()
+    let profileRow = app.buttons["routine-open-routine-imessage-fixture"]
+    for _ in 0..<5 where !profileRow.isHittable { app.swipeUp() }
+    waitForArrival(profileRow)
+    XCTAssertTrue(profileRow.label.contains("Incoming iMessage"))
+    XCTAssertFalse(profileRow.label.contains("chat444"))
+    capture("imessage-profile", app)
+    let all = app.descendants(matching: .any).matching(identifier: "routine-see-all").firstMatch
+    for _ in 0..<3 where !all.isHittable { app.swipeDown() }
+    waitForArrival(all)
+    all.tap()
+    let listRow = app.buttons["routine-open-routine-imessage-fixture"]
+    waitForArrival(listRow)
+    capture("imessage-list", app)
+    listRow.tap()
+    XCTAssertTrue(app.staticTexts["Incoming iMessage"].waitForExistence(timeout: 5))
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Kitchen Mac")).firstMatch.exists)
+    XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "dinner plans")).firstMatch.exists)
+    capture("imessage-details", app)
   }
 
   func testWebhookDeliveryExplainsRejectionAndRecovers() async throws {

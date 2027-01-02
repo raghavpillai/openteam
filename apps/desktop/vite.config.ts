@@ -77,14 +77,32 @@ export default defineConfig({
   // These parsers load inside one-shot preview workers. Discovering them on the
   // first file open restarts Vite's dependency graph and strands that worker.
   optimizeDeps: { include: ["mammoth", "xlsx"] },
-  worker: { format: "es" },
+  worker: {
+    format: "es",
+    rolldownOptions: {
+      output: {
+        // The highlighter imports hundreds of grammars by URL. Its language
+        // table already stores their names, so use just the hash in each URL.
+        chunkFileNames: (chunk) =>
+          chunk.facadeModuleId?.includes("@shikijs/langs/")
+            ? "assets/[hash].js"
+            : "assets/[name]-[hash].js",
+      },
+    },
+  },
   build: {
+    // Both windows run in Electron's Chromium and support native module preload.
+    target: "chrome135",
+    modulePreload: { polyfill: false },
     manifest: "manifest.json",
     outDir: "dist",
     // Let lifecycle/resource modules follow automatic chunking. Fixed groups can
     // import React from their importing entry and create an initialization cycle.
     // Let each plugin screen pull in only the artwork and authorization UI it uses.
     rolldownOptions: {
+      // Use content hashes for renderer chunks. The manifest preserves the
+      // module names without repeating them in every dynamic import.
+      output: { chunkFileNames: "assets/[hash].js" },
       // The floating screenbot composer and the call's pill are their own small pages (src/renderer/screenbot,
       // src/renderer/call-pill).
       input: { index: "index.html", screenbot: "screenbot.html", "call-pill": "call-pill.html" },

@@ -451,6 +451,7 @@ const readLazyClosures = async () => {
       userFormSeal: ["src/renderer/components/openteam/user-form-seal.ts"],
       asyncTasks: ["src/renderer/components/openteam/async-tasks-panel.tsx"],
       desktopDialogs: ["src/renderer/components/openteam/desktop-dialogs.tsx"],
+      templateDetails: ["src/renderer/components/openteam/template-details.tsx"],
       richPresentation: ["src/renderer/components/openteam/presentation/presentation-message.tsx"],
       mapRenderer: ["node_modules/maplibre-gl/dist/maplibre-gl.js"],
       inspector: ["src/renderer/components/openteam/inspector.tsx"],

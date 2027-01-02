@@ -1,3 +1,4 @@
+import "./pdf-preview.css";
 import { ButtonPrimitive } from "../ui/button-primitive";
 import type { AssetRef } from "@openteam/contracts";
 import { CLIENT_CAPABILITIES } from "@openteam/contracts/capabilities";
